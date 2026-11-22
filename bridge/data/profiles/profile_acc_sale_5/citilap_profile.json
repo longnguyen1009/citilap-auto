@@ -1,0 +1,11 @@
+{
+  "account_id": "acc_sale_5",
+  "account_name": "Sale 5 (Chăm sóc — Kỹ lưỡng)",
+  "persona_id": "sale_5",
+  "channel": "chrome",
+  "headless": false,
+  "profile_dir": "C:\\Users\\Admin\\Desktop\\citilap-auto\\bridge\\data\\profiles\\profile_acc_sale_5",
+  "group_mode": "SHADOW",
+  "messenger_mode": "HUMAN_ONLY",
+  "updated_at": "2026-11-22T01:55:27.321494+00:00"
+}

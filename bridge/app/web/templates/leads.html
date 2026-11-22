@@ -1,0 +1,610 @@
+{% extends "base.html" %}
+{% block title %}Săn khách Group — CitiLap Auto{% endblock %}
+{% block page_title %}Săn khách Group Facebook{% endblock %}
+{% block page_subtitle %}Điều phối quét nền Real-Time đa Sale, lọc khách nét bằng AI và tự động bình luận đúng giá kho{% endblock %}
+
+{% block content %}
+  <!-- 1. Thanh điều khiển Quét nền Real-Time (Có thể thu gọn thành 1 dòng gọn gàng) -->
+  <section
+    id="realtime-scanner-root"
+    class="card scanner-panel {{ 'is-running' if worker_status.running else '' }}"
+    data-initial-total-posts="{{ total_posts_count }}"
+    data-initial-newest-post="{{ newest_post_id }}"
+    style="padding: 14px 18px;"
+    aria-labelledby="rt-scanner-heading"
+  >
+    <div class="inline-row" style="justify-content: space-between; gap: 10px; align-items: center;">
+      <div class="inline-row" style="gap: 10px; align-items: center;">
+        <span class="live-dot {{ 'active' if worker_status.running else '' }}" data-live-dot aria-hidden="true"></span>
+        <h2 id="rt-scanner-heading" class="card-title" style="font-size: 14.5px;">Quét nền Real-Time</h2>
+        <span class="badge {{ 'badge-ok' if worker_status.running else 'badge-neutral' }}" data-worker-badge>
+          {{ 'ĐANG QUÉT NỀN' if worker_status.running else 'Đang tắt' }}
+        </span>
+        {% if auto_comment_sales_count > 0 %}
+          <span class="badge badge-ok">ĐANG TỰ ĐỘNG BÌNH LUẬN ({{ auto_comment_sales_count }}/{{ active_sales_count }} nick)</span>
+        {% else %}
+          <span class="badge badge-warn">Chỉ viết nháp chờ duyệt</span>
+        {% endif %}
+        <span style="font-size: 12px; color: var(--muted);">
+          Chrome: <strong data-active-browsers>{{ active_browsers_count }}</strong> ·
+          Group: <strong data-active-groups>{{ active_groups_count }}</strong> ·
+          Chu kỳ: <strong data-ticks-completed>{{ worker_status.ticks_completed }}</strong> ·
+          Tiếp: <strong data-next-tick>{{ (worker_status.next_tick_in_seconds ~ 's') if worker_status.next_tick_in_seconds is not none else ('Đang chạy...' if worker_status.running else '—') }}</strong>
+        </span>
+      </div>
+
+      <div class="inline-row" style="gap: 8px;">
+        <form method="post" action="/api/system/worker/toggle" class="inline-row" style="gap: 6px;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/leads?tab={{ active_tab }}&status={{ status_filter }}">
+          <input type="hidden" name="action" value="{{ 'stop' if worker_status.running else 'start' }}">
+          <input type="hidden" name="interval_seconds" value="{{ worker_status.interval_seconds|int or 30 }}">
+          <input type="hidden" name="max_post_age_hours" value="{{ worker_status.max_post_age_hours if worker_status.max_post_age_hours is not none else 0 }}">
+          {% if worker_status.running %}
+            <button type="submit" class="btn btn-danger btn-sm">Tạm dừng Quét</button>
+          {% else %}
+            <button type="submit" class="btn btn-ok btn-sm">Bật Quét tự động</button>
+          {% endif %}
+        </form>
+        {% if queued_tasks_count > 0 %}
+        <form method="post" action="/api/system/worker/toggle">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/leads?tab={{ active_tab }}&status={{ status_filter }}">
+          <input type="hidden" name="action" value="tick">
+          <button type="submit" class="btn btn-primary btn-sm">Gửi ngay hàng đợi ({{ queued_tasks_count }})</button>
+        </form>
+        {% endif %}
+      </div>
+    </div>
+
+    <!-- Khu vực cấu hình chi tiết & Nhật ký (tự thu gọn khi đã bật chạy ổn định để dành chỗ cho bảng khách) -->
+    <details id="scanner-config-details" style="margin-top: 10px;" {% if not worker_status.running %}open{% endif %}>
+      <summary style="cursor: pointer; font-size: 12.5px; font-weight: 700; color: var(--brand);">
+        Mở rộng / Thu gọn cài đặt quét, chế độ Tự động bình luận &amp; Nhật ký trực tiếp
+      </summary>
+
+      <div style="margin-top: 10px; display: flex; flex-direction: column; gap: 10px;">
+        <div class="alert alert-info" style="margin: 0; padding: 8px 12px; font-size: 12.5px;">
+          <div>
+            <strong>Cách dùng nhanh (3 bước):</strong>
+            <strong>①</strong> Mở Chrome nick Sale ở mục <a href="/accounts">Tài khoản</a> →
+            <strong>②</strong> Chọn chu kỳ &amp; độ mới bài viết bên dưới rồi bật quét →
+            <strong>③</strong> Chọn <strong>Chỉ viết nháp</strong> hoặc <strong>Tự động bình luận</strong>.
+            <em>(Bài đã quét trước đó tự động bỏ qua, không tốn AI.)</em>
+          </div>
+        </div>
+
+        <div class="inline-row" style="justify-content: space-between; gap: 10px;">
+          <form method="post" action="/api/system/worker/toggle" class="inline-row" style="gap: 8px;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="redirect_to" value="/leads?tab={{ active_tab }}&status={{ status_filter }}">
+            <input type="hidden" name="action" value="start">
+
+            <label for="rt-interval" class="sr-only">Chu kỳ quét nền</label>
+            <select id="rt-interval" name="interval_seconds" style="width: auto; padding: 6px 10px; font-size: 12.5px;">
+              <option value="15" {% if worker_status.interval_seconds == 15 %}selected{% endif %}>Quét mỗi 15 giây (Nhanh)</option>
+              <option value="30" {% if worker_status.interval_seconds == 30 %}selected{% endif %}>Quét mỗi 30 giây (Khuyên dùng)</option>
+              <option value="60" {% if worker_status.interval_seconds == 60 %}selected{% endif %}>Quét mỗi 60 giây (An toàn)</option>
+              <option value="120" {% if worker_status.interval_seconds == 120 %}selected{% endif %}>Quét mỗi 120 giây (Nhẹ máy)</option>
+            </select>
+
+            <label for="rt-age" class="sr-only">Độ mới bài viết</label>
+            <select id="rt-age" name="max_post_age_hours" style="width: auto; padding: 6px 10px; font-size: 12.5px;">
+              <option value="1.5" {% if worker_status.max_post_age_hours == 1.5 %}selected{% endif %}>Lọc bài ~1–1.5 giờ gần đây</option>
+              <option value="3" {% if worker_status.max_post_age_hours == 3 %}selected{% endif %}>Lọc bài 3 giờ gần đây</option>
+              <option value="6" {% if worker_status.max_post_age_hours == 6 %}selected{% endif %}>Lọc bài 6 giờ gần đây</option>
+              <option value="0" {% if worker_status.max_post_age_hours is none %}selected{% endif %}>Lấy tất cả bài mới trên màn hình</option>
+            </select>
+
+            <button type="submit" class="btn btn-sm">Áp dụng chu kỳ quét</button>
+          </form>
+
+          <div class="inline-row" style="gap: 8px;">
+            <form method="post" action="/api/leads/set-auto-mode">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/leads?tab={{ active_tab }}&status={{ status_filter }}">
+              <input type="hidden" name="mode" value="SHADOW">
+              <input type="hidden" name="start_realtime" value="false">
+              <button type="submit" class="btn btn-sm {{ 'btn-primary' if auto_comment_sales_count == 0 else '' }}">
+                {{ '✓ Đang dùng: Chỉ viết nháp' if auto_comment_sales_count == 0 else 'Chuyển về Chỉ viết nháp' }}
+              </button>
+            </form>
+            <form method="post" action="/api/leads/set-auto-mode">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/leads?tab={{ active_tab }}&status={{ status_filter }}">
+              <input type="hidden" name="mode" value="AI_AUTO">
+              <input type="hidden" name="start_realtime" value="true">
+              <input type="hidden" name="interval_seconds" value="{{ worker_status.interval_seconds|int or 30 }}">
+              <input type="hidden" name="max_post_age_hours" value="{{ worker_status.max_post_age_hours if worker_status.max_post_age_hours is not none else 1.5 }}">
+              <button type="submit" class="btn btn-sm {{ 'btn-ok' if auto_comment_sales_count > 0 else 'btn-primary' }}">
+                {{ '✓ Đang dùng: Tự động bình luận' if auto_comment_sales_count > 0 else 'Bật Tự động bình luận Group' }}
+              </button>
+            </form>
+          </div>
+        </div>
+
+        <ul class="live-feed-list" data-live-events>
+          {% if worker_status.recent_events %}
+            {% for ev in worker_status.recent_events[:8] %}
+            <li>
+              <code>{{ ev.ts }}</code>
+              <strong>{{ ev.account_id }}</strong> ·
+              {% if ev.action == 'GROUP_SCANNED' %}
+                Quét nhóm <strong>{{ ev.group_name or ev.group_id }}</strong> → {{ ev.discovered_count }} bài ({{ ev.new_posts_count or 0 }} bài mới gửi AI · {{ ev.already_seen_count or 0 }} bài cũ bỏ qua){% if ev.created_tasks %}, tạo {{ ev.created_tasks }} bình luận{% endif %}
+              {% else %}
+                {{ ev.action }}{% if ev.detail %}: {{ ev.detail }}{% endif %}
+              {% endif %}
+            </li>
+            {% endfor %}
+          {% else %}
+            <li style="color: var(--muted);">Chưa có lượt quét nền nào. Hãy bấm <strong>Bật Quét tự động</strong> ở trên.</li>
+          {% endif %}
+        </ul>
+      </div>
+    </details>
+
+    <div class="alert alert-ok" style="margin-top: 10px; margin-bottom: 0;" data-new-leads-banner hidden>
+      <span data-new-leads-text>Đã tự động cập nhật bài mới xuống danh sách bên dưới!</span>
+      <a href="/leads?tab={{ active_tab }}&status={{ status_filter }}" class="btn btn-ok btn-sm">Làm mới toàn trang</a>
+    </div>
+  </section>
+
+  <!-- 2. Bảng điều phối nhanh đa Sale (hỗ trợ 1..5..N nick Facebook chạy song song) -->
+  <section class="sale-lanes-grid" aria-label="Trạng thái từng nick Sale">
+    {% for lane in sale_lanes %}
+    {% set acc = lane.account %}
+    <a
+      href="/leads?tab=leads&status={{ status_filter }}&account_id={{ '' if account_filter == acc.id else acc.id }}"
+      data-leads-filter-link
+      class="sale-lane-card {{ 'is-selected' if account_filter == acc.id else '' }} {{ 'is-stopped' if acc.stop_flag or acc.status != 'ACTIVE' else '' }}"
+      title="Bấm để lọc riêng bài viết của {{ acc.name or acc.id }}"
+    >
+      <div class="inline-row" style="justify-content: space-between; width: 100%;">
+        <strong style="font-size: 12.5px;">
+          <span class="live-dot {{ 'active' if lane.browser_running else '' }}" style="margin-right: 4px;"></span>
+          {{ acc.name or acc.id }}
+        </strong>
+        {% if acc.stop_flag or acc.status != 'ACTIVE' %}
+          <span class="badge badge-neutral">Tắt</span>
+        {% elif acc.group_mode == 'AI_AUTO' %}
+          <span class="badge badge-ok">Tự động</span>
+        {% else %}
+          <span class="badge badge-warn">Nháp</span>
+        {% endif %}
+      </div>
+      <div class="sale-lane-meta">
+        <span>Cmt: <strong>{{ acc.comments_sent_today }}/{{ acc.max_comments_per_day }}</strong></span>
+        <span>Group: <strong>{{ lane.groups_count }}</strong></span>
+        {% if lane.pending_comments %}
+          <span style="color: var(--brand);">Chờ: <strong>{{ lane.pending_comments }}</strong></span>
+        {% endif %}
+        {% if lane.gap_remaining_seconds > 0 %}
+          <span>Nghỉ: {{ lane.gap_remaining_seconds }}s</span>
+        {% endif %}
+      </div>
+    </a>
+    {% endfor %}
+  </section>
+
+  <!-- 3. Dải KPI Thống kê nhanh -->
+  <section class="stats-grid" style="margin-block-end: 14px;" aria-label="Thống kê săn khách">
+    <div class="stat-card" style="padding: 11px 14px;">
+      <div class="stat-label">Tổng bài đã quét</div>
+      <div class="stat-value" style="font-size: 20px;" data-kpi-total>{{ total_posts_count }}</div>
+      <div class="stat-meta">{{ active_groups_count }} Group đang bật</div>
+    </div>
+    <div class="stat-card" style="padding: 11px 14px;">
+      <div class="stat-label">Khách nét (AI chọn mua)</div>
+      <div class="stat-value" style="font-size: 20px; color: var(--brand);">{{ buyer_leads_count }}</div>
+      <div class="stat-meta">Chờ duyệt: <strong data-pending-leads>{{ nav_pending_leads or 0 }}</strong></div>
+    </div>
+    <div class="stat-card" style="padding: 11px 14px;">
+      <div class="stat-label">Bình luận đã gửi / Đang chờ</div>
+      <div class="stat-value" style="font-size: 20px; color: var(--ok-text);">{{ commented_count }} <small style="font-size: 13px; color: var(--muted);">/ {{ queued_tasks_count }} chờ</small></div>
+      <div class="stat-meta">Đúng giá kho Google Sheets</div>
+    </div>
+    <div class="stat-card" style="padding: 11px 14px;">
+      <div class="stat-label">Khách đã phản hồi</div>
+      <div class="stat-value" style="font-size: 20px;">{{ replied_count }} <small style="font-size: 13px; color: var(--muted);">({{ reply_rate_pct }}%)</small></div>
+      <div class="stat-meta">Tỷ lệ khách trả lời comment</div>
+    </div>
+  </section>
+
+  <!-- 4. Chuyển mục lớn: Danh sách Khách vs Danh sách Group -->
+  <nav class="tabs-bar" aria-label="Chuyển mục Săn khách">
+    <a href="/leads?tab=leads" class="tab-pill {{ 'active' if active_tab == 'leads' else '' }}" {% if active_tab == 'leads' %}aria-current="page"{% endif %}>
+      Khách mới phát hiện (<span id="leads-tab-count">{{ total_posts_count }}</span>)
+    </a>
+    <a href="/leads?tab=groups" class="tab-pill {{ 'active' if active_tab == 'groups' else '' }}" {% if active_tab == 'groups' %}aria-current="page"{% endif %}>
+      Danh sách Group phụ trách ({{ groups|length }})
+    </a>
+  </nav>
+
+  {% if active_tab == 'leads' %}
+    <!-- Bộ lọc trạng thái (chuyển tab mượt không reload thanh trên) -->
+    <div class="tabs-bar" id="leads-status-filters" aria-label="Lọc trạng thái bài viết">
+      <a href="/leads?tab=leads&status=ALL" data-leads-filter-link class="btn btn-sm {{ 'btn-primary' if status_filter == 'ALL' else '' }}">Tất cả</a>
+      <a href="/leads?tab=leads&status=SHADOW_LOGGED" data-leads-filter-link class="btn btn-sm {{ 'btn-primary' if status_filter == 'SHADOW_LOGGED' else '' }}">Chờ duyệt</a>
+      <a href="/leads?tab=leads&status=QUEUED" data-leads-filter-link class="btn btn-sm {{ 'btn-primary' if status_filter == 'QUEUED' else '' }}">Đang chờ gửi ({{ queued_tasks_count }})</a>
+      <a href="/leads?tab=leads&status=COMMENTED" data-leads-filter-link class="btn btn-sm {{ 'btn-primary' if status_filter == 'COMMENTED' else '' }}">Đã bình luận</a>
+      <a href="/leads?tab=leads&status=REPLIED" data-leads-filter-link class="btn btn-sm {{ 'btn-primary' if status_filter == 'REPLIED' else '' }}">Khách đã trả lời</a>
+      <a href="/leads?tab=leads&status=SKIPPED" data-leads-filter-link class="btn btn-sm {{ 'btn-primary' if status_filter == 'SKIPPED' else '' }}">Đã bỏ qua</a>
+    </div>
+
+    <section class="card" aria-labelledby="leads-table-heading">
+      <div class="card-header">
+        <div>
+          <h2 id="leads-table-heading" class="card-title">Danh sách bài khách cần mua laptop</h2>
+          <p class="card-desc">Lọc nhanh theo từ khóa, Group, Sale phụ trách hoặc điểm AI; chọn nhiều bài để duyệt/bỏ qua hàng loạt.</p>
+        </div>
+        <div class="inline-row" style="gap: 8px; align-items: center;">
+          <a
+            href="/api/leads/export-csv?status={{ status_filter }}&q={{ search_query|urlencode }}&group_id={{ group_filter }}&account_id={{ account_filter }}&min_score={{ min_score_filter }}&has_phone={{ has_phone_filter }}"
+            class="btn btn-sm"
+            title="Tải danh sách khách đang lọc về Excel (CSV UTF-8)"
+          >Xuất CSV (Excel)</a>
+          <form method="post" action="/api/leads/scan-now" class="inline-row" style="gap: 8px; align-items: center;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="redirect_to" value="/leads?tab=leads&status={{ status_filter }}">
+            <select name="max_age_hours" aria-label="Khoảng thời gian bài viết" style="width: auto; padding: 6px 10px; font-size: 12.5px;">
+              <option value="1.5" selected>~1–1.5 giờ gần đây</option>
+              <option value="3">3 giờ gần đây</option>
+              <option value="6">6 giờ gần đây</option>
+              <option value="0">Tất cả bài mới trên màn hình</option>
+            </select>
+            <button type="submit" class="btn btn-primary btn-sm">Quét 1 lượt ngay</button>
+          </form>
+        </div>
+      </div>
+
+      <!-- Thanh tìm kiếm & Lọc đa chiều -->
+      <form id="leads-filter-form" method="get" action="/leads" class="filter-bar" style="margin-bottom: 12px;">
+        <input type="hidden" name="tab" value="leads">
+        <input type="hidden" name="status" value="{{ status_filter }}">
+        <input type="search" name="q" value="{{ search_query }}" placeholder="Tìm nội dung, dòng máy (VD: Legion, Thinkbook), tên khách, SĐT..." aria-label="Tìm kiếm bài viết" style="max-inline-size: 320px;">
+        <div class="inline-row" style="gap: 8px;">
+          <select name="group_id" aria-label="Lọc theo Group" style="width: auto; padding: 6px 8px; font-size: 12.5px;">
+            <option value="">Tất cả Group</option>
+            {% for g in groups %}
+              <option value="{{ g.id }}" {% if group_filter == g.id %}selected{% endif %}>{{ g.name }}</option>
+            {% endfor %}
+          </select>
+          <select name="account_id" aria-label="Lọc theo Sale" style="width: auto; padding: 6px 8px; font-size: 12.5px;">
+            <option value="">Tất cả Sale</option>
+            {% for acc in personal_accounts %}
+              <option value="{{ acc.id }}" {% if account_filter == acc.id %}selected{% endif %}>{{ acc.name or acc.id }}</option>
+            {% endfor %}
+          </select>
+          <select name="min_score" aria-label="Lọc theo điểm AI" style="width: auto; padding: 6px 8px; font-size: 12.5px;">
+            <option value="0" {% if min_score_filter == 0 %}selected{% endif %}>Mọi điểm AI</option>
+            <option value="60" {% if min_score_filter == 60 %}selected{% endif %}>Điểm AI ≥ 60</option>
+            <option value="80" {% if min_score_filter == 80 %}selected{% endif %}>Khách nét ≥ 80</option>
+          </select>
+          <label style="font-size: 12.5px; display: inline-flex; align-items: center; gap: 4px; cursor: pointer;">
+            <input type="checkbox" name="has_phone" value="1" {% if has_phone_filter %}checked{% endif %}> Chỉ bài có SĐT
+          </label>
+          <button type="submit" class="btn btn-primary btn-sm">Lọc</button>
+          {% if search_query or group_filter or account_filter or min_score_filter or has_phone_filter %}
+            <a href="/leads?tab=leads&status={{ status_filter }}" data-leads-filter-link class="btn btn-sm">Xóa lọc</a>
+          {% endif %}
+        </div>
+      </form>
+
+      <!-- Thanh thao tác hàng loạt (hiện khi tích chọn >= 1 bài) -->
+      <div id="bulk-action-bar" class="browser-box" style="margin-bottom: 12px;" hidden>
+        <div class="inline-row" style="justify-content: space-between;">
+          <strong style="font-size: 13px;">Đã chọn <span id="bulk-selected-count">0</span> bài viết</strong>
+          <div class="inline-row" style="gap: 8px;">
+            <form method="post" action="/api/discovered-posts/bulk-action" data-bulk-form>
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/leads?tab=leads&status={{ status_filter }}">
+              <input type="hidden" name="action" value="approve">
+              <input type="hidden" name="post_ids_csv" value="" data-bulk-ids-input>
+              <button type="submit" class="btn btn-ok btn-sm">Duyệt &amp; Gửi hàng loạt</button>
+            </form>
+            <form method="post" action="/api/discovered-posts/bulk-action" data-bulk-form>
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/leads?tab=leads&status={{ status_filter }}">
+              <input type="hidden" name="action" value="skip">
+              <input type="hidden" name="post_ids_csv" value="" data-bulk-ids-input>
+              <button type="submit" class="btn btn-sm">Bỏ qua hàng loạt</button>
+            </form>
+            <form method="post" action="/api/discovered-posts/bulk-action" data-bulk-form class="inline-row" style="gap: 6px;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/leads?tab=leads&status={{ status_filter }}">
+              <input type="hidden" name="action" value="reassign">
+              <input type="hidden" name="post_ids_csv" value="" data-bulk-ids-input>
+              <select name="target_account_id" aria-label="Chuyển sang nick Sale" style="width: auto; padding: 4px 8px; font-size: 12px;">
+                {% for acc in personal_accounts %}
+                  <option value="{{ acc.id }}">{{ acc.name or acc.id }}</option>
+                {% endfor %}
+              </select>
+              <button type="submit" class="btn btn-primary btn-sm">Đổi Sale hàng loạt</button>
+            </form>
+          </div>
+        </div>
+      </div>
+
+      <div id="leads-table-container">
+      {% if lead_items %}
+      <div tabindex="0" role="region" aria-labelledby="leads-table-heading" class="table-wrapper">
+        <table>
+          <thead>
+            <tr>
+              <th style="width: 32px;"><input type="checkbox" id="bulk-select-all" aria-label="Chọn tất cả bài viết"></th>
+              <th>Khách hàng, Nhóm &amp; Sale</th>
+              <th>Đánh giá AI &amp; Hàng đợi</th>
+              <th>Nội dung bài khách</th>
+              <th>Bình luận AI gợi ý (đã kiểm giá)</th>
+              <th>Hành động</th>
+            </tr>
+          </thead>
+          <tbody id="leads-table-body">
+            {% for item in lead_items %}
+            {% set st = post_status_labels.get(item.post.status, {'label': item.post.status, 'badge': 'neutral'}) %}
+            <tr>
+              <td data-label="Chọn">
+                <input type="checkbox" value="{{ item.post.id }}" data-lead-checkbox aria-label="Chọn bài {{ item.post.id }}">
+              </td>
+              <td data-label="Khách hàng">
+                <strong>{{ item.post.author_name or item.post.author_id or 'Khách Facebook' }}</strong><br>
+                <small style="color: var(--muted);">{{ item.group_name }}</small>
+                <form method="post" action="/api/discovered-posts/{{ item.post.id }}/reassign" class="inline-row" style="margin-top: 4px; gap: 4px;">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="redirect_to" value="/leads?tab=leads&status={{ status_filter }}">
+                  <select name="assigned_account_id" aria-label="Đổi Sale phụ trách" style="width: auto; padding: 2px 6px; font-size: 11.5px;">
+                    {% for acc in personal_accounts %}
+                      <option value="{{ acc.id }}" {% if item.post.assigned_account_id == acc.id %}selected{% endif %}>{{ acc.id }}</option>
+                    {% endfor %}
+                  </select>
+                  <button type="submit" class="btn btn-sm" style="padding: 2px 6px; font-size: 11px;">Đổi Sale</button>
+                </form>
+                {% if item.phones %}
+                  <br><span class="badge badge-info" style="margin-top: 4px;">SĐT: {{ item.phones|join(', ') }}</span>
+                {% endif %}
+                {% if item.post.post_url %}
+                  <br><a href="{{ item.post.post_url }}" target="_blank" rel="noopener noreferrer" style="font-size: 12px;">Xem bài gốc trên Facebook ↗</a>
+                {% endif %}
+              </td>
+              <td data-label="Đánh giá">
+                <span class="badge badge-{{ st.badge }}">{{ st.label }}</span>
+                {% if item.task_meta %}
+                  <br><span class="badge badge-{{ item.task_meta.badge }}" style="margin-top: 4px;" title="{{ item.task.error_message or '' }}">
+                    Hàng đợi: {{ item.task_meta.label }}
+                  </span>
+                {% endif %}
+                {% if item.post.intent %}
+                  {% if item.post.intent.startswith('SKIP:AI:') %}
+                    {% set decision_text = 'AI bỏ qua — ' ~ item.post.intent[8:] %}
+                  {% else %}
+                    {% set decision_text = intent_reason_labels.get(item.post.intent, item.post.intent) %}
+                  {% endif %}
+                  <br><small style="color: {{ 'var(--ok-text)' if item.post.intent == 'BUY_LAPTOP' else 'var(--muted)' }}; font-weight: 600;">{{ decision_text }}</small>
+                {% endif %}
+                {% if item.post.lead_score is not none %}
+                  <br><small style="color: var(--muted);">Điểm: <strong>{{ item.post.lead_score }}/100</strong></small>
+                {% endif %}
+                {% if item.post.has_customer_reply %}
+                  <br><span class="badge badge-ok" style="margin-top: 4px;">Khách đã trả lời comment</span>
+                {% endif %}
+              </td>
+              <td data-label="Nội dung khách hỏi">
+                <div style="max-inline-size: 270px;">{{ item.post.content_text }}</div>
+              </td>
+              <td data-label="Bình luận gợi ý">
+                {% if item.post.rendered_comment_text %}
+                  <div class="pre-box">{{ item.post.rendered_comment_text }}</div>
+                {% else %}
+                  <span style="color: var(--muted);">Chưa tạo bình luận</span>
+                {% endif %}
+              </td>
+              <td data-label="Hành động">
+                <div style="display: flex; flex-direction: column; gap: 6px; min-inline-size: 145px;">
+                  {% if item.can_approve %}
+                  <form method="post" action="/api/discovered-posts/{{ item.post.id }}/approve-comment">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="redirect_to" value="/leads?tab=leads&status={{ status_filter }}">
+                    <button type="submit" class="btn btn-ok btn-sm btn-block">Duyệt &amp; Gửi bình luận</button>
+                  </form>
+                  <details style="font-size: 12px;">
+                    <summary style="cursor: pointer; color: var(--brand); font-weight: 600;">Sửa câu chữ trước khi gửi</summary>
+                    <form method="post" action="/api/discovered-posts/{{ item.post.id }}/approve-comment" style="margin-top: 6px; display: flex; flex-direction: column; gap: 6px;">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                      <input type="hidden" name="redirect_to" value="/leads?tab=leads&status={{ status_filter }}">
+                      <textarea name="edited_comment_text" rows="4" aria-label="Chỉnh sửa bình luận">{{ item.post.rendered_comment_text }}</textarea>
+                      <button type="submit" class="btn btn-primary btn-sm">Lưu sửa &amp; Duyệt gửi</button>
+                    </form>
+                  </details>
+                  {% endif %}
+                  <form method="post" action="/api/discovered-posts/{{ item.post.id }}/regenerate">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="redirect_to" value="/leads?tab=leads&status={{ status_filter }}">
+                    <button type="submit" class="btn btn-sm btn-block">AI soạn lại bình luận</button>
+                  </form>
+                  {% if item.post.fb_post_id and item.post.intent == 'BUY_LAPTOP' %}
+                  <form method="post" action="/api/autosale/posts/{{ item.post.id }}/fan-out-multi-sale">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="redirect_to" value="/leads?tab=leads&status={{ status_filter }}">
+                    <button type="submit" class="btn btn-primary btn-sm btn-block">Phân phối Đa Sale (Ảnh riêng)</button>
+                  </form>
+                  {% endif %}
+                  <form method="post" action="/api/discovered-posts/{{ item.post.id }}/open-conversation">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button type="submit" class="btn btn-sm btn-block">Tạo hồ sơ chat (Chatwoot)</button>
+                  </form>
+                  {% if item.can_skip %}
+                  <form method="post" action="/api/discovered-posts/{{ item.post.id }}/skip">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="redirect_to" value="/leads?tab=leads&status={{ status_filter }}">
+                    <button type="submit" class="btn btn-sm btn-block">Bỏ qua</button>
+                  </form>
+                  {% endif %}
+                </div>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+        <p class="card-desc">Không có bài viết nào thuộc bộ lọc hiện tại.</p>
+      {% endif %}
+      </div>
+    </section>
+
+  {% else %}
+    <!-- Tab B: Quản lý Group Facebook -->
+    <section class="card" aria-labelledby="add-group-heading">
+      <div class="card-header">
+        <div>
+          <h2 id="add-group-heading" class="card-title">Thêm Group Facebook mới</h2>
+          <p class="card-desc">Dán link hoặc ID của nhóm Facebook cần săn khách và chọn 1 nick Sale phụ trách duy nhất để tránh 2 nick bình luận trùng nhau.</p>
+        </div>
+      </div>
+
+      <form method="post" action="/api/groups/add" class="form-grid" style="align-items: end;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field">
+          <label for="new-grp-name">Tên nhóm Facebook</label>
+          <input type="text" id="new-grp-name" name="name" placeholder="VD: Chợ Laptop Sinh Viên Hà Nội" required>
+        </div>
+        <div class="field">
+          <label for="new-grp-fbid">Link hoặc ID nhóm Facebook</label>
+          <input type="text" id="new-grp-fbid" name="fb_group_id" placeholder="VD: https://facebook.com/groups/123456789 hoặc 123456789" required>
+        </div>
+        <div class="field">
+          <label for="new-grp-acc">Nick Sale phụ trách</label>
+          <select id="new-grp-acc" name="assigned_account_id">
+            <option value="SHARED_ALL">Tất cả Sale cùng quét song song (Chung)</option>
+            {% for acc in personal_accounts %}
+              <option value="{{ acc.id }}">{{ acc.name or acc.id }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="inline-row">
+          <label style="font-size: 12.5px;"><input type="checkbox" name="allow_comment" value="true" checked> Cho bình luận</label>
+          <label style="font-size: 12.5px;"><input type="checkbox" name="allow_post" value="true" checked> Cho đăng bài</label>
+          <button type="submit" class="btn btn-primary btn-sm">Thêm Group</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="card" aria-labelledby="bulk-group-heading">
+      <div class="card-header">
+        <div>
+          <h2 id="bulk-group-heading" class="card-title">Nhập hàng loạt nhiều Group Facebook cùng lúc</h2>
+          <p class="card-desc">Dán mỗi Group 1 dòng (hỗ trợ cả dạng <code>Link/ID</code> hoặc <code>Tên nhóm | Link/ID</code>). Có thể chọn tự chia đều cho các nick Sale đang hoạt động.</p>
+        </div>
+      </div>
+
+      <form method="post" action="/api/groups/bulk-add" class="form-grid">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect_to" value="/leads?tab=groups">
+        <div class="field" style="grid-column: 1 / -1;">
+          <label for="bulk-groups-text">Danh sách Link hoặc ID Group (mỗi dòng 1 nhóm)</label>
+          <textarea id="bulk-groups-text" name="groups_text" rows="4" placeholder="Chợ Laptop Gaming SG | https://www.facebook.com/groups/974987664661608&#10;https://www.facebook.com/groups/123456789&#10;987654321" required></textarea>
+        </div>
+        <div class="field">
+          <label for="bulk-groups-acc">Phân công nick Sale phụ trách</label>
+          <select id="bulk-groups-acc" name="assigned_account_id">
+            <option value="AUTO_DISTRIBUTE" selected>Tự chia đều cho tất cả nick Sale đang hoạt động</option>
+            {% for acc in personal_accounts %}
+              <option value="{{ acc.id }}">{{ acc.name or acc.id }} ({{ acc.id }})</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="inline-row" style="align-self: end;">
+          <label style="font-size: 12.5px;"><input type="checkbox" name="allow_comment" value="true" checked> Cho bình luận</label>
+          <label style="font-size: 12.5px;"><input type="checkbox" name="allow_post" value="true" checked> Cho đăng bài</label>
+          <button type="submit" class="btn btn-primary btn-sm">Nhập hàng loạt Group</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="card" aria-labelledby="groups-list-heading">
+      <div class="card-header">
+        <div>
+          <h2 id="groups-list-heading" class="card-title">Danh sách Group đang quản lý ({{ groups|length }})</h2>
+          <p class="card-desc">Nếu Admin Group xóa bình luận hoặc từ chối bài từ 2 lần trở lên, hệ thống tự tắt quyền để bảo vệ tài khoản.</p>
+        </div>
+        <form method="post" action="/api/groups/rebalance">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/leads?tab=groups">
+          <button type="submit" class="btn btn-primary btn-sm">Cân bằng đều Group cho các Sale đang bật</button>
+        </form>
+      </div>
+
+      <div class="filter-bar" style="margin-bottom: 12px;">
+        <input type="search" id="group-search-input" placeholder="Tìm nhanh theo tên Group, FB ID hoặc nick Sale..." aria-label="Tìm Group Facebook" style="max-inline-size: 360px;">
+      </div>
+
+      <div tabindex="0" role="region" aria-labelledby="groups-list-heading" class="table-wrapper">
+        <table>
+          <thead>
+            <tr>
+              <th>Tên Group &amp; Hiệu quả</th>
+              <th>Phân công Sale &amp; Quyền</th>
+              <th>Cảnh báo từ Admin Group</th>
+              <th>Thao tác bảo vệ</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for g in groups %}
+            {% set gs = group_stats.get(g.id, {'total': 0, 'buyers': 0, 'commented': 0}) %}
+            <tr data-group-row data-group-search="{{ (g.name ~ ' ' ~ g.id ~ ' ' ~ g.fb_group_id ~ ' ' ~ (g.assigned_account_id or ''))|lower }}">
+              <td data-label="Group">
+                <strong>{{ g.name }}</strong><br>
+                <small style="color: var(--muted);">Mã nội bộ: <code>{{ g.id }}</code> · FB ID: <code>{{ g.fb_group_id }}</code></small><br>
+                <small style="color: var(--muted);">Hiệu quả: <strong>{{ gs.total }}</strong> bài quét · <strong style="color: var(--brand);">{{ gs.buyers }}</strong> khách nét · <strong style="color: var(--ok-text);">{{ gs.commented }}</strong> đã cmt</small>
+              </td>
+              <td data-label="Phân công & Quyền">
+                <form method="post" action="/api/groups/{{ g.id }}/config" class="inline-row">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="redirect_to" value="/leads?tab=groups">
+                  <select name="assigned_account_id" aria-label="Sale phụ trách" style="width: auto; padding: 5px 8px;">
+                    <option value="SHARED_ALL" {% if not g.assigned_account_id %}selected{% endif %}>Tất cả Sale (Chung)</option>
+                    {% for acc in personal_accounts %}
+                      <option value="{{ acc.id }}" {% if g.assigned_account_id == acc.id %}selected{% endif %}>{{ acc.id }}</option>
+                    {% endfor %}
+                  </select>
+                  <label style="font-size: 12.5px;"><input type="checkbox" name="allow_comment" value="true" {% if g.allow_comment %}checked{% endif %}> Bình luận</label>
+                  <label style="font-size: 12.5px;"><input type="checkbox" name="allow_post" value="true" {% if g.allow_post %}checked{% endif %}> Đăng bài</label>
+                  <button type="submit" class="btn btn-primary btn-sm">Lưu</button>
+                </form>
+              </td>
+              <td data-label="Cảnh báo">
+                <span class="badge {{ 'badge-danger' if (g.negative_feedback_count or 0) >= 2 else 'badge-ok' }}">
+                  {{ g.negative_feedback_count or 0 }} lần bị xóa/từ chối
+                </span>
+                {% if g.last_feedback_reason %}
+                  <br><small style="color: var(--danger-text);">{{ g.last_feedback_reason }}</small>
+                {% endif %}
+              </td>
+              <td data-label="Thao tác">
+                <div class="inline-row">
+                  <form method="post" action="/api/groups/{{ g.id }}/negative-feedback">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="redirect_to" value="/leads?tab=groups">
+                    <input type="hidden" name="reason" value="Admin Group xóa bình luận hoặc từ chối bài">
+                    <button type="submit" class="btn btn-danger btn-sm">Báo bị xóa/chặn</button>
+                  </form>
+                  <form method="post" action="/api/groups/{{ g.id }}/reset-feedback">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="redirect_to" value="/leads?tab=groups">
+                    <button type="submit" class="btn btn-ok btn-sm">Mở lại quyền</button>
+                  </form>
+                  <form method="post" action="/api/groups/{{ g.id }}/delete">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="redirect_to" value="/leads?tab=groups">
+                    <button type="submit" class="btn btn-sm">Xóa</button>
+                  </form>
+                </div>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  {% endif %}
+{% endblock %}

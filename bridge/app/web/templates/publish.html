@@ -1,0 +1,298 @@
+{% extends "base.html" %}
+{% block title %}Đăng bài &amp; Kho mẫu — CitiLap Auto{% endblock %}
+{% block page_title %}Đăng bài Group / Fanpage &amp; Kho mẫu câu{% endblock %}
+{% block page_subtitle %}Chọn máy trực tiếp từ danh sách còn hàng — hệ thống tự kiểm giá và cấu hình chính xác{% endblock %}
+
+{% block content %}
+  <!-- Tạo bài đăng trực quan bằng checkbox chọn máy -->
+  <section class="card" aria-labelledby="create-post-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="create-post-heading" class="card-title">Tạo bài đăng mới từ Kho máy còn hàng</h2>
+        <p class="card-desc">Tick chọn 1–3 mẫu laptop sẵn hàng bên dưới. Hệ thống tự ghép giá, cấu hình, tình trạng pin đúng theo Catalog và đưa vào hàng đợi.</p>
+      </div>
+      <div class="inline-row" style="gap: 8px;">
+        <span id="sku-selected-count" class="badge badge-info">Đã chọn 0 máy</span>
+        <form method="post" action="/api/catalog/refresh">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/publish">
+          <button type="submit" class="btn btn-sm">Làm mới kho máy</button>
+        </form>
+      </div>
+    </div>
+
+    <form method="post" action="/api/publish-plans/create">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="redirect_to" value="/publish">
+      <input type="hidden" id="skus-csv-input" name="skus_csv" value="">
+
+      <div class="form-grid">
+        <div class="field">
+          <label for="pub-account">Tài khoản đăng bài</label>
+          <select id="pub-account" name="account_id">
+            {% for acc in accounts %}
+              <option value="{{ acc.id }}">{{ acc.name or acc.id }} ({{ 'Fanpage' if acc.channel_type == 'FANPAGE' else 'Sale cá nhân' }})</option>
+            {% endfor %}
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="pub-target-type">Nơi đăng</label>
+          <select id="pub-target-type" name="target_type">
+            <option value="GROUP">Đăng lên Group Facebook</option>
+            <option value="PAGE">Đăng lên Fanpage (Meta API)</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="pub-target-id">Group / Page đích</label>
+          <select id="pub-target-id" name="target_id">
+            {% for g in groups %}
+              <option value="{{ g.id }}">{{ g.name }} ({{ g.assigned_account_id or 'chưa gán' }})</option>
+            {% endfor %}
+            <option value="fanpage_main">Fanpage Chính CitiLap</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="margin-top: 14px;">
+        <div class="inline-row" style="justify-content: space-between; margin-bottom: 8px; gap: 10px;">
+          <label for="sku-search-input" style="margin: 0; font-size: 12.5px; font-weight: 700; color: var(--muted);">
+            Chọn máy đang sẵn hàng ({{ sellable_items|length }} máy):
+          </label>
+          <input
+            type="search"
+            id="sku-search-input"
+            placeholder="Tìm theo tên máy, SKU, cấu hình..."
+            autocomplete="off"
+            style="max-width: 280px;"
+          >
+        </div>
+        <div class="sku-grid">
+          {% for item in sellable_items %}
+          <label class="sku-option" data-sku-option data-sku-search="{{ (item.model_name ~ ' ' ~ item.sku ~ ' ' ~ item.specs_summary ~ ' ' ~ item.price_vnd)|lower }}">
+            <input type="checkbox" data-sku-checkbox value="{{ item.sku }}" {% if loop.index == 1 %}checked{% endif %}>
+            <div>
+              <div style="font-weight: 700; font-size: 13px;">{{ item.model_name }}</div>
+              <div style="font-size: 12px; color: var(--muted);">{{ item.specs_summary }}</div>
+              <div style="font-size: 12px; margin-top: 4px;">
+                <strong style="color: var(--ok-text);">{{ item.price_vnd|vnd }}</strong>
+                · <span>{{ item.battery_test or 'Chưa đo pin' }}</span>
+                · <code>{{ item.sku }}</code>
+              </div>
+            </div>
+          </label>
+          {% endfor %}
+        </div>
+      </div>
+
+      <div style="margin-top: 14px;">
+        <button type="submit" class="btn btn-ok">Tạo bài đăng &amp; Đưa vào hàng đợi</button>
+      </div>
+    </form>
+  </section>
+
+  <!-- Danh sách kế hoạch đăng bài -->
+  <section class="card" aria-labelledby="plans-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="plans-heading" class="card-title">Lịch sử &amp; Trạng thái bài đăng ({{ publish_plans|length }})</h2>
+        <p class="card-desc">Theo dõi bài chờ duyệt, đã duyệt hoặc bị từ chối trên Group/Fanpage.</p>
+      </div>
+      <form method="post" action="/api/publish/dispatch-now">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect_to" value="/publish">
+        <button type="submit" class="btn btn-primary btn-sm">Chạy đăng bài đang chờ ngay</button>
+      </form>
+    </div>
+
+    {% if publish_plans %}
+    <div tabindex="0" role="region" aria-labelledby="plans-heading" class="table-wrapper">
+      <table>
+        <thead>
+          <tr>
+            <th>Mã kế hoạch &amp; Tài khoản</th>
+            <th>Đích đăng</th>
+            <th>Trạng thái</th>
+            <th>Nội dung đã kiểm giá</th>
+            <th>Cập nhật duyệt bài</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for pp in publish_plans %}
+          {% set pst = publish_status_labels.get(pp.status, {'label': pp.status, 'badge': 'neutral'}) %}
+          <tr>
+            <td data-label="Kế hoạch">
+              <code>{{ pp.id }}</code><br>
+              <small style="color: var(--muted);">{{ pp.account_id }}</small>
+            </td>
+            <td data-label="Đích đăng">
+              <span class="badge badge-neutral">{{ 'Group' if pp.target_type == 'GROUP' else 'Fanpage' }}</span><br>
+              <code>{{ pp.target_id }}</code>
+            </td>
+            <td data-label="Trạng thái">
+              <span class="badge badge-{{ pst.badge }}">{{ pst.label }}</span>
+            </td>
+            <td data-label="Nội dung">
+              <div class="pre-box">{{ pp.rendered_text[:280] }}</div>
+              {% if pp.status in ['PLANNED', 'BLOCKED_CATALOG_CHANGED'] %}
+              <details style="margin-top: 6px; font-size: 12px;">
+                <summary style="cursor: pointer; color: var(--brand); font-weight: 600;">Sửa nội dung bài đăng</summary>
+                <form method="post" action="/api/publish-plans/{{ pp.id }}/edit" style="margin-top: 6px; display: flex; flex-direction: column; gap: 6px;">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="redirect_to" value="/publish">
+                  <textarea name="rendered_text" rows="4" aria-label="Sửa nội dung bài đăng">{{ pp.rendered_text }}</textarea>
+                  <button type="submit" class="btn btn-primary btn-sm">Lưu nội dung</button>
+                </form>
+              </details>
+              {% endif %}
+            </td>
+            <td data-label="Cập nhật">
+              <div style="display: flex; flex-direction: column; gap: 6px;">
+                <form method="post" action="/api/publish-plans/{{ pp.id }}/state" class="inline-row">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="redirect_to" value="/publish">
+                  <select name="dom_state" aria-label="Trạng thái duyệt" style="width: auto; padding: 5px 8px; font-size: 12px;">
+                    <option value="PENDING_APPROVAL" {% if pp.status == 'PENDING_APPROVAL' %}selected{% endif %}>Chờ Admin duyệt</option>
+                    <option value="APPROVED" {% if pp.status == 'APPROVED' %}selected{% endif %}>Đã duyệt hiển thị</option>
+                    <option value="REJECTED" {% if pp.status == 'REJECTED' %}selected{% endif %}>Bị Group từ chối</option>
+                  </select>
+                  <button type="submit" class="btn btn-primary btn-sm">Cập nhật</button>
+                </form>
+                <form method="post" action="/api/publish-plans/{{ pp.id }}/delete" onsubmit="return confirm('Xóa kế hoạch đăng bài {{ pp.id }}?');">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="redirect_to" value="/publish">
+                  <button type="submit" class="btn btn-sm">Xóa kế hoạch</button>
+                </form>
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+      <p class="card-desc">Chưa có bài đăng nào được tạo.</p>
+    {% endif %}
+  </section>
+
+  <!-- Kho mẫu câu 5 phong cách Sale -->
+  <section class="card" aria-labelledby="templates-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="templates-heading" class="card-title">Kho mẫu câu đã duyệt (5 phong cách Sale)</h2>
+        <p class="card-desc">AI chỉ được chọn câu mở đầu/kết thúc từ kho mẫu đã duyệt này, kết hợp thông số thật từ Catalog để tránh bịa đặt.</p>
+      </div>
+      <span class="badge badge-info">{{ templates|length }} mẫu câu</span>
+    </div>
+
+    <form method="post" action="/api/templates/add" class="form-grid" style="margin-bottom: 16px; align-items: end;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="redirect_to" value="/publish">
+
+      <div class="field">
+        <label for="tpl-id">Mã mẫu</label>
+        <input type="text" id="tpl-id" name="template_id" placeholder="VD: s1_intro_sv_moi" required>
+      </div>
+      <div class="field">
+        <label for="tpl-persona">Phong cách Sale</label>
+        <select id="tpl-persona" name="persona_id">
+          <option value="sale_1">Sale 1 (Sinh viên)</option>
+          <option value="sale_2">Sale 2 (Kỹ thuật)</option>
+          <option value="sale_3">Sale 3 (Doanh nhân)</option>
+          <option value="sale_4">Sale 4 (Săn kèo)</option>
+          <option value="sale_5">Sale 5 (Chăm sóc)</option>
+          <option value="ALL">Dùng chung (ALL)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="tpl-slot">Vị trí câu</label>
+        <select id="tpl-slot" name="slot_type">
+          <option value="INTRO">Câu mở đầu (INTRO)</option>
+          <option value="OUTRO">Câu kết / Kêu gọi inbox (OUTRO)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="tpl-task">Dùng cho</label>
+        <select id="tpl-task" name="task_type">
+          <option value="comment">Bình luận Group</option>
+          <option value="post">Đăng bài</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="tpl-need">Nhóm nhu cầu</label>
+        <input type="text" id="tpl-need" name="need_tag" value="general" placeholder="student / office / gaming / general">
+      </div>
+      <div class="field" style="grid-column: 1 / -1;">
+        <label for="tpl-text">Nội dung mẫu câu</label>
+        <input type="text" id="tpl-text" name="text_template" placeholder="Nhập nội dung mẫu câu tư vấn tự nhiên..." required>
+      </div>
+      <div>
+        <button type="submit" class="btn btn-primary btn-sm">Lưu mẫu câu</button>
+      </div>
+    </form>
+
+    <div class="filter-bar" style="margin-bottom: 12px;">
+      <input type="search" id="tpl-search-input" placeholder="Tìm nhanh theo mã mẫu, phong cách (sale_1..5), nội dung..." aria-label="Tìm mẫu câu" style="max-inline-size: 340px;">
+      <select id="tpl-persona-filter" aria-label="Lọc theo phong cách Sale" style="width: auto; padding: 6px 8px; font-size: 12.5px;">
+        <option value="">Tất cả phong cách</option>
+        <option value="sale_1">Sale 1</option>
+        <option value="sale_2">Sale 2</option>
+        <option value="sale_3">Sale 3</option>
+        <option value="sale_4">Sale 4</option>
+        <option value="sale_5">Sale 5</option>
+        <option value="ALL">Dùng chung (ALL)</option>
+      </select>
+    </div>
+
+    <div tabindex="0" role="region" aria-labelledby="templates-heading" class="table-wrapper">
+      <table>
+        <thead>
+          <tr>
+            <th>Mã mẫu</th>
+            <th>Sale</th>
+            <th>Vị trí &amp; Loại</th>
+            <th>Nội dung mẫu</th>
+            <th>Phiên bản</th>
+            <th>Thao tác</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for tpl in templates %}
+          <tr
+            data-tpl-row
+            data-tpl-persona="{{ tpl.persona_id }}"
+            data-tpl-search="{{ (tpl.id ~ ' ' ~ tpl.persona_id ~ ' ' ~ tpl.slot_type ~ ' ' ~ tpl.task_type ~ ' ' ~ tpl.need_tag ~ ' ' ~ tpl.text_template)|lower }}"
+          >
+            <td data-label="Mã mẫu"><code>{{ tpl.id }}</code></td>
+            <td data-label="Sale"><span class="badge badge-neutral">{{ tpl.persona_id }}</span></td>
+            <td data-label="Loại">{{ 'Mở đầu' if tpl.slot_type == 'INTRO' else 'Kết câu' }} · {{ tpl.task_type }} (<code>{{ tpl.need_tag }}</code>)</td>
+            <td data-label="Nội dung">{{ tpl.text_template }}</td>
+            <td data-label="Phiên bản">v{{ tpl.version }}</td>
+            <td data-label="Thao tác">
+              <div class="inline-row" style="gap: 6px;">
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  data-edit-tpl
+                  data-tpl-id="{{ tpl.id }}"
+                  data-tpl-persona="{{ tpl.persona_id }}"
+                  data-tpl-slot="{{ tpl.slot_type }}"
+                  data-tpl-task="{{ tpl.task_type }}"
+                  data-tpl-need="{{ tpl.need_tag }}"
+                  data-tpl-text="{{ tpl.text_template }}"
+                >Sửa</button>
+                <form method="post" action="/api/templates/{{ tpl.id }}/delete" onsubmit="return confirm('Xóa mẫu câu {{ tpl.id }}?');">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="redirect_to" value="/publish">
+                  <button type="submit" class="btn btn-danger btn-sm">Xóa</button>
+                </form>
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+{% endblock %}

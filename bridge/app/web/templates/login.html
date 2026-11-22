@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Đăng nhập — CitiLap Auto</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <main class="login-page">
+    <section class="login-card" aria-labelledby="login-heading">
+      <div class="brand-block" style="padding: 0 0 18px;">
+        <div class="brand-mark" aria-hidden="true">CL</div>
+        <div>
+          <h1 id="login-heading" class="brand-title" style="margin: 0; font-size: 18px;">Đăng nhập CitiLap Auto</h1>
+          <div class="brand-sub">Bảng điều khiển cục bộ cho Chủ shop &amp; Quản trị</div>
+        </div>
+      </div>
+
+      {% if error_message %}
+        <div class="alert alert-danger" role="alert">{{ error_message }}</div>
+      {% endif %}
+
+      <form method="post" action="/login" style="display: flex; flex-direction: column; gap: 14px;">
+        <input type="hidden" name="next" value="{{ next_url }}">
+
+        <div class="field">
+          <label for="username">Tên đăng nhập</label>
+          <input
+            type="text"
+            id="username"
+            name="username"
+            value="{{ default_username }}"
+            autocomplete="username"
+            spellcheck="false"
+            autocorrect="off"
+            autocapitalize="none"
+            enterkeyhint="next"
+            required
+          >
+        </div>
+
+        <div class="field">
+          <label for="password">Mật khẩu / Mã quản trị (ADMIN_API_TOKEN)</label>
+          <div class="password-wrap">
+            <input
+              type="password"
+              id="password"
+              name="password"
+              autocomplete="current-password"
+              enterkeyhint="done"
+              required
+            >
+            <button type="button" id="toggle-password-btn" class="btn btn-sm" aria-pressed="false">Hiện</button>
+          </div>
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-block" style="padding: 10px 14px;">
+          Đăng nhập vào hệ thống
+        </button>
+      </form>
+
+      <p class="card-desc" style="margin-block-start: 16px;">
+        Mật khẩu quản trị được cấu hình tại biến <code>ADMIN_API_TOKEN</code> trong file <code>.env</code> của dự án.
+        Khi chạy bằng <code>.\start_citilap.ps1</code>, hệ thống sẽ tự tạo sẵn file <code>.env</code> nếu chưa có.
+      </p>
+    </section>
+  </main>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

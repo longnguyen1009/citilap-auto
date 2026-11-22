@@ -1,0 +1,363 @@
+{% extends "base.html" %}
+{% block title %}Hệ thống &amp; Thử nghiệm — CitiLap Auto{% endblock %}
+{% block page_title %}Hệ thống, Dữ liệu &amp; Thử nghiệm{% endblock %}
+{% block page_subtitle %}Quản lý nguồn kho máy, AI, hàng đợi tác vụ, an toàn vận hành và khu vực mô phỏng tách biệt{% endblock %}
+
+{% block content %}
+  <!-- 0. Worker Tự động & Chẩn đoán hệ thống -->
+  <section class="card" aria-labelledby="worker-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="worker-heading" class="card-title">Bộ điều phối chạy nền (Playwright &amp; Meta Worker)</h2>
+        <p class="card-desc">
+          Tự động luân phiên xử lý tác vụ đã duyệt, đăng bài Fanpage và quét Group cho các tài khoản đang bật mà không tranh khóa nhau.
+        </p>
+      </div>
+      <div class="inline-row">
+        {% if diagnostics.worker.running %}
+          <span class="badge badge-ok">Đang chạy nền ({{ diagnostics.worker.interval_seconds|int }}s/lượt)</span>
+          <form method="post" action="/api/system/worker/toggle">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="action" value="stop">
+            <button type="submit" class="btn btn-danger btn-sm">Tắt Worker nền</button>
+          </form>
+        {% else %}
+          <span class="badge badge-neutral">Đang tắt</span>
+          <form method="post" action="/api/system/worker/toggle">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="action" value="start">
+            <button type="submit" class="btn btn-ok btn-sm">Bật Worker chạy nền</button>
+          </form>
+        {% endif %}
+        <form method="post" action="/api/system/worker/toggle">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="action" value="tick">
+          <button type="submit" class="btn btn-primary btn-sm">Chạy thử 1 lượt ngay</button>
+        </form>
+        <form method="post" action="/api/system/canary-check">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/system">
+          <button type="submit" class="btn btn-sm">Kiểm tra Canary</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="quota-strip" style="margin-bottom: 14px;">
+      <span>Số lượt đã chạy: <strong>{{ diagnostics.worker.ticks_completed }}</strong></span>
+      <span>Tác vụ đã xử lý: <strong>{{ diagnostics.worker.tasks_processed }}</strong></span>
+      <span>Lần chạy gần nhất: <code>{{ diagnostics.worker.last_tick_at or 'Chưa chạy' }}</code></span>
+    </div>
+
+    <div tabindex="0" role="region" aria-label="Bảng kiểm tra sức khỏe kết nối" class="table-wrapper">
+      <table>
+        <thead>
+          <tr>
+            <th>Thành phần</th>
+            <th>Trạng thái</th>
+            <th>Chi tiết cấu hình</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td data-label="Thành phần">Cơ sở dữ liệu (DB)</td>
+            <td data-label="Trạng thái"><span class="badge badge-ok">Sẵn sàng</span></td>
+            <td data-label="Chi tiết">Dialect: <code>{{ diagnostics.database.dialect }}</code></td>
+          </tr>
+          <tr>
+            <td data-label="Thành phần">Kho máy (Catalog)</td>
+            <td data-label="Trạng thái"><span class="badge {{ 'badge-danger' if diagnostics.catalog.stale else 'badge-ok' }}">{{ 'Cũ' if diagnostics.catalog.stale else 'Tươi mới' }}</span></td>
+            <td data-label="Chi tiết"><code>{{ diagnostics.catalog.source_mode }}</code> · {{ diagnostics.catalog.sellable_count }} máy <code>CON_HANG</code></td>
+          </tr>
+          <tr>
+            <td data-label="Thành phần">AI &amp; 9Router</td>
+            <td data-label="Trạng thái"><span class="badge {{ 'badge-ok' if diagnostics.ai.api_key_configured else 'badge-warn' }}">{{ diagnostics.ai.provider_mode }}</span></td>
+            <td data-label="Chi tiết">Model: <code>{{ diagnostics.ai.select_model }}</code> (fallback: <code>{{ diagnostics.ai.fallback_model }}</code>)</td>
+          </tr>
+          <tr>
+            <td data-label="Thành phần">Chatwoot Omnichannel</td>
+            <td data-label="Trạng thái">
+              <span class="badge {{ 'badge-ok' if diagnostics.chatwoot.api_token_configured and diagnostics.chatwoot.webhook_secret_configured else 'badge-warn' }}">
+                {{ 'Đủ token' if diagnostics.chatwoot.api_token_configured and diagnostics.chatwoot.webhook_secret_configured else 'Thiếu token' }}
+              </span>
+            </td>
+            <td data-label="Chi tiết"><code>{{ diagnostics.chatwoot.base_url }}</code> · Auth: <code>{{ diagnostics.chatwoot.webhook_auth_mode }}</code></td>
+          </tr>
+          <tr>
+            <td data-label="Thành phần">Fanpage &amp; Telegram</td>
+            <td data-label="Trạng thái">
+              <span class="badge {{ 'badge-ok' if diagnostics.meta_fanpage.access_token_configured else 'badge-neutral' }}">
+                {{ 'Fanpage OK' if diagnostics.meta_fanpage.access_token_configured else 'Fanpage chưa cấu hình' }}
+              </span>
+            </td>
+            <td data-label="Chi tiết">
+              Telegram cảnh báo: <strong>{{ 'Đã bật' if diagnostics.telegram.configured else 'Chưa nhập Bot Token' }}</strong>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 1. Trạng thái Nguồn dữ liệu & AI -->
+  <section class="card" aria-labelledby="infra-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="infra-heading" class="card-title">Nguồn dữ liệu Kho máy &amp; AI</h2>
+        <p class="card-desc">Kiểm tra độ mới dữ liệu giá máy trước khi gửi ra khách hàng và chi phí token AI đã ghi nhận.</p>
+      </div>
+      <form method="post" action="/api/catalog/refresh">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-primary btn-sm">Làm mới kho máy ngay</button>
+      </form>
+    </div>
+
+    <div class="stats-grid" style="margin-bottom: 0;">
+      <div class="stat-card">
+        <div class="stat-label">Nguồn kho máy (Catalog)</div>
+        <div class="stat-value" style="font-size: 16px;"><code>{{ catalog_source_mode }}</code></div>
+        <div class="stat-meta">
+          Phiên bản: <code>{{ catalog_version }}</code> ·
+          <span class="badge {{ 'badge-danger' if catalog_stale else 'badge-ok' }}">
+            {{ 'Quá hạn (>30p)' if catalog_stale else 'Còn mới' }}
+          </span>
+        </div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Chế độ AI đang chạy</div>
+        <div class="stat-value" style="font-size: 16px;"><code>{{ ai_provider_mode }}</code></div>
+        <div class="stat-meta">Chính sách: <code>{{ policy_version }}</code></div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Token AI đã ghi nhận</div>
+        <div class="stat-value" style="font-size: 18px;">{{ "{:,}".format(ai_usage.tokens_in_known) }} in / {{ "{:,}".format(ai_usage.tokens_out_known) }} out</div>
+        <div class="stat-meta">
+          {% if ai_usage.missing_usage_count > 0 %}
+            Thiếu usage ở {{ ai_usage.missing_usage_count }} lượt AI (chưa đủ tính chi phí)
+          {% else %}
+            Đủ dữ liệu ghi nhận token
+          {% endif %}
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. Hàng đợi tác vụ & An toàn khôi phục DB -->
+  <section class="card" aria-labelledby="tasks-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="tasks-heading" class="card-title">Hàng đợi Tác vụ &amp; Đối soát ({{ tasks|length }} gần nhất)</h2>
+        <p class="card-desc">Theo dõi mọi bình luận, bài đăng và tin nhắn đi qua chốt an toàn trước khi gửi.</p>
+      </div>
+      <div class="inline-row" style="gap: 8px;">
+        <div class="inline-row" style="gap: 4px;">
+          <a href="/system?task_status=ALL" class="btn btn-sm {{ 'btn-primary' if task_status_filter == 'ALL' else '' }}">Tất cả</a>
+          <a href="/system?task_status=PENDING" class="btn btn-sm {{ 'btn-primary' if task_status_filter == 'PENDING' else '' }}">Đang chờ</a>
+          <a href="/system?task_status=UNCERTAIN" class="btn btn-sm {{ 'btn-primary' if task_status_filter == 'UNCERTAIN' else '' }}">Cần đối soát</a>
+          <a href="/system?task_status=FAILED" class="btn btn-sm {{ 'btn-primary' if task_status_filter == 'FAILED' else '' }}">Lỗi</a>
+          <a href="/system?task_status=SUCCEEDED" class="btn btn-sm {{ 'btn-primary' if task_status_filter == 'SUCCEEDED' else '' }}">Thành công</a>
+        </div>
+        <button type="button" class="btn btn-sm" data-open-dialog="quarantine-dialog">
+          Cách ly sau khi Restore DB
+        </button>
+      </div>
+    </div>
+
+    {% if tasks %}
+    <div tabindex="0" role="region" aria-labelledby="tasks-heading" class="table-wrapper">
+      <table>
+        <thead>
+          <tr>
+            <th>Mã tác vụ</th>
+            <th>Tài khoản</th>
+            <th>Loại &amp; Nguồn</th>
+            <th>Trạng thái</th>
+            <th>Ghi chú lỗi</th>
+            <th>Đối soát</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for t in tasks %}
+          <tr>
+            <td data-label="Mã tác vụ"><code>{{ t.id }}</code></td>
+            <td data-label="Tài khoản">{{ t.account_id }}</td>
+            <td data-label="Loại">{{ t.origin }} · {{ t.type }} (P{{ t.priority }})</td>
+            <td data-label="Trạng thái">
+              <span class="badge {{ 'badge-danger' if t.status in ['UNCERTAIN', 'QUARANTINED_RESTORE', 'FAILED', 'BLOCKED_CATALOG_CHANGED'] else 'badge-ok' }}">
+                {{ t.status }}
+              </span>
+            </td>
+            <td data-label="Ghi chú lỗi">{{ t.error_message or '—' }}</td>
+            <td data-label="Đối soát">
+              {% if t.status in ['UNCERTAIN', 'QUARANTINED_RESTORE'] %}
+              <form method="post" action="/api/tasks/{{ t.id }}/resolve-uncertain" class="inline-row">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="redirect_to" value="/system">
+                <select name="resolution" aria-label="Kết quả đối soát" style="width: auto; padding: 4px 7px; font-size: 12px;">
+                  <option value="SUCCEEDED">Đã gửi</option>
+                  <option value="FAILED">Chưa gửi</option>
+                  <option value="CANCELLED_STALE">Hủy</option>
+                </select>
+                <button type="submit" class="btn btn-primary btn-sm">Lưu</button>
+              </form>
+              {% elif t.status in ['PENDING', 'LEASED'] %}
+              <form method="post" action="/api/tasks/{{ t.id }}/cancel">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="redirect_to" value="/system">
+                <button type="submit" class="btn btn-sm">Hủy tác vụ</button>
+              </form>
+              {% else %}
+                —
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+      <p class="card-desc">Hàng đợi hiện đang trống.</p>
+    {% endif %}
+  </section>
+
+  <!-- 3. Khu vực Thử nghiệm (Sandbox) tách biệt khỏi vận hành thật -->
+  <section class="card" style="border-style: dashed; border-color: var(--warn-text);" aria-labelledby="sandbox-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="sandbox-heading" class="card-title">Khu vực Thử nghiệm nội bộ (Sandbox)</h2>
+        <p class="card-desc">
+          Chỉ dùng để kiểm tra cách AI đọc nhu cầu và ghép giá máy từ Catalog. <strong>Tuyệt đối không gửi gì ra Facebook thật.</strong>
+        </p>
+      </div>
+      <span class="badge badge-warn">Chế độ thử nghiệm</span>
+    </div>
+
+    <form method="post" action="/api/groups/simulate-scan-form" class="form-grid" style="align-items: end;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="redirect_to" value="/leads">
+
+      <div class="field">
+        <label for="sim-group">Nhóm giả lập</label>
+        <select id="sim-group" name="group_id">
+          {% for g in groups %}
+            <option value="{{ g.id }}">{{ g.name }} ({{ g.assigned_account_id or '-' }})</option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="sim-acc">Nick Sale phụ trách</label>
+        <select id="sim-acc" name="account_id">
+          {% for acc in personal_accounts %}
+            <option value="{{ acc.id }}">{{ acc.name or acc.id }}</option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <div class="field" style="grid-column: 1 / -1;">
+        <label for="sim-text">Nội dung bài khách giả lập</label>
+        <input type="text" id="sim-text" name="content_text" value="Cần tìm laptop tầm 10tr học kế toán có phím số, pin ổn">
+      </div>
+
+      <div class="inline-row">
+        <button type="submit" class="btn btn-primary btn-sm">Chạy thử lọc nhu cầu &amp; Soạn bình luận</button>
+        <a href="/api/kpi" target="_blank" class="btn btn-sm">Xem JSON KPI ↗</a>
+        <a href="/api/poc/readiness" target="_blank" class="btn btn-sm">Xem báo cáo PoC Offline ↗</a>
+        <a href="/api/system/diagnostics" target="_blank" class="btn btn-sm">Xem JSON Diagnostics ↗</a>
+      </div>
+    </form>
+  </section>
+
+  <!-- 4. Nhập & Ẩn danh lịch sử chat Pancake (PoC-5 / Học văn phong CitiLap) -->
+  <section class="card" aria-labelledby="pancake-kb-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="pancake-kb-heading" class="card-title">Ẩn danh lịch sử chat Pancake để dạy giọng điệu CitiLap</h2>
+        <p class="card-desc">
+          Hệ thống tự động xóa số điện thoại (<code>[PHONE]</code>), địa chỉ (<code>[ADDRESS]</code>), tài khoản ngân hàng (<code>[BANK]</code>) và giá cũ (<code>[CATALOG_PRICE]</code>), sau đó chia 70% tập học / 30% tập kiểm thử.
+        </p>
+      </div>
+    </div>
+
+    <form method="post" action="/api/kb/pancake-process-form" style="display: flex; flex-direction: column; gap: 10px;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="redirect_to" value="/system">
+
+      <div class="field">
+        <label for="pancake-json-input">Dán dữ liệu Export hội thoại Pancake (JSON)</label>
+        <textarea id="pancake-json-input" name="pancake_json" rows="4" required>[{"conversation_id": "demo_1", "messages": [{"sender": "customer", "text": "SĐT mình 0912345678 ở Quận 1, tìm máy tầm 12tr"}, {"sender": "sale", "text": "Dạ mẫu này giá 11.8 triệu bảo hành 6 tháng ạ"}]}]</textarea>
+      </div>
+
+      <div class="inline-row">
+        <button type="submit" class="btn btn-primary btn-sm">Chạy Pipeline Ẩn danh &amp; Chia 70/30</button>
+      </div>
+    </form>
+  </section>
+
+  <!-- 5. Nhật ký hoạt động hệ thống (Audit Log) -->
+  <section class="card" aria-labelledby="audit-log-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="audit-log-heading" class="card-title">Nhật ký Hoạt động gần đây (Audit Log — {{ recent_audit_logs|length }})</h2>
+        <p class="card-desc">Ghi nhận mọi thao tác quản trị, lượt gọi AI, độ trễ và token để kiểm soát minh bạch.</p>
+      </div>
+    </div>
+    {% if recent_audit_logs %}
+    <div tabindex="0" role="region" aria-labelledby="audit-log-heading" class="table-wrapper">
+      <table>
+        <thead>
+          <tr>
+            <th>Thời gian</th>
+            <th>Tác nhân</th>
+            <th>Hành động</th>
+            <th>Tài khoản</th>
+            <th>Kết quả</th>
+            <th>Token / Độ trễ</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for lg in recent_audit_logs %}
+          <tr>
+            <td data-label="Thời gian"><code>{{ lg.created_at.strftime('%H:%M:%S %d/%m') if lg.created_at else '—' }}</code></td>
+            <td data-label="Tác nhân">{{ lg.actor }}</td>
+            <td data-label="Hành động"><code>{{ lg.action }}</code></td>
+            <td data-label="Tài khoản">{{ lg.account_id or '—' }}</td>
+            <td data-label="Kết quả">
+              <span class="badge {{ 'badge-ok' if lg.result in ['SUCCEEDED', 'OK', 'LOGGED_IN'] else 'badge-warn' }}">{{ lg.result }}</span>
+            </td>
+            <td data-label="Token / Độ trễ">
+              {% if lg.tokens_in is not none or lg.tokens_out is not none %}
+                {{ lg.tokens_in or 0 }}/{{ lg.tokens_out or 0 }} tok ·
+              {% endif %}
+              {{ lg.latency_ms or 0 }} ms
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="card-desc">Chưa có nhật ký hoạt động nào.</p>
+    {% endif %}
+  </section>
+
+  <!-- Native Modal Confirmation for Post-Restore Quarantine -->
+  <dialog id="quarantine-dialog" closedby="any" aria-labelledby="quarantine-dialog-title">
+    <div class="dialog-body">
+      <h2 id="quarantine-dialog-title">Chạy Cách ly sau khi khôi phục Database?</h2>
+      <p>
+        Thao tác này sẽ bật ngay <strong>Tạm dừng toàn hệ thống</strong> và chuyển toàn bộ tác vụ đang chờ (PENDING/LEASED/SENDING)
+        sang trạng thái cách ly <code>QUARANTINED_RESTORE</code> để tránh gửi lặp tin cũ.
+      </p>
+      <div class="dialog-actions">
+        <form method="dialog">
+          <button type="submit" class="btn" autofocus>Hủy bỏ</button>
+        </form>
+        <form method="post" action="/api/system/post-restore-quarantine">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/system">
+          <button type="submit" class="btn btn-danger">Xác nhận chạy cách ly</button>
+        </form>
+      </div>
+    </div>
+  </dialog>
+{% endblock %}

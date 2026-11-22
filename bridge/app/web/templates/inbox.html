@@ -1,0 +1,323 @@
+{% extends "base.html" %}
+{% block title %}Hộp chat Chatwoot Omnichannel — CitiLap Auto{% endblock %}
+{% block page_title %}Hộp Chat Chung — Chatwoot Omnichannel{% endblock %}
+{% block page_subtitle %}Trung tâm quy tụ mọi kênh tin nhắn khách hàng (Facebook 5 Sale, Fanpage, và lộ trình Zalo ·
+TikTok · Website){% endblock %}
+
+{% block content %}
+<!-- Thẻ kết nối Chatwoot chính -->
+<section class="card" aria-labelledby="chatwoot-hub-heading">
+  <div class="card-header">
+    <div>
+      <h2 id="chatwoot-hub-heading" class="card-title">Chatwoot là Hộp Chat chính thức của CitiLap</h2>
+      <p class="card-desc">
+        Tất cả Sale ngồi trực và trả lời khách tập trung tại một giao diện Chatwoot duy nhất
+        (<code>{{ chatwoot_base_url }}</code>).
+        CitiLap Bridge đóng vai trò cầu nối đồng bộ 2 chiều và quản lý quyền AI / Sale tiếp quản để không bị trùng tin.
+      </p>
+    </div>
+    <div class="inline-row">
+      <form method="post" action="/api/inbox/test-chatwoot">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect_to" value="/inbox">
+        <button type="submit" class="btn btn-sm">Kiểm tra kết nối Chatwoot</button>
+      </form>
+        <a href="#embedded-chat-workspace" class="btn btn-primary btn-sm">
+          Mở khung Chat ngay bên dưới ↓
+        </a>
+    </div>
+  </div>
+
+  <!-- Khung Chatwoot nhúng trực tiếp ngay bên trong app CitiLap Auto -->
+  <div id="embedded-chat-workspace" style="margin-bottom: 16px;">
+    <details open>
+      <summary style="cursor: pointer; font-weight: 700; font-size: 13px; margin-bottom: 10px; color: var(--brand);">
+        Khung Chat trực tiếp tích hợp trong CitiLap Auto ({{ chatwoot_base_url }})
+      </summary>
+      <div
+        style="border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; background: #0b0b0e;">
+        <iframe src="{{ chatwoot_base_url }}" title="Hộp chat Chatwoot tích hợp trong CitiLap Auto"
+          style="width: 100%; height: 560px; border: 0; display: block; background: #0b0b0e;" loading="lazy"></iframe>
+      </div>
+    </details>
+  </div>
+
+  <div class="alert alert-info" style="margin-bottom: 14px;">
+    <div>
+      <strong>Webhook URL cấu hình trong Chatwoot (Settings → Integrations → Webhooks):</strong><br>
+      <code>{{ webhook_url_hint }}</code>
+    </div>
+  </div>
+
+  <div class="stats-grid" style="margin-bottom: 0;">
+    <div class="stat-card">
+      <div class="stat-label">Địa chỉ Chatwoot</div>
+      <div class="stat-value" style="font-size: 16px;"><code>{{ chatwoot_base_url }}</code></div>
+      <div class="stat-meta">Chế độ Webhook: <code>{{ chatwoot_webhook_auth_mode }}</code></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">API Token kết nối Chatwoot</div>
+      <div class="stat-value" style="font-size: 16px;">
+        <span class="badge {{ 'badge-ok' if chatwoot_api_configured else 'badge-warn' }}">
+          {{ 'Đã cấu hình' if chatwoot_api_configured else 'Chưa cấu hình trong .env' }}
+        </span>
+      </div>
+      <div class="stat-meta">Account ID: <code>{{ chatwoot_account_id }}</code></div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Hội thoại đang đồng bộ</div>
+      <div class="stat-value">{{ conversations|length }}</div>
+      <div class="stat-meta">{{ waiting_human_count }} hội thoại đang chờ Sale tiếp quản</div>
+    </div>
+  </div>
+</section>
+
+<!-- Sơ đồ các kênh đổ về Chatwoot -->
+<section class="card" aria-labelledby="channels-heading">
+  <div class="card-header">
+    <div>
+      <h2 id="channels-heading" class="card-title">Bản đồ Kênh kết nối vào Chatwoot (Đa nền tảng)</h2>
+      <p class="card-desc">Phân tách rõ từng nguồn khách hàng theo từng Inbox độc lập trong Chatwoot.</p>
+    </div>
+  </div>
+
+  <div class="cards-grid-3">
+    <article class="step-card done">
+      <div class="step-head">
+        <span class="step-num">KÊNH ĐANG TRIỂN KHAI</span>
+        <span class="badge badge-ok">5 Inbox (#101–#105)</span>
+      </div>
+      <h3 class="step-title">Facebook Cá nhân (5 Sale)</h3>
+      <p class="step-body">
+        Đồng bộ Messenger cá nhân qua Playwright Bridge vào 5 API Channel Inbox riêng trên Chatwoot, giữ đúng danh tính
+        từng Sale.
+      </p>
+    </article>
+
+    <article class="step-card done">
+      <div class="step-head">
+        <span class="step-num">KÊNH ĐANG TRIỂN KHAI</span>
+        <span class="badge badge-info">Inbox #100</span>
+      </div>
+      <h3 class="step-title">Facebook Fanpage CitiLap</h3>
+      <p class="step-body">
+        Kết nối trực tiếp Meta Messenger vào Chatwoot Native Facebook Channel. Phân biệt hoàn toàn với 5 nick cá nhân.
+      </p>
+    </article>
+
+    <article class="step-card {{ 'done' if omnichannel_accounts else '' }}">
+      <div class="step-head">
+        <span class="step-num">MỞ RỘNG ĐA KÊNH</span>
+        <span class="badge {{ 'badge-ok' if omnichannel_accounts else 'badge-neutral' }}">
+          {{ omnichannel_accounts|length }} kênh đã gán
+        </span>
+      </div>
+      <h3 class="step-title">Zalo · TikTok · Website</h3>
+      <p class="step-body">
+        Website dùng Live Chat Widget gốc của Chatwoot; Zalo và TikTok kết nối qua Chatwoot API Channel theo cùng chuẩn
+        Bridge Webhook.
+      </p>
+      {% if omnichannel_accounts %}
+      <div style="font-size: 12px; margin-bottom: 10px; display: flex; flex-direction: column; gap: 4px;">
+        {% for oa in omnichannel_accounts %}
+        <div class="inline-row" style="justify-content: space-between; gap: 6px;">
+          <span><code>{{ oa.channel_type }}</code> · {{ oa.name or oa.id }} (Inbox #{{ oa.chatwoot_inbox_id }})</span>
+          <form method="post" action="/api/inbox/channels/{{ oa.id }}/delete" onsubmit="return confirm('Gỡ kênh {{ oa.name or oa.id }}?');">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="redirect_to" value="/inbox">
+            <button type="submit" class="btn btn-sm" style="padding: 1px 6px; font-size: 11px;">Gỡ</button>
+          </form>
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+      <details style="margin-top: 8px;">
+        <summary style="cursor: pointer; font-weight: 600; font-size: 12.5px;">+ Gán Inbox Zalo / TikTok / Website
+        </summary>
+        <form method="post" action="/api/inbox/channels/add"
+          style="margin-top: 10px; display: flex; flex-direction: column; gap: 8px;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/inbox">
+          <div>
+            <label for="omni-channel-type">Nền tảng</label>
+            <select id="omni-channel-type" name="channel_type" required>
+              <option value="ZALO">Zalo (OA / Cá nhân)</option>
+              <option value="TIKTOK">TikTok Shop / DM</option>
+              <option value="WEBSITE">Website Live Chat Widget</option>
+            </select>
+          </div>
+          <div>
+            <label for="omni-channel-name">Tên hiển thị</label>
+            <input type="text" id="omni-channel-name" name="name" placeholder="VD: Zalo OA CitiLap" required>
+          </div>
+          <div>
+            <label for="omni-inbox-id">Chatwoot Inbox ID</label>
+            <input type="number" id="omni-inbox-id" name="chatwoot_inbox_id" min="1" placeholder="VD: 201" required>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">Lưu kênh vào Chatwoot Hub</button>
+        </form>
+      </details>
+    </article>
+  </div>
+</section>
+
+<!-- Danh sách hội thoại & Trạng thái quyền Sale/AI -->
+<section class="card" aria-labelledby="handoff-heading">
+  <div class="card-header">
+    <div>
+      <h2 id="handoff-heading" class="card-title">Theo dõi Hội thoại &amp; Quyền Sale / AI (Handoff)</h2>
+      <p class="card-desc">Khi Sale nhắn trực tiếp trên Chatwoot hoặc bấm "Sale tiếp quản", hệ thống tự khóa AI để không
+        bao giờ nói xen vào khách.</p>
+    </div>
+    <div class="inline-row">
+      <a href="/inbox" class="btn btn-sm {{ 'btn-primary' if not channel_filter else '' }}">Tất cả</a>
+      <a href="/inbox?channel=PERSONAL"
+        class="btn btn-sm {{ 'btn-primary' if channel_filter == 'PERSONAL' else '' }}">Facebook Cá nhân</a>
+      <a href="/inbox?channel=FANPAGE"
+        class="btn btn-sm {{ 'btn-primary' if channel_filter == 'FANPAGE' else '' }}">Fanpage</a>
+      <a href="/inbox?channel=ZALO" class="btn btn-sm {{ 'btn-primary' if channel_filter == 'ZALO' else '' }}">Zalo</a>
+      <a href="/inbox?channel=TIKTOK"
+        class="btn btn-sm {{ 'btn-primary' if channel_filter == 'TIKTOK' else '' }}">TikTok</a>
+      <a href="/inbox?channel=WEBSITE"
+        class="btn btn-sm {{ 'btn-primary' if channel_filter == 'WEBSITE' else '' }}">Website</a>
+    </div>
+  </div>
+
+  <form method="get" action="/inbox" class="filter-bar" style="margin-bottom: 12px;">
+    {% if channel_filter %}<input type="hidden" name="channel" value="{{ channel_filter }}">{% endif %}
+    <input type="search" name="q" value="{{ search_query or '' }}" placeholder="Tìm tên khách, mã đơn, nguồn group..." aria-label="Tìm hội thoại" style="max-inline-size: 280px;">
+    <div class="inline-row" style="gap: 8px;">
+      <select name="handoff" aria-label="Lọc theo quyền trả lời" style="width: auto; padding: 6px 8px; font-size: 12.5px;">
+        <option value="">Mọi quyền trả lời</option>
+        <option value="WAITING_HUMAN" {% if handoff_filter == 'WAITING_HUMAN' %}selected{% endif %}>Cần Sale tiếp quản</option>
+        <option value="HUMAN_ACTIVE" {% if handoff_filter == 'HUMAN_ACTIVE' %}selected{% endif %}>Sale đang xử lý</option>
+        <option value="AI_DRAFT" {% if handoff_filter == 'AI_DRAFT' %}selected{% endif %}>AI đang viết nháp</option>
+        <option value="AI_AUTO" {% if handoff_filter == 'AI_AUTO' %}selected{% endif %}>AI đang tự trả lời</option>
+      </select>
+      <select name="outcome" aria-label="Lọc theo kết quả chốt đơn" style="width: auto; padding: 6px 8px; font-size: 12.5px;">
+        <option value="">Mọi kết quả</option>
+        <option value="QUALIFIED" {% if outcome_filter == 'QUALIFIED' %}selected{% endif %}>Khách nét</option>
+        <option value="WON" {% if outcome_filter == 'WON' %}selected{% endif %}>Đã chốt đơn (WON)</option>
+        <option value="LOST" {% if outcome_filter == 'LOST' %}selected{% endif %}>Chưa chốt (LOST)</option>
+      </select>
+      <button type="submit" class="btn btn-primary btn-sm">Lọc</button>
+      {% if search_query or handoff_filter or outcome_filter %}
+        <a href="/inbox{% if channel_filter %}?channel={{ channel_filter }}{% endif %}" class="btn btn-sm">Xóa lọc</a>
+      {% endif %}
+    </div>
+  </form>
+
+  {% if conversations %}
+  <div tabindex="0" role="region" aria-labelledby="handoff-heading" class="table-wrapper">
+    <table>
+      <thead>
+        <tr>
+          <th>Khách hàng</th>
+          <th>Kênh &amp; Nick phụ trách</th>
+          <th>Nguồn khách</th>
+          <th>Quyền trả lời hiện tại</th>
+          <th>Kết quả bán hàng</th>
+          <th>Thao tác</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c in conversations %}
+        {% set hmeta = handoff_state_labels.get(c.handoff_state, {'label': c.handoff_state, 'badge': 'neutral'}) %}
+        <tr>
+          <td data-label="Khách hàng">
+            <strong>{{ c.customer_name or c.external_thread_id }}</strong><br>
+            <small style="color: var(--muted);">Chatwoot ID:
+              <code>{{ c.chatwoot_conversation_id or 'chưa gắn' }}</code></small>
+          </td>
+          <td data-label="Kênh">
+            {% set ch_label_map = {'PERSONAL': 'FB Cá nhân', 'FANPAGE': 'Fanpage', 'ZALO': 'Zalo', 'TIKTOK': 'TikTok',
+            'WEBSITE': 'Website'} %}
+            {% set ch_badge_map = {'PERSONAL': 'badge-info', 'FANPAGE': 'badge-warn', 'ZALO': 'badge-ok', 'TIKTOK':
+            'badge-neutral', 'WEBSITE': 'badge-ok'} %}
+            <span class="badge {{ ch_badge_map.get(c.channel_type, 'badge-neutral') }}">
+              {{ ch_label_map.get(c.channel_type, c.channel_type) }}
+            </span><br>
+            <small style="color: var(--muted);">{{ accounts_map.get(c.account_id, c.account_id) }}</small>
+          </td>
+          <td data-label="Nguồn"><code>{{ c.source_tag or 'trực tiếp' }}</code></td>
+          <td data-label="Quyền trả lời">
+            <span class="badge badge-{{ hmeta.badge }}">{{ hmeta.label }}</span>
+          </td>
+          <td data-label="Kết quả">
+            <form method="post" action="/api/chat/{{ c.id }}/outcome-form" class="inline-row">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/inbox">
+              <select name="outcome" aria-label="Kết quả bán hàng"
+                style="width: auto; padding: 4px 7px; font-size: 12px;">
+                <option value="QUALIFIED" {% if c.lead_outcome=='QUALIFIED' %}selected{% endif %}>Khách nét</option>
+                <option value="WON" {% if c.lead_outcome=='WON' %}selected{% endif %}>Đã chốt đơn</option>
+                <option value="LOST" {% if c.lead_outcome=='LOST' %}selected{% endif %}>Chưa chốt</option>
+              </select>
+              <input type="text" name="order_code" value="{{ c.order_code or '' }}" placeholder="Mã đơn"
+                style="width: 105px; padding: 4px 7px; font-size: 12px;">
+              <button type="submit" class="btn btn-sm">Lưu</button>
+            </form>
+          </td>
+          <td data-label="Thao tác">
+            <div class="inline-row" style="gap: 6px;">
+              <button type="button" class="btn btn-sm" data-open-conv-modal="{{ c.id }}">
+                Xem tin nhắn
+              </button>
+              {% if c.chatwoot_conversation_id %}
+              <a href="{{ chatwoot_base_url }}/app/accounts/{{ chatwoot_account_id }}/conversations/{{ c.chatwoot_conversation_id }}"
+                target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">
+                Chatwoot ↗
+              </a>
+              {% endif %}
+              {% if c.handoff_state != 'HUMAN_ACTIVE' %}
+              <form method="post" action="/api/chat/{{ c.id }}/set-handoff">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="redirect_to" value="/inbox">
+                <input type="hidden" name="handoff_state" value="HUMAN_ACTIVE">
+                <button type="submit" class="btn btn-danger btn-sm">Sale tiếp quản</button>
+              </form>
+              {% else %}
+              <form method="post" action="/api/chat/{{ c.id }}/set-handoff">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="redirect_to" value="/inbox">
+                <input type="hidden" name="handoff_state" value="AI_DRAFT">
+                <button type="submit" class="btn btn-ok btn-sm">Trả về AI (Nháp)</button>
+              </form>
+              {% endif %}
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="card-desc">
+    Chưa có hội thoại nào phù hợp bộ lọc. Khi khách nhắn vào Facebook cá nhân hoặc Fanpage (và Chatwoot đã kết
+    nối webhook), hội thoại sẽ xuất hiện tại đây.
+  </p>
+  {% endif %}
+</section>
+
+<!-- Modal Xem lịch sử tin nhắn & Trả lời nhanh trong Bridge -->
+<dialog id="conv-messages-dialog" closedby="any" aria-labelledby="conv-modal-title" style="max-width: 640px; width: 92vw;">
+  <div class="dialog-body">
+    <div class="inline-row" style="justify-content: space-between; margin-bottom: 8px;">
+      <h2 id="conv-modal-title" style="margin: 0; font-size: 16px;">Lịch sử hội thoại</h2>
+      <form method="dialog"><button type="submit" class="btn btn-sm">Đóng</button></form>
+    </div>
+    <div id="conv-modal-meta" style="font-size: 12px; color: var(--muted); margin-bottom: 10px;"></div>
+    <div id="conv-modal-messages" style="max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 10px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); margin-bottom: 12px;">
+      <p style="color: var(--muted); margin: 0;">Đang tải tin nhắn...</p>
+    </div>
+    <form id="conv-modal-reply-form" method="post" action="" style="display: flex; flex-direction: column; gap: 8px;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label for="conv-modal-reply-input" style="font-size: 12.5px; font-weight: 600;">Gửi trả lời với tư cách Sale (tự khóa AI &amp; xếp hàng gửi)</label>
+      <textarea id="conv-modal-reply-input" name="reply_text" rows="2" placeholder="Nhập câu trả lời tư vấn khách..." required></textarea>
+      <div class="inline-row" style="justify-content: flex-end;">
+        <button type="submit" class="btn btn-primary btn-sm">Gửi tin nhắn Sale</button>
+      </div>
+    </form>
+  </div>
+</dialog>
+{% endblock %}

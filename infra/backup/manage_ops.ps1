@@ -1,0 +1,136 @@
+# PowerShell Nightly Backup, Fail-Closed Restore & Firewall Script (07-operations-and-budget.md §4, NFR-04, IMP-09)
+param(
+    [Parameter(Mandatory=$false)]
+    [ValidateSet("backup", "restore", "firewall-9router")]
+    [string]$Action = "backup",
+    [string]$BackupDir = "C:\Users\Admin\Desktop\citilap-auto\data\backups",
+    [string]$RestoreFile = "",
+    [string]$PostgresContainer = "citilap-postgres",
+    [string]$PostgresUser = "postgres",
+    [string]$BridgeDatabaseUrl = "",
+    [string]$BridgeDir = "C:\Users\Admin\Desktop\citilap-auto\bridge",
+    [string[]]$WorkerContainers = @("citilap-chatwoot-worker", "citilap-chatwoot-web")
+)
+
+$ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+
+function Assert-LastExitCode {
+    param([string]$StepName)
+    if ($LASTEXITCODE -ne 0) {
+        throw "[$StepName] Native command failed with exit code $LASTEXITCODE."
+    }
+}
+
+if ($Action -eq "backup") {
+    New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
+    $ts = Get-Date -Format "yyyyMMdd_HHmmss"
+    $outFile = Join-Path $BackupDir "citilap_pg_dump_$ts.sql"
+    $tmpFile = "$outFile.tmp"
+
+    if (Test-Path $tmpFile) {
+        Remove-Item -Force -Path $tmpFile
+    }
+
+    Write-Host "[Backup] Dumping databases (chatwoot, dify, bridge) to temporary file $tmpFile..."
+    try {
+        & docker exec $PostgresContainer pg_dumpall --clean --if-exists -U $PostgresUser | Out-File -FilePath $tmpFile -Encoding utf8
+        Assert-LastExitCode -StepName "Backup:pg_dumpall"
+
+        if (-not (Test-Path $tmpFile)) {
+            throw "[Backup] Temporary dump file '$tmpFile' was not created."
+        }
+        $fileInfo = Get-Item $tmpFile
+        if ($fileInfo.Length -le 0) {
+            throw "[Backup] Temporary dump file '$tmpFile' is empty (0 bytes)."
+        }
+        $headText = (Get-Content -Path $tmpFile -TotalCount 25) -join "`n"
+        $tailText = (Get-Content -Path $tmpFile -Tail 25) -join "`n"
+        if ($headText -notmatch "PostgreSQL database cluster dump" -or $tailText -notmatch "PostgreSQL database cluster dump complete") {
+            throw "[Backup] Temporary dump file '$tmpFile' is missing PostgreSQL header/footer completion markers."
+        }
+
+        Move-Item -Path $tmpFile -Destination $outFile -Force
+        Write-Host "[Backup] Completed and verified atomically: $outFile ($($fileInfo.Length) bytes)"
+    }
+    catch {
+        if (Test-Path $tmpFile) {
+            Remove-Item -Force -Path $tmpFile -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+}
+elseif ($Action -eq "restore") {
+    if ([string]::IsNullOrWhiteSpace($RestoreFile) -or -not (Test-Path $RestoreFile)) {
+        throw "[Restore] RestoreFile '$RestoreFile' does not exist."
+    }
+    $restoreInfo = Get-Item $RestoreFile
+    if ($restoreInfo.Length -le 0) {
+        throw "[Restore] RestoreFile '$RestoreFile' is empty (0 bytes)."
+    }
+
+    $targetDbUrl = if (-not [string]::IsNullOrWhiteSpace($BridgeDatabaseUrl)) {
+        $BridgeDatabaseUrl.Trim()
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:DATABASE_URL)) {
+        $env:DATABASE_URL.Trim()
+    } else {
+        ""
+    }
+    if ([string]::IsNullOrWhiteSpace($targetDbUrl) -or ($targetDbUrl -notmatch "^postgresql(\+psycopg)?://")) {
+        throw "[Restore] Fail-closed: BridgeDatabaseUrl / DATABASE_URL must be an explicit PostgreSQL URL (postgresql:// or postgresql+psycopg://) so post-restore-quarantine targets the restored PostgreSQL DB."
+    }
+
+    Write-Host "[Restore] Step 1: Stopping worker containers and enforcing pre-restore STOP_ALL before restoring SQL..."
+    foreach ($container in $WorkerContainers) {
+        $running = & docker ps -q --filter "name=^/${container}$"
+        Assert-LastExitCode -StepName "Restore:docker-ps-$container"
+        if (-not [string]::IsNullOrWhiteSpace(($running -join "").Trim())) {
+            & docker stop $container | Out-Null
+            Assert-LastExitCode -StepName "Restore:docker-stop-$container"
+        }
+    }
+
+    Write-Host "[Restore] Step 2: Restoring PostgreSQL dump from $RestoreFile with ON_ERROR_STOP=1..."
+    Get-Content -Path $RestoreFile -Raw | & docker exec -i $PostgresContainer psql -v ON_ERROR_STOP=1 -U $PostgresUser -d postgres
+    Assert-LastExitCode -StepName "Restore:psql-import"
+
+    Write-Host "[Restore] Step 3: Enforcing STOP_ALL=TRUE and Post-Restore Quarantine on target PostgreSQL DB..."
+    Push-Location $BridgeDir
+    try {
+        $prevDbUrl = $env:DATABASE_URL
+        $env:DATABASE_URL = $targetDbUrl
+        try {
+            & uv run python -m app.cli post-restore-quarantine --set-stop-all --database-url $targetDbUrl
+            Assert-LastExitCode -StepName "Restore:post-restore-quarantine"
+        }
+        finally {
+            $env:DATABASE_URL = $prevDbUrl
+        }
+    }
+    finally {
+        Pop-Location
+    }
+
+    Write-Host "[Restore] Step 4: Verifying STOP_ALL=TRUE and 0 active unquarantined tasks in PostgreSQL schema bridge..."
+    $stopVal = (& docker exec $PostgresContainer psql -v ON_ERROR_STOP=1 -U $PostgresUser -d bridge -tAc "SELECT value FROM bridge.system_flags WHERE key = 'STOP_ALL';")
+    Assert-LastExitCode -StepName "Restore:verify-stop-all"
+    if (($stopVal -join "").Trim() -ne "TRUE") {
+        throw "[Restore] Verification failed: bridge.system_flags STOP_ALL is not TRUE after quarantine."
+    }
+
+    $activeTasks = (& docker exec $PostgresContainer psql -v ON_ERROR_STOP=1 -U $PostgresUser -d bridge -tAc "SELECT COUNT(*) FROM bridge.tasks WHERE status IN ('PENDING', 'LEASED', 'SENDING');")
+    Assert-LastExitCode -StepName "Restore:verify-quarantined-tasks"
+    if ([int](($activeTasks -join "").Trim()) -ne 0) {
+        throw "[Restore] Verification failed: found active PENDING/LEASED/SENDING tasks remaining after quarantine."
+    }
+
+    Write-Host "[Restore] Completed safely. STOP_ALL=TRUE verified and all pre-restore active tasks are QUARANTINED_RESTORE."
+}
+elseif ($Action -eq "firewall-9router") {
+    Write-Host "[Firewall] Restricting port 20128 (9Router) to localhost and Docker subnet (172.16.0.0/12)..."
+    Remove-NetFirewallRule -DisplayName "CitiLap-9Router-Allow-Internal" -ErrorAction SilentlyContinue
+    Remove-NetFirewallRule -DisplayName "CitiLap-9Router-Block-External" -ErrorAction SilentlyContinue
+    New-NetFirewallRule -DisplayName "CitiLap-9Router-Allow-Internal" -Direction Inbound -LocalPort 20128 -Protocol TCP -RemoteAddress @("127.0.0.1", "172.16.0.0/12") -Action Allow -ErrorAction Stop | Out-Null
+    New-NetFirewallRule -DisplayName "CitiLap-9Router-Block-External" -Direction Inbound -LocalPort 20128 -Protocol TCP -Action Block -ErrorAction Stop | Out-Null
+    Write-Host "[Firewall] Rules applied."
+}

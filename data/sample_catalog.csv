@@ -1,0 +1,13 @@
+sku,model_name,specs_summary,price_vnd,status,image_urls,warranty_note,battery_test,source_updated_at
+CL-DL-5420-01,Dell Latitude 5420,i5-1135G7 / RAM 16GB / SSD 256GB / 14" FHD,10500000,CON_HANG,https://images.citilap.vn/dl-5420-1.jpg,BH 6 tháng,,2026-11-21T08:00:00+07:00
+CL-DL-7420-02,Dell Latitude 7420 Carbon,i7-1185G7 / RAM 16GB / SSD 512GB / 14" FHD IPS,12500000,CON_HANG,"https://images.citilap.vn/dl-7420-1.jpg,https://images.citilap.vn/dl-7420-2.jpg",BH 6 tháng,Pin thực tế ~5h văn phòng,2026-11-21T08:00:00+07:00
+CL-TP-T14G2-01,Lenovo ThinkPad T14 Gen 2,i5-1145G7 / RAM 16GB / SSD 512GB / 14" FHD,11800000,CON_HANG,https://images.citilap.vn/tp-t14g2-1.jpg,BH 6 tháng,Pin thực tế ~4.5h,2026-11-21T08:00:00+07:00
+CL-HP-840G8-01,HP EliteBook 840 G8,i5-1135G7 / RAM 16GB / SSD 256GB / 14" FHD,10200000,CON_HANG,https://images.citilap.vn/hp-840g8-1.jpg,BH 6 tháng,,2026-11-21T08:00:00+07:00
+CL-DL-3520-01,Dell Latitude 3520 Phím Số,i5-1135G7 / RAM 16GB / SSD 256GB / 15.6" FHD Có Phím Số,9800000,CON_HANG,https://images.citilap.vn/dl-3520-1.jpg,BH 6 tháng,Pin thực tế ~4h,2026-11-21T08:00:00+07:00
+CL-DL-5520-01,Dell Precision 5520 Đồ Họa,i7-7820HQ / RAM 16GB / SSD 512GB / Quadro M1200 / 15.6" FHD,10900000,CON_HANG,https://images.citilap.vn/dl-5520-1.jpg,BH 6 tháng,,2026-11-21T08:00:00+07:00
+CL-AC-N5-01,Acer Nitro 5 Gaming,i5-11400H / RAM 16GB / SSD 512GB / RTX 3050 / 15.6" 144Hz,14500000,CON_HANG,https://images.citilap.vn/ac-n5-1.jpg,BH 6 tháng,,2026-11-21T08:00:00+07:00
+CL-TP-X1C9-01,Lenovo ThinkPad X1 Carbon Gen 9,i7-1165G7 / RAM 16GB / SSD 512GB / 14" FHD+ 100% sRGB,16900000,CON_HANG,https://images.citilap.vn/tp-x1c9-1.jpg,BH 12 tháng,Pin thực tế ~6h,2026-11-21T08:00:00+07:00
+CL-DL-7390-01,Dell Latitude 7390 Mỏng Nhẹ,i5-8350U / RAM 8GB / SSD 256GB / 13.3" FHD,6500000,CON_HANG,https://images.citilap.vn/dl-7390-1.jpg,BH 3 tháng,,2026-11-21T08:00:00+07:00
+CL-HP-ZBOOK-01,HP ZBook Firefly 14 G8,i7-1165G7 / RAM 16GB / SSD 512GB / T500 4GB / 14" FHD,13900000,DAT_COC,https://images.citilap.vn/hp-zbook-1.jpg,BH 6 tháng,,2026-11-21T08:00:00+07:00
+CL-MB-M1-01,MacBook Air M1 2020,Apple M1 / RAM 8GB / SSD 256GB / 13.3" Retina,14200000,SAP_VE,https://images.citilap.vn/mb-m1-1.jpg,BH 6 tháng,,2026-11-21T08:00:00+07:00
+CL-AS-TUF-01,Asus TUF Gaming F15,i5-10300H / RAM 8GB / SSD 512GB / GTX 1650,11500000,HET_HANG,https://images.citilap.vn/as-tuf-1.jpg,BH 3 tháng,,2026-11-21T08:00:00+07:00

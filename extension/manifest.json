@@ -1,0 +1,79 @@
+{
+  "manifest_version": 3,
+  "name": "CitiLap Auto × RevidAPI Social",
+  "version": "1.5.0",
+  "description": "Săn khách Facebook Group bằng GraphQL nội bộ + DOM fallback, bắt SĐT, đẩy lead & nhận tác vụ từ CitiLap Auto Bridge (127.0.0.1:8080).",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "cookies",
+    "storage",
+    "unlimitedStorage",
+    "tabs",
+    "activeTab",
+    "scripting",
+    "alarms",
+    "notifications"
+  ],
+  "host_permissions": [
+    "https://*.facebook.com/*",
+    "https://*.fbcdn.net/*",
+    "https://*.tiktok.com/*",
+    "https://*.zalo.me/*",
+    "https://zalo.me/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "CitiLap Auto Social Extension",
+    "default_popup": "popup.html"
+  },
+  "options_page": "options.html",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.facebook.com/*"
+      ],
+      "js": [
+        "net-hook.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.facebook.com/*",
+        "https://*.tiktok.com/*",
+        "https://chat.zalo.me/*"
+      ],
+      "js": [
+        "fb-parse.js",
+        "content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.facebook.com/*",
+        "https://*.tiktok.com/*",
+        "https://chat.zalo.me/*"
+      ],
+      "js": [
+        "scan.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

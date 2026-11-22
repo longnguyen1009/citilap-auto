@@ -1,0 +1,201 @@
+# Full Production Docker Compose BOM (Locked Tags per 04-architecture.md §3.3)
+version: "3.9"
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: citilap-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPER_PASSWORD:-postgres_super_secret}
+      CHATWOOT_DB_PASSWORD: ${CHATWOOT_DB_PASSWORD:-chatwoot_secret_pw}
+      DIFY_DB_PASSWORD: ${DIFY_DB_PASSWORD:-dify_secret_pw}
+      BRIDGE_DB_PASSWORD: ${BRIDGE_DB_PASSWORD:-bridge_secret_pw}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-db.sql:/docker-entrypoint-initdb.d/01-init-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7.2.5-alpine
+    container_name: citilap-redis
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-redis_secret_pw}", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-redis_secret_pw}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  chatwoot-web:
+    image: chatwoot/chatwoot:v3.14.0
+    container_name: citilap-chatwoot-web
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      RAILS_ENV: production
+      INSTALLATION_ENV: docker
+      SECRET_KEY_BASE: ${CHATWOOT_SECRET_KEY_BASE:-replace_with_64_char_hex_secret_for_chatwoot_production_instance}
+      FRONTEND_URL: http://127.0.0.1:3000
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DATABASE: chatwoot
+      POSTGRES_USERNAME: cw
+      POSTGRES_PASSWORD: ${CHATWOOT_DB_PASSWORD:-chatwoot_secret_pw}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-redis_secret_pw}@redis:6379/0
+      ENABLE_ACCOUNT_SIGNUP: "false"
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - chatwoot_storage:/app/storage
+    entrypoint: docker/entrypoints/rails.sh
+    command: ["sh", "-c", "bundle exec rails db:chatwoot_prepare && bundle exec rails s -p 3000 -b 0.0.0.0"]
+
+  chatwoot-worker:
+    image: chatwoot/chatwoot:v3.14.0
+    container_name: citilap-chatwoot-worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      RAILS_ENV: production
+      INSTALLATION_ENV: docker
+      SECRET_KEY_BASE: ${CHATWOOT_SECRET_KEY_BASE:-replace_with_64_char_hex_secret_for_chatwoot_production_instance}
+      FRONTEND_URL: http://127.0.0.1:3000
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DATABASE: chatwoot
+      POSTGRES_USERNAME: cw
+      POSTGRES_PASSWORD: ${CHATWOOT_DB_PASSWORD:-chatwoot_secret_pw}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-redis_secret_pw}@redis:6379/0
+    volumes:
+      - chatwoot_storage:/app/storage
+    command: ["bundle", "exec", "sidekiq", "-C", "config/sidekiq.yml"]
+
+  cloudflared:
+    image: cloudflare/cloudflared:2024.9.1
+    container_name: citilap-cloudflared
+    restart: unless-stopped
+    profiles: ["ingress"]
+    command: tunnel --config /etc/cloudflared/config.yml run
+    volumes:
+      - ./cloudflared:/etc/cloudflared:ro
+
+  # Phase 2 Dify stack (enable with --profile phase2-dify)
+  dify-ssrf-proxy:
+    image: ubuntu/squid:5.2-22.04_beta
+    container_name: citilap-dify-ssrf-proxy
+    restart: unless-stopped
+    profiles: ["phase2-dify"]
+
+  dify-plugin-daemon:
+    image: langgenius/dify-plugin-daemon:0.0.3-local
+    container_name: citilap-dify-plugin-daemon
+    restart: unless-stopped
+    profiles: ["phase2-dify"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USERNAME: df
+      DB_PASSWORD: ${DIFY_DB_PASSWORD:-dify_secret_pw}
+      DB_DATABASE: dify
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redis_secret_pw}
+      REDIS_DB: 1
+
+  dify-api:
+    image: langgenius/dify-api:1.0.0
+    container_name: citilap-dify-api
+    restart: unless-stopped
+    profiles: ["phase2-dify"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      MODE: api
+      DB_USERNAME: df
+      DB_PASSWORD: ${DIFY_DB_PASSWORD:-dify_secret_pw}
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_DATABASE: dify
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redis_secret_pw}
+      REDIS_DB: 1
+      VECTOR_STORE: pgvector
+      PGVECTOR_HOST: postgres
+      PGVECTOR_PORT: 5432
+      PGVECTOR_USER: df
+      PGVECTOR_PASSWORD: ${DIFY_DB_PASSWORD:-dify_secret_pw}
+      PGVECTOR_DATABASE: dify
+    ports:
+      - "127.0.0.1:5001:5001"
+    volumes:
+      - dify_storage:/app/api/storage
+
+  dify-worker:
+    image: langgenius/dify-api:1.0.0
+    container_name: citilap-dify-worker
+    restart: unless-stopped
+    profiles: ["phase2-dify"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      MODE: worker
+      DB_USERNAME: df
+      DB_PASSWORD: ${DIFY_DB_PASSWORD:-dify_secret_pw}
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_DATABASE: dify
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redis_secret_pw}
+      REDIS_DB: 1
+      VECTOR_STORE: pgvector
+    volumes:
+      - dify_storage:/app/api/storage
+
+  dify-web:
+    image: langgenius/dify-web:1.0.0
+    container_name: citilap-dify-web
+    restart: unless-stopped
+    profiles: ["phase2-dify"]
+    ports:
+      - "127.0.0.1:3001:3000"
+
+volumes:
+  postgres_data:
+  redis_data:
+  chatwoot_storage:
+  dify_storage:

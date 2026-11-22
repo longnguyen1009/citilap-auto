@@ -1,0 +1,10 @@
+# Cloudflare Tunnel restricted ingress config (04-architecture.md §3.1, NFR-01)
+# Only exposes Meta Webhook routes for Chatwoot; never exposes Admin UIs or 9Router
+tunnel: citilap-webhook-tunnel
+credentials-file: /etc/cloudflared/credentials.json
+
+ingress:
+  - hostname: hook.citilap-internal.example.com
+    path: ^/(webhooks/facebook|bot).*
+    service: http://chatwoot-web:3000
+  - service: http_status:403

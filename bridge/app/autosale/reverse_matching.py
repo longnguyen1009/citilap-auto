@@ -1,0 +1,285 @@
+"""Feature #1: Reverse Demand Matching — Match newly available/in-stock SKUs to past customers who asked."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from app.catalog.adapter import CatalogAdapter, CatalogItem
+from app.content.guardrail import extract_verified_customer_budget_vnd
+from app.core.models import (
+    Conversation,
+    DiscoveredPost,
+    Message,
+    utcnow,
+)
+
+BRAND_TOKENS = (
+    "thinkpad",
+    "thinkbook",
+    "legion",
+    "ideapad",
+    "lenovo",
+    "latitude",
+    "xps",
+    "inspiron",
+    "precision",
+    "dell",
+    "elitebook",
+    "probook",
+    "victus",
+    "hp",
+    "macbook",
+    "apple",
+    "zenbook",
+    "vivobook",
+    "tuf",
+    "rog",
+    "asus",
+    "nitro",
+    "swift",
+    "acer",
+    "msi",
+    "surface",
+)
+
+USE_CASE_HINTS: dict[str, tuple[str, ...]] = {
+    "gaming": ("gaming", "game", "rtx", "gtx", "card rời", "legion", "nitro", "tuf", "victus"),
+    "graphics": ("đồ họa", "cad", "autocad", "photoshop", "render", "dựng phim", "premiere", "rtx", "quadro"),
+    "office": ("văn phòng", "kế toán", "phím số", "excel", "sinh viên", "học tập", "mỏng nhẹ", "pin trâu"),
+    "code": ("code", "lập trình", "it", "dev", "docker", "16gb", "ram 16"),
+}
+
+
+@dataclass
+class ReverseMatchItem:
+    sku: str
+    model_name: str
+    price_vnd: int
+    specs_summary: str
+    source_type: str  # "DISCOVERED_POST" | "CONVERSATION"
+    source_id: str
+    account_id: str
+    customer_name: str
+    customer_text: str
+    customer_budget_vnd: int | None
+    match_score: int
+    match_reasons: list[str]
+    suggested_message: str
+    post_url: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sku": self.sku,
+            "model_name": self.model_name,
+            "price_vnd": self.price_vnd,
+            "specs_summary": self.specs_summary,
+            "source_type": self.source_type,
+            "source_id": self.source_id,
+            "account_id": self.account_id,
+            "customer_name": self.customer_name,
+            "customer_text": self.customer_text,
+            "customer_budget_vnd": self.customer_budget_vnd,
+            "match_score": self.match_score,
+            "match_reasons": self.match_reasons,
+            "suggested_message": self.suggested_message,
+            "post_url": self.post_url,
+        }
+
+
+def _extract_tokens(text: str) -> set[str]:
+    lower = (text or "").lower()
+    return set(re.findall(r"[a-z0-9à-ỹ]{2,}", lower))
+
+
+def _format_price_vnd(price_vnd: int) -> str:
+    return f"{int(price_vnd):,}đ".replace(",", ".")
+
+
+def _score_item_against_demand(
+    item: CatalogItem,
+    *,
+    customer_text: str,
+    budget_vnd: int | None,
+) -> tuple[int, list[str]]:
+    score = 0
+    reasons: list[str] = []
+    text_lower = (customer_text or "").lower()
+    sku_hay = f"{item.model_name} {item.specs_summary} {item.sku}".lower()
+
+    # 1. Budget fit (up to 50 points)
+    if budget_vnd and budget_vnd > 0:
+        diff_ratio = abs(item.price_vnd - budget_vnd) / max(1, budget_vnd)
+        if diff_ratio <= 0.10:
+            score += 50
+            reasons.append(f"Khớp sát ngân sách (~{_format_price_vnd(budget_vnd)})")
+        elif diff_ratio <= 0.20:
+            score += 35
+            reasons.append(f"Gần tầm giá khách tìm (~{_format_price_vnd(budget_vnd)})")
+        elif item.price_vnd < budget_vnd and diff_ratio <= 0.30:
+            score += 22
+            reasons.append("Tiết kiệm hơn ngân sách khách dự kiến")
+        else:
+            return 0, []
+    else:
+        score += 15
+
+    # 2. Brand / model match (up to 35 points)
+    matched_brands = [b for b in BRAND_TOKENS if b in text_lower and b in sku_hay]
+    if matched_brands:
+        score += 35
+        reasons.append(f"Đúng dòng máy khách nhắc ({', '.join(matched_brands[:2])})")
+
+    # 3. Use-case overlap (up to 15 points)
+    for uc, kws in USE_CASE_HINTS.items():
+        if any(k in text_lower for k in kws):
+            if any(k in sku_hay for k in kws) or (uc == "office" and item.price_vnd <= 15_000_000):
+                score += 15
+                reasons.append(f"Phù hợp nhu cầu {uc}")
+                break
+
+    # 4. Specific model number token overlap (bonus up to 15)
+    cust_model_nums = {t for t in _extract_tokens(text_lower) if any(ch.isdigit() for ch in t) and len(t) >= 3}
+    sku_model_nums = {t for t in _extract_tokens(sku_hay) if any(ch.isdigit() for ch in t) and len(t) >= 3}
+    overlap_nums = cust_model_nums & sku_model_nums
+    if overlap_nums:
+        score += 15
+        reasons.append(f"Khớp mã/thông số ({', '.join(sorted(overlap_nums)[:2])})")
+
+    return min(100, score), reasons
+
+
+def find_reverse_demand_matches(
+    db: Session,
+    *,
+    catalog_adapter: CatalogAdapter,
+    sku_filter: str | None = None,
+    lookback_days: int = 30,
+    min_score: int = 55,
+    limit: int = 30,
+) -> list[ReverseMatchItem]:
+    """
+    Scan in-stock (`CON_HANG`) catalog items against past buyer posts and non-closed conversations
+    to surface warm re-engagement opportunities whenever inventory arrives or prices drop.
+    """
+    sellable = catalog_adapter.get_sellable_items(limit=200)
+    if sku_filter and sku_filter.strip():
+        target = sku_filter.strip().lower()
+        sellable = [it for it in sellable if it.sku.lower() == target or target in it.model_name.lower()]
+    if not sellable:
+        return []
+
+    cutoff = utcnow() - timedelta(days=max(1, int(lookback_days)))
+    matches: list[ReverseMatchItem] = []
+
+    # 1. Past DiscoveredPost buyer leads
+    posts = (
+        db.query(DiscoveredPost)
+        .filter(
+            DiscoveredPost.created_at >= cutoff,
+            DiscoveredPost.intent == "BUY_LAPTOP",
+        )
+        .order_by(DiscoveredPost.created_at.desc())
+        .limit(200)
+        .all()
+    )
+    for p in posts:
+        budget = p.customer_budget_vnd or extract_verified_customer_budget_vnd(p.content_text or "")
+        best_item: CatalogItem | None = None
+        best_score = 0
+        best_reasons: list[str] = []
+        for it in sellable:
+            sc, rs = _score_item_against_demand(it, customer_text=p.content_text or "", budget_vnd=budget)
+            if sc > best_score:
+                best_score = sc
+                best_item = it
+                best_reasons = rs
+        if best_item is not None and best_score >= min_score:
+            cust_name = p.author_name or p.author_id or "Anh/chị"
+            msg = (
+                f"Chào {cust_name}, hôm trước thấy anh/chị tìm laptop — bên CitiLap vừa sẵn "
+                f"{best_item.model_name} ({best_item.specs_summary}), giá hiện tại {_format_price_vnd(best_item.price_vnd)} "
+                f"(pin: {best_item.battery_test or 'đã test kỹ tại shop'}). "
+                f"Anh/chị cần em gửi ảnh thật & video test máy không ạ?"
+            )
+            matches.append(
+                ReverseMatchItem(
+                    sku=best_item.sku,
+                    model_name=best_item.model_name,
+                    price_vnd=best_item.price_vnd,
+                    specs_summary=best_item.specs_summary,
+                    source_type="DISCOVERED_POST",
+                    source_id=p.id,
+                    account_id=p.assigned_account_id or "acc_sale_1",
+                    customer_name=cust_name,
+                    customer_text=(p.content_text or "")[:240],
+                    customer_budget_vnd=budget,
+                    match_score=best_score,
+                    match_reasons=best_reasons,
+                    suggested_message=msg,
+                    post_url=p.post_url,
+                )
+            )
+
+    # 2. Past open/non-WON Conversations
+    convs = (
+        db.query(Conversation)
+        .filter(
+            Conversation.created_at >= cutoff,
+            (Conversation.lead_outcome.is_(None)) | (Conversation.lead_outcome != "WON"),
+        )
+        .order_by(Conversation.created_at.desc())
+        .limit(100)
+        .all()
+    )
+    for c in convs:
+        cust_msgs = (
+            db.query(Message)
+            .filter(Message.conversation_id == c.id, Message.sender_origin == "CUSTOMER")
+            .order_by(Message.created_at.desc())
+            .limit(5)
+            .all()
+        )
+        combined_text = " ".join(m.content_text or "" for m in cust_msgs).strip()
+        if not combined_text:
+            continue
+        budget = extract_verified_customer_budget_vnd(combined_text)
+        best_item = None
+        best_score = 0
+        best_reasons = []
+        for it in sellable:
+            sc, rs = _score_item_against_demand(it, customer_text=combined_text, budget_vnd=budget)
+            if sc > best_score:
+                best_score = sc
+                best_item = it
+                best_reasons = rs
+        if best_item is not None and best_score >= min_score:
+            cust_name = c.customer_name or c.external_thread_id or "Anh/chị"
+            msg = (
+                f"Chào {cust_name}, CitiLap vừa có sẵn {best_item.model_name} "
+                f"({best_item.specs_summary}) giá {_format_price_vnd(best_item.price_vnd)}, "
+                f"rất hợp nhu cầu anh/chị hỏi hôm trước. Anh/chị còn tìm máy không em gửi ảnh thật nhé!"
+            )
+            matches.append(
+                ReverseMatchItem(
+                    sku=best_item.sku,
+                    model_name=best_item.model_name,
+                    price_vnd=best_item.price_vnd,
+                    specs_summary=best_item.specs_summary,
+                    source_type="CONVERSATION",
+                    source_id=c.id,
+                    account_id=c.account_id,
+                    customer_name=cust_name,
+                    customer_text=combined_text[:240],
+                    customer_budget_vnd=budget,
+                    match_score=best_score,
+                    match_reasons=best_reasons,
+                    suggested_message=msg,
+                )
+            )
+
+    matches.sort(key=lambda m: m.match_score, reverse=True)
+    return matches[:limit]

@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="studio-dark">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>{% block title %}CitiLap Auto{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+
+<body>
+  <div class="app-shell">
+    <aside id="app-sidebar" class="sidebar" aria-label="Thanh điều hướng">
+        <a href="/" class="brand-block" title="CitiLap Auto — Trang chủ">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
+              stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="12" rx="2"></rect>
+              <path d="M2 20h20"></path>
+              <path d="M9 10h6"></path>
+            </svg>
+          </div>
+          <span class="sr-only">CitiLap Auto</span>
+        </a>
+
+        <nav class="rail-nav" aria-label="Điều hướng chính">
+          <ul class="nav-list">
+            <li>
+              <a href="/" class="nav-link" {% if active_nav=='overview' %}aria-current="page" {% endif %}
+                title="Tổng quan &amp; Bắt đầu">
+                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 10.5 12 3l9 7.5"></path>
+                  <path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"></path>
+                </svg>
+                <span class="nav-label">Trang chủ</span>
+              </a>
+            </li>
+            <li>
+              <a href="/accounts" class="nav-link" {% if active_nav=='accounts' %}aria-current="page" {% endif %}
+                title="Tài khoản &amp; Trình duyệt">
+                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path>
+                  <circle cx="9" cy="7" r="4"></circle>
+                  <path d="M22 21v-2a4 4 0 0 0-3-3.87"></path>
+                  <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+                </svg>
+                <span class="nav-label">Tài khoản</span>
+                <span class="rail-badge">{{ nav_accounts_count or 5 }}</span>
+              </a>
+            </li>
+            <li>
+              <a href="/leads" class="nav-link" {% if active_nav=='leads' %}aria-current="page" {% endif %}
+                title="Săn khách Group">
+                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9"></circle>
+                  <circle cx="12" cy="12" r="4"></circle>
+                  <path d="M12 3v3M12 18v3M3 12h3M18 12h3"></path>
+                </svg>
+                <span class="nav-label">Săn khách</span>
+                {% if nav_pending_leads %}
+                <span class="rail-badge warn">{{ nav_pending_leads }}</span>
+                {% endif %}
+              </a>
+            </li>
+            <li>
+              <a href="/inbox" class="nav-link" {% if active_nav=='inbox' %}aria-current="page" {% endif %}
+                title="Hộp chat Chatwoot">
+                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+                </svg>
+                <span class="nav-label">Hộp chat</span>
+              </a>
+            </li>
+            <li>
+              <a href="/publish" class="nav-link" {% if active_nav=='publish' %}aria-current="page" {% endif %}
+                title="Đăng bài &amp; Kho mẫu">
+                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 20h9"></path>
+                  <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"></path>
+                </svg>
+                <span class="nav-label">Đăng bài</span>
+              </a>
+            </li>
+            <li>
+              <a href="/ai-hub" class="nav-link" {% if active_nav=='ai_hub' %}aria-current="page" {% endif %}
+                title="Trung tâm AI Tự chủ &amp; AUTO Sale">
+                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 2a4 4 0 0 1 4 4v2h2a2 2 0 0 1 2 2v6a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4v-6a2 2 0 0 1 2-2h2V6a4 4 0 0 1 4-4Z"></path>
+                  <circle cx="9" cy="13" r="1"></circle>
+                  <circle cx="15" cy="13" r="1"></circle>
+                </svg>
+                <span class="nav-label">AI Tự chủ</span>
+              </a>
+            </li>
+            <li>
+              <a href="/settings" class="nav-link" {% if active_nav=='settings' %}aria-current="page" {% endif %}
+                title="Cài đặt App, API &amp; Key">
+                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="3"></circle>
+                  <path
+                    d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z">
+                  </path>
+                </svg>
+                <span class="nav-label">Cài đặt</span>
+              </a>
+            </li>
+            <li>
+              <a href="/system" class="nav-link" {% if active_nav=='system' %}aria-current="page" {% endif %}
+                title="Hệ thống, Hàng đợi &amp; Thử nghiệm">
+                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+                </svg>
+                <span class="nav-label">Hệ thống</span>
+                {% if nav_uncertain_count %}
+                <span class="rail-badge danger">{{ nav_uncertain_count }}</span>
+                {% endif %}
+              </a>
+            </li>
+          </ul>
+        </nav>
+
+        <div class="sidebar-footer">
+          <form method="post" action="/logout" style="width: 100%;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="nav-link rail-footer-btn" title="Đăng xuất">
+              <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+                <polyline points="16 17 21 12 16 7"></polyline>
+                <line x1="21" y1="12" x2="9" y2="12"></line>
+              </svg>
+              <span class="nav-label">Đăng xuất</span>
+            </button>
+          </form>
+          <div class="rail-version">v1.0.0</div>
+        </div>
+    </aside>
+
+    <div class="main-col">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" id="mobile-menu-btn" class="btn btn-sm mobile-menu-btn" aria-controls="app-sidebar"
+            aria-expanded="false">
+            Menu
+          </button>
+          <div>
+            <h1 class="page-title">{% block page_title %}Tổng quan hệ thống{% endblock %}</h1>
+            <p class="page-subtitle">{% block page_subtitle %}CitiLap Auto — Tự động hóa bán hàng Laptop{% endblock %}
+            </p>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          {% if stop_all %}
+          <span class="badge badge-danger">Đang tạm dừng gửi ra Facebook</span>
+          <button type="button" class="btn btn-ok btn-sm" data-open-dialog="stop-all-dialog">
+            Bật cho phép chạy
+          </button>
+          {% else %}
+          <span class="badge badge-ok">Hệ thống đang hoạt động</span>
+          <button type="button" class="btn btn-danger btn-sm" data-open-dialog="stop-all-dialog">
+            Tạm dừng khẩn cấp
+          </button>
+          {% endif %}
+        </div>
+      </header>
+
+      <main class="content-wrap">
+        {% if flash_msg %}
+        <div class="alert alert-{{ flash_kind if flash_kind in ['ok', 'warn', 'danger', 'info'] else 'info' }}"
+          role="status">
+          <span>{{ flash_msg }}</span>
+        </div>
+        {% endif %}
+
+        {% block content %}{% endblock %}
+      </main>
+    </div>
+  </div>
+
+  <!-- Native Modal Confirmation for Global STOP_ALL -->
+  <dialog id="stop-all-dialog" closedby="any" aria-labelledby="stop-all-dialog-title">
+    <div class="dialog-body">
+      {% if stop_all %}
+      <h2 id="stop-all-dialog-title">Cho phép hệ thống gửi thao tác ra Facebook?</h2>
+      <p>
+        Khi tắt chế độ tạm dừng, các tài khoản đang bật chế độ <strong>Tự động gửi</strong> hoặc các bình luận
+        bạn đã bấm <strong>Duyệt &amp; Gửi</strong> sẽ được phép thực thi theo hạn mức an toàn.
+        Các tài khoản đang ở chế độ <strong>Chỉ quét &amp; viết nháp</strong> vẫn tuyệt đối không tự gửi.
+      </p>
+      {% else %}
+      <h2 id="stop-all-dialog-title">Tạm dừng khẩn cấp toàn hệ thống?</h2>
+      <p>
+        Mọi thao tác gửi bình luận, đăng bài và gửi tin nhắn tự động của toàn bộ các nick Sale sẽ bị chặn ngay lập tức
+        cho tới khi bạn bật lại.
+      </p>
+      {% endif %}
+      <div class="dialog-actions">
+        <form method="dialog">
+          <button type="submit" class="btn" autofocus>Hủy bỏ</button>
+        </form>
+        <form method="post" action="/api/system/stop-all">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="enabled" value="{{ 'false' if stop_all else 'true' }}">
+          <input type="hidden" name="redirect_to" value="{{ request.url.path }}">
+          <button type="submit" class="btn {{ 'btn-ok' if stop_all else 'btn-danger' }}">
+            {{ 'Xác nhận cho chạy' if stop_all else 'Xác nhận tạm dừng ngay' }}
+          </button>
+        </form>
+      </div>
+    </div>
+  </dialog>
+
+  <div role="region" aria-label="Thông báo hệ thống">
+    <p class="sr-only">Thông báo cập nhật trạng thái</p>
+    <div id="sr-live-region" class="sr-only" aria-live="polite"></div>
+    <div id="app-toast" class="toast-popover" popover="manual" hidden>
+      <span id="app-toast-text"></span>
+      <button type="button" class="btn btn-sm" popovertarget="app-toast" popovertargetaction="hide">Đóng</button>
+    </div>
+  </div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+
+</html>

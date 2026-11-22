@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
+    <title>CitiLap Auto × RevidAPI Social</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header>
+      <div class="logo">C</div>
+      <div class="titles">
+        <div class="name">CitiLap Auto Social</div>
+        <div class="sub" id="server-line">đang kiểm tra bridge…</div>
+      </div>
+      <span class="dot" id="dot"></span>
+    </header>
+
+    <section id="platform-card" class="card">
+      <div class="row">
+        <div>
+          <div class="label">Trang hiện tại</div>
+          <div class="value" id="platform-name">—</div>
+        </div>
+        <span class="pill" id="login-pill">—</span>
+      </div>
+      <div class="missing hidden" id="missing"></div>
+      <label class="field">
+        <span>Tài khoản Sale phụ trách (CitiLap 5 Sale)</span>
+        <select id="account-id">
+          <option value="acc_sale_1">acc_sale_1 — Sale 1 (Sinh viên)</option>
+          <option value="acc_sale_2">acc_sale_2 — Sale 2 (Kỹ thuật)</option>
+          <option value="acc_sale_3">acc_sale_3 — Sale 3 (Doanh nhân)</option>
+          <option value="acc_sale_4">acc_sale_4 — Sale 4 (Săn kèo)</option>
+          <option value="acc_sale_5">acc_sale_5 — Sale 5 (Chăm sóc)</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Tên gợi nhớ (tuỳ chọn)</span>
+        <input id="label" placeholder="vd: FB Sale 1 — Laptop SV" />
+      </label>
+      <button class="primary wide" id="btn-sync">⇅ Đồng bộ tài khoản này</button>
+      <button class="ghost wide sm" id="btn-sync-all">Đồng bộ tất cả nền tảng</button>
+    </section>
+
+    <!-- ============================ SĂN KHÁCH ============================ -->
+    <section class="card">
+      <div class="row between">
+        <div class="label">Săn khách (Lead Radar + Guardrail)</div>
+        <span class="pill" id="scan-page">—</span>
+      </div>
+
+      <label class="field">
+        <span>ID nhóm (để trống = nhóm đang mở)</span>
+        <input id="scan-group" placeholder="vd: fb_grp_1001 hoặc 177509761233313" />
+      </label>
+      <label class="field">
+        <span>Từ khoá (cách nhau bằng dấu phẩy)</span>
+        <input id="scan-keywords" placeholder="vd: cần tìm, cần mua, tư vấn, tầm 10tr" />
+      </label>
+      <div class="row mt">
+        <label class="chk"><input type="checkbox" id="scan-scroll" checked /> tự cuộn</label>
+        <label class="chk"><input type="checkbox" id="scan-phoneonly" /> chỉ bài có SĐT</label>
+      </div>
+
+      <button class="primary wide" id="btn-scan-feed">◎ Quét nhóm → đẩy lead về Bridge</button>
+      <button class="ghost wide sm" id="btn-scan-comments">💬 Quét bình luận & bắt reply bài đang mở</button>
+      <button class="ghost wide sm" id="btn-sync-messenger">📨 Đồng bộ hội thoại Messenger đang mở → Hộp Chat</button>
+      <button class="ghost wide sm" id="btn-scan-groups">👥 Lấy danh sách nhóm đã join</button>
+
+      <label class="field">
+        <span>Nội dung đẩy bài / bình luận (spin: <code>{anh|chị}</code>)</span>
+        <input id="bump-message" placeholder="ủng hộ bài viết ạ" />
+      </label>
+      <button class="ghost wide sm" id="btn-bump">↑ Đẩy bài (bình luận)</button>
+
+      <div class="hint" id="scan-status">Chưa quét. Mở nhóm Facebook rồi bấm quét.</div>
+      <div id="scan-result" class="scan-result hidden"></div>
+      <div id="caps" class="caps hidden"></div>
+      <div id="relay-status" class="relay hidden"></div>
+    </section>
+
+    <section class="card">
+      <div class="row between">
+        <div class="label">Ghi request (tạo op mới)</div>
+        <button class="sm" id="btn-record">● Bắt đầu ghi</button>
+      </div>
+      <div class="hint" id="record-status">Tắt. Bật rồi thao tác trên trang để bắt request.</div>
+      <div id="records" class="records hidden"></div>
+      <div class="row mt hidden" id="record-actions">
+        <button class="sm" id="btn-save-records">Lưu thành op</button>
+        <button class="sm ghost" id="btn-clear-records">Xoá bản ghi</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="row between">
+        <div class="label">Chạy nhanh (CitiLap Bridge)</div>
+      </div>
+      <button class="primary wide sm" id="btn-poll-bridge">⇄ Nhận tác vụ từ CitiLap Bridge</button>
+      <button class="ghost wide sm" id="btn-open-dashboard">◧ Mở CitiLap Bridge UI</button>
+      <button class="ghost wide sm" id="btn-options">⚙ Cài đặt extension & Token</button>
+    </section>
+
+    <div class="toast" id="toast"></div>
+    <script src="popup.js" type="module"></script>
+  </body>
+</html>

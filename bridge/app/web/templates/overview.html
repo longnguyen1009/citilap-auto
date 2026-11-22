@@ -1,0 +1,378 @@
+{% extends "base.html" %}
+{% block title %}Tổng quan — CitiLap Auto — Bridge Control Plane{% endblock %}
+{% block page_title %}Tổng quan &amp; Bắt đầu nhanh{% endblock %}
+{% block page_subtitle %}Theo dõi nhanh sức khỏe các nick Sale, tiến trình quét nền Real-Time, khách mới từ Group và Hộp
+chat Chatwoot{% endblock %}
+
+{% block content %}
+<!-- Lộ trình 4 bước thiết lập cho người mới -->
+<section class="card" aria-labelledby="onboarding-heading">
+  <div class="card-header">
+    <div>
+      <h2 id="onboarding-heading" class="card-title">Lộ trình 4 bước để hệ thống bắt đầu hoạt động</h2>
+      <p class="card-desc">Hoàn thành lần lượt từ trái sang phải. Mỗi bước đều tự cập nhật theo trạng thái thực tế.</p>
+    </div>
+    <span class="badge {{ 'badge-ok' if completed_steps == 4 else 'badge-info' }}">
+      Hoàn thành {{ completed_steps }}/4 bước
+    </span>
+  </div>
+
+  <div class="steps-grid">
+    <article class="step-card {{ 'done' if step_catalog_ok else '' }}">
+      <div class="step-head">
+        <span class="step-num">BƯỚC 1</span>
+        <span class="badge {{ 'badge-ok' if step_catalog_ok else 'badge-warn' }}">
+          {{ 'Sẵn sàng' if step_catalog_ok else 'Cần kiểm tra' }}
+        </span>
+      </div>
+      <h3 class="step-title">1. Kết nối Kho máy &amp; AI</h3>
+      <p class="step-body">
+        Đang có <strong>{{ sellable_count }} máy còn hàng</strong>
+        (nguồn: <code>{{ catalog_source_label }}</code>). AI chạy chế độ <code>{{ ai_mode_label }}</code>.
+      </p>
+      <a href="/settings" class="btn btn-sm">Mở Cài đặt App &amp; API →</a>
+    </article>
+
+    <article class="step-card {{ 'done' if logged_in_sales_count > 0 else '' }}">
+      <div class="step-head">
+        <span class="step-num">BƯỚC 2</span>
+        <span class="badge {{ 'badge-ok' if logged_in_sales_count > 0 else 'badge-warn' }}">
+          {{ logged_in_sales_count }}/{{ total_sales_count }} nick đã đăng nhập
+        </span>
+      </div>
+      <h3 class="step-title">Đăng nhập Facebook Sale</h3>
+      <p class="step-body">
+        Bấm mở Chrome từ Web App để đăng nhập từng nick Sale. Hệ thống tự xác nhận phiên bằng Playwright, không cần cài
+        Extension.
+      </p>
+      <a href="/accounts" class="btn btn-primary btn-sm">Mở trình duyệt đăng nhập →</a>
+    </article>
+
+    <article class="step-card {{ 'done' if active_groups_count > 0 else '' }}">
+      <div class="step-head">
+        <span class="step-num">BƯỚC 3</span>
+        <span class="badge {{ 'badge-ok' if active_groups_count > 0 else 'badge-warn' }}">
+          {{ active_groups_count }} nhóm đang bật
+        </span>
+      </div>
+      <h3 class="step-title">Chọn Group &amp; Quét nền Real-Time</h3>
+      <p class="card-desc" style="margin: 0;">
+        <span class="badge {{ 'badge-ok' if worker_status.running else 'badge-neutral' }}">
+          {{ 'Đang quét nền Real-Time' if worker_status.running else 'Quét nền đang tắt' }}
+        </span>
+      </p>
+      <p class="step-body">
+        Thêm hàng loạt Group Facebook muốn săn khách, chia đều cho các nick Sale và bật quét nền tự động theo thời gian
+        thực.
+      </p>
+      <div class="inline-row" style="gap: 6px;">
+        <a href="/leads" class="btn btn-sm">Quản lý Group &amp; Quét nền →</a>
+        <form method="post" action="/api/system/worker/toggle">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/">
+          <input type="hidden" name="action" value="{{ 'stop' if worker_status.running else 'start' }}">
+          <input type="hidden" name="interval_seconds" value="{{ worker_status.interval_seconds|int or 30 }}">
+          <button type="submit" class="btn btn-sm {{ 'btn-danger' if worker_status.running else 'btn-ok' }}">
+            {{ 'Tắt quét' if worker_status.running else 'Bật quét nhanh' }}
+          </button>
+        </form>
+      </div>
+    </article>
+
+    <article class="step-card {{ 'done' if not stop_all else '' }}">
+      <div class="step-head">
+        <span class="step-num">BƯỚC 4</span>
+        <span class="badge {{ 'badge-ok' if not stop_all else 'badge-danger' }}">
+          {{ 'Đang hoạt động' if not stop_all else 'Đang tạm dừng' }}
+        </span>
+      </div>
+      <h3 class="step-title">Hộp chat Chatwoot &amp; Chạy thật</h3>
+      <p class="step-body">
+        Mọi tin nhắn từ 5 nick cá nhân &amp; Fanpage (và sau này Zalo, TikTok, Website) sẽ quy về Chatwoot.
+      </p>
+      <a href="/inbox" class="btn btn-sm">Xem Hộp chat Chatwoot →</a>
+    </article>
+  </div>
+</section>
+
+<!-- 4 Chỉ số chính -->
+<section class="stats-grid" aria-label="Chỉ số tổng quan">
+  <div class="stat-card">
+    <div class="stat-label">Nick Sale đã đăng nhập Facebook</div>
+    <div class="stat-value">{{ logged_in_sales_count }} / {{ total_sales_count }}</div>
+    <div class="stat-meta">{{ running_browsers_count }} cửa sổ Chrome đang mở</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Khách Group chờ duyệt bình luận</div>
+    <div class="stat-value">{{ pending_posts_count }}</div>
+    <div class="stat-meta">Tổng {{ total_posts_count }} bài đã phát hiện</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Tác vụ cần đối soát thủ công</div>
+    <div class="stat-value" style="color: {{ 'var(--danger-solid)' if uncertain_tasks|length > 0 else 'inherit' }};">
+      {{ uncertain_tasks|length }}
+    </div>
+    <div class="stat-meta">Chống gửi lặp khi mất mạng / khởi động lại</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Kho máy sẵn bán (CON_HANG)</div>
+    <div class="stat-value">{{ sellable_count }}</div>
+    <div class="stat-meta">Chính sách: <code>{{ policy_version }}</code></div>
+  </div>
+</section>
+
+<!-- Báo cáo KPI Kinh doanh (trung thực theo số liệu thực đo) -->
+<section class="card" aria-labelledby="kpi-summary-heading">
+  <div class="card-header">
+    <div>
+      <h2 id="kpi-summary-heading" class="card-title">Báo cáo KPI Kinh doanh &amp; Hiệu quả Chi phí</h2>
+      <p class="card-desc">Tổng hợp khách nét, đơn chốt thực tế, chi phí AI ước tính và trạng thái so sánh hiệu suất.
+      </p>
+    </div>
+    <span class="badge {{ 'badge-ok' if kpi.baseline_comparison_status == 'CONCLUSIVE' else 'badge-warn' }}">
+      {{ 'Đủ mẫu so sánh (CONCLUSIVE)' if kpi.baseline_comparison_status == 'CONCLUSIVE' else 'Chưa đủ mẫu kết luận
+      (INCONCLUSIVE)' }}
+    </span>
+  </div>
+
+  <div class="stats-grid" style="margin-bottom: 10px;">
+    <div class="stat-card">
+      <div class="stat-label">Khách nét (Qualified Leads)</div>
+      <div class="stat-value">{{ kpi.qualified_leads_count }}</div>
+      <div class="stat-meta">{{ kpi.confirmed_group_source_leads }} xác nhận từ Group · {{ kpi.unattributed_direct_leads
+        }} nhắn trực tiếp</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Đơn chốt thực tế (WON / LOST)</div>
+      <div class="stat-value">{{ kpi.won_orders_count }} <small style="font-size: 14px; color: var(--muted);">đơn
+          chốt</small></div>
+      <div class="stat-meta">{{ kpi.lost_orders_count }} khách chưa chốt</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Chi phí AI ước tính</div>
+      <div class="stat-value">
+        {% if kpi.estimated_ai_cost_vnd is not none %}
+        {{ kpi.estimated_ai_cost_vnd|vnd }}
+        {% else %}
+        —
+        {% endif %}
+      </div>
+      <div class="stat-meta">
+        {% if kpi.estimated_ai_cost_vnd is not none %}
+        {{ kpi.tokens_in_total }} in / {{ kpi.tokens_out_total }} out tokens
+        {% else %}
+        Chưa đủ dữ liệu usage ({{ kpi.ai_usage_missing_count }} lượt thiếu usage)
+        {% endif %}
+      </div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Độ trễ AI trung bình</div>
+      <div class="stat-value">{{ kpi.avg_latency_ms }} ms</div>
+      <div class="stat-meta">Đã quét {{ kpi.total_scanned_posts }} bài · Đã bình luận {{ kpi.total_comments_sent }}
+      </div>
+    </div>
+  </div>
+  {% if kpi.inconclusive_reason %}
+  <p style="margin: 0; font-size: 12.5px; color: var(--muted);">
+    Ghi chú đo lường: {{ kpi.inconclusive_reason }}
+  </p>
+  {% endif %}
+</section>
+
+<!-- Cần đối soát ngay (nếu có) -->
+{% if uncertain_tasks %}
+<section class="card" aria-labelledby="uncertain-heading">
+  <div class="card-header">
+    <div>
+      <h2 id="uncertain-heading" class="card-title">Tác vụ cần đối soát thủ công ({{ uncertain_tasks|length }})</h2>
+      <p class="card-desc">Hệ thống không tự gửi lại để tránh trùng lặp. Hãy kiểm tra trên Facebook rồi chọn kết quả
+        thực tế.</p>
+    </div>
+    <a href="/system" class="btn btn-sm">Xem toàn bộ hàng đợi →</a>
+  </div>
+  <div tabindex="0" role="region" aria-labelledby="uncertain-heading" class="table-wrapper">
+    <table>
+      <thead>
+        <tr>
+          <th>Mã tác vụ</th>
+          <th>Tài khoản</th>
+          <th>Loại</th>
+          <th>Trạng thái</th>
+          <th>Ghi chú lỗi</th>
+          <th>Đối soát</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for t in uncertain_tasks %}
+        <tr>
+          <td data-label="Mã tác vụ"><code>{{ t.id }}</code></td>
+          <td data-label="Tài khoản">{{ t.account_id }}</td>
+          <td data-label="Loại">{{ t.type }}</td>
+          <td data-label="Trạng thái"><span class="badge badge-danger">{{ t.status }}</span></td>
+          <td data-label="Ghi chú lỗi">{{ t.error_message or '—' }}</td>
+          <td data-label="Đối soát">
+            <form method="post" action="/api/tasks/{{ t.id }}/resolve-uncertain" class="inline-row">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/">
+              <select name="resolution" aria-label="Kết quả đối soát" style="width: auto; padding: 5px 8px;">
+                <option value="SUCCEEDED">Đã gửi thành công</option>
+                <option value="FAILED">Chưa gửi (Lỗi)</option>
+                <option value="CANCELLED_STALE">Hủy bỏ</option>
+              </select>
+              <button type="submit" class="btn btn-primary btn-sm">Lưu</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+<!-- Bài Group gần nhất cần xem/duyệt -->
+<section class="card" aria-labelledby="recent-leads-heading">
+  <div class="card-header">
+    <div>
+      <h2 id="recent-leads-heading" class="card-title">Khách Group mới phát hiện gần đây</h2>
+      <p class="card-desc">Xem nội dung khách hỏi và bình luận AI đã kiểm tra đúng giá máy trước khi gửi.</p>
+    </div>
+    <a href="/leads" class="btn btn-sm">Mở màn hình Săn khách →</a>
+  </div>
+
+  {% if recent_posts %}
+  <div tabindex="0" role="region" aria-labelledby="recent-leads-heading" class="table-wrapper">
+    <table>
+      <thead>
+        <tr>
+          <th>Khách hàng &amp; Nhóm</th>
+          <th>Trạng thái</th>
+          <th>Nội dung khách hỏi</th>
+          <th>Bình luận gợi ý (đã kiểm giá)</th>
+          <th>Thao tác</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in recent_posts %}
+        {% set st = post_status_labels.get(item.post.status, {'label': item.post.status, 'badge': 'neutral'}) %}
+        <tr>
+          <td data-label="Khách hàng">
+            <strong>{{ item.post.author_name or item.post.author_id or 'Khách Facebook' }}</strong><br>
+            <small style="color: var(--muted);">{{ item.group_name }}</small>
+            {% if item.phones %}
+            <br><span class="badge badge-info" style="margin-top: 4px;">SĐT: {{ item.phones|join(', ') }}</span>
+            {% endif %}
+          </td>
+          <td data-label="Trạng thái">
+            <span class="badge badge-{{ st.badge }}">{{ st.label }}</span>
+            {% if item.task_meta %}
+            <br><span class="badge badge-{{ item.task_meta.badge }}" style="margin-top: 4px;">{{ item.task_meta.label }}</span>
+            {% endif %}
+            {% if item.post.lead_score is not none %}
+            <br><small style="color: var(--muted);">Độ phù hợp: <strong>{{ item.post.lead_score }}/100</strong></small>
+            {% endif %}
+          </td>
+          <td data-label="Nội dung khách hỏi">
+            <div style="max-inline-size: 280px;">{{ item.post.content_text }}</div>
+          </td>
+          <td data-label="Bình luận gợi ý">
+            {% if item.post.rendered_comment_text %}
+            <div class="pre-box">{{ item.post.rendered_comment_text }}</div>
+            {% else %}
+            <span style="color: var(--muted);">—</span>
+            {% endif %}
+          </td>
+          <td data-label="Thao tác">
+            <div style="display: flex; flex-direction: column; gap: 6px; min-inline-size: 132px;">
+              {% if item.can_approve %}
+              <form method="post" action="/api/discovered-posts/{{ item.post.id }}/approve-comment">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="redirect_to" value="/">
+                <button type="submit" class="btn btn-ok btn-sm btn-block">Duyệt &amp; Gửi</button>
+              </form>
+              {% endif %}
+              {% if item.can_skip %}
+              <form method="post" action="/api/discovered-posts/{{ item.post.id }}/skip">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="redirect_to" value="/">
+                <button type="submit" class="btn btn-sm btn-block">Bỏ qua</button>
+              </form>
+              {% endif %}
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="card-desc">
+    Chưa có bài khách nào được quét. Hãy đăng nhập ít nhất 1 nick Sale ở mục
+    <a href="/accounts">Tài khoản</a> rồi vào <a href="/leads">Săn khách</a> bấm <strong>Bật Tự động Quét &amp; Tự động
+      Bình luận</strong>.
+  </p>
+  {% endif %}
+</section>
+
+<!-- Bảng xếp hạng KPI từng nick Sale (Dữ liệu thật từ DB) -->
+<section class="card" aria-labelledby="sale-leaderboard-heading">
+  <div class="card-header">
+    <div>
+      <h2 id="sale-leaderboard-heading" class="card-title">Bảng xếp hạng Hiệu suất từng nick Sale</h2>
+      <p class="card-desc">Thống kê tự động hạn mức bình luận, khách nét, tỷ lệ khách phản hồi và đơn chốt theo từng nick Sale.</p>
+    </div>
+    <a href="/accounts" class="btn btn-sm">Quản lý đội Sale →</a>
+  </div>
+  {% if sale_leaderboard %}
+  <div tabindex="0" role="region" aria-labelledby="sale-leaderboard-heading" class="table-wrapper">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Nick Sale</th>
+          <th>Chế độ Group</th>
+          <th>Group</th>
+          <th>Bình luận hôm nay</th>
+          <th>Khách nét / Đã cmt</th>
+          <th>Phản hồi</th>
+          <th>Hội thoại / Chốt đơn</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in sale_leaderboard %}
+        {% set acc = row.account %}
+        <tr>
+          <td data-label="#"><strong>{{ loop.index }}</strong></td>
+          <td data-label="Nick Sale">
+            <strong>{{ acc.name or acc.id }}</strong><br>
+            <small style="color: var(--muted);"><code>{{ acc.id }}</code></small>
+          </td>
+          <td data-label="Chế độ">
+            {% if acc.stop_flag or acc.status != 'ACTIVE' %}
+              <span class="badge badge-danger">Tạm dừng</span>
+            {% elif acc.group_mode == 'AI_AUTO' %}
+              <span class="badge badge-ok">Tự động</span>
+            {% else %}
+              <span class="badge badge-warn">{{ acc.group_mode }}</span>
+            {% endif %}
+          </td>
+          <td data-label="Group">{{ row.groups_count }}</td>
+          <td data-label="Bình luận hôm nay"><strong>{{ acc.comments_sent_today }}</strong> / {{ acc.max_comments_per_day }}</td>
+          <td data-label="Khách nét">{{ row.buyer_leads }} nét · {{ row.commented_count }} đã cmt</td>
+          <td data-label="Phản hồi">
+            <strong>{{ row.replied_count }}</strong>
+            <small style="color: var(--muted);">({{ row.reply_rate_pct }}%)</small>
+          </td>
+          <td data-label="Chốt đơn">
+            {{ row.conversations_count }} chat · <strong style="color: var(--ok-text);">{{ row.won_count }} WON</strong>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="card-desc">Chưa có nick Sale nào được cấu hình.</p>
+  {% endif %}
+</section>
+{% endblock %}

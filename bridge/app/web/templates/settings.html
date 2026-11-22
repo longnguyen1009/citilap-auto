@@ -1,0 +1,341 @@
+{% extends "base.html" %}
+{% block title %}Cài đặt App &amp; API — CitiLap Auto{% endblock %}
+{% block page_title %}Cài đặt App, API &amp; Khóa kết nối{% endblock %}
+{% block page_subtitle %}Quản lý tập trung Google Sheets kho máy, 9Router AI, Chatwoot, Fanpage, Telegram và hạn mức an
+toàn tại một nơi duy nhất{% endblock %}
+
+{% block content %}
+<div class="alert alert-info">
+  <div>
+    <strong>Gợi ý cho người mới:</strong>
+    Mọi khóa bảo mật (API Key / Token) đã lưu sẽ được giữ nguyên nếu bạn <strong>để trống</strong> ô nhập. Chỉ cần điền
+    khi bạn muốn thay khóa mới, sau đó bấm <strong>Lưu toàn bộ Cài đặt</strong> ở cuối trang.
+  </div>
+</div>
+
+<!-- Thanh hành động kiểm tra nhanh -->
+<section class="card" aria-label="Kiểm tra nhanh kết nối">
+  <div class="inline-row" style="justify-content: space-between;">
+    <div class="inline-row" style="gap: 10px;">
+      <span class="badge {{ 'badge-danger' if catalog_stale else 'badge-ok' }}">
+        Kho máy: {{ sellable_count }} máy sẵn bán ({{ 'Cũ' if catalog_stale else 'Tươi mới' }})
+      </span>
+      <span class="badge {{ 'badge-ok' if has_ninerouter_key else 'badge-warn' }}">
+        AI Key: {{ 'Đã cấu hình' if has_ninerouter_key else 'Chưa nhập' }}
+      </span>
+      <span class="badge {{ 'badge-ok' if has_chatwoot_token else 'badge-neutral' }}">
+        Chatwoot: {{ 'Đã cấu hình' if has_chatwoot_token else 'Tùy chọn' }}
+      </span>
+      <span class="badge {{ 'badge-ok' if has_meta_token else 'badge-neutral' }}">
+        Fanpage API: {{ 'Đã cấu hình' if has_meta_token else 'Chưa có (Tùy chọn)' }}
+      </span>
+    </div>
+    <div class="inline-row" style="gap: 6px;">
+      <form method="post" action="/api/catalog/refresh">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect_to" value="/settings">
+        <button type="submit" class="btn btn-sm">Làm mới Kho máy</button>
+      </form>
+      <form method="post" action="/api/settings/test-ai">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect_to" value="/settings">
+        <button type="submit" class="btn btn-sm">Kiểm tra 9Router AI</button>
+      </form>
+      <form method="post" action="/api/inbox/test-chatwoot">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect_to" value="/settings">
+        <button type="submit" class="btn btn-sm">Kiểm tra Chatwoot</button>
+      </form>
+      <form method="post" action="/api/settings/test-telegram">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect_to" value="/settings">
+        <button type="submit" class="btn btn-sm">Gửi thử Telegram</button>
+      </form>
+    </div>
+  </div>
+</section>
+
+<form method="post" action="/api/settings/save">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="redirect_to" value="/settings">
+
+  <!-- 1. Kho máy Google Sheets / CSV -->
+  <section class="card" aria-labelledby="set-catalog-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="set-catalog-heading" class="card-title">1. Nguồn Kho máy &amp; Giá bán (Google Sheets / CSV)</h2>
+        <p class="card-desc">AI luôn lấy đúng tên máy, cấu hình và giá bán từ đây — tuyệt đối không tự bịa giá.</p>
+      </div>
+      <span class="badge badge-info">Phiên bản kho: {{ catalog_version }}</span>
+    </div>
+
+    <div class="form-grid">
+      <div class="field">
+        <label for="cfg-cat-mode">Nguồn dữ liệu kho</label>
+        <select id="cfg-cat-mode" name="catalog_source_mode">
+          <option value="google_sheets" {% if cfg.catalog_source_mode=='google_sheets' %}selected{% endif %}>Google
+            Sheets thật (Khuyên dùng)</option>
+          <option value="csv" {% if cfg.catalog_source_mode=='csv' %}selected{% endif %}>File CSV cục bộ (Mẫu thử)
+          </option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="cfg-markup">Cộng thêm vào giá nhập để ra giá bán (VNĐ)</label>
+        <input type="number" id="cfg-markup" name="catalog_import_price_markup_vnd"
+          value="{{ cfg.catalog_import_price_markup_vnd }}" min="0" step="100000">
+      </div>
+
+      <div class="field" style="grid-column: 1 / -1;">
+        <label for="cfg-sheet-id">Google Sheets Spreadsheet ID</label>
+        <input type="text" id="cfg-sheet-id" name="google_sheets_spreadsheet_id"
+          value="{{ cfg.google_sheets_spreadsheet_id }}" placeholder="VD: 1bDDrap9Cbs6wzBNT75uv2ajB0fzXQlOpn23bAzUmirQ">
+      </div>
+
+      <div class="field" style="grid-column: 1 / -1;">
+        <label for="cfg-sheet-range">Tên Tab &amp; Vùng đọc dữ liệu</label>
+        <input type="text" id="cfg-sheet-range" name="google_sheets_range" value="{{ cfg.google_sheets_range }}"
+          placeholder="VD: Kho Laptop T11/26!A1:N500">
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. AI Tư vấn (9Router / Dify) -->
+  <section class="card" aria-labelledby="set-ai-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="set-ai-heading" class="card-title">2. Trí tuệ nhân tạo (9Router AI / Dify)</h2>
+        <p class="card-desc">AI đọc bài viết trên Group, phân tích xem khách có nhu cầu mua thật hay không và chọn máy
+          phù hợp nhất để bình luận.</p>
+      </div>
+      <span class="badge {{ 'badge-ok' if has_ninerouter_key else 'badge-warn' }}">
+        {{ 'API Key đã lưu' if has_ninerouter_key else 'Chưa có API Key' }}
+      </span>
+    </div>
+
+    <div class="form-grid">
+      <div class="field">
+        <label for="cfg-ai-mode">Chế độ chạy AI</label>
+        <select id="cfg-ai-mode" name="ai_provider_mode">
+          <option value="direct_9router" {% if cfg.ai_provider_mode=='direct_9router' %}selected{% endif %}>9Router AI
+            (Khuyên dùng)</option>
+          <option value="dify_workflow" {% if cfg.ai_provider_mode=='dify_workflow' %}selected{% endif %}>Dify Workflow
+          </option>
+          <option value="heuristic_fallback" {% if cfg.ai_provider_mode=='heuristic_fallback' %}selected{% endif %}>Bộ
+            lọc nội bộ (Offline, không tốn token)</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="cfg-9r-url">Địa chỉ 9Router Base URL</label>
+        <input type="url" id="cfg-9r-url" name="ninerouter_base_url" value="{{ cfg.ninerouter_base_url }}">
+      </div>
+
+      <div class="field">
+        <label for="cfg-9r-key">9Router API Key (để trống nếu giữ nguyên)</label>
+        <input type="password" id="cfg-9r-key" name="ninerouter_api_key"
+          placeholder="{{ '•••••••• (đã lưu — nhập mới nếu muốn đổi)' if has_ninerouter_key else 'Nhập API Key...' }}"
+          autocomplete="off">
+      </div>
+
+      <div class="field">
+        <label for="cfg-m-cls">Model phân loại bài viết</label>
+        <input type="text" id="cfg-m-cls" name="ninerouter_classify_model" value="{{ cfg.ninerouter_classify_model }}">
+      </div>
+
+      <div class="field">
+        <label for="cfg-m-sel">Model chọn máy &amp; viết bình luận</label>
+        <input type="text" id="cfg-m-sel" name="ninerouter_select_model" value="{{ cfg.ninerouter_select_model }}">
+      </div>
+
+      <div class="field">
+        <label for="cfg-m-fb">Model dự phòng (Fallback)</label>
+        <input type="text" id="cfg-m-fb" name="ninerouter_fallback_model" value="{{ cfg.ninerouter_fallback_model }}">
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. Chatwoot, Fanpage & Telegram -->
+  <section class="card" aria-labelledby="set-channels-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="set-channels-heading" class="card-title">3. Kết nối Chatwoot, Fanpage &amp; Cảnh báo Telegram (Tùy chọn)
+        </h2>
+        <p class="card-desc">Bạn có thể bỏ trống Fanpage hoặc Telegram nếu chưa dùng — hệ thống quét &amp; bình luận
+          Group bằng nick Facebook cá nhân vẫn chạy bình thường.</p>
+      </div>
+    </div>
+
+    <div class="form-grid">
+      <div class="field">
+        <label for="cfg-cw-url">Chatwoot Base URL</label>
+        <input type="url" id="cfg-cw-url" name="chatwoot_base_url" value="{{ cfg.chatwoot_base_url }}">
+      </div>
+
+      <div class="field">
+        <label for="cfg-cw-acc">Chatwoot Account ID</label>
+        <input type="number" id="cfg-cw-acc" name="chatwoot_account_id" value="{{ cfg.chatwoot_account_id }}" min="1">
+      </div>
+
+      <div class="field">
+        <label for="cfg-cw-tok">Chatwoot API Access Token</label>
+        <input type="password" id="cfg-cw-tok" name="chatwoot_api_access_token"
+          placeholder="{{ '•••••••• (đã lưu)' if has_chatwoot_token else 'Nhập API Token từ Profile Settings Chatwoot' }}"
+          autocomplete="off">
+      </div>
+
+      <div class="field">
+        <label for="cfg-cw-wh">Chatwoot Webhook Secret</label>
+        <input type="password" id="cfg-cw-wh" name="chatwoot_webhook_secret"
+          placeholder="{{ '•••••••• (đã lưu)' if has_chatwoot_webhook_secret else 'Nhập chuỗi bí mật Webhook' }}"
+          autocomplete="off">
+      </div>
+
+      <div class="field">
+        <label for="cfg-cw-auth-mode">Chế độ xác thực Chatwoot Webhook</label>
+        <select id="cfg-cw-auth-mode" name="chatwoot_webhook_auth_mode">
+          <option value="hmac" {% if cfg.chatwoot_webhook_auth_mode=='hmac' %}selected{% endif %}>HMAC Signature (Chatwoot v4+)</option>
+          <option value="v3_14_shared_token" {% if cfg.chatwoot_webhook_auth_mode=='v3_14_shared_token' %}selected{% endif %}>Shared Token (Chatwoot v3.14)</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="cfg-meta-pid">Meta Fanpage ID (Tùy chọn)</label>
+        <input type="text" id="cfg-meta-pid" name="meta_page_id" value="{{ cfg.meta_page_id }}"
+          placeholder="Để trống nếu chưa có API Fanpage">
+      </div>
+
+      <div class="field">
+        <label for="cfg-meta-tok">Meta Page Access Token (Tùy chọn)</label>
+        <input type="password" id="cfg-meta-tok" name="meta_page_access_token"
+          placeholder="{{ '•••••••• (đã lưu)' if has_meta_token else 'Để trống nếu chưa có API Fanpage' }}"
+          autocomplete="off">
+      </div>
+
+      <div class="field">
+        <label for="cfg-tg-tok">Telegram Bot Token (Báo khách nét)</label>
+        <input type="password" id="cfg-tg-tok" name="telegram_bot_token"
+          placeholder="{{ '•••••••• (đã lưu)' if has_telegram_token else 'Tùy chọn' }}" autocomplete="off">
+      </div>
+
+      <div class="field">
+        <label for="cfg-tg-chat">Telegram Chat ID</label>
+        <input type="text" id="cfg-tg-chat" name="telegram_chat_id" value="{{ cfg.telegram_chat_id }}"
+          placeholder="Tùy chọn">
+      </div>
+
+      <div class="field">
+        <label for="cfg-tg-score">Ngưỡng điểm AI báo khách nét qua Telegram</label>
+        <input type="number" id="cfg-tg-score" name="telegram_alert_min_lead_score"
+          value="{{ cfg.telegram_alert_min_lead_score }}" min="1" max="100">
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. An toàn & Hạn mức chống khóa nick -->
+  <section class="card" aria-labelledby="set-safety-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="set-safety-heading" class="card-title">4. Hạn mức An toàn chống khóa nick Facebook</h2>
+        <p class="card-desc">Các thông số giới hạn tốc độ mặc định giúp nick Facebook Sale bình luận tự nhiên như người
+          thật.</p>
+      </div>
+    </div>
+
+    <div class="form-grid">
+      <div class="field">
+        <label for="cfg-cmth">Tối đa bình luận / giờ (mặc định)</label>
+        <input type="number" id="cfg-cmth" name="default_max_comments_per_hour"
+          value="{{ cfg.default_max_comments_per_hour }}" min="1" max="15">
+      </div>
+
+      <div class="field">
+        <label for="cfg-cmtd">Tối đa bình luận / ngày (mặc định)</label>
+        <input type="number" id="cfg-cmtd" name="default_max_comments_per_day"
+          value="{{ cfg.default_max_comments_per_day }}" min="1" max="50">
+      </div>
+
+      <div class="field">
+        <label for="cfg-postd">Tối đa đăng bài / ngày (mặc định)</label>
+        <input type="number" id="cfg-postd" name="default_max_posts_per_day"
+          value="{{ cfg.default_max_posts_per_day }}" min="0" max="20">
+      </div>
+
+      <div class="field">
+        <label for="cfg-gap">Giãn cách tối thiểu giữa 2 lượt (giây)</label>
+        <input type="number" id="cfg-gap" name="default_min_action_gap_seconds"
+          value="{{ cfg.default_min_action_gap_seconds }}" min="30" max="3600">
+      </div>
+
+      <div class="field">
+        <label for="cfg-cool">Không bình luận lại cùng 1 khách trong (ngày)</label>
+        <input type="number" id="cfg-cool" name="author_cooldown_days" value="{{ cfg.author_cooldown_days }}" min="1"
+          max="30">
+      </div>
+
+      <div class="field">
+        <label for="cfg-ms-mode">Chế độ Đa Sale cùng bình luận 1 bài (Text + Ảnh riêng)</label>
+        <select id="cfg-ms-mode" name="multi_sale_comment_mode">
+          <option value="false" {% if not cfg.multi_sale_comment_mode %}selected{% endif %}>Tắt — Mỗi bài chỉ 1 Sale bình luận (Mặc định)</option>
+          <option value="true" {% if cfg.multi_sale_comment_mode %}selected{% endif %}>Bật — Nhiều Sale cùng bình luận khác văn phong &amp; ảnh Spec-Card</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="cfg-ms-max">Số Sale tối đa bình luận cùng 1 bài</label>
+        <input type="number" id="cfg-ms-max" name="multi_sale_max_sales_per_post"
+          value="{{ cfg.multi_sale_max_sales_per_post }}" min="1" max="10">
+      </div>
+
+      <div class="field">
+        <label for="cfg-ms-stagger">Giãn cách giữa các Sale trên cùng 1 bài (giây)</label>
+        <input type="number" id="cfg-ms-stagger" name="multi_sale_stagger_seconds"
+          value="{{ cfg.multi_sale_stagger_seconds }}" min="15" max="600">
+      </div>
+    </div>
+
+    <div class="inline-row"
+      style="justify-content: flex-end; margin-top: 16px; border-top: 1px solid var(--border); padding-top: 14px;">
+      <button type="submit" class="btn btn-primary">Lưu toàn bộ Cài đặt &amp; API</button>
+    </div>
+  </section>
+</form>
+
+<!-- 5. Mockup tích hợp API mở rộng sắp ra mắt -->
+<section class="card" style="border-style: dashed;" aria-labelledby="set-mockup-heading">
+  <div class="card-header">
+    <div>
+      <h2 id="set-mockup-heading" class="card-title">Tích hợp API Mở rộng (Mockup · Sắp ra mắt)</h2>
+      <p class="card-desc">Khung cấu hình chuẩn bị sẵn khi bạn muốn mở rộng sang Zalo OA, TikTok Shop và Proxy riêng
+        từng nick Sale.</p>
+    </div>
+    <span class="badge badge-warn">Mockup · Đang phát triển</span>
+  </div>
+  <div class="cards-grid-3">
+    <article class="step-card">
+      <div class="step-head">
+        <span class="step-num">ZALO OA API</span>
+        <span class="badge badge-neutral">Sắp ra mắt</span>
+      </div>
+      <h3 class="step-title">Kết nối Zalo Official Account</h3>
+      <p class="step-body">Tự động nhận tin nhắn khách từ Zalo OA về chung Chatwoot và gửi báo giá đúng kho máy.</p>
+    </article>
+    <article class="step-card">
+      <div class="step-head">
+        <span class="step-num">TIKTOK SHOP</span>
+        <span class="badge badge-neutral">Sắp ra mắt</span>
+      </div>
+      <h3 class="step-title">Đồng bộ Chat &amp; Đơn TikTok</h3>
+      <p class="step-body">Trả lời tin nhắn hỏi cấu hình máy trên TikTok Shop và cập nhật tồn kho tự động.</p>
+    </article>
+    <article class="step-card">
+      <div class="step-head">
+        <span class="step-num">PROXY MANAGER</span>
+        <span class="badge badge-neutral">Sắp ra mắt</span>
+      </div>
+      <h3 class="step-title">Gán IP Proxy riêng từng nick Sale</h3>
+      <p class="step-body">Mỗi nick Facebook Sale dùng 1 IP dân cư Việt Nam riêng biệt khi mở rộng lên 10–30 nick.</p>
+    </article>
+  </div>
+</section>
+{% endblock %}

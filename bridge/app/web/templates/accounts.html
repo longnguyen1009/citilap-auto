@@ -1,0 +1,344 @@
+{% extends "base.html" %}
+{% block title %}Tài khoản &amp; Trình duyệt — CitiLap Auto{% endblock %}
+{% block page_title %}Tài khoản Sale &amp; Đăng nhập Trình duyệt{% endblock %}
+{% block page_subtitle %}Quản lý không giới hạn nick Facebook cá nhân cô lập bằng Playwright (không cần cài Extension hay dán token){% endblock %}
+
+{% block content %}
+  <div class="alert alert-info">
+    <div>
+      <strong>Cách đăng nhập Facebook chỉ với 2 bước:</strong>
+      (1) Bấm nút <strong>"Mở Chrome đăng nhập Facebook"</strong> trên thẻ của từng Sale → cửa sổ Chrome riêng sẽ mở thẳng trang <code>facebook.com</code>.
+      (2) Đăng nhập tài khoản Facebook + 2FA (nếu có) như bình thường. Trang này sẽ <strong>tự động chuyển sang màu xanh "Đã đăng nhập Facebook"</strong> sau vài giây, không cần cài Extension hay cấu hình token thủ công.
+    </div>
+  </div>
+
+  <section id="accounts-live-root" aria-labelledby="sales-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="sales-heading" class="card-title">{{ sale_cards|length }} Tài khoản Facebook Cá nhân (Sale)</h2>
+        <p class="card-desc">Mỗi tài khoản chạy trên một thư mục Chrome độc lập hoàn toàn để không lẫn phiên đăng nhập. Có thể thêm mới bất kỳ lúc nào khi mở rộng đội ngũ.</p>
+      </div>
+      <button type="button" class="btn btn-primary btn-sm" data-open-dialog="add-sale-dialog">+ Thêm nick Facebook Sale mới</button>
+    </div>
+
+    <div class="filter-bar" role="region" aria-label="Tìm và lọc nick Sale">
+      <input type="search" id="account-search-input" placeholder="Tìm theo tên Sale, mã acc_sale_... hoặc phong cách..." aria-label="Tìm nick Facebook Sale" style="max-inline-size: 300px;">
+      <div class="inline-row" role="group" aria-label="Lọc theo trạng thái">
+        <button type="button" class="btn btn-sm btn-primary" data-acc-filter="ALL">Tất cả ({{ sale_cards|length }})</button>
+        <button type="button" class="btn btn-sm" data-acc-filter="ACTIVE">Đang hoạt động</button>
+        <button type="button" class="btn btn-sm" data-acc-filter="STOPPED">Đang tạm dừng / Cần xác minh</button>
+        <button type="button" class="btn btn-sm" data-acc-filter="LOGGED_IN">Đã đăng nhập Facebook</button>
+      </div>
+    </div>
+
+    <div class="cards-grid-2">
+      {% for item in sale_cards %}
+      {% set acc = item.account %}
+      {% set prof = item.profile %}
+      {% set meta = login_state_meta.get(prof.login_state, login_state_meta['NOT_LOGGED_IN']) %}
+      <article
+        class="account-card {{ 'stopped' if acc.stop_flag or acc.status != 'ACTIVE' else '' }}"
+        data-account-card="{{ acc.id }}"
+        data-acc-status="{{ 'STOPPED' if acc.stop_flag or acc.status != 'ACTIVE' else 'ACTIVE' }}"
+        data-acc-login="{{ prof.login_state }}"
+        data-acc-search="{{ (acc.name or '') ~ ' ' ~ acc.id ~ ' ' ~ (acc.persona_id or '') ~ ' ' ~ persona_desc.get(acc.persona_id, '') }}"
+      >
+        <div class="account-head">
+          <div>
+            <h3 class="account-name">{{ acc.name or acc.id }}</h3>
+            <div class="account-persona">
+              <code>{{ acc.id }}</code> · {{ persona_desc.get(acc.persona_id, acc.persona_id) }}
+            </div>
+          </div>
+          {% if acc.status == 'NEEDS_HUMAN_AUTH' %}
+            <span class="badge badge-danger">Cần xác minh tay</span>
+          {% elif acc.stop_flag %}
+            <span class="badge badge-danger">Đang tạm dừng</span>
+          {% else %}
+            <span class="badge badge-ok">Sẵn sàng</span>
+          {% endif %}
+        </div>
+
+        <!-- Khối trạng thái Trình duyệt & Đăng nhập Facebook THẬT -->
+        <div class="browser-box">
+          <div class="browser-row">
+            <span class="badge badge-{{ meta.badge }}" data-login-badge>{{ meta.label }}</span>
+            <div class="inline-row">
+              <form method="post" action="/api/accounts/{{ acc.id }}/browser/open" data-open-browser-form {% if prof.browser_running %}hidden{% endif %}>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn btn-primary btn-sm">
+                  {{ 'Mở lại cửa sổ Chrome' if prof.login_state == 'LOGGED_IN' else 'Mở Chrome đăng nhập Facebook' }}
+                </button>
+              </form>
+              <form method="post" action="/api/accounts/{{ acc.id }}/browser/close" data-close-browser-form {% if not prof.browser_running %}hidden{% endif %}>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn btn-sm">Đóng trình duyệt</button>
+              </form>
+            </div>
+          </div>
+
+          <div style="font-size: 12.5px; color: var(--muted);" data-fb-identity>
+            {% if prof.login_state == 'LOGGED_IN' and (prof.fb_display_name or prof.fb_user_id) %}
+              {% if prof.fb_display_name %}
+                {{ prof.fb_display_name }} (UID: {{ prof.fb_user_id or '-' }})
+              {% else %}
+                Facebook UID: {{ prof.fb_user_id }}
+              {% endif %}
+            {% elif prof.browser_running %}
+              Cửa sổ Chrome đang mở — hãy hoàn tất đăng nhập Facebook trên cửa sổ đó.
+            {% else %}
+              Chưa có phiên đăng nhập Facebook được xác nhận cho hồ sơ này.
+            {% endif %}
+          </div>
+
+          <div class="alert alert-danger" style="margin: 0; padding: 8px 10px; font-size: 12px;" data-browser-error {% if not prof.last_error %}hidden{% endif %}>
+            {{ prof.last_error or '' }}
+          </div>
+        </div>
+
+        <!-- Hạn mức hôm nay & Chatwoot Inbox -->
+        <div class="quota-strip">
+          <span>Bình luận hôm nay: <strong>{{ acc.comments_sent_today }}/{{ acc.max_comments_per_day }}</strong></span>
+          <span>Đăng bài hôm nay: <strong>{{ acc.posts_sent_today }}/{{ acc.max_posts_per_day }}</strong></span>
+          <span>Group phụ trách: <a href="/leads?tab=groups"><strong>{{ item.groups_count }} nhóm</strong></a></span>
+          <span>Chatwoot Inbox: <code>#{{ acc.chatwoot_inbox_id or 'chưa gán' }}</code></span>
+        </div>
+
+        <!-- Cài đặt chế độ làm việc bằng tiếng Việt dễ hiểu -->
+        <form method="post" action="/api/accounts/{{ acc.id }}/mode" class="form-grid">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/accounts">
+
+          <div class="field">
+            <label for="gm-{{ acc.id }}">Cách làm việc trên Group</label>
+            <select id="gm-{{ acc.id }}" name="group_mode">
+              {% for mode_val, mode_label in group_mode_labels.items() %}
+                <option value="{{ mode_val }}" {% if acc.group_mode == mode_val %}selected{% endif %}>{{ mode_label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="mm-{{ acc.id }}">Cách trả lời tin nhắn Inbox</label>
+            <select id="mm-{{ acc.id }}" name="messenger_mode">
+              {% for mode_val, mode_label in messenger_mode_labels.items() %}
+                <option value="{{ mode_val }}" {% if acc.messenger_mode == mode_val %}selected{% endif %}>{{ mode_label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+
+          <div class="inline-row" style="grid-column: 1 / -1; justify-content: space-between; margin-top: 2px;">
+            <button type="submit" class="btn btn-primary btn-sm">Lưu chế độ</button>
+          </div>
+        </form>
+
+        <!-- Tạm dừng / Cài đặt chi tiết / Cho chạy lại nick này -->
+        <div class="inline-row" style="justify-content: space-between; border-top: 1px solid var(--border); padding-top: 10px;">
+          <button type="button" class="btn btn-sm" data-open-dialog="edit-acc-{{ acc.id }}">Cài đặt chi tiết</button>
+          {% set needs_resume = acc.stop_flag or acc.status == 'NEEDS_HUMAN_AUTH' %}
+          <form method="post" action="/api/accounts/{{ acc.id }}/toggle-stop">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="redirect_to" value="/accounts">
+            <input type="hidden" name="stop_flag" value="{{ 'false' if needs_resume else 'true' }}">
+            <button type="submit" class="btn btn-sm {{ 'btn-ok' if needs_resume else 'btn-danger' }}">
+              {% if acc.status == 'NEEDS_HUMAN_AUTH' %}
+                Xác nhận đã đăng nhập &amp; Mở lại nick
+              {% elif acc.stop_flag %}
+                Cho chạy lại nick này
+              {% else %}
+                Tạm dừng nick này
+              {% endif %}
+            </button>
+          </form>
+        </div>
+      </article>
+
+      <dialog id="edit-acc-{{ acc.id }}" closedby="any" aria-labelledby="edit-acc-title-{{ acc.id }}">
+        <div class="dialog-body">
+          <h2 id="edit-acc-title-{{ acc.id }}">Cài đặt chi tiết: {{ acc.name or acc.id }}</h2>
+          <p>Điều chỉnh tên gợi nhớ, phong cách nói chuyện, mã Inbox trên Chatwoot và hạn mức an toàn hằng ngày.</p>
+          <form method="post" action="/api/accounts/{{ acc.id }}/settings" class="form-grid">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="redirect_to" value="/accounts">
+
+            <div class="field" style="grid-column: 1 / -1;">
+              <label for="edit-name-{{ acc.id }}">Tên gợi nhớ hiển thị</label>
+              <input type="text" id="edit-name-{{ acc.id }}" name="name" value="{{ acc.name or acc.id }}" autofocus required>
+            </div>
+
+            <div class="field">
+              <label for="edit-persona-{{ acc.id }}">Phong cách Sale (Persona)</label>
+              <select id="edit-persona-{{ acc.id }}" name="persona_id">
+                <option value="sale_1" {% if acc.persona_id == 'sale_1' %}selected{% endif %}>Sale 1 — Sinh viên thân thiện</option>
+                <option value="sale_2" {% if acc.persona_id == 'sale_2' %}selected{% endif %}>Sale 2 — Kỹ thuật chuyên sâu</option>
+                <option value="sale_3" {% if acc.persona_id == 'sale_3' %}selected{% endif %}>Sale 3 — Doanh nhân lịch sự</option>
+                <option value="sale_4" {% if acc.persona_id == 'sale_4' %}selected{% endif %}>Sale 4 — Săn kèo nhanh gọn</option>
+                <option value="sale_5" {% if acc.persona_id == 'sale_5' %}selected{% endif %}>Sale 5 — Chăm sóc kỹ lưỡng</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="edit-inbox-{{ acc.id }}">Chatwoot Inbox ID</label>
+              <input type="number" id="edit-inbox-{{ acc.id }}" name="chatwoot_inbox_id" value="{{ acc.chatwoot_inbox_id or '' }}" min="1">
+            </div>
+
+            <div class="field">
+              <label for="edit-cmth-{{ acc.id }}">Tối đa bình luận / giờ</label>
+              <input type="number" id="edit-cmth-{{ acc.id }}" name="max_comments_per_hour" value="{{ acc.max_comments_per_hour }}" min="1" max="10">
+            </div>
+
+            <div class="field">
+              <label for="edit-cmtd-{{ acc.id }}">Tối đa bình luận / ngày</label>
+              <input type="number" id="edit-cmtd-{{ acc.id }}" name="max_comments_per_day" value="{{ acc.max_comments_per_day }}" min="1" max="30">
+            </div>
+
+            <div class="field">
+              <label for="edit-postd-{{ acc.id }}">Tối đa đăng bài / ngày</label>
+              <input type="number" id="edit-postd-{{ acc.id }}" name="max_posts_per_day" value="{{ acc.max_posts_per_day }}" min="0" max="10">
+            </div>
+
+            <div class="field">
+              <label for="edit-gap-{{ acc.id }}">Giãn cách tối thiểu (giây)</label>
+              <input type="number" id="edit-gap-{{ acc.id }}" name="min_action_gap_seconds" value="{{ acc.min_action_gap_seconds }}" min="30" max="3600">
+            </div>
+
+            <div class="dialog-actions" style="grid-column: 1 / -1; margin-top: 8px;">
+              <button type="submit" formmethod="dialog" formnovalidate class="btn">Hủy</button>
+              <button type="submit" class="btn btn-primary">Lưu cài đặt</button>
+            </div>
+          </form>
+
+          <div class="inline-row" style="justify-content: space-between; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);">
+            <form method="post" action="/api/accounts/{{ acc.id }}/reset-quota">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/accounts">
+              <button type="submit" class="btn btn-sm">Đặt lại hạn mức hôm nay</button>
+            </form>
+            <form method="post" action="/api/accounts/{{ acc.id }}/delete" onsubmit="return confirm('Xác nhận xóa nick Sale {{ acc.name or acc.id }}? Các Group đang gán sẽ được bỏ phân công.');">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/accounts">
+              <button type="submit" class="btn btn-danger btn-sm">Xóa nick Sale này</button>
+            </form>
+          </div>
+        </div>
+      </dialog>
+      {% endfor %}
+    </div>
+
+    <dialog id="add-sale-dialog" closedby="any" aria-labelledby="add-sale-dialog-title">
+      <div class="dialog-body">
+        <h2 id="add-sale-dialog-title">Thêm nick Facebook Sale mới</h2>
+        <p>Hệ thống sẽ tự tạo mã <code>acc_sale_*</code> và thư mục trình duyệt Chrome cô lập riêng để đăng nhập Facebook ngay.</p>
+        <form method="post" action="/api/accounts/add" class="form-grid">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/accounts">
+
+          <div class="field" style="grid-column: 1 / -1;">
+            <label for="add-sale-name">Tên gợi nhớ hiển thị</label>
+            <input type="text" id="add-sale-name" name="name" placeholder="VD: Sale 6 — Minh Gaming" autofocus required>
+          </div>
+
+          <div class="field">
+            <label for="add-sale-persona">Phong cách Sale (Persona)</label>
+            <select id="add-sale-persona" name="persona_id">
+              <option value="sale_1">Sale 1 — Sinh viên thân thiện</option>
+              <option value="sale_2">Sale 2 — Kỹ thuật chuyên sâu</option>
+              <option value="sale_3">Sale 3 — Doanh nhân lịch sự</option>
+              <option value="sale_4">Sale 4 — Săn kèo nhanh gọn</option>
+              <option value="sale_5">Sale 5 — Chăm sóc kỹ lưỡng</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="add-sale-inbox">Chatwoot Inbox ID (tùy chọn)</label>
+            <input type="number" id="add-sale-inbox" name="chatwoot_inbox_id" placeholder="Để trống nếu chưa gán" min="1">
+          </div>
+
+          <div class="field">
+            <label for="add-sale-gm">Chế độ Group ban đầu</label>
+            <select id="add-sale-gm" name="group_mode">
+              {% for mode_val, mode_label in group_mode_labels.items() %}
+                <option value="{{ mode_val }}" {% if mode_val == 'SHADOW' %}selected{% endif %}>{{ mode_label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="add-sale-mm">Chế độ Inbox ban đầu</label>
+            <select id="add-sale-mm" name="messenger_mode">
+              {% for mode_val, mode_label in messenger_mode_labels.items() %}
+                <option value="{{ mode_val }}" {% if mode_val == 'AI_DRAFT' %}selected{% endif %}>{{ mode_label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="add-sale-cmth">Tối đa bình luận / giờ</label>
+            <input type="number" id="add-sale-cmth" name="max_comments_per_hour" value="3" min="1" max="10">
+          </div>
+
+          <div class="field">
+            <label for="add-sale-cmtd">Tối đa bình luận / ngày</label>
+            <input type="number" id="add-sale-cmtd" name="max_comments_per_day" value="8" min="1" max="30">
+          </div>
+
+          <div class="dialog-actions" style="grid-column: 1 / -1; margin-top: 8px;">
+            <button type="submit" formmethod="dialog" formnovalidate class="btn">Hủy</button>
+            <button type="submit" class="btn btn-primary">Tạo nick Sale mới</button>
+          </div>
+        </form>
+      </div>
+    </dialog>
+  </section>
+
+  <!-- Fanpage chính -->
+  {% if fanpage_account %}
+  <section class="card" style="margin-top: 20px;" aria-labelledby="fanpage-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="fanpage-heading" class="card-title">Fanpage Chính thức (Meta Pages API + Chatwoot)</h2>
+        <p class="card-desc">Fanpage đăng bài qua Meta Graph API chính thức và nhận tin nhắn trực tiếp tại Chatwoot.</p>
+      </div>
+      <span class="badge {{ 'badge-ok' if meta_page_configured else 'badge-warn' }}">
+        {{ 'Đã cấu hình Meta Page Token' if meta_page_configured else 'Chưa nhập META_PAGE_ACCESS_TOKEN trong .env' }}
+      </span>
+    </div>
+
+    <form method="post" action="/api/accounts/{{ fanpage_account.id }}/mode" class="form-grid" style="align-items: end;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="redirect_to" value="/accounts">
+      <input type="hidden" name="group_mode" value="OFF">
+      <div class="field">
+        <label for="fp-mm">Chế độ trả lời tin nhắn Fanpage</label>
+        <select id="fp-mm" name="messenger_mode">
+          {% for mode_val, mode_label in messenger_mode_labels.items() %}
+            <option value="{{ mode_val }}" {% if fanpage_account.messenger_mode == mode_val %}selected{% endif %}>{{ mode_label }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="inline-row">
+        <button type="submit" class="btn btn-primary btn-sm">Lưu chế độ Fanpage</button>
+        <a href="/inbox" class="btn btn-sm">Xem cấu hình Chatwoot →</a>
+      </div>
+    </form>
+
+    <div class="inline-row" style="margin-top: 12px; gap: 10px;">
+      <form method="post" action="/api/fanpage/scan-comments">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect_to" value="/accounts">
+        <button type="submit" class="btn btn-sm">Quét bình luận Fanpage ngay</button>
+      </form>
+    </div>
+
+    <details style="margin-top: 12px; font-size: 13px;">
+      <summary style="cursor: pointer; font-weight: 700; color: var(--brand);">Hướng dẫn 4 bước cài đặt Fanpage tự động đăng bài &amp; quét bình luận</summary>
+      <ol style="margin: 8px 0 0 18px; line-height: 1.7; color: var(--muted);">
+        <li>Tạo App trên <strong>Meta for Developers</strong> (loại Business) và thêm sản phẩm <strong>Facebook Login for Business / Messenger</strong>.</li>
+        <li>Lấy <strong>Page Access Token</strong> dài hạn có đủ quyền: <code>pages_manage_posts</code> (đăng bài), <code>pages_read_engagement</code> &amp; <code>pages_manage_engagement</code> (đọc/trả lời bình luận), <code>pages_messaging</code> (Chatwoot Inbox).</li>
+        <li>Điền <code>META_PAGE_ID</code> và <code>META_PAGE_ACCESS_TOKEN</code> vào file <code>.env</code>, sau đó khởi động lại Bridge bằng <code>.\start_citilap.ps1</code>.</li>
+        <li>Vào màn hình <a href="/publish">Đăng bài &amp; Kho mẫu</a> chọn đích <strong>Fanpage Chính CitiLap</strong> để tự đăng bài, hoặc bấm <strong>Quét bình luận Fanpage ngay</strong> ở trên.</li>
+      </ol>
+    </details>
+  </section>
+  {% endif %}
+{% endblock %}

@@ -1,0 +1,39 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment & secrets
+.env
+.env.local
+*.pem
+*.key
+service_account*.json
+
+# Runtime data, browser profiles, raw exports, DBs & SQL backups (PII & secret protection — IMP-09)
+data/profiles/
+data/raw/
+data/media_cache/
+data/backups/
+data/backups/*.sql
+data/backups/*.tmp
+data/*.db
+data/*.sqlite*
+bridge/citilap_bridge.db
+bridge/*.db
+bridge/*.sqlite*
+*.db
+*.sqlite*
+*.sql.tmp
+*.dump
+logs/
+*.log
+
+# IDE
+.vscode/
+.idea/
