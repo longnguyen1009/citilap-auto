@@ -70,3 +70,37 @@ Tất cả các bài test dưới đây là **kiểm thử cục bộ trên SQLi
 | **7. Canary Selector Health Check (T3)** | `PlaywrightSupervisor.run_canary_selector_check` / CLI `canary` | Nếu truyền `page` (hoặc active context page) sẽ probe `query_selector`; nếu không có DOM đầu vào trả `CANARY_UNVERIFIED_NOT_RUN` (exit code `1`) | Đã test cả 3 trạng thái: `UNVERIFIED`, `CANARY_OK`, `CANARY_SELECTOR_BROKEN` | Chưa gắn scheduler chạy canary tự động trên Chrome profile đăng nhập Facebook thật (`Needs-validation`). |
 | **8. Worker nền & Trình duyệt Đăng nhập Playwright** | `AccountWorkerOrchestrator.run_account_tick`, `PlaywrightSupervisor.open_account_login_browser`, `poll_messenger_inbox_slice`, `execute_group_reply_check_task`, `execute_group_post_task` | Mở Chrome persistent profile lưu phiên xác thực không bí mật (`citilap_session_state.json`), luân phiên `GROUP_SCAN`, `GROUP_COMMENT`, `GROUP_POST`, `GROUP_REPLY_CHECK`, `PAGE_POST`, `MESSENGER_SEND`, và poll Messenger inbox giới hạn `≤ 15s` + ngắt ngay khi thấy Checkpoint/E2EE PIN | Đã test đầy đủ offline với fake Playwright pages & SQLite (bao gồm cả `AI_DRAFT`, E2EE PIN halt, và `STOP_ALL` / toggle `/api/system/worker/toggle`) | Chưa chạy Chrome thật trên Facebook Group / Messenger 48h–72h liên tục (`PoC-1`, `PoC-6`, `PoC-8b`). |
 | **9. Hub Đa kênh Chatwoot & Giao diện Chủ shop** | `/`, `/accounts`, `/leads`, `/inbox`, `/publish`, `/system`, `/api/webhooks/chatwoot`, `/api/inbox/channels/add` | Tách module API + Cookie Auth HMAC + Jinja2 UI (báo cáo KPI `INCONCLUSIVE`, lọc & gán kênh `ZALO`/`TIKTOK`/`WEBSITE`, tìm kiếm SKU trực tiếp); chuẩn hóa webhook Chatwoot gốc & tự tạo Contact/Conversation trên Chatwoot API | Đã test XSS/CSRF, Cookie auth, chuẩn hóa webhook (Fanpage, Personal, Website Widget, Zalo, TikTok), auto-provision Conversation qua `httpx.MockTransport` | Chưa nối instance Chatwoot `:3000`, Meta App Fanpage, Zalo OA, TikTok Shop hoặc Google Sheets / 9Router live (`Needs-owner`). |
+
+
+---
+
+## 9. Checklist Rollout An Toàn AUTO Sale v2.0 & Quy Trình Đối Soát `UNCERTAIN`
+
+### 9.1 Kiểm tra trước khi bật (Preflight)
+Chạy từ `bridge/`:
+```powershell
+# 1. Nâng cấp schema DB bằng Alembic (an toàn cả khi init_db đã tạo bảng phụ trước đó)
+uv run alembic upgrade head
+
+# 2. Chạy chẩn đoán nhanh (DB, bảng phụ, STOP_ALL, ADMIN_API_TOKEN, kho, hàng đợi UNCERTAIN)
+uv run python -m app.cli doctor
+
+# 3. Xem trạng thái 2 tác vụ automation opt-in (mặc định OFF)
+uv run python -m app.cli automation-status
+```
+
+### 9.2 Lộ trình bật từng bước (không nhảy cóc sang `FULL_AUTO`)
+1. **Giai đoạn 1 (`ADVISORY`, automation OFF):** Chạy tay AI Giám đốc trên `/ai-hub?tab=director`, duyệt/từ chối từng đề xuất; kiểm tra Catalog fresh (`CON_HANG`) và Spec-Card/Copilot trên `/inbox`.
+2. **Giai đoạn 2 (`SEMI_AUTO`, chỉ bật `AUTO_FOLLOWUP_SCHEDULER_ENABLED=true` nếu cần nháp tự động):** AI tự phân tích kho, khớp khách cũ tạo nháp (`AI_DRAFT`), tạo lịch follow-up ở trạng thái nháp; không tự gửi tin nhắn ra ngoài.
+3. **Giai đoạn 3 (`FULL_AUTO`, tùy chọn sau khi ổn định):** Chỉ bật sau khi đã xác minh live Playwright/Chatwoot/9Router/Telegram và giữ sẵn chốt `STOP_ALL` + `Account.stop_flag`.
+
+### 9.3 Quy trình đối soát khi tác vụ automation ở trạng thái `RUNNING` (treo) hoặc `UNCERTAIN`
+Hệ thống **không bao giờ tự chạy lại** tác vụ `RUNNING`/`UNCERTAIN`. Để mở lại lịch chạy mới:
+1. Tắt opt-in của tác vụ đó trong cấu hình (`AUTO_FOLLOWUP_SCHEDULER_ENABLED=false` hoặc `AUTO_DIRECTOR_SCHEDULER_ENABLED=false`).
+2. Bật `STOP_ALL` (`uv run python -m app.cli stop-all` hoặc trên Web UI).
+3. Kiểm tra thực tế tiến trình worker và Nhật ký Quyết định / Hộp chat xem tác vụ cũ đã gửi hay chưa (tránh gửi trùng).
+4. Thực hiện đối soát trên `/ai-hub?tab=director` (tích xác nhận) **hoặc** qua CLI:
+   ```powershell
+   uv run python -m app.cli reconcile-automation --job ai_director_cycle --expected-run-token <run_token> --ack
+   ```
+   *(Thao tác này lưu `previous_run_token`/`previous_error` vào `AuditLog` và mở lịch chạy mới ở chu kỳ kế tiếp — **KHÔNG** retry mù các tác vụ gửi `UNCERTAIN`.)*

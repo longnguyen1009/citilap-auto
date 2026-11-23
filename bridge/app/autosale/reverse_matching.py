@@ -11,8 +11,11 @@ from sqlalchemy.orm import Session
 from app.catalog.adapter import CatalogAdapter, CatalogItem
 from app.content.guardrail import extract_verified_customer_budget_vnd
 from app.core.models import (
+    Account,
+    AccountStatus,
     Conversation,
     DiscoveredPost,
+    HandoffState,
     Message,
     utcnow,
 )
@@ -162,9 +165,13 @@ def find_reverse_demand_matches(
     limit: int = 30,
 ) -> list[ReverseMatchItem]:
     """
-    Scan in-stock (`CON_HANG`) catalog items against past buyer posts and non-closed conversations
+    Scan in-stock (`CON_HANG`) catalog items against past buyer posts and eligible open conversations
     to surface warm re-engagement opportunities whenever inventory arrives or prices drop.
+    Excludes WON/LOST/HUMAN_ACTIVE conversations, synthetic draft threads, and inactive/stopped accounts.
     """
+    snap = catalog_adapter.prepare_snapshot()
+    if snap is None or catalog_adapter.is_stale():
+        return []
     sellable = catalog_adapter.get_sellable_items(limit=200)
     if sku_filter and sku_filter.strip():
         target = sku_filter.strip().lower()
@@ -172,10 +179,37 @@ def find_reverse_demand_matches(
     if not sellable:
         return []
 
+    active_account_ids = {
+        r[0]
+        for r in db.query(Account.id)
+        .filter(
+            Account.status == AccountStatus.ACTIVE.value,
+            Account.stop_flag.is_(False),
+        )
+        .all()
+    }
+    if not active_account_ids:
+        return []
+    active_personal_account_ids = {
+        r[0]
+        for r in db.query(Account.id)
+        .filter(
+            Account.channel_type == "PERSONAL",
+            Account.status == AccountStatus.ACTIVE.value,
+            Account.stop_flag.is_(False),
+        )
+        .all()
+    }
+    default_active_acc = (
+        "acc_sale_1"
+        if "acc_sale_1" in active_personal_account_ids
+        else (sorted(active_personal_account_ids)[0] if active_personal_account_ids else None)
+    )
+
     cutoff = utcnow() - timedelta(days=max(1, int(lookback_days)))
     matches: list[ReverseMatchItem] = []
 
-    # 1. Past DiscoveredPost buyer leads
+    # 1. Past DiscoveredPost buyer leads (only eligible active accounts)
     posts = (
         db.query(DiscoveredPost)
         .filter(
@@ -187,6 +221,9 @@ def find_reverse_demand_matches(
         .all()
     )
     for p in posts:
+        eff_acc = p.assigned_account_id or default_active_acc
+        if not eff_acc or eff_acc not in active_personal_account_ids:
+            continue
         budget = p.customer_budget_vnd or extract_verified_customer_budget_vnd(p.content_text or "")
         best_item: CatalogItem | None = None
         best_score = 0
@@ -199,11 +236,11 @@ def find_reverse_demand_matches(
                 best_reasons = rs
         if best_item is not None and best_score >= min_score:
             cust_name = p.author_name or p.author_id or "Anh/chị"
+            batt_part = f" (pin: {best_item.battery_test})" if best_item.battery_test else ""
             msg = (
-                f"Chào {cust_name}, hôm trước thấy anh/chị tìm laptop — bên CitiLap vừa sẵn "
-                f"{best_item.model_name} ({best_item.specs_summary}), giá hiện tại {_format_price_vnd(best_item.price_vnd)} "
-                f"(pin: {best_item.battery_test or 'đã test kỹ tại shop'}). "
-                f"Anh/chị cần em gửi ảnh thật & video test máy không ạ?"
+                f"Chào {cust_name}, bên CitiLap hiện đang sẵn hàng "
+                f"{best_item.model_name} ({best_item.specs_summary}), giá hiện tại {_format_price_vnd(best_item.price_vnd)}"
+                f"{batt_part}. Anh/chị cần em gửi thêm ảnh thật và thông tin chi tiết không ạ?"
             )
             matches.append(
                 ReverseMatchItem(
@@ -213,7 +250,7 @@ def find_reverse_demand_matches(
                     specs_summary=best_item.specs_summary,
                     source_type="DISCOVERED_POST",
                     source_id=p.id,
-                    account_id=p.assigned_account_id or "acc_sale_1",
+                    account_id=eff_acc,
                     customer_name=cust_name,
                     customer_text=(p.content_text or "")[:240],
                     customer_budget_vnd=budget,
@@ -224,12 +261,16 @@ def find_reverse_demand_matches(
                 )
             )
 
-    # 2. Past open/non-WON Conversations
+    # 2. Past open, non-WON/non-LOST, non-HUMAN_ACTIVE Conversations on active accounts
     convs = (
         db.query(Conversation)
         .filter(
             Conversation.created_at >= cutoff,
-            (Conversation.lead_outcome.is_(None)) | (Conversation.lead_outcome != "WON"),
+            (Conversation.lead_outcome.is_(None)) | (~Conversation.lead_outcome.in_(["WON", "LOST"])),
+            Conversation.handoff_state != HandoffState.HUMAN_ACTIVE.value,
+            Conversation.account_id.in_(active_account_ids),
+            ~Conversation.external_thread_id.like("proactive_%"),
+            ~Conversation.external_thread_id.like("draft_post:%"),
         )
         .order_by(Conversation.created_at.desc())
         .limit(100)
@@ -258,10 +299,11 @@ def find_reverse_demand_matches(
                 best_reasons = rs
         if best_item is not None and best_score >= min_score:
             cust_name = c.customer_name or c.external_thread_id or "Anh/chị"
+            batt_part = f" (pin: {best_item.battery_test})" if best_item.battery_test else ""
             msg = (
-                f"Chào {cust_name}, CitiLap vừa có sẵn {best_item.model_name} "
-                f"({best_item.specs_summary}) giá {_format_price_vnd(best_item.price_vnd)}, "
-                f"rất hợp nhu cầu anh/chị hỏi hôm trước. Anh/chị còn tìm máy không em gửi ảnh thật nhé!"
+                f"Chào {cust_name}, CitiLap hiện đang sẵn hàng {best_item.model_name} "
+                f"({best_item.specs_summary}) giá {_format_price_vnd(best_item.price_vnd)}{batt_part}. "
+                f"Anh/chị còn tìm máy không em gửi thêm thông tin chi tiết nhé!"
             )
             matches.append(
                 ReverseMatchItem(

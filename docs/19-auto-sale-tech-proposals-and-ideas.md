@@ -1,8 +1,8 @@
 # Phân tích & Đề xuất Giải pháp Công nghệ và Ý tưởng Tính năng Mới cho Hệ thống CitiLap AUTO Sale
 
 > **Ngày lập:** 2026-11-23  
-> **Trạng thái:** **Đã triển khai đầy đủ v2.0** (cả 8 phân hệ + **AI Giám đốc Kinh doanh Tự chủ `AISalesDirector`** tại `bridge/app/autosale/` và màn hình `/ai-hub`).  
-> **Cập nhật chủ trương từ Chủ shop:** Ngân sách không phải rào cản; ưu tiên trao quyền tự chủ cao hơn cho AI phân tích kho, chủ động tìm lại khách cũ hỏi thăm, gợi ý tư vấn và điều phối các tool (với 3 cấp quyền `ADVISORY` / `SEMI_AUTO` / `FULL_AUTO`, luôn giữ chốt an toàn `STOP_ALL`, `HUMAN_ACTIVE` và Truth Guardrail).
+> **Trạng thái thực tế (đã đối chiếu mã nguồn & test offline):** Đã triển khai 8 phân hệ + `AISalesDirector` tại `bridge/app/autosale/` và `/ai-hub` ở mức **verified offline (SQLite + 8 test PostgreSQL opt-in cho concurrency/migration/attribution)**; **chưa kiểm chứng vận hành live** với Facebook/Playwright, 9Router, Chatwoot, Telegram thật. Xem bảng Ma trận Xác minh ở cuối tài liệu để biết chính xác phạm vi đã kiểm và giới hạn.
+> **Nguyên tắc an toàn bắt buộc:** 3 cấp quyền `ADVISORY` / `SEMI_AUTO` / `FULL_AUTO`, automation nền mặc định **OFF (opt-in)**, luôn giữ chốt `STOP_ALL`, `HUMAN_ACTIVE`, Truth Guardrail theo `CatalogAdapter`, và không tự replay tác vụ `UNCERTAIN`.
 
 ---
 
@@ -103,11 +103,11 @@ Dưới đây là 8 giải pháp được sắp xếp theo **Tác động Doanh 
 
 ---
 
-### Ý tưởng 8: Mini-CRM & Attribution Link (Mã tư vấn / QR Bảo hành) — Đo chính xác 100% đơn từ Group
+### Ý tưởng 8: Mini-CRM & Attribution Link (Mã tư vấn theo nguồn) — Đo nguồn khách theo bằng chứng mã
 * **Bài toán thực tế:** Khách thấy bình luận trên Group, lưu SĐT hoặc chạy thẳng qua cửa hàng mua, hoặc gọi điện — khiến tỷ lệ quy đổi (Attribution) trên hệ thống bị thiếu (`unattributed_direct_leads`), khó đánh giá hiệu quả thật của từng Group & từng nick Sale.
 * **Giải pháp công nghệ:**
-  * Tự động gắn **Mã ưu đãi ngắn theo nguồn** vào câu kết (VD: *"Anh/chị qua shop hoặc nhắn Zalo đọc mã **SV-T11** để được tặng kèm chuột không dây + túi chống sốc ạ"* — mã này map trực tiếp tới `group_id` + `account_id`).
-  * Bổ sung trang **Group ROI & Keyword Analytics**: Xếp hạng Group nào ra nhiều đơn `WON` nhất, Group nào toàn spam/tỷ lệ phản hồi 0% để tự động gợi ý tắt quét, tiết kiệm quota nick Sale cho các Group "vàng".
+  * Gắn **Mã ưu đãi ngắn theo nguồn** (VD: `SV-T11` map tới `group_id` + `account_id`) và lưu bằng chứng idempotent theo tin nhắn khách thật (`attribution_mentions`) và đơn chốt duy nhất (`attribution_won_orders`). Báo cáo tách rõ số đơn có mã và chưa gán mã (không tuyên bố đo 100% đơn thực tế hay ROI doanh thu tiền).
+  * Bổ sung bảng **Chỉ số chuyển đổi theo Group**: theo dõi bài quét, khách nét, bình luận/phản hồi và đơn `WON` gắn mã/nguồn để gợi ý tạm dừng các Group nhiều spam.
 * **Chi phí thêm:** **0 VND**.
 
 ---
@@ -128,3 +128,22 @@ Dưới đây là 8 giải pháp được sắp xếp theo **Tác động Doanh 
 2. **Logo CitiLap PNG nền trong suốt** + màu thương hiệu để tích hợp vào Auto Spec-Card Image Generator.
 3. **Khung giờ trực mong muốn** cho từng nick Sale (`sale_1`..`sale_5`) và có muốn bật ưu tiên giờ vàng (11:30–13:30, 20:00–22:30) hay không.
 4. **Thứ tự ưu tiên:** Bạn muốn mình triển khai trước tính năng nào trong **Pha A** (Reverse Demand Matching / Market Demand Radar / Active Hours) hay **Pha B** (Auto Spec-Card / Follow-up)?
+
+
+---
+
+## 4. Ma trận Xác minh Thực tế (Cập nhật R5 — 2026-11-23)
+
+> **Lưu ý trung thực:** Các con số tăng trưởng/ROI dự kiến ở Mục 1–3 chỉ là giả thuyết kinh doanh ban đầu, **chưa có số liệu đo lường live thực tế**. Trạng thái kỹ thuật hiện tại của từng phân hệ như sau:
+
+| # | Phân hệ | Đã triển khai & kiểm chứng Offline | Chưa kiểm chứng Live | Giới hạn & Ghi chú vận hành |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | **Reverse Demand Matching** (`reverse_matching.py`, `ai_director.py`) | Có — lọc `CON_HANG`, loại `WON`/`LOST`/`HUMAN_ACTIVE`/synthetic, reload DB tươi, chống tạo nháp trùng, copy thương mại lấy từ catalog. | Chưa chạy trên dữ liệu Group/Inbox production thật. | Nguồn `DiscoveredPost` chỉ tạo nháp (`AI_DRAFT`/`SYNC_GAP`), không auto-send nếu chưa có Messenger thread thật. |
+| 2 | **Auto Spec-Card PNG** (`spec_card.py`, `routes_autosale.py`) | Có — Pillow 1080×720, chặn `CATALOG_STALE` (`503`), non-`CON_HANG` (`409`), path-traversal, không bịa pin/promo ngoài DB active. | Chưa đo tỷ lệ tương tác thực tế khi đăng lên Facebook Group. | Chỉ tạo ảnh cục bộ; cần ảnh/font hệ thống hợp lệ trên máy chạy thật. |
+| 3 | **Smart Follow-up Cadence** (`followups.py`, `sync.py`, `worker.py`) | Có — cadence 24h/72h, hủy tự động khi khách nhắn lại (Chatwoot & Messenger) hoặc chốt/đóng, khóa `Conversation` trước claim, `QUEUED` không báo `SENT` giả, opt-in nền mặc định OFF. | Chưa chạy live Playwright Messenger send thật. | Cần bật opt-in + worker mới tự xử lý lịch đến hạn; mọi lỗi/mơ hồ dừng chờ đối soát. |
+| 4 | **Market Demand & Missed-Inventory Radar** (`market_radar.py`) | Có — phân biệt `STALE_OR_UNAVAILABLE` vs hết hàng, matching theo dòng máy/hãng/nhu cầu + giá, cửa sổ `days` chuẩn. | Chưa chạy trên volume lớn production. | Báo cáo là **chỉ số chuyển đổi theo nguồn** (số lượng bài/khách/đơn `WON`), **không phải ROI doanh thu/chi phí tiền**. |
+| 5 | **Sale Copilot** (`copilot.py`, `app.js`) | Có — `/compare` & `/installment` xác định từ catalog `CON_HANG` tươi; `/tradein` chuyển sang phiếu tiếp nhận **định giá thủ công** (`manual_valuation_required=True`, không bịa giá thu). | Chưa tích hợp trực tiếp vào thanh chat Chatwoot ngoài màn hình `/ai-hub`. | Nút trên UI chỉ **sao chép bản nháp** để Sale kiểm tra trước khi gửi, không auto-send. |
+| 6 | **KB Tri thức Pancake** (`semantic_memory.py`, `ai/client.py`) | Có — validate nested + bounds, dedup nguyên tử `ON CONFLICT DO NOTHING`, ẩn danh PII & xóa giá cũ cả lúc ingest lẫn read boundary, nối tối đa 3 ví dụ approved (`persona` hoặc `ALL`) vào selector context. | Chưa test chất lượng trả lời live với 9Router/Dify thật. | Dùng **sparse token cosine** (chưa dùng dense embeddings/`pgvector`); KB chỉ làm tham khảo văn phong, không thay Truth Guardrail. |
+| 7 | **Active Hours Schedule** (`schedule.py`, `worker.py`) | Có — hỗ trợ `timezone_offset=0`, ca/nghỉ qua đêm, fail-closed cho mọi cấu hình lỗi (`INVALID_SCHEDULE_CONFIG`). | Chưa chạy dài ngày trên lịch vận hành thật. | Cần thiết lập rõ `work_start != work_end` khi bật giới hạn giờ. |
+| 8 | **Attribution theo Mã** (`attribution.py`, `kpi.py`, `sync.py`) | Có — bằng chứng idempotent theo message (`attribution_mentions`) & đơn `WON` duy nhất (`attribution_won_orders`), đã kiểm concurrency & chống deadlock trên cả SQLite và PostgreSQL opt-in. | Chưa kiểm với webhook Chatwoot/Messenger thật ở production. | Chỉ đo được phần đơn có bằng chứng mã/nguồn; **không tuyên bố bao phủ 100% đơn thực tế**. |
+| + | **AI Sales Director & Opt-in Automation** (`ai_director.py`, `worker.py`) | Có — allowlist tool 1-1, claim nguyên tử `PROPOSED → EXECUTING`, re-check `STOP_ALL` sau planner trước side effect, đóng read tx trước HTTP, reconcile có `expected_run_token` + `owner_acknowledged` + yêu cầu job OFF & `STOP_ALL` ON. | Chưa chạy chu kỳ tự chủ live với 9Router/Telegram thật. | 4 bảng phụ mới (`task_schedules`, `attribution_mentions`, `attribution_won_orders`, `automation_job_states`) hiện tạo qua `init_db` (`create_all`); trước khi rollout PostgreSQL production cần cân nhắc bổ sung Alembic revision `0003` (baseline `0001`/`0002` giữ nguyên). |

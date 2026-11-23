@@ -21,19 +21,20 @@ from __future__ import annotations
 
 import json
 import uuid
-from typing import Any
+from typing import Any, cast
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationError, field_validator
+from sqlalchemy import select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
-from app.autosale.copilot import calculate_installment, compare_skus
 from app.autosale.followups import process_due_followups, schedule_followups_for_conversation
 from app.autosale.market_radar import compute_market_demand_report
 from app.autosale.multi_sale import fan_out_post_to_multiple_sales
 from app.autosale.reverse_matching import find_reverse_demand_matches
-from app.autosale.semantic_memory import retrieve_similar_kb_examples
-from app.autosale.spec_card import generate_spec_card_png
-from app.catalog.adapter import CatalogAdapter
+from app.autosale.spec_card import generate_spec_card_png, validate_persona_id
+from app.catalog.adapter import CatalogAdapter, CatalogStatus
 from app.config import settings
 from app.core.engine import is_stop_all_enabled
 from app.core.models import (
@@ -43,6 +44,7 @@ from app.core.models import (
     AuditLog,
     ChannelType,
     Conversation,
+    DiscoveredPost,
     FacebookGroup,
     HandoffState,
     Message,
@@ -53,6 +55,146 @@ from app.core.models import (
 from app.notify import notifier
 
 VALID_AUTONOMY_LEVELS = ("ADVISORY", "SEMI_AUTO", "FULL_AUTO")
+
+
+def normalize_autonomy_level(autonomy_level: Any) -> str:
+    """Strictly validate autonomy_level without ever silently upgrading unknown values."""
+    if not isinstance(autonomy_level, str):
+        raise ValueError(f"INVALID_AUTONOMY_LEVEL:{autonomy_level!r}")
+    clean = autonomy_level.strip().upper()
+    if clean not in VALID_AUTONOMY_LEVELS:
+        raise ValueError(f"INVALID_AUTONOMY_LEVEL:{autonomy_level!r}")
+    return clean
+
+
+class _StrictToolArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class AnalyzeCatalogAndDemandArgs(_StrictToolArgs):
+    days: StrictInt = Field(default=30, ge=1, le=365)
+
+
+class FindReverseDemandMatchesArgs(_StrictToolArgs):
+    sku_filter: StrictStr | None = Field(default=None, max_length=64)
+    min_score: StrictInt = Field(default=55, ge=0, le=100)
+
+    @field_validator("sku_filter")
+    @classmethod
+    def _clean_sku_filter(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned or None
+
+
+class ScheduleOrRunFollowupsArgs(_StrictToolArgs):
+    pass
+
+
+class GenerateSpecCardArgs(_StrictToolArgs):
+    sku: StrictStr = Field(min_length=1, max_length=64)
+    persona_id: StrictStr = Field(default="sale_1", min_length=1, max_length=32)
+
+    @field_validator("sku")
+    @classmethod
+    def _clean_sku(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("sku must not be blank")
+        return cleaned
+
+    @field_validator("persona_id")
+    @classmethod
+    def _clean_persona(cls, v: str) -> str:
+        return validate_persona_id(v)
+
+
+class DraftProactiveOutreachArgs(_StrictToolArgs):
+    sku: StrictStr = Field(min_length=1, max_length=64)
+    customer_name: StrictStr = Field(min_length=1, max_length=128)
+    source_id: StrictStr = Field(min_length=1, max_length=128)
+    account_id: StrictStr = Field(default="acc_sale_1", min_length=1, max_length=64)
+    message_text: StrictStr | None = Field(default=None, max_length=2000)
+
+    @field_validator("sku", "customer_name", "source_id", "account_id")
+    @classmethod
+    def _require_non_blank(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("value must not be blank")
+        return cleaned
+
+    @field_validator("message_text")
+    @classmethod
+    def _clean_message_text(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned or None
+
+
+class OptimizeGroupRoiArgs(_StrictToolArgs):
+    pass
+
+
+class FanOutMultiSalePostArgs(_StrictToolArgs):
+    post_id: StrictStr = Field(min_length=1, max_length=64)
+    max_sales: StrictInt | None = Field(default=None, ge=1, le=10)
+
+    @field_validator("post_id")
+    @classmethod
+    def _clean_post_id(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("post_id must not be blank")
+        return cleaned
+
+
+class SendOwnerBriefingArgs(_StrictToolArgs):
+    title: StrictStr = Field(min_length=1, max_length=200)
+    summary: StrictStr = Field(min_length=1, max_length=4000)
+
+    @field_validator("title", "summary")
+    @classmethod
+    def _require_non_blank(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("value must not be blank")
+        return cleaned
+
+
+TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
+    "analyze_catalog_and_demand": AnalyzeCatalogAndDemandArgs,
+    "find_reverse_demand_matches": FindReverseDemandMatchesArgs,
+    "schedule_or_run_followups": ScheduleOrRunFollowupsArgs,
+    "generate_spec_card": GenerateSpecCardArgs,
+    "draft_proactive_outreach": DraftProactiveOutreachArgs,
+    "optimize_group_roi": OptimizeGroupRoiArgs,
+    "fan_out_multi_sale_post": FanOutMultiSalePostArgs,
+    "send_owner_briefing": SendOwnerBriefingArgs,
+}
+
+
+def validate_tool_invocation(tool_name: Any, arguments: Any) -> tuple[str, dict[str, Any]]:
+    """
+    Shared trust-boundary validator for all AI Director tool invocations
+    (LLM planner, direct calls, HTTP endpoints, and decision approval).
+    """
+    if not isinstance(tool_name, str) or tool_name not in TOOL_ARG_MODELS:
+        raise ValueError(f"UNKNOWN_TOOL:{tool_name}")
+    if not isinstance(arguments, dict):
+        raise ValueError("INVALID_ARGUMENTS:arguments_must_be_object")
+    model_cls = TOOL_ARG_MODELS[tool_name]
+    try:
+        validated = model_cls.model_validate(arguments)
+    except ValidationError as exc:
+        first_err = exc.errors()[0] if exc.errors() else {"msg": str(exc)}
+        loc = ".".join(str(p) for p in first_err.get("loc", ()))
+        msg = str(first_err.get("msg", "validation error"))
+        detail = f"{loc}: {msg}" if loc else msg
+        raise ValueError(f"INVALID_ARGUMENTS:{detail}") from exc
+    return tool_name, validated.model_dump()
 
 
 class AISalesDirector:
@@ -118,7 +260,7 @@ class AISalesDirector:
                         "account_id": {"type": "string"},
                         "message_text": {"type": "string"},
                     },
-                    "required": ["sku", "customer_name", "message_text"],
+                    "required": ["sku", "customer_name", "source_id"],
                 },
             },
         },
@@ -164,6 +306,9 @@ class AISalesDirector:
 
     def __init__(self, *, catalog_adapter: CatalogAdapter):
         self.catalog_adapter = catalog_adapter
+        self._last_planner_status: str = "UNAVAILABLE"
+        self._last_planner_reason: str | None = None
+        self._last_planner_rejected_count: int = 0
 
     def _record_decision(
         self,
@@ -205,161 +350,344 @@ class AISalesDirector:
         db: Session,
         *,
         tool_name: str,
-        arguments: dict[str, Any],
+        arguments: Any,
         autonomy_level: str,
     ) -> dict[str, Any]:
-        """Execute a single registered tool safely."""
-        if tool_name == "analyze_catalog_and_demand":
-            days = int(arguments.get("days") or 30)
-            return compute_market_demand_report(db, catalog_adapter=self.catalog_adapter, days=days)
+        """Execute a single registered tool safely behind strict trust-boundary validation."""
+        try:
+            clean_level = normalize_autonomy_level(autonomy_level)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
 
-        if tool_name == "find_reverse_demand_matches":
-            matches = find_reverse_demand_matches(
-                db,
-                catalog_adapter=self.catalog_adapter,
-                sku_filter=arguments.get("sku_filter"),
-                min_score=int(arguments.get("min_score") or 55),
-                limit=15,
-            )
-            return {"ok": True, "match_count": len(matches), "matches": [m.to_dict() for m in matches]}
+        try:
+            valid_tool, valid_args = validate_tool_invocation(tool_name, arguments)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
 
-        if tool_name == "schedule_or_run_followups":
-            open_convs = (
-                db.query(Conversation)
-                .filter((Conversation.lead_outcome.is_(None)) | (~Conversation.lead_outcome.in_(["WON", "LOST"])))
-                .order_by(Conversation.created_at.desc())
-                .limit(20)
-                .all()
-            )
-            scheduled_cnt = 0
-            for c in open_convs:
-                created = schedule_followups_for_conversation(db, conversation_id=c.id)
-                scheduled_cnt += len(created)
-            run_res = process_due_followups(
-                db,
-                catalog_adapter=self.catalog_adapter,
-                autonomous_send=(autonomy_level == "FULL_AUTO"),
-            )
-            return {"ok": True, "newly_scheduled": scheduled_cnt, "due_processed": run_res["processed_count"]}
+        stop_all_guarded_tools = {
+            "send_owner_briefing",
+            "optimize_group_roi",
+            "fan_out_multi_sale_post",
+        }
+        if valid_tool in stop_all_guarded_tools:
+            caller_had_tx = db.in_transaction()
+            stop_all_now = is_stop_all_enabled(db)
+            if not caller_had_tx and db.in_transaction() and not (db.new or db.dirty or db.deleted):
+                db.rollback()
+            if stop_all_now:
+                return {
+                    "ok": False,
+                    "error": "STOP_ALL_ACTIVE",
+                    "blocked_by_stop_all": True,
+                }
 
-        if tool_name == "generate_spec_card":
-            sku = str(arguments.get("sku") or "").strip()
-            persona_id = str(arguments.get("persona_id") or "sale_1")
-            item = self.catalog_adapter.get_snapshot().items_by_sku.get(sku)
-            if item is None:
-                sellable = self.catalog_adapter.get_sellable_items(limit=1)
-                if not sellable:
-                    return {"ok": False, "error": "NO_SELLABLE_STOCK"}
-                item = sellable[0]
-            out_path = generate_spec_card_png(item, persona_id=persona_id)
-            return {"ok": True, "sku": item.sku, "file_path": str(out_path)}
-
-        if tool_name == "draft_proactive_outreach":
-            sku = str(arguments.get("sku") or "")
-            customer_name = str(arguments.get("customer_name") or "Khách cũ")
-            source_id = str(arguments.get("source_id") or uuid.uuid4().hex[:8])
-            account_id = str(arguments.get("account_id") or "acc_sale_1")
-            msg_text = str(arguments.get("message_text") or "").strip()
-            if not msg_text:
-                return {"ok": False, "error": "EMPTY_MESSAGE"}
-
-            ext_thread = f"proactive_{source_id}"
-            conv = (
-                db.query(Conversation)
-                .filter(
-                    Conversation.channel_type == ChannelType.PERSONAL.value,
-                    Conversation.account_id == account_id,
-                    Conversation.external_thread_id == ext_thread,
+        try:
+            if valid_tool == "analyze_catalog_and_demand":
+                report = compute_market_demand_report(
+                    db,
+                    catalog_adapter=self.catalog_adapter,
+                    days=int(valid_args["days"]),
                 )
-                .first()
-            )
-            if conv is None:
-                conv = Conversation(
-                    id=f"conv_ai_{uuid.uuid4().hex[:10]}",
-                    channel_type=ChannelType.PERSONAL.value,
-                    account_id=account_id,
-                    external_thread_id=ext_thread,
-                    customer_name=customer_name,
-                    source_tag=f"src:ai_reverse_match:{sku}",
-                    handoff_state=(
-                        HandoffState.AI_AUTO.value
-                        if autonomy_level == "FULL_AUTO"
-                        else HandoffState.AI_DRAFT.value
-                    ),
-                    handoff_version=1,
-                    context_version=1,
-                    sync_state=SyncState.READY.value,
-                    lead_outcome="QUALIFIED",
-                    created_at=utcnow(),
-                )
-                db.add(conv)
-                db.flush()
-            db.add(
-                Message(
-                    id=f"msg_ai_out_{uuid.uuid4().hex[:10]}",
-                    conversation_id=conv.id,
-                    channel_type=conv.channel_type,
-                    account_id=account_id,
-                    external_msg_id=f"m_pro_{uuid.uuid4().hex[:8]}",
-                    sender_origin=SenderOrigin.AI.value,
-                    source_id=f"br:ai_director:{uuid.uuid4().hex[:8]}",
-                    content_text=f"[AI CHỦ ĐỘNG HỎI THĂM KHỚP KHO — SKU {sku}]\n{msg_text}",
-                    created_at=utcnow(),
-                )
-            )
-            db.commit()
-            return {"ok": True, "conversation_id": conv.id, "sku": sku}
+                return {"ok": True, **report}
 
-        if tool_name == "optimize_group_roi":
-            report = compute_market_demand_report(db, catalog_adapter=self.catalog_adapter, days=30)
-            paused: list[str] = []
-            for row in report["group_roi"]:
-                if row["verdict"] == "SUGGEST_PAUSE" and row["allow_comment"]:
-                    grp = db.get(FacebookGroup, row["group_id"])
-                    if grp is not None:
-                        grp.allow_comment = False
-                        paused.append(grp.id)
-            if paused:
+            if valid_tool == "find_reverse_demand_matches":
+                matches = find_reverse_demand_matches(
+                    db,
+                    catalog_adapter=self.catalog_adapter,
+                    sku_filter=valid_args.get("sku_filter"),
+                    min_score=int(valid_args["min_score"]),
+                    limit=15,
+                )
+                return {"ok": True, "match_count": len(matches), "matches": [m.to_dict() for m in matches]}
+
+            if valid_tool == "schedule_or_run_followups":
+                open_convs = (
+                    db.query(Conversation)
+                    .filter((Conversation.lead_outcome.is_(None)) | (~Conversation.lead_outcome.in_(["WON", "LOST"])))
+                    .order_by(Conversation.created_at.desc())
+                    .limit(20)
+                    .all()
+                )
+                scheduled_cnt = 0
+                for c in open_convs:
+                    created = schedule_followups_for_conversation(db, conversation_id=c.id)
+                    scheduled_cnt += len(created)
+                run_res = process_due_followups(
+                    db,
+                    catalog_adapter=self.catalog_adapter,
+                    autonomous_send=(clean_level == "FULL_AUTO"),
+                )
+                return {
+                    "ok": bool(run_res.get("ok", False)),
+                    "newly_scheduled": scheduled_cnt,
+                    "due_processed": run_res.get("processed_count", 0),
+                    "items": run_res.get("items", []),
+                }
+
+            if valid_tool == "generate_spec_card":
+                sku = str(valid_args["sku"])
+                persona_id = str(valid_args["persona_id"])
+                snap = self.catalog_adapter.prepare_snapshot()
+                if snap is None or self.catalog_adapter.is_stale():
+                    err_detail = self.catalog_adapter.last_refresh_error
+                    err_code = f"CATALOG_STALE:{err_detail}" if err_detail else "CATALOG_STALE"
+                    return {"ok": False, "error": err_code}
+                item = snap.items_by_sku.get(sku)
+                if item is None:
+                    return {"ok": False, "error": f"SKU_NOT_FOUND:{sku}"}
+                if item.status != CatalogStatus.CON_HANG.value:
+                    return {"ok": False, "error": f"SKU_NOT_SELLABLE:{sku}:{item.status}"}
+                out_path = generate_spec_card_png(item, persona_id=persona_id)
+                return {"ok": True, "sku": item.sku, "file_path": str(out_path)}
+
+            if valid_tool == "draft_proactive_outreach":
+                sku = str(valid_args["sku"])
+                customer_name = str(valid_args["customer_name"])
+                source_id = str(valid_args["source_id"])
+                account_id = str(valid_args["account_id"])
+
+                # 1. Verify catalog freshness and sellable SKU truth
+                snap = self.catalog_adapter.prepare_snapshot()
+                if snap is None or self.catalog_adapter.is_stale():
+                    err_detail = self.catalog_adapter.last_refresh_error
+                    err_code = f"CATALOG_STALE:{err_detail}" if err_detail else "CATALOG_STALE"
+                    return {"ok": False, "error": err_code}
+                item = snap.items_by_sku.get(sku)
+                if item is None:
+                    return {"ok": False, "error": f"SKU_NOT_FOUND:{sku}"}
+                if item.status != CatalogStatus.CON_HANG.value:
+                    return {"ok": False, "error": f"SKU_NOT_SELLABLE:{sku}:{item.status}"}
+
+                # 2. Reload Account fresh from DB (never trust stale identity map)
+                acc = (
+                    db.execute(
+                        select(Account)
+                        .where(Account.id == account_id)
+                        .execution_options(populate_existing=True)
+                    )
+                    .scalar_one_or_none()
+                )
+                if acc is None:
+                    return {"ok": False, "error": f"ACCOUNT_NOT_FOUND:{account_id}"}
+                if acc.status != AccountStatus.ACTIVE.value or acc.stop_flag:
+                    return {"ok": False, "error": f"ACCOUNT_INACTIVE_OR_STOPPED:{account_id}"}
+
+                # 3. Reload source fresh from DB (Conversation or DiscoveredPost)
+                src_conv = (
+                    db.execute(
+                        select(Conversation)
+                        .where(Conversation.id == source_id)
+                        .execution_options(populate_existing=True)
+                    )
+                    .scalar_one_or_none()
+                )
+                src_post = (
+                    None
+                    if src_conv is not None
+                    else db.execute(
+                        select(DiscoveredPost)
+                        .where(DiscoveredPost.id == source_id)
+                        .execution_options(populate_existing=True)
+                    ).scalar_one_or_none()
+                )
+                if src_conv is None and src_post is None:
+                    return {"ok": False, "error": f"SOURCE_NOT_FOUND:{source_id}"}
+
+                # 4. Always render commercial copy strictly from verified CatalogItem (never trust LLM price/spec in message_text)
+                price_str = f"{int(item.price_vnd):,}đ".replace(",", ".")
+                batt_part = f" (pin: {item.battery_test})" if item.battery_test else ""
+                verified_text = (
+                    f"Chào {customer_name}, bên CitiLap hiện đang sẵn hàng mẫu {item.model_name} "
+                    f"({item.specs_summary}) giá {price_str}{batt_part}. "
+                    f"Anh/chị cần em gửi thêm thông tin chi tiết hoặc ảnh thực tế thì nhắn em nhé!"
+                )
+
+                if src_conv is not None:
+                    if (src_conv.external_thread_id or "").startswith(("draft_post:", "proactive_")):
+                        return {"ok": False, "error": "SYNTHETIC_DRAFT_SOURCE_NOT_ALLOWED"}
+                    if src_conv.lead_outcome in ("WON", "LOST"):
+                        return {"ok": False, "error": f"CONVERSATION_CLOSED:{src_conv.lead_outcome}"}
+                    if src_conv.handoff_state == HandoffState.HUMAN_ACTIVE.value:
+                        return {"ok": False, "error": "CONVERSATION_HUMAN_ACTIVE"}
+                    if src_conv.account_id != account_id:
+                        return {"ok": False, "error": f"ACCOUNT_MISMATCH:{src_conv.account_id}!={account_id}"}
+
+                    dedup_source_id = f"br:ai_outreach:{src_conv.id}:{item.sku}"
+                    existing_draft = (
+                        db.query(Message)
+                        .filter(
+                            Message.conversation_id == src_conv.id,
+                            Message.source_id == dedup_source_id,
+                        )
+                        .first()
+                    )
+                    if existing_draft is not None:
+                        return {
+                            "ok": True,
+                            "conversation_id": src_conv.id,
+                            "sku": item.sku,
+                            "source_type": "CONVERSATION",
+                            "deduplicated": True,
+                            "draft_only": True,
+                        }
+
+                    # Keep original thread and handoff_state untouched!
+                    db.add(
+                        Message(
+                            id=f"msg_ai_out_{uuid.uuid4().hex[:10]}",
+                            conversation_id=src_conv.id,
+                            channel_type=src_conv.channel_type,
+                            account_id=src_conv.account_id,
+                            external_msg_id=f"m_pro_{src_conv.id}_{item.sku}",
+                            sender_origin=SenderOrigin.AI.value,
+                            source_id=dedup_source_id,
+                            content_text=f"[NHÁP HỎI THĂM KHỚP KHO — SKU {item.sku}]\n{verified_text}",
+                            created_at=utcnow(),
+                        )
+                    )
+                    db.commit()
+                    return {
+                        "ok": True,
+                        "conversation_id": src_conv.id,
+                        "sku": item.sku,
+                        "source_type": "CONVERSATION",
+                        "deduplicated": False,
+                        "draft_only": True,
+                    }
+
+                # Source is a DiscoveredPost (no real Messenger thread yet):
+                # Enforce account binding & PERSONAL active account; NEVER create synthetic AI_AUTO!
+                assert src_post is not None
+                if acc.channel_type != ChannelType.PERSONAL.value:
+                    return {"ok": False, "error": f"ACCOUNT_CHANNEL_NOT_PERSONAL:{acc.channel_type}"}
+                if src_post.assigned_account_id and src_post.assigned_account_id != account_id:
+                    return {
+                        "ok": False,
+                        "error": f"POST_ACCOUNT_MISMATCH:{src_post.assigned_account_id}!={account_id}",
+                    }
+                ext_thread = f"draft_post:{src_post.id}"
+                conv = (
+                    db.query(Conversation)
+                    .filter(
+                        Conversation.channel_type == ChannelType.PERSONAL.value,
+                        Conversation.account_id == account_id,
+                        Conversation.external_thread_id == ext_thread,
+                    )
+                    .first()
+                )
+                if conv is None:
+                    conv = Conversation(
+                        id=f"conv_ai_{uuid.uuid4().hex[:10]}",
+                        channel_type=ChannelType.PERSONAL.value,
+                        account_id=account_id,
+                        external_thread_id=ext_thread,
+                        customer_name=src_post.author_name or customer_name,
+                        source_tag=f"src:post_draft:{src_post.id}:{item.sku}",
+                        handoff_state=HandoffState.AI_DRAFT.value,
+                        handoff_version=1,
+                        context_version=1,
+                        sync_state=SyncState.SYNC_GAP.value,
+                        lead_outcome="QUALIFIED",
+                        created_at=utcnow(),
+                    )
+                    db.add(conv)
+                    db.flush()
+
+                dedup_source_id = f"br:ai_outreach:{src_post.id}:{item.sku}"
+                existing_draft = (
+                    db.query(Message)
+                    .filter(
+                        Message.conversation_id == conv.id,
+                        Message.source_id == dedup_source_id,
+                    )
+                    .first()
+                )
+                if existing_draft is not None:
+                    db.commit()
+                    return {
+                        "ok": True,
+                        "conversation_id": conv.id,
+                        "sku": item.sku,
+                        "source_type": "DISCOVERED_POST",
+                        "deduplicated": True,
+                        "draft_only": True,
+                        "can_auto_send": False,
+                    }
+
+                db.add(
+                    Message(
+                        id=f"msg_ai_out_{uuid.uuid4().hex[:10]}",
+                        conversation_id=conv.id,
+                        channel_type=conv.channel_type,
+                        account_id=account_id,
+                        external_msg_id=f"m_pro_{src_post.id}_{item.sku}",
+                        sender_origin=SenderOrigin.AI.value,
+                        source_id=dedup_source_id,
+                        content_text=(
+                            f"[NHÁP HỎI THĂM TỪ BÀI GROUP — CHƯA CÓ MESSENGER THREAD THẬT — SKU {item.sku}]\n"
+                            f"{verified_text}"
+                        ),
+                        created_at=utcnow(),
+                    )
+                )
                 db.commit()
-            return {"ok": True, "paused_low_roi_groups": paused}
+                return {
+                    "ok": True,
+                    "conversation_id": conv.id,
+                    "sku": item.sku,
+                    "source_type": "DISCOVERED_POST",
+                    "deduplicated": False,
+                    "draft_only": True,
+                    "can_auto_send": False,
+                }
 
-        if tool_name == "fan_out_multi_sale_post":
-            return fan_out_post_to_multiple_sales(
-                db,
-                post_id=str(arguments.get("post_id") or ""),
-                catalog_adapter=self.catalog_adapter,
-                max_sales=int(arguments.get("max_sales") or settings.multi_sale_max_sales_per_post or 3),
-            )
+            if valid_tool == "optimize_group_roi":
+                report = compute_market_demand_report(db, catalog_adapter=self.catalog_adapter, days=30)
+                paused: list[str] = []
+                for row in report["group_roi"]:
+                    if row["verdict"] == "SUGGEST_PAUSE" and row["allow_comment"]:
+                        grp = db.get(FacebookGroup, row["group_id"])
+                        if grp is not None:
+                            grp.allow_comment = False
+                            paused.append(grp.id)
+                if paused:
+                    db.commit()
+                return {"ok": True, "paused_low_roi_groups": paused}
 
-        if tool_name == "send_owner_briefing":
-            title = str(arguments.get("title") or "Báo cáo AI Giám đốc Kinh doanh")
-            summary = str(arguments.get("summary") or "")
-            sent = notifier.send_alert(title=title, body=summary)
-            return {"ok": sent, "title": title}
+            if valid_tool == "fan_out_multi_sale_post":
+                raw_max = valid_args.get("max_sales")
+                effective_max = (
+                    int(raw_max)
+                    if raw_max is not None
+                    else int(settings.multi_sale_max_sales_per_post or 3)
+                )
+                res = fan_out_post_to_multiple_sales(
+                    db,
+                    post_id=str(valid_args["post_id"]),
+                    catalog_adapter=self.catalog_adapter,
+                    max_sales=effective_max,
+                )
+                if not isinstance(res, dict):
+                    return {"ok": False, "error": "INVALID_TOOL_OUTPUT:fan_out_multi_sale_post"}
+                return res
 
-        if tool_name == "copilot_compare":
-            return compare_skus(
-                self.catalog_adapter,
-                sku_a=str(arguments.get("sku_a") or ""),
-                sku_b=str(arguments.get("sku_b") or ""),
-            )
+            if valid_tool == "send_owner_briefing":
+                title = str(valid_args["title"])
+                summary = str(valid_args["summary"])
+                sent = notifier.send_alert(title=title, body=summary)
+                return {"ok": bool(sent), "title": title}
 
-        if tool_name == "copilot_installment":
-            return calculate_installment(
-                self.catalog_adapter,
-                sku=str(arguments.get("sku") or ""),
-                down_payment_pct=int(arguments.get("down_payment_pct") or 20),
-            )
-
-        if tool_name == "search_pancake_memory":
-            hits = retrieve_similar_kb_examples(
-                db,
-                query_text=str(arguments.get("query") or ""),
-                top_k=3,
-            )
-            return {"ok": True, "hits": hits}
-
-        return {"ok": False, "error": f"UNKNOWN_TOOL:{tool_name}"}
+            return {"ok": False, "error": f"UNKNOWN_TOOL:{valid_tool}"}
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return {
+                "ok": False,
+                "uncertain": True,
+                "error": f"TOOL_EXECUTION_ERROR:{type(exc).__name__}:{exc}",
+            }
 
     def _plan_with_9router_llm(
         self,
@@ -367,8 +695,21 @@ class AISalesDirector:
         goal: str,
         context_snapshot: dict[str, Any],
     ) -> list[dict[str, Any]] | None:
-        """Ask 9Router OpenAI-compatible LLM to choose tool calls for the user's goal."""
+        """
+        Ask 9Router OpenAI-compatible LLM to choose tool calls for the user's goal.
+        Distinguishes:
+        - `None` (`UNAVAILABLE`): LLM disabled, network error, or HTTP != 200 (fallback allowed).
+        - `[]` (`NO_ACTION`): HTTP 200 with valid envelope and 0 tool calls (no fallback mutations).
+        - `[]` (`REJECTED_MALFORMED`): HTTP 200 with invalid JSON/envelope or all tool calls rejected
+          (no fallback mutations, cycle reports failure/audit `PLANNER_REJECTED`).
+        - `[...]` (`VALID_PLAN`): HTTP 200 with >= 1 validated tool call.
+        """
+        self._last_planner_status = "UNAVAILABLE"
+        self._last_planner_reason = None
+        self._last_planner_rejected_count = 0
+
         if settings.ai_provider_mode != "direct_9router" or not settings.ninerouter_api_key.strip():
+            self._last_planner_reason = "offline_or_unconfigured"
             return None
         url = f"{settings.ninerouter_base_url.rstrip('/')}/chat/completions"
         system_prompt = (
@@ -400,24 +741,103 @@ class AISalesDirector:
                     },
                 )
             if resp.status_code != 200:
+                self._last_planner_reason = f"http_{resp.status_code}"
                 return None
-            data = resp.json()
-            choice = (data.get("choices") or [{}])[0]
-            msg = choice.get("message") or {}
-            tool_calls = msg.get("tool_calls") or []
-            planned: list[dict[str, Any]] = []
-            for tc in tool_calls[:8]:
-                fn = tc.get("function") or {}
-                name = str(fn.get("name") or "")
-                try:
-                    args = json.loads(fn.get("arguments") or "{}")
-                except Exception:
-                    args = {}
-                if name:
-                    planned.append({"tool_name": name, "arguments": args, "reasoning": msg.get("content") or f"AI LLM chọn gọi tool {name}"})
-            return planned if planned else None
-        except Exception:
+        except Exception as exc:
+            self._last_planner_reason = f"http_error:{type(exc).__name__}"
             return None
+
+        try:
+            data = resp.json()
+        except Exception:
+            self._last_planner_status = "REJECTED_MALFORMED"
+            self._last_planner_reason = "invalid_json"
+            return []
+        if not isinstance(data, dict):
+            self._last_planner_status = "REJECTED_MALFORMED"
+            self._last_planner_reason = "envelope_not_object"
+            return []
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            self._last_planner_status = "REJECTED_MALFORMED"
+            self._last_planner_reason = "choices_missing_or_invalid"
+            return []
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            self._last_planner_status = "REJECTED_MALFORMED"
+            self._last_planner_reason = "choice_not_object"
+            return []
+        msg = choice.get("message")
+        if not isinstance(msg, dict):
+            self._last_planner_status = "REJECTED_MALFORMED"
+            self._last_planner_reason = "message_not_object"
+            return []
+        tool_calls = msg.get("tool_calls")
+        if tool_calls is None or (isinstance(tool_calls, list) and len(tool_calls) == 0):
+            self._last_planner_status = "NO_ACTION"
+            self._last_planner_reason = "no_tool_calls"
+            return []
+        if not isinstance(tool_calls, list):
+            self._last_planner_status = "REJECTED_MALFORMED"
+            self._last_planner_reason = "tool_calls_not_list"
+            return []
+
+        raw_content = msg.get("content")
+        msg_reasoning = raw_content.strip() if isinstance(raw_content, str) and raw_content.strip() else None
+
+        planned: list[dict[str, Any]] = []
+        rejected_count = 0
+        for tc in tool_calls[:8]:
+            if not isinstance(tc, dict):
+                rejected_count += 1
+                continue
+            fn = tc.get("function")
+            if not isinstance(fn, dict):
+                rejected_count += 1
+                continue
+            name = fn.get("name")
+            if not isinstance(name, str) or name not in TOOL_ARG_MODELS:
+                rejected_count += 1
+                continue
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, str):
+                if not raw_args.strip():
+                    rejected_count += 1
+                    continue
+                try:
+                    parsed_args = json.loads(raw_args)
+                except Exception:
+                    rejected_count += 1
+                    continue
+            elif isinstance(raw_args, dict):
+                parsed_args = raw_args
+            else:
+                rejected_count += 1
+                continue
+            if not isinstance(parsed_args, dict):
+                rejected_count += 1
+                continue
+            try:
+                valid_tool, valid_args = validate_tool_invocation(name, parsed_args)
+            except ValueError:
+                rejected_count += 1
+                continue
+            planned.append(
+                {
+                    "tool_name": valid_tool,
+                    "arguments": valid_args,
+                    "reasoning": msg_reasoning or f"AI LLM chọn gọi tool {valid_tool}",
+                }
+            )
+
+        self._last_planner_rejected_count = rejected_count
+        if planned:
+            self._last_planner_status = "VALID_PLAN"
+            self._last_planner_reason = "partial_tool_calls_rejected" if rejected_count > 0 else None
+            return planned
+        self._last_planner_status = "REJECTED_MALFORMED"
+        self._last_planner_reason = "all_tool_calls_rejected"
+        return []
 
     def run_autonomous_cycle(
         self,
@@ -433,11 +853,11 @@ class AISalesDirector:
         3. Execute safe internal tools immediately in `SEMI_AUTO` / `FULL_AUTO`; propose outbound/mutating actions
            in `ADVISORY` mode or execute them automatically in `FULL_AUTO` (always honoring `STOP_ALL`).
         """
-        level = (autonomy_level or settings.ai_autonomy_level or "SEMI_AUTO").strip().upper()
-        if level not in VALID_AUTONOMY_LEVELS:
-            level = "SEMI_AUTO"
+        raw_level = settings.ai_autonomy_level if autonomy_level is None else autonomy_level
+        level = normalize_autonomy_level(raw_level)
 
         cycle_id = f"cyc_{uuid.uuid4().hex[:10]}"
+        caller_had_tx = db.in_transaction()
         stop_all = is_stop_all_enabled(db)
 
         # Always start with fresh market + reverse match context
@@ -466,6 +886,14 @@ class AISalesDirector:
             "stop_all": stop_all,
         }
 
+        # Release the read-only snapshot transaction before any outbound planner HTTP call
+        # without ever committing or discarding a caller's pre-existing transaction/writes.
+        if not caller_had_tx and db.in_transaction() and not (db.new or db.dirty or db.deleted):
+            db.rollback()
+
+        self._last_planner_status = "UNAVAILABLE"
+        self._last_planner_reason = None
+        self._last_planner_rejected_count = 0
         llm_plan = self._plan_with_9router_llm(goal=goal, context_snapshot=context_snapshot)
         decisions: list[dict[str, Any]] = []
 
@@ -474,14 +902,22 @@ class AISalesDirector:
             "analyze_catalog_and_demand",
             "find_reverse_demand_matches",
             "generate_spec_card",
-            "search_pancake_memory",
             "send_owner_briefing",
         }
 
         planned_actions: list[dict[str, Any]] = []
-        if llm_plan:
+        used_llm_planner = llm_plan is not None
+        if llm_plan is not None:
+            planner_status = (
+                self._last_planner_status
+                if self._last_planner_status != "UNAVAILABLE"
+                else ("VALID_PLAN" if llm_plan else "NO_ACTION")
+            )
+            planner_reason = self._last_planner_reason
             planned_actions = llm_plan
         else:
+            planner_status = "UNAVAILABLE"
+            planner_reason = self._last_planner_reason
             # Deterministic Autonomous Planner (works 100% offline & as reliable fallback)
             planned_actions.append(
                 {
@@ -547,9 +983,36 @@ class AISalesDirector:
             )
 
         for act in planned_actions:
-            t_name = str(act["tool_name"])
-            t_args = dict(act.get("arguments") or {})
+            raw_t_name = act.get("tool_name")
+            raw_t_args = act.get("arguments")
             t_reason = str(act.get("reasoning") or "")
+            try:
+                t_name, t_args = validate_tool_invocation(raw_t_name, raw_t_args)
+            except ValueError as exc:
+                row = self._record_decision(
+                    db,
+                    cycle_id=cycle_id,
+                    tool_name=str(raw_t_name or "INVALID_TOOL")[:64],
+                    decision_type="REJECTED_INVALID_PLAN",
+                    reasoning=t_reason,
+                    payload={"raw_arguments_type": type(raw_t_args).__name__},
+                    execution_mode=level,
+                    status="FAILED",
+                    result={"ok": False, "error": str(exc)},
+                    target_entity_id=act.get("target_entity_id"),
+                    account_id=act.get("account_id"),
+                )
+                db.commit()
+                decisions.append(
+                    {
+                        "id": row.id,
+                        "tool_name": row.tool_name,
+                        "status": row.status,
+                        "reasoning": row.reasoning,
+                    }
+                )
+                continue
+
             should_exec = (
                 level == "FULL_AUTO"
                 or (level == "SEMI_AUTO" and (t_name in safe_auto_tools or t_name in ("draft_proactive_outreach", "schedule_or_run_followups")))
@@ -558,8 +1021,8 @@ class AISalesDirector:
                 should_exec = False
 
             if should_exec:
-                res = self.execute_tool(db, tool_name=t_name, arguments=t_args, autonomy_level=level)
-                status_val = "EXECUTED" if res.get("ok", True) else "FAILED"
+                # Persist decision as EXECUTING BEFORE any side effect so a rollback in this or a
+                # subsequent tool can never erase prior decision audits.
                 row = self._record_decision(
                     db,
                     cycle_id=cycle_id,
@@ -568,10 +1031,62 @@ class AISalesDirector:
                     reasoning=t_reason,
                     payload=t_args,
                     execution_mode=level,
-                    status=status_val,
-                    result=res,
+                    status="EXECUTING",
+                    result=None,
                     target_entity_id=act.get("target_entity_id"),
                     account_id=act.get("account_id"),
+                )
+                decision_id = row.id
+                db.commit()
+
+                try:
+                    res = self.execute_tool(db, tool_name=t_name, arguments=t_args, autonomy_level=level)
+                except Exception as exc:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    res = {
+                        "ok": False,
+                        "uncertain": True,
+                        "error": f"TOOL_EXECUTION_ERROR:{type(exc).__name__}:{exc}",
+                    }
+                    status_val = "UNCERTAIN"
+                else:
+                    if not isinstance(res, dict):
+                        res = {"ok": False, "error": "INVALID_TOOL_OUTPUT:must_be_dict"}
+                        status_val = "FAILED"
+                    elif res.get("ok") is True:
+                        status_val = "EXECUTED"
+                    elif res.get("uncertain") is True or str(res.get("error") or "").startswith(
+                        "TOOL_EXECUTION_ERROR:"
+                    ):
+                        status_val = "UNCERTAIN"
+                    else:
+                        status_val = "FAILED"
+
+                db.execute(
+                    update(AIAgentDecision)
+                    .where(
+                        AIAgentDecision.id == decision_id,
+                        AIAgentDecision.status == "EXECUTING",
+                    )
+                    .values(
+                        status=status_val,
+                        result_json=json.dumps(res, ensure_ascii=False),
+                        executed_at=utcnow(),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                db.commit()
+                decisions.append(
+                    {
+                        "id": decision_id,
+                        "tool_name": t_name,
+                        "status": status_val,
+                        "reasoning": t_reason,
+                        "blocked_by_stop_all": bool(isinstance(res, dict) and res.get("blocked_by_stop_all")),
+                    }
                 )
             else:
                 row = self._record_decision(
@@ -587,27 +1102,57 @@ class AISalesDirector:
                     target_entity_id=act.get("target_entity_id"),
                     account_id=act.get("account_id"),
                 )
-            decisions.append(
-                {
-                    "id": row.id,
-                    "tool_name": row.tool_name,
-                    "status": row.status,
-                    "reasoning": row.reasoning,
-                }
-            )
+                db.commit()
+                decisions.append(
+                    {
+                        "id": row.id,
+                        "tool_name": row.tool_name,
+                        "status": row.status,
+                        "reasoning": row.reasoning,
+                    }
+                )
+
+        failed_decisions_count = sum(1 for d in decisions if d["status"] in ("FAILED", "UNCERTAIN"))
+        uncertain_decisions_count = sum(1 for d in decisions if d["status"] == "UNCERTAIN")
+        stop_all_blocked_count = sum(
+            1 for d in decisions if d["status"] == "FAILED" and d.get("blocked_by_stop_all")
+        )
+        if planner_status == "REJECTED_MALFORMED":
+            cycle_ok = False
+            audit_result = "PLANNER_REJECTED"
+        elif planner_status == "NO_ACTION" and not decisions:
+            cycle_ok = True
+            audit_result = "NO_ACTION"
+        elif (
+            failed_decisions_count > 0
+            and uncertain_decisions_count == 0
+            and stop_all_blocked_count == failed_decisions_count
+        ):
+            cycle_ok = True
+            audit_result = "BLOCKED_STOP_ALL"
+        elif failed_decisions_count > 0:
+            cycle_ok = True
+            audit_result = "PARTIAL_FAILURE"
+        else:
+            cycle_ok = True
+            audit_result = "SUCCEEDED"
 
         db.add(
             AuditLog(
                 actor="ai_sales_director",
                 action="AI_DIRECTOR_CYCLE",
-                result="SUCCEEDED",
+                result=audit_result,
                 details_json=json.dumps(
                     {
                         "cycle_id": cycle_id,
                         "autonomy_level": level,
                         "goal": goal[:200],
                         "decisions_count": len(decisions),
-                        "used_llm_planner": bool(llm_plan),
+                        "failed_decisions_count": failed_decisions_count,
+                        "used_llm_planner": used_llm_planner,
+                        "planner_status": planner_status,
+                        "planner_reason": planner_reason,
+                        "planner_rejected_count": self._last_planner_rejected_count,
                     },
                     ensure_ascii=False,
                 ),
@@ -616,14 +1161,23 @@ class AISalesDirector:
         )
         db.commit()
 
-        return {
-            "ok": True,
+        out: dict[str, Any] = {
+            "ok": cycle_ok,
             "cycle_id": cycle_id,
             "autonomy_level": level,
-            "used_llm_planner": bool(llm_plan),
+            "used_llm_planner": used_llm_planner,
+            "planner_status": planner_status,
+            "planner_reason": planner_reason,
+            "audit_result": audit_result,
             "decisions_count": len(decisions),
             "decisions": decisions,
         }
+        if not cycle_ok:
+            if audit_result == "BLOCKED_STOP_ALL":
+                out["error"] = "STOP_ALL_ACTIVE"
+            else:
+                out["error"] = f"PLANNER_REJECTED:{planner_reason or 'malformed'}"
+        return out
 
     def approve_and_execute_decision(
         self,
@@ -631,27 +1185,149 @@ class AISalesDirector:
         *,
         decision_id: str,
     ) -> dict[str, Any]:
-        row = db.get(AIAgentDecision, decision_id)
-        if row is None:
-            raise ValueError(f"Decision {decision_id} not found")
-        if row.status not in ("PROPOSED", "FAILED"):
-            return {"ok": False, "error": f"Decision is already {row.status}"}
-        try:
-            args = json.loads(row.payload_json or "{}")
-        except Exception:
-            args = {}
-        res = self.execute_tool(db, tool_name=row.tool_name, arguments=args, autonomy_level="FULL_AUTO")
-        row.status = "APPROVED" if res.get("ok", True) else "FAILED"
-        row.result_json = json.dumps(res, ensure_ascii=False)
-        row.executed_at = utcnow()
+        """
+        Atomically claim a `PROPOSED` decision (`PROPOSED -> EXECUTING`) in DB before executing
+        any side effect, release the claim transaction prior to tool invocation, and finalize to
+        `APPROVED` / `FAILED` / `UNCERTAIN`. Never replays FAILED, EXECUTING, UNCERTAIN, or
+        already executed decisions.
+        """
+        now_claim = utcnow()
+        claim = cast(
+            CursorResult[Any],
+            db.execute(
+                update(AIAgentDecision)
+                .where(
+                    AIAgentDecision.id == decision_id,
+                    AIAgentDecision.status == "PROPOSED",
+                )
+                .values(status="EXECUTING", executed_at=now_claim)
+                .execution_options(synchronize_session=False)
+            ),
+        )
         db.commit()
-        return {"ok": bool(res.get("ok", True)), "decision_id": row.id, "status": row.status, "result": res}
+
+        if (claim.rowcount or 0) != 1:
+            current = (
+                db.execute(
+                    select(AIAgentDecision)
+                    .where(AIAgentDecision.id == decision_id)
+                    .execution_options(populate_existing=True)
+                )
+                .scalar_one_or_none()
+            )
+            if current is None:
+                raise ValueError(f"Decision {decision_id} not found")
+            return {
+                "ok": False,
+                "decision_id": current.id,
+                "status": current.status,
+                "error": f"CANNOT_APPROVE_STATUS:{current.status}",
+            }
+
+        row = (
+            db.execute(
+                select(AIAgentDecision)
+                .where(AIAgentDecision.id == decision_id)
+                .execution_options(populate_existing=True)
+            )
+            .scalar_one()
+        )
+        tool_name = row.tool_name
+        raw_payload = row.payload_json
+        if db.in_transaction() and not (db.new or db.dirty or db.deleted):
+            db.rollback()
+
+        try:
+            args = json.loads(raw_payload or "")
+        except Exception:
+            args = None
+
+        if not isinstance(args, dict):
+            res: dict[str, Any] = {"ok": False, "error": "INVALID_DECISION_PAYLOAD:must_be_json_object"}
+            final_status = "FAILED"
+        else:
+            try:
+                tool_res = self.execute_tool(
+                    db,
+                    tool_name=tool_name,
+                    arguments=args,
+                    autonomy_level="FULL_AUTO",
+                )
+            except Exception as exc:
+                # Claim EXECUTING is already committed; rollback only clears any poisoned session state.
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                res = {"ok": False, "error": f"TOOL_EXECUTION_ERROR:{type(exc).__name__}:{exc}"}
+                final_status = "UNCERTAIN"
+            else:
+                if not isinstance(tool_res, dict):
+                    res = {"ok": False, "error": "INVALID_TOOL_OUTPUT:must_be_dict"}
+                    final_status = "FAILED"
+                elif tool_res.get("ok") is True:
+                    res = tool_res
+                    final_status = "APPROVED"
+                elif tool_res.get("uncertain") is True or str(tool_res.get("error") or "").startswith(
+                    "TOOL_EXECUTION_ERROR:"
+                ):
+                    res = tool_res
+                    final_status = "UNCERTAIN"
+                else:
+                    res = tool_res
+                    final_status = "FAILED"
+
+        db.execute(
+            update(AIAgentDecision)
+            .where(
+                AIAgentDecision.id == decision_id,
+                AIAgentDecision.status == "EXECUTING",
+            )
+            .values(
+                status=final_status,
+                result_json=json.dumps(res, ensure_ascii=False),
+                executed_at=utcnow(),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
+        return {
+            "ok": final_status == "APPROVED",
+            "decision_id": decision_id,
+            "status": final_status,
+            "result": res,
+        }
 
     def reject_decision(self, db: Session, *, decision_id: str) -> dict[str, Any]:
-        row = db.get(AIAgentDecision, decision_id)
-        if row is None:
-            raise ValueError(f"Decision {decision_id} not found")
-        row.status = "REJECTED"
-        row.executed_at = utcnow()
+        """Atomically reject only a `PROPOSED` decision (`PROPOSED -> REJECTED`)."""
+        upd = cast(
+            CursorResult[Any],
+            db.execute(
+                update(AIAgentDecision)
+                .where(
+                    AIAgentDecision.id == decision_id,
+                    AIAgentDecision.status == "PROPOSED",
+                )
+                .values(status="REJECTED", executed_at=utcnow())
+                .execution_options(synchronize_session=False)
+            ),
+        )
         db.commit()
-        return {"ok": True, "decision_id": row.id, "status": row.status}
+        if (upd.rowcount or 0) != 1:
+            current = (
+                db.execute(
+                    select(AIAgentDecision)
+                    .where(AIAgentDecision.id == decision_id)
+                    .execution_options(populate_existing=True)
+                )
+                .scalar_one_or_none()
+            )
+            if current is None:
+                raise ValueError(f"Decision {decision_id} not found")
+            return {
+                "ok": False,
+                "decision_id": current.id,
+                "status": current.status,
+                "error": f"CANNOT_REJECT_STATUS:{current.status}",
+            }
+        return {"ok": True, "decision_id": decision_id, "status": "REJECTED"}

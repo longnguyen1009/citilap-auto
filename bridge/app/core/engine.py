@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Unpack
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, inspect, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, CursorResult, Result
@@ -33,6 +33,7 @@ from app.core.models import (
     SystemFlag,
     Task,
     TaskOrigin,
+    TaskSchedule,
     TaskStatus,
     TaskType,
     utcnow,
@@ -903,16 +904,47 @@ def post_restore_quarantine(
     return quarantined_count
 
 
+def _has_task_schedules_table(session: Session) -> bool:
+    """
+    Check whether auxiliary `task_schedules` table exists using the session's active connection
+    (never opens a second pooled connection while holding row locks, and NEVER swallows
+    introspection errors to fail-open).
+    """
+    conn = session.connection()
+    return bool(inspect(conn).has_table(TaskSchedule.__tablename__))
+
+
+def _task_declares_delayed_schedule(task: Task) -> bool:
+    """Return True if task.payload_json declares a non-zero stagger_seconds or explicit due_at."""
+    raw = task.payload_json
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    raw_stagger = payload.get("stagger_seconds")
+    if isinstance(raw_stagger, (int, float)) and not isinstance(raw_stagger, bool) and raw_stagger > 0:
+        return True
+    raw_due = payload.get("due_at")
+    return isinstance(raw_due, str) and bool(raw_due.strip())
+
+
 def lease_next_task(
     session: Session,
     account_id: str,
     worker_id: str,
     lease_seconds: int = 30,
     allowed_types: list[str] | None = None,
+    now: datetime | None = None,
 ) -> LeasedTask | None:
     """
     Atomically claim the highest-priority PENDING task for account_id using SKIP LOCKED.
     First expires overdue tasks and reclaims expired LEASED tasks.
+    Skips delayed tasks whose `TaskSchedule.due_at > now`, and fails closed if a task
+    declares stagger/due_at metadata without a matching `TaskSchedule` row.
     """
     if not isinstance(worker_id, str) or not worker_id.strip():
         raise ValueError("Non-blank worker_id is required to lease task")
@@ -933,12 +965,17 @@ def lease_next_task(
     if not acc or acc.stop_flag or acc.status != AccountStatus.ACTIVE.value:
         return None
 
-    now = utcnow()
+    now_utc = _as_utc(now) if now is not None else utcnow()
+    assert now_utc is not None
+    has_sched_table = _has_task_schedules_table(session)
     conditions = [
         Task.account_id == account_id,
         Task.status == TaskStatus.PENDING.value,
-        or_(Task.deadline_at.is_(None), Task.deadline_at > now),
+        or_(Task.deadline_at.is_(None), Task.deadline_at > now_utc),
     ]
+    if has_sched_table:
+        not_due_subq = select(TaskSchedule.task_id).where(TaskSchedule.due_at > now_utc)
+        conditions.append(~Task.id.in_(not_due_subq))
     if allowed_types:
         conditions.append(Task.type.in_(allowed_types))
 
@@ -954,7 +991,27 @@ def lease_next_task(
     if task is None:
         return None
 
-    until = utcnow() + timedelta(seconds=lease_seconds)
+    # Fail closed if task payload declares delayed schedule but schedule table/row is missing:
+    # transition to CANCELLED_STALE so a broken task never head-of-line blocks healthy tasks.
+    if _task_declares_delayed_schedule(task):
+        sched_missing = not has_sched_table
+        if not sched_missing:
+            sched_row = (
+                session.execute(
+                    select(TaskSchedule)
+                    .where(TaskSchedule.task_id == task.id)
+                    .execution_options(populate_existing=True)
+                )
+                .scalar_one_or_none()
+            )
+            sched_missing = sched_row is None
+        if sched_missing:
+            task.status = TaskStatus.CANCELLED_STALE.value
+            task.error_message = "TASK_SCHEDULE_MISSING"
+            session.commit()
+            return None
+
+    until = now_utc + timedelta(seconds=lease_seconds)
     task.status = TaskStatus.LEASED.value
     task.lease_owner = worker_id
     task.lease_generation = (task.lease_generation or 0) + 1
@@ -1030,6 +1087,7 @@ def authorize_dispatch(
     account_lock_generation: int,
     current_policy_version: str | None = None,
     pre_send_catalog_validator: Callable[[Task], tuple[bool, str | None]] | None = None,
+    now: datetime | None = None,
 ) -> tuple[bool, str]:
     """
     05-data-and-contracts.md §2.3 & §4.2 TRANSACTION B: authorize_dispatch (IMP-02 + IMP-03 + IMP-07a)
@@ -1144,7 +1202,8 @@ def authorize_dispatch(
             return False, "TASK_PROBE_MISMATCH"
 
     # 2. Capture timestamp AFTER acquiring locks, then validate lease & account lock BEFORE any mutation
-    now_locked = utcnow()
+    now_locked = _as_utc(now) if now is not None else utcnow()
+    assert now_locked is not None
     lease_ok, lease_reason = _verify_worker_lease_and_lock(
         task,
         acc_lock,
@@ -1165,6 +1224,29 @@ def authorize_dispatch(
     if not acc or acc.stop_flag or acc.status != AccountStatus.ACTIVE.value:
         session.rollback()
         return False, "ACCOUNT_STOPPED_OR_INACTIVE"
+
+    # 3b. Enforce persistent TaskSchedule due_at (fail closed on missing schedule metadata or introspection error)
+    has_sched_table = _has_task_schedules_table(session)
+    if has_sched_table:
+        task_sched = (
+            session.execute(
+                select(TaskSchedule)
+                .where(TaskSchedule.task_id == task.id)
+                .execution_options(populate_existing=True)
+            )
+            .scalar_one_or_none()
+        )
+        if task_sched is not None:
+            due_utc = _as_utc(task_sched.due_at)
+            if due_utc is not None and due_utc > now_locked:
+                session.rollback()
+                return False, "TASK_NOT_DUE_YET"
+        elif _task_declares_delayed_schedule(task):
+            session.rollback()
+            return False, "TASK_SCHEDULE_MISSING"
+    elif _task_declares_delayed_schedule(task):
+        session.rollback()
+        return False, "TASK_SCHEDULE_MISSING"
 
     # 4. Conversation-scoped AI gate (R3-01, R4-03)
     if task.conversation_id:

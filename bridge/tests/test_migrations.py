@@ -338,7 +338,17 @@ def test_alembic_sqlite_upgrade_data_preservation_nullability_and_roundtrip(
         assert cols_0002["tokens_out"]["nullable"] is True
 
         with SessionFactory() as sess:
-            assert sess.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0002_ai_usage_nullable"
+            assert (
+                sess.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0003_autosale_auxiliary_tables"
+            )
+            for aux_tbl in (
+                "task_schedules",
+                "attribution_mentions",
+                "attribution_won_orders",
+                "automation_job_states",
+            ):
+                assert insp_head.has_table(aux_tbl)
             assert sess.get(Account, "acc_mig_1") is not None
             assert sess.get(FacebookGroup, "grp_mig_1") is not None
             assert sess.get(Task, "tsk_mig_1") is not None

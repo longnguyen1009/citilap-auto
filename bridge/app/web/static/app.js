@@ -625,6 +625,7 @@
     const previewImg = $("#sc-preview-img");
     const previewBtn = $("#sc-preview-btn");
     const dlLink = $("#sc-download-link");
+    const scStatus = $("#sc-status");
 
     const buildUrl = (download = false) => {
       const sku = skuSel ? skuSel.value : "";
@@ -637,10 +638,30 @@
     };
 
     const refreshPreview = () => {
-      if (!skuSel || !skuSel.value) return;
-      if (previewImg) previewImg.src = buildUrl(false);
+      if (!skuSel || !skuSel.value) {
+        if (scStatus) scStatus.textContent = "Chưa có mã SKU CON_HANG trong kho để tạo Spec-Card.";
+        return;
+      }
+      if (scStatus) scStatus.textContent = "Đang tạo ảnh Spec-Card từ dữ liệu kho...";
+      if (previewImg) {
+        previewImg.hidden = false;
+        previewImg.src = buildUrl(false);
+      }
       if (dlLink) dlLink.href = buildUrl(true);
     };
+
+    if (previewImg) {
+      previewImg.addEventListener("load", () => {
+        if (scStatus) scStatus.textContent = "Đã tải ảnh Spec-Card khớp dữ liệu kho.";
+      });
+      previewImg.addEventListener("error", () => {
+        previewImg.hidden = true;
+        if (scStatus) {
+          scStatus.textContent =
+            "Không thể tạo ảnh Spec-Card (kho có thể đang cũ CATALOG_STALE hoặc mã máy không còn CON_HANG).";
+        }
+      });
+    }
 
     if (previewBtn) previewBtn.addEventListener("click", refreshPreview);
     if (skuSel) skuSel.addEventListener("change", refreshPreview);
@@ -656,8 +677,13 @@
       const form = $(formId);
       const out = $(outId);
       if (!form || !out) return;
+      const submitBtn = form.querySelector('button[type="submit"]');
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.setAttribute("aria-busy", "true");
+        }
         out.textContent = "Đang tính toán từ dữ liệu kho...";
         const fd = new FormData(form);
         fd.set("csrf_token", csrfVal);
@@ -667,15 +693,126 @@
             body: fd,
             headers: { Accept: "application/json" },
           });
-          const data = await res.json();
-          out.textContent = data.ok ? data.copy_text || JSON.stringify(data, null, 2) : `Lỗi: ${data.error || "Không hợp lệ"}`;
+          let data = null;
+          try {
+            data = await res.json();
+          } catch (_) {
+            data = null;
+          }
+          if (!res.ok) {
+            const errDetail = (data && (data.detail || data.error)) || `HTTP ${res.status}`;
+            out.textContent = `Lỗi hệ thống (${res.status}): ${errDetail}`;
+          } else if (data && data.ok) {
+            out.textContent = data.copy_text || JSON.stringify(data, null, 2);
+          } else {
+            out.textContent = `Lỗi dữ liệu: ${(data && (data.error || data.detail)) || "Không hợp lệ"}`;
+          }
         } catch (_) {
-          out.textContent = "Không thể kết nối tới Copilot API.";
+          out.textContent = "Không thể kết nối tới Copilot API. Vui lòng thử lại.";
+        } finally {
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.removeAttribute("aria-busy");
+          }
         }
       });
     };
     wireCopilot("#copilot-compare-form", "/api/autosale/copilot/compare", "#copilot-compare-out");
     wireCopilot("#copilot-installment-form", "/api/autosale/copilot/installment", "#copilot-installment-out");
     wireCopilot("#copilot-tradein-form", "/api/autosale/copilot/tradein", "#copilot-tradein-out");
+  }
+
+  /* ==================== Copy Draft Only (Never Auto-Send) & Anti-Double-Submit ==================== */
+  async function copyDraftToClipboard(text) {
+    const clean = (text || "").trim();
+    if (!clean) {
+      showToast("Chưa có nội dung nháp để sao chép.");
+      return;
+    }
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(clean);
+      }
+      showToast("Đã sao chép bản nháp — dán vào Inbox để kiểm tra trước khi gửi (KHÔNG tự động gửi).");
+    } catch (_) {
+      showToast("Không thể truy cập clipboard — hãy bôi đen và sao chép thủ công.");
+    }
+  }
+
+  for (const btn of $$("[data-copy-target]")) {
+    btn.addEventListener("click", () => {
+      const sel = btn.getAttribute("data-copy-target");
+      const targetEl = sel ? $(sel) : null;
+      copyDraftToClipboard(targetEl ? targetEl.textContent : "");
+    });
+  }
+
+  for (const btn of $$("[data-copy-text]")) {
+    btn.addEventListener("click", () => {
+      copyDraftToClipboard(btn.getAttribute("data-copy-text") || "");
+    });
+  }
+
+  /* ==================== KB Retrieval Diagnostics (/ai-hub?tab=memory) ==================== */
+  const kbDiagForm = $("#kb-diagnose-form");
+  const kbDiagOut = $("#kb-diagnose-out");
+  if (kbDiagForm && kbDiagOut) {
+    kbDiagForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = kbDiagForm.querySelector('button[type="submit"]');
+      if (btn) {
+        btn.disabled = true;
+        btn.setAttribute("aria-busy", "true");
+      }
+      kbDiagOut.textContent = "Đang chẩn đoán truy xuất Semantic KB...";
+      const fd = new FormData(kbDiagForm);
+      fd.set("csrf_token", kbDiagForm.getAttribute("data-csrf") || "");
+      try {
+        const res = await fetch("/api/autosale/kb/diagnose", {
+          method: "POST",
+          body: fd,
+          headers: { Accept: "application/json" },
+        });
+        const data = await res.json();
+        if (!res.ok || !data || !data.ok) {
+          kbDiagOut.textContent = `Lỗi chẩn đoán: ${(data && (data.detail || data.error)) || `HTTP ${res.status}`}`;
+        } else {
+          const lines = [
+            `Chẩn đoán: ${data.diagnosis} · Tổng mẫu đã duyệt: ${data.total_approved_examples} · Thời gian: ${data.timings_ms ? data.timings_ms.total : 0}ms`,
+          ];
+          if (data.expected) {
+            lines.push(`Kỳ vọng "${data.expected.expected_text}": ${data.expected.verdict}`);
+          }
+          if (Array.isArray(data.results) && data.results.length > 0) {
+            lines.push("");
+            for (const r of data.results) {
+              const tag = r.passed_threshold ? "PASS" : "BELOW_THRESHOLD";
+              lines.push(`#${r.rank} [${tag} · ${(r.similarity * 100).toFixed(1)}% · ${r.category}] Khách: ${r.customer_question} -> CitiLap: ${r.sale_answer}`);
+            }
+          } else {
+            lines.push("Không có mẫu KB nào khớp với truy vấn này.");
+          }
+          kbDiagOut.textContent = lines.join("\n");
+        }
+      } catch (_) {
+        kbDiagOut.textContent = "Không thể kết nối tới API chẩn đoán KB.";
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.removeAttribute("aria-busy");
+        }
+      }
+    });
+  }
+
+  for (const form of $$('form[method="post"]')) {
+    if (form.id && (form.id.startsWith("copilot-") || form.id === "kb-diagnose-form")) continue;
+    form.addEventListener("submit", () => {
+      const btn = form.querySelector('button[type="submit"]');
+      if (btn && !btn.disabled) {
+        btn.disabled = true;
+        btn.setAttribute("aria-busy", "true");
+      }
+    });
   }
 })();

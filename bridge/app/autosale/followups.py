@@ -4,26 +4,77 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 
+from sqlalchemy import select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
+from app.autosale.brand_policy import CITILAP_BRAND
 from app.catalog.adapter import CatalogAdapter
 from app.core.engine import is_stop_all_enabled
 from app.core.models import (
     Account,
+    AccountStatus,
     Conversation,
     FollowUpSchedule,
     HandoffState,
     Message,
+    MessengerMode,
     OutboundDispatch,
     SenderOrigin,
+    SyncState,
     Task,
     TaskOrigin,
     TaskStatus,
     TaskType,
     utcnow,
 )
+
+CANCELLABLE_FOLLOWUP_STATUSES: tuple[str, ...] = (
+    "SCHEDULED",
+    "DRAFT_CREATED",
+    "QUEUED",
+)
+
+
+def _cancel_queued_task_for_followup(db: Session, *, followup_id: str, reason: str) -> int:
+    """
+    Conditionally cancel PENDING/LEASED outbound task created for a follow-up schedule
+    directly at DB write time. Never overwrites SENDING / UNCERTAIN / SUCCEEDED tasks.
+    """
+    idem_key = f"followup:{followup_id}"
+    upd = cast(
+        CursorResult[Any],
+        db.execute(
+            update(Task)
+            .where(
+                Task.idempotency_key == idem_key,
+                Task.status.in_([TaskStatus.PENDING.value, TaskStatus.LEASED.value]),
+            )
+            .values(
+                status=TaskStatus.CANCELLED_STALE.value,
+                error_message=f"FollowUp cancelled: {reason}",
+            )
+            .execution_options(synchronize_session=False)
+        ),
+    )
+    cancelled_tasks = int(upd.rowcount or 0)
+    if cancelled_tasks > 0:
+        cancelled_task_ids = select(Task.id).where(
+            Task.idempotency_key == idem_key,
+            Task.status == TaskStatus.CANCELLED_STALE.value,
+        )
+        db.execute(
+            update(OutboundDispatch)
+            .where(
+                OutboundDispatch.task_id.in_(cancelled_task_ids),
+                OutboundDispatch.delivery_status == "queued",
+            )
+            .values(delivery_status="cancelled")
+            .execution_options(synchronize_session=False)
+        )
+    return cancelled_tasks
 
 
 def schedule_followups_for_conversation(
@@ -33,33 +84,65 @@ def schedule_followups_for_conversation(
     step1_hours: int = 24,
     step2_hours: int = 72,
 ) -> list[FollowUpSchedule]:
-    """Create 24h (step 1) and 72h (step 2) follow-up schedules for a non-closed conversation."""
-    conv = db.get(Conversation, conversation_id)
-    if conv is None:
+    """
+    Create 24h (step 1) and 72h (step 2) follow-up schedules for a non-closed conversation.
+    Acquires a native DB write lock on the Conversation row (no-op UPDATE preserving
+    context_version/handoff_version) as the first statement so concurrent callers on both
+    SQLite and PostgreSQL are serialized before reading existing steps.
+    """
+    lock_res = cast(
+        CursorResult[Any],
+        db.execute(
+            update(Conversation)
+            .where(Conversation.id == conversation_id)
+            .values(id=Conversation.id)
+            .execution_options(synchronize_session=False)
+        ),
+    )
+    if (lock_res.rowcount or 0) != 1:
+        db.rollback()
         raise ValueError(f"Conversation {conversation_id} not found")
+
+    conv = (
+        db.execute(
+            select(Conversation)
+            .where(Conversation.id == conversation_id)
+            .execution_options(populate_existing=True)
+        )
+        .scalar_one()
+    )
     if conv.lead_outcome in ("WON", "LOST"):
+        db.rollback()
+        return []
+    if (conv.external_thread_id or "").startswith(("draft_post:", "proactive_")):
+        db.rollback()
         return []
 
+    # Single cadence per conversation: any step that has ever existed (active, queued, sent,
+    # or cancelled by reply/outcome/manual) is treated as already handled and never recreated.
     existing_steps = {
         row.step_number
         for row in db.query(FollowUpSchedule)
-        .filter(
-            FollowUpSchedule.conversation_id == conv.id,
-            FollowUpSchedule.status.in_(["SCHEDULED", "DRAFT_CREATED"]),
-        )
+        .filter(FollowUpSchedule.conversation_id == conv.id)
         .all()
     }
+    from app.autosale.schedule import calculate_next_valid_send_time
+
     now = utcnow()
     created: list[FollowUpSchedule] = []
     for step_num, hours in ((1, step1_hours), (2, step2_hours)):
         if step_num in existing_steps:
             continue
+        raw_due = now + timedelta(hours=hours)
+        valid_due = calculate_next_valid_send_time(
+            db, account_id=conv.account_id, base_utc=raw_due
+        )
         item = FollowUpSchedule(
             id=f"fup_{uuid.uuid4().hex[:10]}",
             conversation_id=conv.id,
             account_id=conv.account_id,
             step_number=step_num,
-            due_at=now + timedelta(hours=hours),
+            due_at=valid_due,
             status="SCHEDULED",
             created_at=now,
             updated_at=now,
@@ -68,7 +151,63 @@ def schedule_followups_for_conversation(
         created.append(item)
     if created:
         db.commit()
+    else:
+        db.rollback()
     return created
+
+
+def cancel_followup_schedule(
+    db: Session,
+    *,
+    followup_id: str,
+    reason: str = "OWNER_CANCELLED",
+    commit: bool = True,
+) -> tuple[FollowUpSchedule | None, bool]:
+    """
+    Conditionally cancel a single follow-up schedule at DB write time if it is in a
+    cancellable state (SCHEDULED/DRAFT_CREATED/QUEUED), and conditionally cancel any
+    PENDING/LEASED outbound task associated with it (never overwriting SENDING/UNCERTAIN).
+    Returns (row, cancelled_bool).
+    """
+    now = utcnow()
+    target_status = (
+        "CANCELLED_CUSTOMER_REPLIED"
+        if reason == "CUSTOMER_REPLIED"
+        else "CANCELLED_OUTCOME"
+        if reason in ("WON", "LOST")
+        else "CANCELLED_MANUAL"
+    )
+    upd = cast(
+        CursorResult[Any],
+        db.execute(
+            update(FollowUpSchedule)
+            .where(
+                FollowUpSchedule.id == followup_id,
+                FollowUpSchedule.status.in_(CANCELLABLE_FOLLOWUP_STATUSES),
+            )
+            .values(
+                status=target_status,
+                cancel_reason=reason,
+                updated_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        ),
+    )
+    did_cancel = (upd.rowcount or 0) == 1
+    if did_cancel:
+        _cancel_queued_task_for_followup(db, followup_id=followup_id, reason=reason)
+        if commit:
+            db.commit()
+
+    row = (
+        db.execute(
+            select(FollowUpSchedule)
+            .where(FollowUpSchedule.id == followup_id)
+            .execution_options(populate_existing=True)
+        )
+        .scalar_one_or_none()
+    )
+    return row, did_cancel
 
 
 def cancel_followups_for_conversation(
@@ -76,60 +215,105 @@ def cancel_followups_for_conversation(
     *,
     conversation_id: str,
     reason: str = "CUSTOMER_REPLIED",
+    commit: bool = True,
 ) -> int:
-    """Cancel all pending/draft follow-ups immediately when customer replies or deal closes."""
-    rows = (
-        db.query(FollowUpSchedule)
-        .filter(
-            FollowUpSchedule.conversation_id == conversation_id,
-            FollowUpSchedule.status.in_(["SCHEDULED", "DRAFT_CREATED"]),
-        )
-        .all()
-    )
+    """Conditionally cancel all pending/draft/queued follow-ups when customer replies or deal closes."""
+    candidate_ids = [
+        r[0]
+        for r in db.execute(
+            select(FollowUpSchedule.id).where(
+                FollowUpSchedule.conversation_id == conversation_id,
+                FollowUpSchedule.status.in_(CANCELLABLE_FOLLOWUP_STATUSES),
+            )
+        ).all()
+    ]
+    if not candidate_ids:
+        return 0
+
     now = utcnow()
-    for row in rows:
-        row.status = (
-            "CANCELLED_CUSTOMER_REPLIED"
-            if reason == "CUSTOMER_REPLIED"
-            else "CANCELLED_OUTCOME"
-            if reason in ("WON", "LOST")
-            else "CANCELLED_MANUAL"
+    target_status = (
+        "CANCELLED_CUSTOMER_REPLIED"
+        if reason == "CUSTOMER_REPLIED"
+        else "CANCELLED_OUTCOME"
+        if reason in ("WON", "LOST")
+        else "CANCELLED_MANUAL"
+    )
+    cancelled_count = 0
+    for fup_id in candidate_ids:
+        upd = cast(
+            CursorResult[Any],
+            db.execute(
+                update(FollowUpSchedule)
+                .where(
+                    FollowUpSchedule.id == fup_id,
+                    FollowUpSchedule.status.in_(CANCELLABLE_FOLLOWUP_STATUSES),
+                )
+                .values(
+                    status=target_status,
+                    cancel_reason=reason,
+                    updated_at=now,
+                )
+                .execution_options(synchronize_session=False)
+            ),
         )
-        row.cancel_reason = reason
-        row.updated_at = now
-    if rows:
+        if (upd.rowcount or 0) == 1:
+            cancelled_count += 1
+            _cancel_queued_task_for_followup(db, followup_id=fup_id, reason=reason)
+    if cancelled_count > 0 and commit:
         db.commit()
-    return len(rows)
+    return cancelled_count
 
 
 def _compose_followup_message(
     conv: Conversation,
     step_number: int,
     catalog_adapter: CatalogAdapter,
-) -> tuple[str, list[str]]:
-    sellable = catalog_adapter.get_sellable_items(limit=5)
+    *,
+    sellable_items: list[Any] | None = None,
+    policy_version: str | None = None,
+) -> tuple[str, list[str], dict[str, dict[str, Any]] | None, str]:
+    """
+    Compose a Truth-Guardrail grounded follow-up message using ONLY CatalogAdapter
+    CON_HANG items and canonical CITILAP_BRAND policies. Never fabricates stock counts,
+    weekdays, or unverified prior messages.
+    """
+    if sellable_items is None or policy_version is None:
+        snap = catalog_adapter.prepare_snapshot()
+        eff_policy_v = snap.policy_version if snap is not None else catalog_adapter.policy_version
+        sellable = catalog_adapter.get_sellable_items(limit=5)
+    else:
+        eff_policy_v = policy_version
+        sellable = sellable_items
     cust = conv.customer_name or "anh/chị"
+    brand_name = str(CITILAP_BRAND["brand_name"])
+    website = str(CITILAP_BRAND["website"]).replace("https://", "")
+    hn_addr = str(CITILAP_BRAND["locations"][0]["address"])
+    return_days = int(CITILAP_BRAND["warranty"]["return_days"])
+
     if sellable:
         top = sellable[0]
         price_str = f"{int(top.price_vnd):,}đ".replace(",", ".")
+        snapshot_map = {top.sku: top.commercial_fingerprint()}
         if step_number == 1:
             txt = (
-                f"Chào {cust}, hôm qua em có gửi thông tin máy bên CitiLap — hiện mẫu "
-                f"{top.model_name} ({price_str}) vẫn còn sẵn 1 cây đẹp tại shop. "
-                f"Anh/chị có cần em quay video test máy thực tế gửi xem trước không ạ?"
+                f"Chào {cust}, bên {brand_name} hiện đang sẵn hàng mẫu "
+                f"{top.model_name} ({top.specs_summary}) giá {price_str}. "
+                f"Anh/chị cần em gửi thêm thông tin chi tiết hoặc hỗ trợ chọn máy phù hợp cứ nhắn em nhé!"
             )
         else:
             txt = (
-                f"Chào {cust}, cuối tuần này anh/chị đã chọn được laptop ưng ý chưa ạ? "
-                f"Bên CitiLap (23/40 Tạ Quang Bửu · citilap.vn) hỗ trợ 1 đổi 1 trong 7 ngày, ship COD đồng kiểm toàn quốc "
-                f"và miễn phí nâng cấp/cài đặt tại shop — mẫu {top.model_name} ({price_str}) đang sẵn máy đẹp. Cần tư vấn thêm cứ nhắn em nhé!"
+                f"Chào {cust}, anh/chị đã chọn được mẫu laptop phù hợp chưa ạ? "
+                f"Bên {brand_name} ({hn_addr} · {website}) áp dụng đổi trả {return_days} ngày lỗi kỹ thuật NSX "
+                f"và hỗ trợ ship COD đồng kiểm toàn quốc — hiện mẫu {top.model_name} ({price_str}) đang sẵn hàng. "
+                f"Cần tư vấn thêm cứ nhắn em nhé!"
             )
-        return txt, [top.sku]
+        return txt, [top.sku], snapshot_map, eff_policy_v
+
     txt = (
         f"Chào {cust}, anh/chị đã chọn được mẫu laptop phù hợp chưa ạ? "
-        f"Nếu cần em tư vấn thêm cấu hình hoặc quay video máy thật thì cứ nhắn em nhé!"
+        f"Nếu cần bên {brand_name} tư vấn thêm cấu hình theo nhu cầu thì cứ nhắn em nhé!"
     )
-    return txt, []
+    return txt, [], None, eff_policy_v
 
 
 def process_due_followups(
@@ -140,109 +324,217 @@ def process_due_followups(
     limit: int = 10,
 ) -> dict[str, Any]:
     """
-    Process due `SCHEDULED` follow-ups:
+    Process due `SCHEDULED` follow-ups in a single atomic transaction per schedule:
+    - Prepares catalog snapshot BEFORE acquiring any DB row locks.
+    - Locks `Conversation` (`FOR UPDATE`) BEFORE claiming `FollowUpSchedule` (`SCHEDULED -> ...`)
+      to match inbound/dispatcher lock order and eliminate any gap for customer replies.
     - Cancels automatically if conversation is `WON` / `LOST`.
-    - Creates Truth-Guardrail grounded follow-up draft message in Bridge `Message` table.
-    - If `autonomous_send=True`, `STOP_ALL=FALSE`, and conversation is not `HUMAN_ACTIVE`,
-      queues a guarded `MESSENGER_SEND` task for outbound delivery.
+    - Blocks commercial outbound & stale price drafts when catalog snapshot is stale/unavailable.
+    - If `autonomous_send=True`, `STOP_ALL=FALSE`, Account is `ACTIVE` without `stop_flag` in
+      `AI_AUTO` mode, and conversation is `READY` + `AI_AUTO`, queues a guarded `MESSENGER_SEND`
+      task with full `catalog_snapshot_json` fingerprint and marks schedule `QUEUED` (not `SENT`).
     """
+    # Prepare catalog snapshot & sellable items BEFORE acquiring any DB row locks
+    snap = catalog_adapter.prepare_snapshot()
+    catalog_stale = snap is None or catalog_adapter.is_stale()
+    policy_version = snap.policy_version if snap is not None else catalog_adapter.policy_version
+    sellable_items = [] if catalog_stale else catalog_adapter.get_sellable_items(limit=5)
+
     now = utcnow()
-    due_rows = (
-        db.query(FollowUpSchedule)
-        .filter(
+    candidates = db.execute(
+        select(FollowUpSchedule.id, FollowUpSchedule.conversation_id)
+        .where(
             FollowUpSchedule.status == "SCHEDULED",
             FollowUpSchedule.due_at <= now,
         )
         .order_by(FollowUpSchedule.due_at.asc())
         .limit(limit)
-        .all()
-    )
+    ).all()
+
     processed: list[dict[str, Any]] = []
-    stop_all = is_stop_all_enabled(db)
+    blocked: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
 
-    for row in due_rows:
-        conv = db.get(Conversation, row.conversation_id)
-        if conv is None or conv.lead_outcome in ("WON", "LOST"):
-            row.status = "CANCELLED_OUTCOME"
-            row.cancel_reason = conv.lead_outcome if conv else "CONVERSATION_MISSING"
-            row.updated_at = now
-            processed.append({"id": row.id, "action": "CANCELLED"})
-            continue
-
-        draft_text, skus = _compose_followup_message(conv, row.step_number, catalog_adapter)
-        row.draft_text = draft_text
-        row.recommended_skus_json = json.dumps(skus)
-        row.updated_at = now
-
-        acc = db.get(Account, conv.account_id)
-        can_auto_queue = (
-            autonomous_send
-            and not stop_all
-            and acc is not None
-            and not acc.stop_flag
-            and conv.handoff_state != HandoffState.HUMAN_ACTIVE.value
-        )
-
-        if can_auto_queue:
-            task_id = f"tsk_fup_{uuid.uuid4().hex[:10]}"
-            disp_id = f"dsp_fup_{uuid.uuid4().hex[:10]}"
-            task = Task(
-                id=task_id,
-                account_id=conv.account_id,
-                conversation_id=conv.id,
-                origin=TaskOrigin.AI.value,
-                type=TaskType.MESSENGER_SEND.value,
-                priority=8,
-                idempotency_key=f"followup:{row.id}",
-                status=TaskStatus.PENDING.value,
-                payload_json=json.dumps(
-                    {
-                        "text": draft_text,
-                        "external_thread_id": conv.external_thread_id,
-                        "dispatch_id": disp_id,
-                    },
-                    ensure_ascii=False,
-                ),
-                referenced_skus_json=json.dumps(skus),
-                expected_handoff_v=conv.handoff_version,
-                expected_context_v=conv.context_version,
-                expected_policy_v=catalog_adapter.policy_version,
-                created_at=now,
+    for fup_id, conv_id in candidates:
+        try:
+            # Lock Conversation first (same lock order as sync.py inbound & engine.py dispatcher)
+            conv = (
+                db.execute(
+                    select(Conversation)
+                    .where(Conversation.id == conv_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                .scalar_one_or_none()
             )
-            db.add(task)
-            db.flush()
+            if catalog_stale and conv is not None and conv.lead_outcome not in ("WON", "LOST"):
+                db.rollback()
+                blocked.append(
+                    {
+                        "id": fup_id,
+                        "conversation_id": conv.id,
+                        "action": "BLOCKED_CATALOG_STALE",
+                    }
+                )
+                continue
+
+            # Atomic conditional claim INSIDE the same transaction (never commits intermediate PROCESSING)
+            claim = cast(
+                CursorResult[Any],
+                db.execute(
+                    update(FollowUpSchedule)
+                    .where(
+                        FollowUpSchedule.id == fup_id,
+                        FollowUpSchedule.status == "SCHEDULED",
+                        FollowUpSchedule.due_at <= now,
+                    )
+                    .values(status="PROCESSING", updated_at=now)
+                    .execution_options(synchronize_session=False)
+                ),
+            )
+            if (claim.rowcount or 0) != 1:
+                db.rollback()
+                continue
+
+            row = (
+                db.execute(
+                    select(FollowUpSchedule)
+                    .where(FollowUpSchedule.id == fup_id)
+                    .execution_options(populate_existing=True)
+                )
+                .scalar_one()
+            )
+            if conv is None or conv.lead_outcome in ("WON", "LOST"):
+                row.status = "CANCELLED_OUTCOME"
+                row.cancel_reason = conv.lead_outcome if conv else "CONVERSATION_MISSING"
+                row.updated_at = utcnow()
+                db.commit()
+                processed.append({"id": row.id, "action": "CANCELLED"})
+                continue
+
+            draft_text, skus, snapshot_map, eff_policy_v = _compose_followup_message(
+                conv,
+                row.step_number,
+                catalog_adapter,
+                sellable_items=sellable_items,
+                policy_version=policy_version,
+            )
+
+            stop_all = is_stop_all_enabled(db)
+            acc = (
+                db.execute(
+                    select(Account)
+                    .where(Account.id == conv.account_id)
+                    .execution_options(populate_existing=True)
+                )
+                .scalar_one_or_none()
+            )
+            can_auto_queue = (
+                autonomous_send
+                and not stop_all
+                and acc is not None
+                and acc.status == AccountStatus.ACTIVE.value
+                and not acc.stop_flag
+                and acc.messenger_mode == MessengerMode.AI_AUTO.value
+                and conv.sync_state == SyncState.READY.value
+                and conv.handoff_state == HandoffState.AI_AUTO.value
+            )
+
+            ts_now = utcnow()
+            row.draft_text = draft_text
+            row.recommended_skus_json = json.dumps(skus)
+            row.updated_at = ts_now
+
+            if can_auto_queue:
+                from app.autosale.smart_delay import try_acquire_contact_circuit
+
+                cb = try_acquire_contact_circuit(
+                    db,
+                    rule_key="followup_send",
+                    contact_key=conv.id,
+                    limit=3,
+                    window_seconds=3600,
+                    now_utc=ts_now,
+                    commit=False,
+                )
+                if not cb.allowed:
+                    can_auto_queue = False
+
+            if can_auto_queue:
+                task_id = f"tsk_fup_{uuid.uuid4().hex[:10]}"
+                disp_id = f"dsp_fup_{uuid.uuid4().hex[:10]}"
+                task = Task(
+                    id=task_id,
+                    account_id=conv.account_id,
+                    conversation_id=conv.id,
+                    origin=TaskOrigin.AI.value,
+                    type=TaskType.MESSENGER_SEND.value,
+                    priority=8,
+                    idempotency_key=f"followup:{row.id}",
+                    status=TaskStatus.PENDING.value,
+                    payload_json=json.dumps(
+                        {
+                            "text": draft_text,
+                            "external_thread_id": conv.external_thread_id,
+                            "dispatch_id": disp_id,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    referenced_skus_json=json.dumps(skus) if skus else None,
+                    catalog_snapshot_json=(
+                        json.dumps(snapshot_map, ensure_ascii=False) if snapshot_map else None
+                    ),
+                    expected_handoff_v=conv.handoff_version,
+                    expected_context_v=conv.context_version,
+                    expected_policy_v=eff_policy_v,
+                    created_at=ts_now,
+                )
+                db.add(task)
+                db.flush()
+                db.add(
+                    OutboundDispatch(
+                        dispatch_id=disp_id,
+                        task_id=task_id,
+                        channel_type=conv.channel_type,
+                        account_id=conv.account_id,
+                        source_id=f"br:{disp_id}",
+                        delivery_status="queued",
+                        created_at=ts_now,
+                    )
+                )
+                row.status = "QUEUED"
+                action_label = "QUEUED_AUTO_SEND"
+            else:
+                row.status = "DRAFT_CREATED"
+                action_label = "DRAFT_CREATED"
+
             db.add(
-                OutboundDispatch(
-                    dispatch_id=disp_id,
-                    task_id=task_id,
+                Message(
+                    id=f"msg_fup_{uuid.uuid4().hex[:10]}",
+                    conversation_id=conv.id,
                     channel_type=conv.channel_type,
                     account_id=conv.account_id,
-                    source_id=f"br:{disp_id}",
-                    delivery_status="queued",
-                    created_at=now,
+                    external_msg_id=f"m_fup_{row.id}",
+                    sender_origin=SenderOrigin.AI.value,
+                    source_id=f"br:followup:{row.id}",
+                    content_text=f"[AI FOLLOW-UP BƯỚC {row.step_number} — {action_label}]\n{draft_text}",
+                    created_at=ts_now,
                 )
             )
-            row.status = "SENT"
-            action_label = "QUEUED_AUTO_SEND"
-        else:
-            row.status = "DRAFT_CREATED"
-            action_label = "DRAFT_CREATED"
+            db.commit()
+            processed.append({"id": row.id, "conversation_id": conv.id, "action": action_label})
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            errors.append({"id": fup_id, "conversation_id": conv_id, "action": f"FAILED:{type(exc).__name__}"})
 
-        db.add(
-            Message(
-                id=f"msg_fup_{uuid.uuid4().hex[:10]}",
-                conversation_id=conv.id,
-                channel_type=conv.channel_type,
-                account_id=conv.account_id,
-                external_msg_id=f"m_fup_{row.id}",
-                sender_origin=SenderOrigin.AI.value,
-                source_id=f"br:followup:{row.id}",
-                content_text=f"[AI FOLLOW-UP BƯỚC {row.step_number} — {action_label}]\n{draft_text}",
-                created_at=now,
-            )
-        )
-        processed.append({"id": row.id, "conversation_id": conv.id, "action": action_label})
-
-    if due_rows:
-        db.commit()
-    return {"ok": True, "processed_count": len(processed), "items": processed}
+    has_failures = bool(errors) or (catalog_stale and bool(blocked))
+    return {
+        "ok": not has_failures,
+        "processed_count": len(processed),
+        "blocked_count": len(blocked),
+        "error_count": len(errors),
+        "items": processed + blocked + errors,
+    }

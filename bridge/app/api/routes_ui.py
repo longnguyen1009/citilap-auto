@@ -398,7 +398,7 @@ def leads_page(
     if db.query(Account).count() == 0:
         seed_initial_demo_data(db)
 
-    active_tab = "groups" if tab == "groups" else "leads"
+    active_tab = tab if tab in ("leads", "groups", "pipeline") else "leads"
     groups = db.query(FacebookGroup).order_by(FacebookGroup.id).all()
     groups_by_id = {g.id: g for g in groups}
     personal_accounts = (
@@ -530,11 +530,17 @@ def leads_page(
         1 for a in personal_accounts if not a.stop_flag and a.status == "ACTIVE"
     )
 
+    from app.autosale.pipeline import list_pipeline_board
+
+    pipeline_board = list_pipeline_board(db, account_id=account_id.strip() or None)
+
     return render_html(
         request,
         "leads.html",
         {
             "active_tab": active_tab,
+            "pipeline_board": pipeline_board,
+            "sellable_items": catalog_adapter.get_sellable_items(limit=100),
             "status_filter": status,
             "search_query": search_q,
             "group_filter": group_id.strip(),
@@ -652,6 +658,12 @@ def inbox_chatwoot_hub_page(
     conversations = query.order_by(Conversation.created_at.desc()).limit(60).all()
     waiting_human_count = sum(1 for c in conversations if c.handoff_state == HandoffState.WAITING_HUMAN.value)
 
+    from app.autosale.response_sla import get_sla_map_for_conversations
+
+    sla_map = get_sla_map_for_conversations(db, [c.id for c in conversations])
+    sla_breached_count = sum(1 for v in sla_map.values() if v["status"] == "BREACHED")
+    sla_breaching_count = sum(1 for v in sla_map.values() if v["status"] == "BREACHING")
+
     webhook_url_hint = (
         f"{str(request.base_url).rstrip('/')}/api/webhooks/chatwoot?webhook_token=<CHATWOOT_WEBHOOK_SECRET>"
         if settings.chatwoot_webhook_auth_mode == "v3_14_shared_token"
@@ -663,6 +675,9 @@ def inbox_chatwoot_hub_page(
         "inbox.html",
         {
             "conversations": conversations,
+            "sla_map": sla_map,
+            "sla_breached_count": sla_breached_count,
+            "sla_breaching_count": sla_breaching_count,
             "accounts_map": accounts_map,
             "channel_filter": channel,
             "search_query": search_q,
@@ -674,6 +689,7 @@ def inbox_chatwoot_hub_page(
             "chatwoot_webhook_auth_mode": settings.chatwoot_webhook_auth_mode,
             "webhook_url_hint": webhook_url_hint,
             "omnichannel_accounts": omnichannel_accounts,
+            "sellable_items": catalog_adapter.get_sellable_items(limit=100),
         },
         db=db,
         active_nav="inbox",

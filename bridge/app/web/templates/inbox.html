@@ -42,6 +42,66 @@ TikTok · Website){% endblock %}
     </details>
   </div>
 
+  <!-- Sale Copilot Quick-Drawer ngay cạnh khung Chat (Chỉ tạo nháp & sao chép, KHÔNG tự gửi) -->
+  <details style="margin-bottom: 16px; border: 1px solid var(--border); border-radius: var(--radius-md); padding: 12px; background: var(--surface);">
+    <summary style="cursor: pointer; font-weight: 700; font-size: 13px; color: var(--brand);">
+      Sale Copilot nhanh (/compare · /installment · /tradein) — Tạo nháp đúng giá kho để dán vào Chat (Không tự gửi)
+    </summary>
+    <div class="cards-grid-3" id="copilot-root" data-csrf="{{ csrf_token }}" style="margin-top: 12px;">
+      <section class="card" style="margin: 0;">
+        <h3 class="card-title" style="font-size: 14px;">So sánh 2 máy (/compare)</h3>
+        <form id="copilot-compare-form" style="display: flex; flex-direction: column; gap: 8px;">
+          <label for="inbox-cmp-a" style="font-size: 12px;">Máy thứ 1</label>
+          <select id="inbox-cmp-a" name="sku_a">
+            {% for it in sellable_items %}<option value="{{ it.sku }}">{{ it.model_name }} ({{ it.price_vnd|vnd }})</option>{% endfor %}
+          </select>
+          <label for="inbox-cmp-b" style="font-size: 12px;">Máy thứ 2</label>
+          <select id="inbox-cmp-b" name="sku_b">
+            {% for it in sellable_items %}<option value="{{ it.sku }}" {% if loop.index == 2 %}selected{% endif %}>{{ it.model_name }} ({{ it.price_vnd|vnd }})</option>{% endfor %}
+          </select>
+          <button type="submit" class="btn btn-primary btn-sm">So sánh ngay</button>
+        </form>
+        <pre id="copilot-compare-out" class="pre-box" role="status" aria-live="polite" style="margin-top: 8px; min-height: 70px;">Chọn 2 mẫu máy để tạo bảng so sánh.</pre>
+        <button type="button" class="btn btn-sm" style="margin-top: 6px;" data-copy-target="#copilot-compare-out">Sao chép nháp (Không tự gửi)</button>
+      </section>
+
+      <section class="card" style="margin: 0;">
+        <h3 class="card-title" style="font-size: 14px;">Tính Trả góp (/installment)</h3>
+        <form id="copilot-installment-form" style="display: flex; flex-direction: column; gap: 8px;">
+          <label for="inbox-ins-sku" style="font-size: 12px;">Chọn máy</label>
+          <select id="inbox-ins-sku" name="sku">
+            {% for it in sellable_items %}<option value="{{ it.sku }}">{{ it.model_name }} ({{ it.price_vnd|vnd }})</option>{% endfor %}
+          </select>
+          <label for="inbox-ins-pct" style="font-size: 12px;">Trả trước (%)</label>
+          <input type="number" id="inbox-ins-pct" name="down_payment_pct" value="20" min="0" max="80" step="10">
+          <button type="submit" class="btn btn-primary btn-sm">Tính bảng trả góp</button>
+        </form>
+        <pre id="copilot-installment-out" class="pre-box" role="status" aria-live="polite" style="margin-top: 8px; min-height: 70px;">Chọn máy và % trả trước.</pre>
+        <button type="button" class="btn btn-sm" style="margin-top: 6px;" data-copy-target="#copilot-installment-out">Sao chép nháp (Không tự gửi)</button>
+      </section>
+
+      <section class="card" style="margin: 0;">
+        <h3 class="card-title" style="font-size: 14px;">Tiếp nhận Thu cũ (/tradein)</h3>
+        <form id="copilot-tradein-form" style="display: flex; flex-direction: column; gap: 8px;">
+          <label for="inbox-ti-model" style="font-size: 12px;">Tên máy cũ của khách</label>
+          <input type="text" id="inbox-ti-model" name="model_name" value="Dell Inspiron 3501" required>
+          <input type="hidden" name="cpu_tier" value="i5_gen10">
+          <input type="hidden" name="ram_gb" value="8">
+          <input type="hidden" name="ssd_gb" value="256">
+          <input type="hidden" name="condition" value="GOOD">
+          <label for="inbox-ti-target" style="font-size: 12px;">Máy muốn lên đời (tùy chọn)</label>
+          <select id="inbox-ti-target" name="target_sku">
+            <option value="">Chỉ tiếp nhận định giá thủ công</option>
+            {% for it in sellable_items %}<option value="{{ it.sku }}">{{ it.model_name }} ({{ it.price_vnd|vnd }})</option>{% endfor %}
+          </select>
+          <button type="submit" class="btn btn-primary btn-sm">Tạo mẫu tiếp nhận thu cũ</button>
+        </form>
+        <pre id="copilot-tradein-out" class="pre-box" role="status" aria-live="polite" style="margin-top: 8px; min-height: 70px;">Tạo mẫu tiếp nhận cho Sale định giá thủ công.</pre>
+        <button type="button" class="btn btn-sm" style="margin-top: 6px;" data-copy-target="#copilot-tradein-out">Sao chép nháp (Không tự gửi)</button>
+      </section>
+    </div>
+  </details>
+
   <div class="alert alert-info" style="margin-bottom: 14px;">
     <div>
       <strong>Webhook URL cấu hình trong Chatwoot (Settings → Integrations → Webhooks):</strong><br>
@@ -67,7 +127,7 @@ TikTok · Website){% endblock %}
     <div class="stat-card">
       <div class="stat-label">Hội thoại đang đồng bộ</div>
       <div class="stat-value">{{ conversations|length }}</div>
-      <div class="stat-meta">{{ waiting_human_count }} hội thoại đang chờ Sale tiếp quản</div>
+      <div class="stat-meta">{{ waiting_human_count }} chờ Sale · <span style="color: {{ 'var(--danger-text)' if sla_breached_count else 'var(--muted)' }};">{{ sla_breached_count or 0 }} quá hạn SLA</span></div>
     </div>
   </div>
 </section>
@@ -216,6 +276,7 @@ TikTok · Website){% endblock %}
           <th>Kênh &amp; Nick phụ trách</th>
           <th>Nguồn khách</th>
           <th>Quyền trả lời hiện tại</th>
+          <th>SLA Phản hồi</th>
           <th>Kết quả bán hàng</th>
           <th>Thao tác</th>
         </tr>
@@ -242,6 +303,14 @@ TikTok · Website){% endblock %}
           <td data-label="Nguồn"><code>{{ c.source_tag or 'trực tiếp' }}</code></td>
           <td data-label="Quyền trả lời">
             <span class="badge badge-{{ hmeta.badge }}">{{ hmeta.label }}</span>
+          </td>
+          <td data-label="SLA Phản hồi">
+            {% set sla = (sla_map or {}).get(c.id) %}
+            {% if sla %}
+              <span class="badge badge-{{ sla.badge }}">{{ sla.label }}</span>
+            {% else %}
+              <span style="color: var(--muted); font-size: 12px;">—</span>
+            {% endif %}
           </td>
           <td data-label="Kết quả">
             <form method="post" action="/api/chat/{{ c.id }}/outcome-form" class="inline-row">

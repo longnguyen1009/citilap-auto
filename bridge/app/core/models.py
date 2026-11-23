@@ -472,3 +472,155 @@ class AIAgentDecision(Base):
     result_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class TaskSchedule(Base):
+    """Auxiliary schedule table for delayed/staggered tasks (keeps baseline `tasks` schema frozen)."""
+    __tablename__ = "task_schedules"
+
+    task_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("tasks.id", ondelete="CASCADE"), primary_key=True
+    )
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AttributionMention(Base):
+    """Idempotent evidence of a real customer inbound message mentioning an active AttributionCode."""
+    __tablename__ = "attribution_mentions"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    code: Mapped[str] = mapped_column(
+        String(32), ForeignKey("attribution_codes.code", ondelete="CASCADE"), index=True
+    )
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("conversations.id", ondelete="CASCADE"), index=True
+    )
+    message_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("messages.id", ondelete="SET NULL"), nullable=True
+    )
+    account_id: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AttributionWonOrder(Base):
+    """Idempotent evidence of a WON order attributed to an AttributionCode (deduped by order_code or conversation)."""
+    __tablename__ = "attribution_won_orders"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    code: Mapped[str] = mapped_column(
+        String(32), ForeignKey("attribution_codes.code", ondelete="CASCADE"), index=True
+    )
+    order_key: Mapped[str] = mapped_column(String(128), index=True)
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("conversations.id", ondelete="CASCADE"), index=True
+    )
+    order_code: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AutomationJobState(Base):
+    """DB-persisted opt-in automation job claim & schedule state (keeps baseline schema frozen)."""
+    __tablename__ = "automation_job_states"
+
+    job_name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    status: Mapped[str] = mapped_column(String(32), default="IDLE")  # IDLE | RUNNING | FAILED | UNCERTAIN
+    run_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+# ==================== ChatbotX-Inspired Enhancements (Packages 1-3) ====================
+
+
+class InboundMessageBatch(Base):
+    """Smart Delay / Message Debouncing buffer per conversation (coalesces burst customer texts)."""
+    __tablename__ = "inbound_message_batches"
+
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
+    )
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    message_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    combined_text: Mapped[str] = mapped_column(Text, default="")
+    message_count: Mapped[int] = mapped_column(Integer, default=0)
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    status: Mapped[str] = mapped_column(String(24), default="BUFFERING", index=True)  # BUFFERING | FLUSHED | CANCELLED
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AutomationCircuitWindow(Base):
+    """Per-(rule, contact) fixed-window Circuit Breaker to prevent automation spam/loops."""
+    __tablename__ = "automation_circuit_windows"
+
+    window_key: Mapped[str] = mapped_column(String(192), primary_key=True)
+    rule_key: Mapped[str] = mapped_column(String(64), index=True)
+    contact_key: Mapped[str] = mapped_column(String(128), index=True)
+    run_count: Mapped[int] = mapped_column(Integer, default=0)
+    window_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    window_seconds: Mapped[int] = mapped_column(Integer, default=60)
+    limit_value: Mapped[int] = mapped_column(Integer, default=5)
+    tripped_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_tripped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ConversationSlaState(Base):
+    """Working-hours-aware Response SLA tracking per conversation (without altering baseline tables)."""
+    __tablename__ = "conversation_sla_states"
+
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
+    )
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    awaiting_human_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_human_closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    response_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    breaching_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    target_seconds: Mapped[int] = mapped_column(Integer, default=900)
+    last_response_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_sla_met: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class DealPipelineItem(Base):
+    """CRM Kanban Pipeline deal card linked to a Conversation or DiscoveredPost."""
+    __tablename__ = "deal_pipeline_items"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    conversation_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("conversations.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    discovered_post_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("discovered_posts.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    customer_name: Mapped[str] = mapped_column(String(256))
+    stage_key: Mapped[str] = mapped_column(String(32), default="NEW_LEAD", index=True)
+    sku: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    deal_value_vnd: Mapped[int] = mapped_column(Integer, default=0)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), unique=True, nullable=True)
+    stage_entered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class DealPipelineActivity(Base):
+    """Append-only audit trail for CRM Pipeline mutations."""
+    __tablename__ = "deal_pipeline_activities"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    deal_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("deal_pipeline_items.id", ondelete="CASCADE"), index=True
+    )
+    actor: Mapped[str] = mapped_column(String(64), default="owner_ui")
+    action: Mapped[str] = mapped_column(String(32))  # CREATED | STAGE_MOVED | VALUE_UPDATED | NOTE_UPDATED
+    from_stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    to_stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    detail_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

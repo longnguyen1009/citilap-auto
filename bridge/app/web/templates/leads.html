@@ -210,10 +210,13 @@
     </div>
   </section>
 
-  <!-- 4. Chuyển mục lớn: Danh sách Khách vs Danh sách Group -->
+  <!-- 4. Chuyển mục lớn: Danh sách Khách vs Phễu CRM Kanban vs Danh sách Group -->
   <nav class="tabs-bar" aria-label="Chuyển mục Săn khách">
     <a href="/leads?tab=leads" class="tab-pill {{ 'active' if active_tab == 'leads' else '' }}" {% if active_tab == 'leads' %}aria-current="page"{% endif %}>
       Khách mới phát hiện (<span id="leads-tab-count">{{ total_posts_count }}</span>)
+    </a>
+    <a href="/leads?tab=pipeline" class="tab-pill {{ 'active' if active_tab == 'pipeline' else '' }}" {% if active_tab == 'pipeline' %}aria-current="page"{% endif %}>
+      Phễu CRM Kanban ({{ pipeline_board.total_deals if pipeline_board else 0 }})
     </a>
     <a href="/leads?tab=groups" class="tab-pill {{ 'active' if active_tab == 'groups' else '' }}" {% if active_tab == 'groups' %}aria-current="page"{% endif %}>
       Danh sách Group phụ trách ({{ groups|length }})
@@ -452,7 +455,7 @@
       </div>
     </section>
 
-  {% else %}
+  {% elif active_tab == 'groups' %}
     <!-- Tab B: Quản lý Group Facebook -->
     <section class="card" aria-labelledby="add-group-heading">
       <div class="card-header">
@@ -604,6 +607,131 @@
             {% endfor %}
           </tbody>
         </table>
+      </div>
+    </section>
+
+  {% elif active_tab == 'pipeline' %}
+    <!-- ==================== CRM KANBAN PIPELINE (ChatbotX-inspired) ==================== -->
+    <section class="card" aria-labelledby="crm-pipeline-heading">
+      <div class="card-header">
+        <div>
+          <h2 id="crm-pipeline-heading" class="card-title">Phễu Chốt Đơn CRM Kanban</h2>
+          <p class="card-desc">
+            Theo dõi khách hàng qua từng giai đoạn bán laptop · Tự động cảnh báo deal kẹt quá 24h · Giá trị gắn chuẩn kho <code>CatalogAdapter</code>.
+          </p>
+        </div>
+        <div class="inline-row" style="gap: 8px;">
+          <form method="post" action="/api/autosale/pipeline/sync">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="redirect_to" value="/leads?tab=pipeline">
+            <button type="submit" class="btn btn-primary btn-sm">Đồng bộ từ Lead &amp; Inbox</button>
+          </form>
+        </div>
+      </div>
+
+      <div class="stats-grid" style="margin-bottom: 14px;">
+        <div class="stat-card" style="padding: 10px 14px;">
+          <div class="stat-label">Tổng số Deal</div>
+          <div class="stat-value" style="font-size: 18px;">{{ pipeline_board.total_deals }}</div>
+        </div>
+        <div class="stat-card" style="padding: 10px 14px;">
+          <div class="stat-label">Giá trị đang theo đuổi</div>
+          <div class="stat-value" style="font-size: 18px; color: var(--brand);">{{ pipeline_board.open_value_vnd|vnd }}</div>
+        </div>
+        <div class="stat-card" style="padding: 10px 14px;">
+          <div class="stat-label">Doanh thu đã chốt (WON)</div>
+          <div class="stat-value" style="font-size: 18px; color: var(--ok-text);">{{ pipeline_board.won_value_vnd|vnd }}</div>
+        </div>
+        <div class="stat-card" style="padding: 10px 14px;">
+          <div class="stat-label">Deal kẹt &ge; 24h</div>
+          <div class="stat-value" style="font-size: 18px; color: {{ 'var(--danger-text)' if pipeline_board.stuck_count else 'var(--muted)' }};">{{ pipeline_board.stuck_count }}</div>
+        </div>
+      </div>
+
+      <details style="margin-bottom: 14px; border: 1px solid var(--border); border-radius: var(--radius-md); padding: 10px 12px; background: var(--surface);">
+        <summary style="cursor: pointer; font-weight: 700; font-size: 13px; color: var(--brand);">+ Thêm Deal mới vào Phễu Kanban</summary>
+        <form method="post" action="/api/autosale/pipeline/deals" class="form-grid" style="margin-top: 10px; align-items: end;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/leads?tab=pipeline">
+          <div class="field">
+            <label for="deal-cust">Tên khách hàng</label>
+            <input type="text" id="deal-cust" name="customer_name" placeholder="VD: Anh Minh (ThinkPad X1)" required>
+          </div>
+          <div class="field">
+            <label for="deal-acc">Sale phụ trách</label>
+            <select id="deal-acc" name="account_id">
+              {% for acc in personal_accounts %}
+                <option value="{{ acc.id }}">{{ acc.name or acc.id }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="field">
+            <label for="deal-sku">Mẫu máy (tự điền giá kho)</label>
+            <select id="deal-sku" name="sku">
+              <option value="">Chưa chốt mẫu</option>
+              {% for it in sellable_items %}
+                <option value="{{ it.sku }}">{{ it.model_name }} ({{ it.price_vnd|vnd }})</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="field">
+            <label for="deal-stage">Cột ban đầu</label>
+            <select id="deal-stage" name="stage_key">
+              {% for st in pipeline_board.stages %}
+                <option value="{{ st.key }}">{{ st.label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="field">
+            <label for="deal-notes">Ghi chú</label>
+            <input type="text" id="deal-notes" name="notes" placeholder="Nhu cầu, hẹn qua shop...">
+          </div>
+          <div><button type="submit" class="btn btn-ok btn-sm">Tạo Deal</button></div>
+        </form>
+      </details>
+
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; align-items: start;">
+        {% for st in pipeline_board.stages %}
+        <div style="border: 1px solid var(--border); border-radius: var(--radius-md); padding: 10px; background: var(--bg);">
+          <div class="inline-row" style="justify-content: space-between; margin-bottom: 8px;">
+            <span class="badge badge-{{ st.badge }}">{{ st.label }} ({{ st.count }})</span>
+            <small style="color: var(--muted); font-weight: 600;">{{ st.total_value_vnd|vnd }}</small>
+          </div>
+          <div style="display: flex; flex-direction: column; gap: 8px;">
+            {% for d in st['items'] %}
+            <article style="border: 1px solid {{ 'var(--danger-text)' if d.is_stuck else 'var(--border)' }}; border-radius: var(--radius-sm); padding: 8px 10px; background: var(--surface);">
+              <div class="inline-row" style="justify-content: space-between; gap: 4px;">
+                <strong style="font-size: 12.5px;">{{ d.customer_name }}</strong>
+                {% if d.is_stuck %}
+                  <span class="badge badge-danger" title="Deal ở cột này đã quá 24h">Kẹt {{ d.hours_in_stage }}h</span>
+                {% else %}
+                  <small style="color: var(--muted);">{{ d.hours_in_stage }}h</small>
+                {% endif %}
+              </div>
+              <div style="font-size: 11.5px; color: var(--muted); margin: 4px 0;">
+                {% if d.sku %}<code>{{ d.sku }}</code> · {% endif %}
+                <strong>{{ d.deal_value_vnd|vnd }}</strong> · {{ d.account_id }}
+              </div>
+              {% if d.notes %}
+                <p style="font-size: 11.5px; margin: 4px 0 6px; color: var(--text);">{{ d.notes[:120] }}</p>
+              {% endif %}
+              <form method="post" action="/api/autosale/pipeline/deals/{{ d.id }}/move" class="inline-row" style="gap: 4px; margin-top: 4px;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="redirect_to" value="/leads?tab=pipeline">
+                <select name="to_stage" aria-label="Chuyển giai đoạn" style="width: auto; padding: 3px 5px; font-size: 11px;">
+                  {% for opt in pipeline_board.stages %}
+                    <option value="{{ opt.key }}" {% if opt.key == st.key %}selected{% endif %}>{{ opt.label }}</option>
+                  {% endfor %}
+                </select>
+                <button type="submit" class="btn btn-sm" style="padding: 2px 6px; font-size: 11px;">Chuyển</button>
+              </form>
+            </article>
+            {% else %}
+            <p style="font-size: 11.5px; color: var(--muted); margin: 4px 0;">Trống</p>
+            {% endfor %}
+          </div>
+        </div>
+        {% endfor %}
       </div>
     </section>
   {% endif %}

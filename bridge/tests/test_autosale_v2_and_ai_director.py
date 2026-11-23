@@ -225,8 +225,14 @@ def test_spec_card_png_unique_hash_and_copilot_tools(v2_client) -> None:
         headers={"Accept": "application/json"},
     )
     assert ti_res.status_code == 200
-    assert ti_res.json()["ok"] is True
-    assert ti_res.json()["estimated_max_vnd"] > ti_res.json()["estimated_min_vnd"]
+    ti_body = ti_res.json()
+    assert ti_body["ok"] is True
+    assert ti_body["manual_valuation_required"] is True
+    assert ti_body["estimated_min_vnd"] is None
+    assert ti_body["estimated_max_vnd"] is None
+    assert ti_body["topup_min_vnd"] is None
+    assert ti_body["topup_max_vnd"] is None
+    assert ti_body["target_price_vnd"] == sellable[0].price_vnd
 
 
 def test_followups_semantic_kb_market_radar_and_active_hours(v2_client) -> None:
@@ -418,6 +424,8 @@ def test_brand_policy_and_multi_sale_concurrent_post_fan_out(v2_client, monkeypa
         )
         s.commit()
 
+    # Set stagger=0 so this test validates immediate multi-sale dispatch authorization
+    monkeypatch.setattr(settings, "multi_sale_stagger_seconds", 0)
     fan_res = client.post(
         "/api/autosale/posts/dp_multi_sale_1/fan-out-multi-sale",
         data={"csrf_token": csrf, "max_sales": "3"},

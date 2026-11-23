@@ -475,6 +475,7 @@ class StatelessAIOrchestrator:
         post_or_messages: list[str] | str,
         catalog_items: list[CatalogItem],
         customer_memory: dict[str, Any] | None = None,
+        kb_examples: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """06-ai-and-chat-learning.md §1.1 Request Contract (with PII redaction before call)."""
         if isinstance(post_or_messages, str):
@@ -497,18 +498,37 @@ class StatelessAIOrchestrator:
             for it in ranked_items[:8]
         ]
 
+        inputs: dict[str, Any] = {
+            "task_type": task_type,
+            "persona_id": persona_id,
+            "policy_version": policy_version,
+            "allowed_template_ids": allowed_template_ids,
+            "post_or_messages_json": json.dumps(redacted_msgs, ensure_ascii=False),
+            "catalog_snapshot_json": json.dumps(catalog_snap, ensure_ascii=False),
+            "customer_memory_json": json.dumps(customer_memory or {}, ensure_ascii=False),
+        }
+        if kb_examples:
+            sanitized_kb = [
+                {
+                    "category": str(ex.get("category") or "GENERAL")[:40],
+                    "persona_id": str(ex.get("persona_id") or "ALL")[:40],
+                    "customer_question": strip_historical_prices(
+                        redact_pii(str(ex.get("customer_question") or ""))
+                    )[:300],
+                    "sale_answer": strip_historical_prices(
+                        redact_pii(str(ex.get("sale_answer") or ""))
+                    )[:300],
+                }
+                for ex in kb_examples[:3]
+                if isinstance(ex, dict)
+            ]
+            if sanitized_kb:
+                inputs["kb_style_examples_json"] = json.dumps(sanitized_kb, ensure_ascii=False)
+
         return {
             "response_mode": "blocking",
             "user": f"citilap:{account_id}:{entity_id}",
-            "inputs": {
-                "task_type": task_type,
-                "persona_id": persona_id,
-                "policy_version": policy_version,
-                "allowed_template_ids": allowed_template_ids,
-                "post_or_messages_json": json.dumps(redacted_msgs, ensure_ascii=False),
-                "catalog_snapshot_json": json.dumps(catalog_snap, ensure_ascii=False),
-                "customer_memory_json": json.dumps(customer_memory or {}, ensure_ascii=False),
-            },
+            "inputs": inputs,
         }
 
     def run_deterministic_selector(
@@ -871,6 +891,19 @@ class StatelessAIOrchestrator:
         sellable_skus = {it.sku for it in sellable_items}
 
         allowed_templates = get_allowed_template_ids(session, persona_id=persona_id, task_type=task_type)
+
+        # R3C4: Read-only retrieval of up to 3 approved KB examples (persona or ALL) for consultation style.
+        # Local import avoids circular dependency; `record_usage=False` never commits an open transaction.
+        from app.autosale.semantic_memory import retrieve_similar_kb_examples
+
+        kb_examples = retrieve_similar_kb_examples(
+            session,
+            query_text=customer_text,
+            persona_id=persona_id,
+            top_k=3,
+            record_usage=False,
+        )
+
         request_body = self.build_workflow_request(
             account_id=account_id,
             entity_id=entity_id,
@@ -881,6 +914,7 @@ class StatelessAIOrchestrator:
             post_or_messages=customer_text,
             catalog_items=sellable_items,
             customer_memory=customer_memory,
+            kb_examples=kb_examples,
         )
 
         if normalized_mode == "dify_workflow":
@@ -1040,6 +1074,7 @@ class StatelessAIOrchestrator:
             '}\n'
             "Rules:\n"
             "- NEVER include extra keys like reply_text, free_text, custom_intro, or custom_outro.\n"
+            "- kb_style_examples_json (if present) is ONLY reference for Vietnamese consultation tone/handling; NEVER copy prices, specs, stock, or policy claims from KB — ONLY use catalog_snapshot_json.\n"
             f"- allowed_intro_template_ids: {json.dumps(intro_ids, ensure_ascii=False)}\n"
             f"- allowed_outro_template_ids: {json.dumps(outro_ids, ensure_ascii=False)}\n"
             f"Inputs: {json.dumps(request_body['inputs'], ensure_ascii=False)}"
@@ -1152,6 +1187,36 @@ class StatelessAIOrchestrator:
         return False, None, f"NINEROUTER_ALL_ATTEMPTS_FAILED:{last_error_code}", None, attempts
 
 
+_PRICE_FULL_VND_SEP_RE = re.compile(
+    r"(?<!\w)\d{1,3}(?:[.,]\d{3})+\s*(?:vnđ|vnd|đ)(?![A-Za-zÀ-Ỹà-ỹ0-9])",
+    re.IGNORECASE,
+)
+_PRICE_FULL_VND_PLAIN_RE = re.compile(
+    r"(?<!\w)\d{6,9}\s*(?:vnđ|vnd|đ)(?![A-Za-zÀ-Ỹà-ỹ0-9])",
+    re.IGNORECASE,
+)
+_PRICE_MILLION_RE = re.compile(
+    r"(?<!\w)\d{1,3}(?:[.,]\d{1,3})?\s*(?:triệu|trieu|tr|củ)(?:\s*\d{1,2})?(?![A-Za-zÀ-Ỹà-ỹ0-9])",
+    re.IGNORECASE,
+)
+_PRICE_HUNDRED_K_RE = re.compile(
+    r"(?<!\w)\d{3,4}\s*k(?![A-Za-zÀ-Ỹà-ỹ0-9])",
+    re.IGNORECASE,
+)
+
+
+def strip_historical_prices(text: str) -> str:
+    """
+    Strip historical VND / million / hundred-k price strings from KB text without leaving
+    price fragments behind and without stripping hardware specs (RAM/SSD/CPU/display).
+    """
+    cleaned = _PRICE_FULL_VND_SEP_RE.sub("[CATALOG_PRICE]", text or "")
+    cleaned = _PRICE_FULL_VND_PLAIN_RE.sub("[CATALOG_PRICE]", cleaned)
+    cleaned = _PRICE_MILLION_RE.sub("[CATALOG_PRICE]", cleaned)
+    cleaned = _PRICE_HUNDRED_K_RE.sub("[CATALOG_PRICE]", cleaned)
+    return cleaned
+
+
 def process_pancake_chat_export_for_kb(
     conversations: list[dict[str, Any]],
     train_ratio: float = 0.70,
@@ -1163,11 +1228,6 @@ def process_pancake_chat_export_for_kb(
     2. Strip out historical prices and outdated promotions so AI never learns stale prices from KB.
     3. Split 70/30 by `conversation_id` (deterministic hash split) to prevent data leakage into Eval Set.
     """
-    price_strip_regex = re.compile(
-        r"\b\d{1,2}(?:[.,]\d{1,3})?\s*(?:tr|triệu|trieu|củ|đ|vnd|vnđ)\b",
-        re.IGNORECASE,
-    )
-
     kb_train_docs: list[dict[str, Any]] = []
     eval_set_docs: list[dict[str, Any]] = []
 
@@ -1181,7 +1241,7 @@ def process_pancake_chat_export_for_kb(
             raw_text = str(m.get("text") or "")
             redacted = redact_pii(raw_text)
             # Strip old prices from knowledge base text
-            de_priced = price_strip_regex.sub("[CATALOG_PRICE]", redacted)
+            de_priced = strip_historical_prices(redacted)
             cleaned_turns.append({"sender": role, "text": de_priced})
 
         doc = {

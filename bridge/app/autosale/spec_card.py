@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import textwrap
 from pathlib import Path
+from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -12,7 +14,7 @@ from app.autosale.brand_policy import (
     get_spec_card_showroom_line,
     get_spec_card_warranty_line,
 )
-from app.catalog.adapter import CatalogItem
+from app.catalog.adapter import CatalogItem, CatalogStatus
 from app.config import settings
 
 # Subtle per-persona accent palettes so 5 Sale accounts produce distinct, branded visuals & unique hashes
@@ -23,6 +25,18 @@ PERSONA_ACCENTS: dict[str, tuple[int, int, int]] = {
     "sale_4": (251, 113, 133),  # Gaming Coral Rose
     "sale_5": (167, 139, 250),  # Care Violet
 }
+
+_SAFE_PERSONA_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
+def validate_persona_id(persona_id: Any) -> str:
+    """Strictly validate persona_id so it can never inject path separators or traversal segments."""
+    if not isinstance(persona_id, str):
+        raise ValueError("INVALID_PERSONA_ID:must_be_string")
+    cleaned = persona_id.strip()
+    if not cleaned or not _SAFE_PERSONA_ID_RE.fullmatch(cleaned):
+        raise ValueError(f"INVALID_PERSONA_ID:{persona_id!r}")
+    return cleaned
 
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -53,6 +67,7 @@ def generate_spec_card_png(
     *,
     persona_id: str = "sale_1",
     promo_code: str | None = None,
+    promo_perk: str | None = None,
     warranty_note: str | None = None,
     output_dir: str | Path | None = None,
 ) -> Path:
@@ -60,12 +75,20 @@ def generate_spec_card_png(
     Generate a clean 1080x720 dark-studio CitiLap Spec-Card PNG for a `CON_HANG` laptop SKU,
     compositing the official CitiLap mark (`assets/citilap-mark.png`) and verified store/warranty policy.
     Each persona gets a subtle accent & deterministic pixel salt so the output hash is unique per Sale.
+    Never fabricates battery test claims or gift perks for unapproved promo codes.
     """
-    out_root = Path(output_dir or settings.spec_cards_dir)
+    if item.status != CatalogStatus.CON_HANG.value:
+        raise ValueError(f"SKU_NOT_SELLABLE:{item.sku}:{item.status}")
+    clean_persona = validate_persona_id(persona_id)
+    out_root = Path(output_dir or settings.spec_cards_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
-    effective_warranty = warranty_note or get_spec_card_warranty_line()
+    effective_warranty = (
+        (warranty_note or "").strip()
+        or (item.warranty_note or "").strip()
+        or get_spec_card_warranty_line()
+    )
 
-    accent = PERSONA_ACCENTS.get(persona_id, PERSONA_ACCENTS["sale_1"])
+    accent = PERSONA_ACCENTS.get(clean_persona, PERSONA_ACCENTS["sale_1"])
     bg = (12, 12, 16)
     surface = (22, 22, 29)
     border = (46, 46, 60)
@@ -78,7 +101,7 @@ def generate_spec_card_png(
     draw = ImageDraw.Draw(img)
 
     # Subtle top accent bar (height varies slightly by persona for visual uniqueness)
-    bar_h = 10 + (hash(persona_id) % 5)
+    bar_h = 10 + (hash(clean_persona) % 5)
     draw.rectangle([0, 0, width, bar_h], fill=accent)
 
     # Main rounded card container
@@ -129,27 +152,37 @@ def generate_spec_card_png(
         draw.text((72, specs_y), f"• {sl}", fill=text_main, font=font_body)
         specs_y += 36
 
-    # Battery & notes
-    batt_txt = f"• Tinh trang pin: {item.battery_test or 'Da kiem tra thuc te tai CitiLap'}"
-    draw.text((72, specs_y + 6), batt_txt[:72], fill=ok_green, font=font_body)
+    # Battery & notes (never claim tested when catalog battery_test is empty)
+    if item.battery_test and item.battery_test.strip():
+        batt_txt = f"• Tinh trang pin: {item.battery_test.strip()}"
+        draw.text((72, specs_y + 6), batt_txt[:72], fill=ok_green, font=font_body)
+    else:
+        batt_txt = "• Tinh trang pin: Lien he shop de kiem tra thuc te"
+        draw.text((72, specs_y + 6), batt_txt[:72], fill=text_muted, font=font_body)
 
-    # Footer warranty + showroom + optional Attribution Promo Code
+    # Footer warranty + showroom + optional owner-approved Attribution Promo Code & Perk
     footer_y = height - 150
     draw.line([(72, footer_y), (width - 72, footer_y)], fill=border, width=2)
     draw.text((72, footer_y + 14), effective_warranty[:88], fill=text_muted, font=font_small)
     draw.text((72, footer_y + 44), get_spec_card_showroom_line()[:88], fill=text_muted, font=font_small)
 
-    if promo_code and promo_code.strip():
-        promo_str = f"NHAP MA [{promo_code.strip().upper()}] TANG CHUOT KHONG DAY + TUI CHONG SOC"
+    clean_promo = (promo_code or "").strip().upper()
+    clean_perk = (promo_perk or "").strip()
+    if clean_promo and clean_perk:
+        promo_str = f"MA [{clean_promo}]: {clean_perk}"
         draw.text((72, footer_y + 78), promo_str[:80], fill=accent, font=font_sku)
     else:
-        draw.text((72, footer_y + 78), f"Tu van nhanh · Ma nhan vien: {persona_id.upper()} · Zalo 0899.188.186", fill=accent, font=font_sku)
+        draw.text((72, footer_y + 78), f"Tu van nhanh · Ma nhan vien: {clean_persona.upper()} · Zalo 0899.188.186", fill=accent, font=font_sku)
 
     # Deterministic subtle corner pixel for unique per-persona/price hash
-    digest = hashlib.sha256(f"{item.sku}|{item.price_vnd}|{persona_id}|{promo_code or ''}".encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(
+        f"{item.sku}|{item.price_vnd}|{clean_persona}|{clean_promo if clean_perk else ''}|{clean_perk}".encode("utf-8")
+    ).hexdigest()
     img.putpixel((width - 2, height - 2), (int(digest[0:2], 16), int(digest[2:4], 16), int(digest[4:6], 16)))
 
-    safe_sku = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in item.sku)[:40]
-    out_path = out_root / f"spec_{safe_sku}_{persona_id}_{digest[:8]}.png"
+    safe_sku = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in item.sku)[:40] or "unknown"
+    out_path = (out_root / f"spec_{safe_sku}_{clean_persona}_{digest[:8]}.png").resolve()
+    if out_path.parent != out_root:
+        raise ValueError("INVALID_SPEC_CARD_OUTPUT_PATH")
     img.save(out_path, format="PNG", optimize=True)
     return out_path

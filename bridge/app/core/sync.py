@@ -206,6 +206,12 @@ def handle_chatwoot_message_webhook(
         ):
             t.status = TaskStatus.CANCELLED_STALE.value
 
+        from app.autosale.response_sla import close_human_reply_sla
+        from app.autosale.smart_delay import cancel_inbound_message_batch
+
+        cancel_inbound_message_batch(session, conversation_id=conv.id, commit=False)
+        close_human_reply_sla(session, conversation_id=conv.id, now_utc=now, commit=False)
+
         session.commit()
         return WebhookRouteOutcome(
             action="HUMAN_TAKEOVER",
@@ -285,6 +291,11 @@ def handle_chatwoot_message_webhook(
             created_at=now,
         )
         session.add(dispatch)
+        from app.autosale.response_sla import close_human_reply_sla
+        from app.autosale.smart_delay import cancel_inbound_message_batch
+
+        cancel_inbound_message_batch(session, conversation_id=conv.id, commit=False)
+        close_human_reply_sla(session, conversation_id=conv.id, now_utc=now, commit=False)
         session.commit()
         return WebhookRouteOutcome(
             action="HUMAN_DISPATCH_QUEUED",
@@ -314,6 +325,38 @@ def handle_chatwoot_message_webhook(
     if conv.sync_state == SyncState.READY.value:
         conv.last_seen_cursor = external_msg_id
 
+    from app.autosale.attribution import record_customer_attribution_mentions
+    from app.autosale.followups import cancel_followups_for_conversation
+    from app.autosale.response_sla import open_human_reply_sla
+    from app.autosale.smart_delay import (
+        enqueue_inbound_message_batch,
+        try_acquire_contact_circuit,
+    )
+
+    session.flush()
+    record_customer_attribution_mentions(
+        session,
+        conversation=conv,
+        message_id=msg.id,
+        external_msg_id=external_msg_id,
+        content_text=content_text,
+        commit=False,
+    )
+    cancel_followups_for_conversation(
+        session,
+        conversation_id=conv.id,
+        reason="CUSTOMER_REPLIED",
+        commit=False,
+    )
+    open_human_reply_sla(
+        session,
+        conversation_id=conv.id,
+        account_id=account_id,
+        target_seconds=settings.response_sla_target_seconds,
+        now_utc=now,
+        commit=False,
+    )
+
     created_task_id = None
     if (
         create_ai_task_if_auto
@@ -322,25 +365,54 @@ def handle_chatwoot_message_webhook(
         and conv.handoff_state == HandoffState.AI_AUTO.value
         and conv.sync_state == SyncState.READY.value
     ):
-        task_id = f"tsk_ai_{uuid.uuid4().hex[:10]}"
-        idem_key = f"msg:{conv.id}:{conv.context_version}"
-        ai_task = Task(
-            id=task_id,
-            account_id=account_id,
-            conversation_id=conv.id,
-            origin=TaskOrigin.AI.value,
-            type=TaskType.MESSENGER_SEND.value,
-            priority=5,
-            idempotency_key=idem_key,
-            status=TaskStatus.PENDING.value,
-            expected_handoff_v=conv.handoff_version,
-            expected_context_v=conv.context_version,
-            expected_policy_v=settings.current_policy_version,
-            payload_json=json.dumps({"customer_text": content_text}),
-            created_at=now,
-        )
-        session.add(ai_task)
-        created_task_id = task_id
+        effective_text = content_text
+        should_queue_now = True
+        if settings.smart_delay_seconds > 0:
+            batch_res = enqueue_inbound_message_batch(
+                session,
+                conversation_id=conv.id,
+                account_id=account_id,
+                message_id=msg.id,
+                content_text=content_text,
+                delay_seconds=settings.smart_delay_seconds,
+                now_utc=now,
+                commit=False,
+            )
+            if batch_res.action == "IMMEDIATE":
+                effective_text = batch_res.combined_text
+            else:
+                should_queue_now = False
+
+        if should_queue_now:
+            cb = try_acquire_contact_circuit(
+                session,
+                rule_key="ai_messenger_reply",
+                contact_key=conv.id,
+                limit=20,
+                window_seconds=60,
+                now_utc=now,
+                commit=False,
+            )
+            if cb.allowed:
+                task_id = f"tsk_ai_{uuid.uuid4().hex[:10]}"
+                idem_key = f"msg:{conv.id}:{conv.context_version}"
+                ai_task = Task(
+                    id=task_id,
+                    account_id=account_id,
+                    conversation_id=conv.id,
+                    origin=TaskOrigin.AI.value,
+                    type=TaskType.MESSENGER_SEND.value,
+                    priority=5,
+                    idempotency_key=idem_key,
+                    status=TaskStatus.PENDING.value,
+                    expected_handoff_v=conv.handoff_version,
+                    expected_context_v=conv.context_version,
+                    expected_policy_v=settings.current_policy_version,
+                    payload_json=json.dumps({"customer_text": effective_text}),
+                    created_at=now,
+                )
+                session.add(ai_task)
+                created_task_id = task_id
 
     session.commit()
     return WebhookRouteOutcome(
@@ -505,6 +577,25 @@ def observe_personal_messenger_event(
     )
     session.add(msg)
     conv.context_version = (conv.context_version or 0) + 1
+
+    from app.autosale.attribution import record_customer_attribution_mentions
+    from app.autosale.followups import cancel_followups_for_conversation
+
+    session.flush()
+    record_customer_attribution_mentions(
+        session,
+        conversation=conv,
+        message_id=msg.id,
+        external_msg_id=external_msg_id,
+        content_text=content_text,
+        commit=False,
+    )
+    cancel_followups_for_conversation(
+        session,
+        conversation_id=conv.id,
+        reason="CUSTOMER_REPLIED",
+        commit=False,
+    )
 
     # R4-03: During BACKFILLING, live messages are ingested for humans to see,
     # but MUST NOT push backfill_anchor_cursor and MUST NOT create AI tasks!

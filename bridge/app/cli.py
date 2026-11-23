@@ -99,6 +99,36 @@ def main(argv: list[str] | None = None) -> int:
     p_worker.add_argument("--interval", type=float, default=15.0)
     p_worker.add_argument("--once", action="store_true", help="Run a single orchestration cycle and exit")
 
+    # Command 8: automation-status
+    p_auto_st = subparsers.add_parser(
+        "automation-status",
+        help="Print opt-in background automation job status, STOP_ALL, and autonomy level as JSON",
+    )
+    p_auto_st.add_argument("--database-url", default=None, help="Explicit target DATABASE_URL")
+
+    # Command 9: reconcile-automation
+    p_auto_rec = subparsers.add_parser(
+        "reconcile-automation",
+        help="Reconcile a RUNNING/UNCERTAIN/FAILED automation job (requires job OFF, STOP_ALL ON, --ack, and token)",
+    )
+    p_auto_rec.add_argument("--job", required=True, help="Automation job name (due_followups | ai_director_cycle)")
+    p_auto_rec.add_argument("--expected-run-token", default=None, help="Expected persisted run_token")
+    p_auto_rec.add_argument(
+        "--ack",
+        action="store_true",
+        default=False,
+        help="Confirm operator verified worker process/outcome (opens next window, does NOT replay UNCERTAIN sends)",
+    )
+    p_auto_rec.add_argument("--actor", default="bridge-cli", help="Audit actor name")
+    p_auto_rec.add_argument("--database-url", default=None, help="Explicit target DATABASE_URL")
+
+    # Command 10: doctor
+    p_doc = subparsers.add_parser(
+        "doctor",
+        help="Run offline operator readiness diagnostics (DB tables, STOP_ALL, auth token, catalog, UNCERTAIN counts)",
+    )
+    p_doc.add_argument("--database-url", default=None, help="Explicit target DATABASE_URL")
+
     args = parser.parse_args(argv)
 
     if args.command == "post-restore-quarantine":
@@ -123,6 +153,95 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(f"[bridge-cli] Canary check: ok={ok}, msg={msg}")
             return 0 if ok else 1
+
+    if args.command == "automation-status":
+        import json
+        from app.config import settings
+        from app.core.engine import is_stop_all_enabled
+        from app.core.worker import get_automation_jobs_status
+
+        with _open_cli_session(args.database_url) as session:
+            payload = {
+                "ok": True,
+                "stop_all": is_stop_all_enabled(session),
+                "autonomy_level": settings.ai_autonomy_level,
+                "jobs": get_automation_jobs_status(session),
+            }
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "reconcile-automation":
+        import json
+        from app.core.worker import reconcile_automation_job
+
+        with _open_cli_session(args.database_url) as session:
+            try:
+                res = reconcile_automation_job(
+                    session,
+                    job_name=str(args.job).strip(),
+                    expected_run_token=(str(args.expected_run_token).strip() if args.expected_run_token else None),
+                    owner_acknowledged=bool(args.ack),
+                    actor=str(args.actor or "bridge-cli"),
+                )
+            except ValueError as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+                return 2
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0 if res.get("ok") else 1
+
+    if args.command == "doctor":
+        import json
+        from sqlalchemy import inspect
+        from app.catalog.adapter import CatalogAdapter
+        from app.config import settings
+        from app.core.engine import is_stop_all_enabled
+        from app.core.models import Account, AccountStatus, AIAgentDecision, Task, TaskStatus
+        from app.core.worker import get_automation_jobs_status
+
+        with _open_cli_session(args.database_url) as session:
+            insp = inspect(session.connection())
+            required_aux = (
+                "task_schedules",
+                "attribution_mentions",
+                "attribution_won_orders",
+                "automation_job_states",
+            )
+            missing_aux = [t for t in required_aux if not insp.has_table(t)]
+            active_accounts = (
+                session.query(Account)
+                .filter(Account.status == AccountStatus.ACTIVE.value, Account.stop_flag.is_(False))
+                .count()
+            )
+            uncertain_tasks = (
+                session.query(Task).filter(Task.status == TaskStatus.UNCERTAIN.value).count()
+            )
+            uncertain_decisions = (
+                session.query(AIAgentDecision).filter(AIAgentDecision.status == "UNCERTAIN").count()
+            )
+            jobs = get_automation_jobs_status(session)
+            jobs_needing_reconcile = [j["job_name"] for j in jobs if j.get("needs_reconcile")]
+
+            cat = CatalogAdapter()
+            snap = cat.prepare_snapshot()
+            catalog_stale = snap is None or cat.is_stale()
+            sellable_count = len(cat.get_sellable_items(limit=200)) if not catalog_stale else 0
+
+            report = {
+                "ok": not missing_aux,
+                "stop_all": is_stop_all_enabled(session),
+                "admin_token_configured": bool(settings.admin_api_token.strip()),
+                "ai_provider_mode": settings.ai_provider_mode,
+                "ai_autonomy_level": settings.ai_autonomy_level,
+                "missing_auxiliary_tables": missing_aux,
+                "active_accounts_count": active_accounts,
+                "uncertain_tasks_count": uncertain_tasks,
+                "uncertain_decisions_count": uncertain_decisions,
+                "automation_jobs_needing_reconcile": jobs_needing_reconcile,
+                "catalog_stale": catalog_stale,
+                "catalog_sellable_count": sellable_count,
+            }
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            return 0 if report["ok"] else 1
 
     init_db()
 

@@ -4,12 +4,33 @@ from __future__ import annotations
 from typing import Any
 
 from app.autosale.brand_policy import CITILAP_BRAND
-from app.catalog.adapter import CatalogAdapter
+from app.catalog.adapter import CatalogAdapter, CatalogItem, CatalogStatus
 from app.config import settings
 
 
 def _fmt_vnd(amount: int) -> str:
     return f"{int(amount):,}đ".replace(",", ".")
+
+
+def _get_verified_sellable_item(
+    catalog_adapter: CatalogAdapter,
+    sku: str,
+) -> tuple[CatalogItem | None, str | None]:
+    """Prepare catalog snapshot and require fresh, existing, CON_HANG item before quoting."""
+    snap = catalog_adapter.prepare_snapshot()
+    if snap is None or catalog_adapter.is_stale():
+        detail = catalog_adapter.last_refresh_error
+        err = f"CATALOG_STALE:{detail}" if detail else "CATALOG_STALE"
+        return None, err
+    clean_sku = (sku or "").strip()
+    if not clean_sku:
+        return None, "SKU_NOT_FOUND:"
+    item = snap.items_by_sku.get(clean_sku)
+    if item is None:
+        return None, f"SKU_NOT_FOUND:{clean_sku}"
+    if item.status != CatalogStatus.CON_HANG.value:
+        return None, f"SKU_NOT_SELLABLE:{clean_sku}:{item.status}"
+    return item, None
 
 
 def compare_skus(
@@ -19,25 +40,28 @@ def compare_skus(
     sku_b: str,
 ) -> dict[str, Any]:
     """Compare two `CON_HANG` laptops side-by-side using verified Catalog specs & price."""
-    snap = catalog_adapter.get_snapshot()
-    item_a = snap.items_by_sku.get(sku_a.strip())
-    item_b = snap.items_by_sku.get(sku_b.strip())
-    if item_a is None or item_b is None:
-        missing = [s for s, it in ((sku_a, item_a), (sku_b, item_b)) if it is None]
-        return {"ok": False, "error": f"Không tìm thấy SKU trong kho: {', '.join(missing)}"}
+    item_a, err_a = _get_verified_sellable_item(catalog_adapter, sku_a)
+    if item_a is None:
+        return {"ok": False, "error": err_a}
+    item_b, err_b = _get_verified_sellable_item(catalog_adapter, sku_b)
+    if item_b is None:
+        return {"ok": False, "error": err_b}
 
     price_diff = item_a.price_vnd - item_b.price_vnd
     cheaper = item_a if price_diff <= 0 else item_b
     abs_diff = abs(price_diff)
 
+    batt_a = item_a.battery_test or "Chưa có dữ liệu test pin (Sale sẽ kiểm tra thực tế)"
+    batt_b = item_b.battery_test or "Chưa có dữ liệu test pin (Sale sẽ kiểm tra thực tế)"
+
     summary_text = (
         f"So sánh nhanh 2 mẫu sẵn hàng tại CitiLap:\n"
         f"1️⃣ {item_a.model_name} ({item_a.sku}): {_fmt_vnd(item_a.price_vnd)}\n"
         f"   • Cấu hình: {item_a.specs_summary}\n"
-        f"   • Pin: {item_a.battery_test or 'Đã test kỹ tại shop'}\n"
+        f"   • Pin: {batt_a}\n"
         f"2️⃣ {item_b.model_name} ({item_b.sku}): {_fmt_vnd(item_b.price_vnd)}\n"
         f"   • Cấu hình: {item_b.specs_summary}\n"
-        f"   • Pin: {item_b.battery_test or 'Đã test kỹ tại shop'}\n"
+        f"   • Pin: {batt_b}\n"
         f"👉 Chênh lệch giá: {_fmt_vnd(abs_diff)} ({cheaper.model_name} tiết kiệm hơn). "
         f"Cả 2 đều áp dụng chính sách CitiLap: 1 đổi 1 trong 7 ngày, bảo hành tiêu chuẩn 3–6 tháng (tùy chọn mở rộng 12 tháng), "
         f"ship COD đồng kiểm toàn quốc (Showroom HN: 23/40 Tạ Quang Bửu · Hotline {CITILAP_BRAND['hotline_hn']}). "
@@ -79,10 +103,9 @@ def calculate_installment(
     """
     100% deterministic Python installment calculation (never delegated to LLM arithmetic).
     """
-    snap = catalog_adapter.get_snapshot()
-    item = snap.items_by_sku.get(sku.strip())
+    item, err = _get_verified_sellable_item(catalog_adapter, sku)
     if item is None:
-        return {"ok": False, "error": f"Không tìm thấy SKU '{sku}' trong kho."}
+        return {"ok": False, "error": err}
 
     pct = max(0, min(80, int(down_payment_pct)))
     rate = float(settings.installment_monthly_fee_rate if monthly_fee_rate is None else monthly_fee_rate)
@@ -138,66 +161,47 @@ def estimate_tradein(
     target_sku: str | None = None,
     catalog_adapter: CatalogAdapter | None = None,
 ) -> dict[str, Any]:
-    """Structured trade-in estimator returning valuation band + cash top-up if upgrading to target_sku."""
-    base_map = {
-        "i3": 2_500_000,
-        "i5_gen8": 3_500_000,
-        "i5_gen10": 5_000_000,
-        "i5_gen12": 7_500_000,
-        "i7_gen10": 6_500_000,
-        "i7_gen12": 9_500_000,
-        "mac_m1": 10_500_000,
-        "gaming_rtx": 9_000_000,
-    }
-    cond_mult = {
-        "LIKE_NEW": 1.12,
-        "GOOD": 1.00,
-        "FAIR": 0.85,
-        "NEEDS_REPAIR": 0.65,
-    }
-    base = base_map.get(cpu_tier, 4_500_000)
-    if ram_gb >= 16:
-        base += 500_000
-    if ssd_gb >= 512:
-        base += 500_000
-
-    est_mid = int(round(base * cond_mult.get(condition.upper(), 1.0) / 100_000) * 100_000)
-    est_min = max(1_000_000, est_mid - 500_000)
-    est_max = est_mid + 500_000
-
-    topup_min: int | None = None
-    topup_max: int | None = None
+    """
+    Truth-grounded trade-in intake helper.
+    Without an owner-approved trade-in pricing table, never fabricates a hardcoded buyback range
+    or top-up amount; returns `manual_valuation_required=True` with null estimates and intake
+    checklist, while still validating `target_sku` against CatalogAdapter when supplied.
+    """
     target_model: str | None = None
     target_price: int | None = None
+    clean_target = (target_sku or "").strip() or None
 
-    if target_sku and catalog_adapter is not None:
-        item = catalog_adapter.get_snapshot().items_by_sku.get(target_sku.strip())
-        if item is not None:
-            target_model = item.model_name
-            target_price = item.price_vnd
-            topup_min = max(0, item.price_vnd - est_max)
-            topup_max = max(0, item.price_vnd - est_min)
+    if clean_target and catalog_adapter is not None:
+        item, err = _get_verified_sellable_item(catalog_adapter, clean_target)
+        if item is None:
+            return {"ok": False, "error": err}
+        target_model = item.model_name
+        target_price = item.price_vnd
 
     lines = [
-        f"Ước tính thu cũ máy {model_name} (RAM {ram_gb}GB / SSD {ssd_gb}GB, ngoại hình {condition}):",
-        f"• Khung giá thu dự kiến: {_fmt_vnd(est_min)} – {_fmt_vnd(est_max)} (kiểm tra thực tế tại shop để chốt giá tốt nhất).",
+        f"Tiếp nhận yêu cầu thu cũ đổi mới cho máy {model_name} (CPU {cpu_tier} / RAM {ram_gb}GB / SSD {ssd_gb}GB, ngoại hình {condition}):",
+        "• Giá thu cũ cần chuyên viên CitiLap định giá thủ công theo tình trạng thực tế (chưa có bảng giá thu tự động).",
     ]
-    if target_model and target_price is not None and topup_min is not None and topup_max is not None:
+    if target_model and target_price is not None:
         lines.append(
-            f"• Lên đời {target_model} ({_fmt_vnd(target_price)}): anh/chị dự kiến chỉ cần bù khoảng "
-            f"{_fmt_vnd(topup_min)} – {_fmt_vnd(topup_max)} ạ!"
+            f"• Máy mục tiêu lên đời: {target_model} ({clean_target}) — giá bán hiện tại {_fmt_vnd(target_price)} (sẵn hàng). "
+            f"Số tiền bù sẽ được báo chính xác sau khi kỹ thuật viên định giá máy cũ."
         )
-    lines.append("Anh/chị chụp giúp em 2 tấm ảnh máy (mặt ngoài + màn hình) để em báo giá thu chuẩn nhất nhé!")
+    lines.append(
+        "• Anh/chị vui lòng gửi giúp em: (1) ảnh ngoại hình + màn hình, (2) cấu hình chi tiết & tình trạng pin/sạc, "
+        "(3) thông tin sửa chữa/lỗi (nếu có) để Sale báo giá thu chuẩn nhất ạ!"
+    )
 
     return {
         "ok": True,
+        "manual_valuation_required": True,
         "model_name": model_name,
-        "estimated_min_vnd": est_min,
-        "estimated_max_vnd": est_max,
-        "target_sku": target_sku,
+        "estimated_min_vnd": None,
+        "estimated_max_vnd": None,
+        "target_sku": clean_target,
         "target_model": target_model,
         "target_price_vnd": target_price,
-        "topup_min_vnd": topup_min,
-        "topup_max_vnd": topup_max,
+        "topup_min_vnd": None,
+        "topup_max_vnd": None,
         "copy_text": "\n".join(lines),
     }

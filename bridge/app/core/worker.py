@@ -4,14 +4,22 @@ from __future__ import annotations
 import json
 import threading
 import time
+import uuid
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 
-from sqlalchemy import or_
+from sqlalchemy import inspect, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
+import app.db as db_mod
 from app.catalog.adapter import CatalogAdapter
+from app.config import settings
 from app.core.engine import (
     FairnessScheduler,
     acquire_account_lock,
@@ -22,6 +30,8 @@ from app.core.engine import (
 from app.core.models import (
     Account,
     AccountStatus,
+    AuditLog,
+    AutomationJobState,
     ChannelType,
     FacebookGroup,
     GroupMode,
@@ -29,7 +39,6 @@ from app.core.models import (
     TaskType,
     utcnow,
 )
-import app.db as db_mod
 from app.supervisor import LOGIN_STATE_LOGGED_IN, PlaywrightSupervisor, supervisor
 from app.transport import FacebookGroupPipeline, MetaPagesPublisher
 from app.transport.playwright_facebook import (
@@ -403,6 +412,328 @@ class AccountWorkerOrchestrator:
         }
 
 
+AUTOMATION_JOB_FOLLOWUPS = "due_followups"
+AUTOMATION_JOB_DIRECTOR = "ai_director_cycle"
+VALID_AUTOMATION_JOBS: tuple[str, ...] = (AUTOMATION_JOB_FOLLOWUPS, AUTOMATION_JOB_DIRECTOR)
+
+
+def _clamp_interval(raw: Any, *, min_seconds: int, max_seconds: int) -> int:
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return min_seconds
+    return max(min_seconds, min(max_seconds, val))
+
+
+def _automation_job_config(job_name: str) -> tuple[bool, int]:
+    if job_name == AUTOMATION_JOB_FOLLOWUPS:
+        return (
+            bool(settings.auto_followup_scheduler_enabled),
+            _clamp_interval(settings.auto_followup_interval_seconds, min_seconds=60, max_seconds=86400),
+        )
+    if job_name == AUTOMATION_JOB_DIRECTOR:
+        return (
+            bool(settings.auto_director_scheduler_enabled),
+            _clamp_interval(settings.auto_director_interval_seconds, min_seconds=300, max_seconds=86400),
+        )
+    raise ValueError(f"UNKNOWN_AUTOMATION_JOB:{job_name}")
+
+
+def _ensure_automation_job_row(session: Session, job_name: str, now_utc: datetime) -> None:
+    dialect_name = session.get_bind().dialect.name
+    values = {
+        "job_name": job_name,
+        "status": "IDLE",
+        "run_token": None,
+        "last_started_at": None,
+        "last_finished_at": None,
+        "next_due_at": None,
+        "last_error": None,
+        "updated_at": now_utc,
+    }
+    stmt: Any
+    if dialect_name == "postgresql":
+        stmt = pg_insert(AutomationJobState).values(**values).on_conflict_do_nothing(index_elements=["job_name"])
+    elif dialect_name == "sqlite":
+        stmt = sqlite_insert(AutomationJobState).values(**values).on_conflict_do_nothing(index_elements=["job_name"])
+    else:
+        raise NotImplementedError(f"Unsupported dialect for automation job bootstrap: {dialect_name}")
+    session.execute(stmt)
+
+
+def get_automation_jobs_status(db: Session) -> list[dict[str, Any]]:
+    """Return status snapshot for both opt-in automation jobs (safe on legacy schema too)."""
+    has_table = bool(inspect(db.connection()).has_table(AutomationJobState.__tablename__))
+    rows_by_name: dict[str, AutomationJobState] = {}
+    if has_table:
+        for row in db.execute(select(AutomationJobState)).scalars().all():
+            rows_by_name[row.job_name] = row
+
+    out: list[dict[str, Any]] = []
+    for job_name in VALID_AUTOMATION_JOBS:
+        enabled, interval_s = _automation_job_config(job_name)
+        state = rows_by_name.get(job_name)
+        status_val = state.status if state is not None else "IDLE"
+        out.append(
+            {
+                "job_name": job_name,
+                "enabled": enabled,
+                "mode_label": "Tự chạy (Opt-in)" if enabled else "Thủ công (Mặc định tắt)",
+                "interval_seconds": interval_s,
+                "status": status_val,
+                "run_token": state.run_token if state is not None else None,
+                "last_started_at": state.last_started_at.isoformat() if (state and state.last_started_at) else None,
+                "last_finished_at": state.last_finished_at.isoformat() if (state and state.last_finished_at) else None,
+                "next_due_at": state.next_due_at.isoformat() if (state and state.next_due_at) else None,
+                "last_error": state.last_error if state is not None else None,
+                "needs_reconcile": status_val in ("RUNNING", "UNCERTAIN"),
+            }
+        )
+    return out
+
+
+def _to_utc(dt: datetime) -> datetime:
+    return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+def _classify_automation_result(exec_res: Any) -> tuple[str, str | None]:
+    """
+    Classify executor output into `(final_status, final_error)`.
+    Any uncertain flag, malformed output after execution, `UNCERTAIN`/`EXECUTING` decision,
+    `PARTIAL_FAILURE` cycle, or partial followup execution error MUST become `UNCERTAIN`
+    (never `FAILED` auto-replay and never silently `IDLE`).
+    """
+    if not isinstance(exec_res, dict):
+        return "UNCERTAIN", "INVALID_EXECUTOR_OUTPUT:non_dict"
+
+    if exec_res.get("uncertain") is True:
+        err = str(exec_res.get("error") or exec_res.get("audit_result") or "UNCERTAIN_EXECUTOR_RESULT")[:500]
+        return "UNCERTAIN", err
+
+    raw_error = str(exec_res.get("error") or "").strip()
+    if raw_error.startswith("TOOL_EXECUTION_ERROR:"):
+        return "UNCERTAIN", raw_error[:500]
+
+    audit_result = str(exec_res.get("audit_result") or "").strip().upper()
+    decisions = exec_res.get("decisions")
+    if isinstance(decisions, list):
+        dec_statuses = [
+            str(d.get("status") or "").strip().upper()
+            for d in decisions
+            if isinstance(d, dict)
+        ]
+        if any(st in ("UNCERTAIN", "EXECUTING") for st in dec_statuses):
+            return "UNCERTAIN", f"DECISION_UNCERTAIN:{audit_result or 'EXECUTING_OR_UNCERTAIN'}"[:500]
+        if audit_result == "PARTIAL_FAILURE":
+            return "UNCERTAIN", f"DIRECTOR_PARTIAL_FAILURE:{raw_error or 'partial_side_effects'}"[:500]
+        if audit_result == "PLANNER_REJECTED" and any(st in ("EXECUTED", "APPROVED") for st in dec_statuses):
+            return "UNCERTAIN", "PLANNER_REJECTED_WITH_EXECUTED_DECISIONS"
+
+    if audit_result == "PARTIAL_FAILURE":
+        return "UNCERTAIN", f"PARTIAL_FAILURE:{raw_error or 'ambiguous_side_effects'}"[:500]
+    if audit_result == "BLOCKED_STOP_ALL":
+        return "FAILED", "STOP_ALL_ACTIVE"
+
+    raw_err_cnt = exec_res.get("error_count")
+    raw_proc_cnt = exec_res.get("processed_count")
+    try:
+        err_cnt = int(raw_err_cnt) if raw_err_cnt is not None else 0
+    except (TypeError, ValueError):
+        return "UNCERTAIN", "MALFORMED_EXECUTOR_OUTPUT:error_count"
+    try:
+        proc_cnt = int(raw_proc_cnt) if raw_proc_cnt is not None else 0
+    except (TypeError, ValueError):
+        return "UNCERTAIN", "MALFORMED_EXECUTOR_OUTPUT:processed_count"
+
+    if err_cnt > 0:
+        return (
+            "UNCERTAIN",
+            f"EXECUTOR_PARTIAL_OR_ITEM_ERROR:errors={err_cnt},processed={proc_cnt}"[:500],
+        )
+
+    ok_val = exec_res.get("ok")
+    if not isinstance(ok_val, bool):
+        return "UNCERTAIN", "MALFORMED_EXECUTOR_OUTPUT:missing_bool_ok"
+
+    if ok_val is True:
+        return "IDLE", None
+
+    if proc_cnt > 0:
+        return (
+            "UNCERTAIN",
+            f"FAILED_AFTER_PARTIAL_PROGRESS:processed={proc_cnt}:{raw_error or 'unknown'}"[:500],
+        )
+
+    return "FAILED", (raw_error or audit_result or "JOB_FAILED")[:500]
+
+
+def reconcile_automation_job(
+    db: Session,
+    *,
+    job_name: str,
+    expected_run_token: str | None = None,
+    owner_acknowledged: bool = False,
+    actor: str = "admin",
+) -> dict[str, Any]:
+    """
+    Explicit owner reconciliation for an ambiguous/failed automation job (`RUNNING`, `UNCERTAIN`, `FAILED`).
+    Requires:
+    - `owner_acknowledged=True` (owner verified process/outcome and understands this only opens a future window).
+    - Safety fence: blocked while the job's opt-in scheduler is enabled AND `STOP_ALL` is NOT enabled.
+    - Token fence: `expected_run_token` must match the persisted `run_token` whenever one exists (`RUNNING`/`UNCERTAIN`).
+    Persists previous status/token/error into `AuditLog` before resetting to `IDLE` with future `next_due_at`.
+    """
+    if job_name not in VALID_AUTOMATION_JOBS:
+        raise ValueError(f"UNKNOWN_AUTOMATION_JOB:{job_name}")
+    if not owner_acknowledged:
+        return {
+            "ok": False,
+            "job_name": job_name,
+            "error": "OWNER_ACKNOWLEDGEMENT_REQUIRED",
+        }
+
+    enabled, interval_s = _automation_job_config(job_name)
+    stop_all = is_stop_all_enabled(db)
+    row = (
+        db.execute(
+            select(AutomationJobState)
+            .where(AutomationJobState.job_name == job_name)
+            .execution_options(populate_existing=True)
+        )
+        .scalar_one_or_none()
+    )
+    if row is None or row.status not in ("RUNNING", "UNCERTAIN", "FAILED"):
+        cur_status = row.status if row is not None else "IDLE"
+        return {
+            "ok": False,
+            "job_name": job_name,
+            "status": cur_status,
+            "error": f"CANNOT_RECONCILE_STATUS:{cur_status}",
+        }
+
+    if enabled or not stop_all:
+        if enabled and not stop_all:
+            err_code = "RECONCILE_BLOCKED_JOB_ENABLED_AND_STOP_ALL_OFF"
+        elif enabled:
+            err_code = "RECONCILE_BLOCKED_JOB_ENABLED"
+        else:
+            err_code = "RECONCILE_BLOCKED_STOP_ALL_REQUIRED"
+        return {
+            "ok": False,
+            "job_name": job_name,
+            "status": row.status,
+            "run_token": row.run_token,
+            "error": err_code,
+        }
+
+    prev_status = row.status
+    prev_run_token = row.run_token
+    prev_error = row.last_error
+    prev_started_at = row.last_started_at.isoformat() if row.last_started_at else None
+    prev_finished_at = row.last_finished_at.isoformat() if row.last_finished_at else None
+
+    clean_expected = (expected_run_token or "").strip() or None
+    if prev_run_token is not None:
+        if clean_expected is None:
+            return {
+                "ok": False,
+                "job_name": job_name,
+                "status": prev_status,
+                "error": "EXPECTED_RUN_TOKEN_REQUIRED",
+            }
+        if clean_expected != prev_run_token:
+            return {
+                "ok": False,
+                "job_name": job_name,
+                "status": prev_status,
+                "error": "RUN_TOKEN_MISMATCH",
+            }
+    elif clean_expected is not None:
+        return {
+            "ok": False,
+            "job_name": job_name,
+            "status": prev_status,
+            "error": "RUN_TOKEN_MISMATCH",
+        }
+
+    now_utc = utcnow()
+    next_due = now_utc + timedelta(seconds=interval_s)
+
+    where_clauses: list[Any] = [
+        AutomationJobState.job_name == job_name,
+        AutomationJobState.status == prev_status,
+    ]
+    if prev_run_token is not None:
+        where_clauses.append(AutomationJobState.run_token == prev_run_token)
+    else:
+        where_clauses.append(AutomationJobState.run_token.is_(None))
+
+    upd = cast(
+        CursorResult[Any],
+        db.execute(
+            update(AutomationJobState)
+            .where(*where_clauses)
+            .values(
+                status="IDLE",
+                run_token=None,
+                next_due_at=next_due,
+                last_error=None,
+                updated_at=now_utc,
+            )
+            .execution_options(synchronize_session=False)
+        ),
+    )
+    if (upd.rowcount or 0) != 1:
+        latest = (
+            db.execute(
+                select(AutomationJobState)
+                .where(AutomationJobState.job_name == job_name)
+                .execution_options(populate_existing=True)
+            )
+            .scalar_one_or_none()
+        )
+        cur_status = latest.status if latest is not None else "IDLE"
+        return {
+            "ok": False,
+            "job_name": job_name,
+            "status": cur_status,
+            "error": "RUN_TOKEN_MISMATCH_OR_STATE_CHANGED",
+        }
+
+    db.add(
+        AuditLog(
+            actor=actor,
+            action="RECONCILE_AUTOMATION_JOB",
+            result=job_name,
+            details_json=json.dumps(
+                {
+                    "job_name": job_name,
+                    "previous_status": prev_status,
+                    "previous_run_token": prev_run_token,
+                    "previous_error": prev_error,
+                    "previous_last_started_at": prev_started_at,
+                    "previous_last_finished_at": prev_finished_at,
+                    "owner_acknowledged": True,
+                    "stop_all_enabled": stop_all,
+                    "job_enabled": enabled,
+                    "next_due_at": next_due.isoformat(),
+                },
+                ensure_ascii=False,
+            ),
+            created_at=now_utc,
+        )
+    )
+    db.commit()
+    return {
+        "ok": True,
+        "job_name": job_name,
+        "previous_status": prev_status,
+        "previous_run_token": prev_run_token,
+        "status": "IDLE",
+        "next_due_at": next_due.isoformat(),
+    }
+
+
 class BackgroundWorkerManager:
     """Thread-safe coordinator managing periodic worker cycles across active accounts."""
 
@@ -423,11 +754,191 @@ class BackgroundWorkerManager:
         self._last_error: str | None = None
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=30)
 
+    def run_automation_tick(
+        self,
+        session_factory: Any | None = None,
+        *,
+        now: datetime | None = None,
+        clock: Callable[[], datetime] | None = None,
+        followup_executor: Callable[[Session], dict[str, Any]] | None = None,
+        director_executor: Callable[[Session], dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Execute opt-in background automation jobs (`due_followups`, `ai_director_cycle`) via
+        DB-persisted atomic claims committed BEFORE running any executor (no DB transaction held
+        across executor/network/LLM; RUNNING/UNCERTAIN never auto-replay across ticks or restarts).
+        `next_due_at` is computed from job completion time (cadence = completion + interval).
+        """
+        factory = session_factory or db_mod.SessionLocal
+        claim_ts = (
+            _to_utc(clock())
+            if clock is not None
+            else (_to_utc(now) if now is not None else utcnow())
+        )
+        job_results: list[dict[str, Any]] = []
+
+        for job_name in VALID_AUTOMATION_JOBS:
+            enabled, interval_s = _automation_job_config(job_name)
+            if not enabled:
+                job_results.append({"job_name": job_name, "action": "DISABLED_OPT_IN"})
+                continue
+
+            # Phase 1: Atomic DB claim committed BEFORE executor runs
+            run_token = f"run_{uuid.uuid4().hex[:12]}"
+            claimed = False
+            skip_action = "NOT_DUE_YET"
+            with factory() as claim_session:
+                if is_stop_all_enabled(claim_session):
+                    job_results.append({"job_name": job_name, "action": "STOP_ALL_ACTIVE"})
+                    continue
+                if not inspect(claim_session.connection()).has_table(AutomationJobState.__tablename__):
+                    job_results.append({"job_name": job_name, "action": "TABLE_MISSING"})
+                    continue
+                _ensure_automation_job_row(claim_session, job_name, claim_ts)
+                claim_upd = cast(
+                    CursorResult[Any],
+                    claim_session.execute(
+                        update(AutomationJobState)
+                        .where(
+                            AutomationJobState.job_name == job_name,
+                            AutomationJobState.status.in_(["IDLE", "FAILED"]),
+                            or_(
+                                AutomationJobState.next_due_at.is_(None),
+                                AutomationJobState.next_due_at <= claim_ts,
+                            ),
+                        )
+                        .values(
+                            status="RUNNING",
+                            run_token=run_token,
+                            last_started_at=claim_ts,
+                            next_due_at=None,
+                            last_error=None,
+                            updated_at=claim_ts,
+                        )
+                        .execution_options(synchronize_session=False)
+                    ),
+                )
+                claim_session.commit()
+                if (claim_upd.rowcount or 0) == 1:
+                    claimed = True
+                else:
+                    cur = (
+                        claim_session.execute(
+                            select(AutomationJobState)
+                            .where(AutomationJobState.job_name == job_name)
+                            .execution_options(populate_existing=True)
+                        )
+                        .scalar_one_or_none()
+                    )
+                    if cur is not None and cur.status in ("RUNNING", "UNCERTAIN"):
+                        skip_action = f"SKIPPED_NEEDS_RECONCILE:{cur.status}"
+
+            if not claimed:
+                job_results.append({"job_name": job_name, "action": skip_action})
+                continue
+
+            # Phase 2: Check STOP_ALL in its own short-lived Session so exec_session starts with
+            # in_transaction() == False and NO read transaction is held into executor/network.
+            final_status = "IDLE"
+            final_error: str | None = None
+            exec_res: Any = {}
+            started_mono = time.monotonic()
+            try:
+                with factory() as pre_check_session:
+                    stop_all_now = is_stop_all_enabled(pre_check_session)
+
+                if stop_all_now:
+                    final_status = "IDLE"
+                    final_error = "ABORTED_STOP_ALL_ACTIVE"
+                    exec_res = {"ok": True, "action": "STOP_ALL_ACTIVE"}
+                else:
+                    with factory() as exec_session:
+                        if job_name == AUTOMATION_JOB_FOLLOWUPS:
+                            if followup_executor is not None:
+                                exec_res = followup_executor(exec_session)
+                            else:
+                                from app.autosale.followups import process_due_followups
+
+                                exec_res = process_due_followups(
+                                    exec_session,
+                                    catalog_adapter=self.orchestrator.catalog_adapter,
+                                    autonomous_send=(settings.ai_autonomy_level.strip().upper() == "FULL_AUTO"),
+                                )
+                        else:
+                            if director_executor is not None:
+                                exec_res = director_executor(exec_session)
+                            else:
+                                from app.autosale.ai_director import AISalesDirector
+
+                                director = AISalesDirector(catalog_adapter=self.orchestrator.catalog_adapter)
+                                exec_res = director.run_autonomous_cycle(
+                                    exec_session,
+                                    autonomy_level=settings.ai_autonomy_level,
+                                )
+
+                    final_status, final_error = _classify_automation_result(exec_res)
+            except Exception as exc:
+                # Exception/crash after committed claim: mark UNCERTAIN so it NEVER auto-replays
+                final_status = "UNCERTAIN"
+                final_error = f"{type(exc).__name__}: {exc}"[:500]
+                exec_res = {"ok": False, "uncertain": True, "error": final_error}
+
+            # Phase 3: Compute completion timestamp & next_due_at from completion, finalize conditionally
+            if clock is not None:
+                done_ts = _to_utc(clock())
+            elif now is not None:
+                elapsed_s = max(0.0, time.monotonic() - started_mono)
+                done_ts = claim_ts + timedelta(seconds=elapsed_s)
+            else:
+                done_ts = utcnow()
+
+            next_due: datetime | None = (
+                done_ts + timedelta(seconds=interval_s)
+                if final_status in ("IDLE", "FAILED")
+                else None
+            )
+
+            with factory() as fin_session:
+                fin_session.execute(
+                    update(AutomationJobState)
+                    .where(
+                        AutomationJobState.job_name == job_name,
+                        AutomationJobState.status == "RUNNING",
+                        AutomationJobState.run_token == run_token,
+                    )
+                    .values(
+                        status=final_status,
+                        run_token=None if final_status in ("IDLE", "FAILED") else run_token,
+                        last_finished_at=done_ts,
+                        next_due_at=next_due,
+                        last_error=final_error,
+                        updated_at=done_ts,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                fin_session.commit()
+
+            job_results.append(
+                {
+                    "job_name": job_name,
+                    "action": "EXECUTED" if final_status == "IDLE" and final_error is None else final_status,
+                    "status": final_status,
+                    "error": final_error,
+                    "result": exec_res,
+                }
+            )
+
+        return job_results
+
     def run_single_cycle(
         self,
         session_factory: Any | None = None,
         *,
         max_post_age_hours: float | None = None,
+        now: datetime | None = None,
+        clock: Callable[[], datetime] | None = None,
+        followup_executor: Callable[[Session], dict[str, Any]] | None = None,
+        director_executor: Callable[[Session], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Run one safe non-blocking orchestration sweep across all active accounts."""
         factory = session_factory or db_mod.SessionLocal
@@ -550,11 +1061,19 @@ class BackgroundWorkerManager:
                         results.append(item_res)
                         processed += inc
 
+                automation_results = self.run_automation_tick(
+                    session_factory=factory,
+                    now=now,
+                    clock=clock,
+                    followup_executor=followup_executor,
+                    director_executor=director_executor,
+                )
                 summary = {
                     "ok": True,
                     "action": "CYCLE_COMPLETED",
                     "results": results,
                     "processed": processed,
+                    "automation_results": automation_results,
                 }
 
         now_dt = utcnow()
@@ -676,6 +1195,16 @@ class BackgroundWorkerManager:
                 "last_summary": json.loads(json.dumps(self._last_summary, ensure_ascii=False)),
                 "last_error": self._last_error,
                 "recent_events": list(reversed(self._recent_events))[:20],
+                "automation": {
+                    "followup_enabled": bool(settings.auto_followup_scheduler_enabled),
+                    "followup_interval_seconds": _clamp_interval(
+                        settings.auto_followup_interval_seconds, min_seconds=60, max_seconds=86400
+                    ),
+                    "director_enabled": bool(settings.auto_director_scheduler_enabled),
+                    "director_interval_seconds": _clamp_interval(
+                        settings.auto_director_interval_seconds, min_seconds=300, max_seconds=86400
+                    ),
+                },
             }
 
 

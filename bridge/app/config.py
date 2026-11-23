@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -93,6 +93,15 @@ class Settings(BaseSettings):
     multi_sale_comment_mode: bool = False
     multi_sale_max_sales_per_post: int = 3
     multi_sale_stagger_seconds: int = 90
+
+    # Opt-in Background Automation Schedulers (R3C3 — default OFF, bounded intervals)
+    auto_followup_scheduler_enabled: bool = False
+    auto_followup_interval_seconds: int = Field(default=300, ge=60, le=86400)
+    auto_director_scheduler_enabled: bool = False
+    auto_director_interval_seconds: int = Field(default=1800, ge=300, le=86400)
+    # ChatbotX-inspired enhancements
+    smart_delay_seconds: int = Field(default=0, ge=0, le=60)
+    response_sla_target_seconds: int = Field(default=900, ge=60, le=86400)
 
     @model_validator(mode="after")
     def _resolve_repo_relative_paths(self) -> "Settings":

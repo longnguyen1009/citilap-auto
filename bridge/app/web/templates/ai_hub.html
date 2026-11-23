@@ -78,6 +78,60 @@
     </form>
   </section>
 
+  {% if automation_jobs %}
+  <section class="card" aria-labelledby="ai-automation-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="ai-automation-heading" class="card-title">Lịch Tự chạy Nền (Opt-in · Mặc định Thủ công)</h2>
+        <p class="card-desc">Chỉ chạy khi chủ shop chủ động bật opt-in trong cấu hình và worker đang bật. Mọi claim lỗi/mơ hồ (<code>RUNNING</code>/<code>UNCERTAIN</code>) dừng lại chờ đối soát, không tự replay.</p>
+      </div>
+    </div>
+    <div class="table-wrapper">
+      <table>
+        <thead><tr><th>Tác vụ</th><th>Chế độ</th><th>Chu kỳ</th><th>Trạng thái</th><th>Chạy gần nhất / Kế tiếp</th><th>Lỗi &amp; Đối soát</th></tr></thead>
+        <tbody>
+          {% for job in automation_jobs %}
+          <tr>
+            <td>
+              <code>{{ job.job_name }}</code>
+              {% if job.run_token %}<br><small style="color: var(--muted);">token: <code>{{ job.run_token }}</code></small>{% endif %}
+            </td>
+            <td><span class="badge {{ 'badge-ok' if job.enabled else 'badge-neutral' }}">{{ job.mode_label }}</span></td>
+            <td>{{ job.interval_seconds }}s</td>
+            <td><span class="badge {{ 'badge-danger' if job.status in ['UNCERTAIN', 'FAILED'] else ('badge-warn' if job.status == 'RUNNING' else 'badge-info') }}">
+              {% if job.status == 'IDLE' %}Sẵn sàng (IDLE){% elif job.status == 'RUNNING' %}Đang chạy (RUNNING){% elif job.status == 'UNCERTAIN' %}Mơ hồ — Cần đối soát (UNCERTAIN){% elif job.status == 'FAILED' %}Lỗi lần trước (FAILED){% else %}{{ job.status }}{% endif %}
+            </span></td>
+            <td>
+              <small>
+                Bắt đầu: {{ job.last_started_at or '—' }}<br>
+                Hoàn tất: {{ job.last_finished_at or 'Chưa chạy' }}<br>
+                Kế tiếp: {{ job.next_due_at or '—' }}
+              </small>
+            </td>
+            <td>
+              {% if job.last_error %}<div style="color: var(--danger-text); font-size: 12px; margin-bottom: 4px;">{{ job.last_error[:120] }}</div>{% endif %}
+              {% if job.needs_reconcile or job.status == 'FAILED' %}
+              <form method="post" action="/api/autosale/automation/{{ job.job_name }}/reconcile" style="display:flex; flex-direction:column; gap:6px; max-inline-size:320px;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="redirect_to" value="/ai-hub?tab=director">
+                <input type="hidden" name="expected_run_token" value="{{ job.run_token or '' }}">
+                <label style="font-size:11px; color: var(--muted); display:flex; gap:6px; align-items:flex-start;">
+                  <input type="checkbox" name="owner_acknowledged" value="true" required>
+                  <span>Tôi đã kiểm tra tiến trình/kết quả thực tế; thao tác này chỉ mở lịch chạy mới sau đối soát, KHÔNG retry mù các tác vụ gửi <code>UNCERTAIN</code>.</span>
+                </label>
+                <small style="color: var(--warn-text, #f59e0b); font-size:11px;">Chỉ được đối soát khi đã tắt opt-in tác vụ này <strong>VÀ</strong> đã bật <code>STOP_ALL</code>.</small>
+                <button type="submit" class="btn btn-sm">Đối soát &amp; Mở lịch mới (IDLE)</button>
+              </form>
+              {% else %}—{% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {% endif %}
+
   <section class="card" aria-labelledby="ai-decisions-heading">
     <div class="card-header">
       <div>
@@ -114,8 +168,8 @@
             <td data-label="Tool"><code>{{ d.tool_name }}</code></td>
             <td data-label="Lý do"><div style="max-inline-size: 360px;">{{ d.reasoning }}</div></td>
             <td data-label="Trạng thái">
-              <span class="badge {{ 'badge-ok' if d.status in ['EXECUTED', 'APPROVED'] else ('badge-warn' if d.status == 'PROPOSED' else 'badge-danger') }}">
-                {{ d.status }}
+              <span class="badge {{ 'badge-ok' if d.status in ['EXECUTED', 'APPROVED'] else ('badge-warn' if d.status in ['PROPOSED', 'EXECUTING'] else 'badge-danger') }}">
+                {% if d.status == 'EXECUTED' %}Đã thực thi{% elif d.status == 'APPROVED' %}Đã duyệt{% elif d.status == 'PROPOSED' %}Chờ duyệt{% elif d.status == 'EXECUTING' %}Đang chạy{% elif d.status == 'REJECTED' %}Đã từ chối{% elif d.status == 'UNCERTAIN' %}Mơ hồ (UNCERTAIN){% elif d.status == 'FAILED' %}Thất bại{% else %}{{ d.status }}{% endif %}
               </span>
             </td>
             <td data-label="Phê duyệt">
@@ -196,6 +250,7 @@
             </td>
             <td data-label="Tin nhắn gợi ý">
               <div class="pre-box">{{ m.suggested_message }}</div>
+              <button type="button" class="btn btn-sm" style="margin-top: 6px;" data-copy-text="{{ m.suggested_message }}">Sao chép nháp (Không tự gửi)</button>
             </td>
             <td data-label="Thao tác">
               <form method="post" action="/api/autosale/reverse-match/outreach">
@@ -220,7 +275,12 @@
   </section>
 
   {% elif active_tab == 'radar' %}
-  <!-- ==================== TAB 3: MARKET DEMAND, MISSED INVENTORY & GROUP ROI ==================== -->
+  <!-- ==================== TAB 3: MARKET DEMAND, MISSED INVENTORY & GROUP CONVERSION ==================== -->
+  {% if market_radar.catalog_status == 'STALE_OR_UNAVAILABLE' %}
+  <div class="alert alert-warn" role="alert" style="margin-bottom: 14px;">
+    <strong>Kho máy hiện đang cũ hoặc tạm không khả dụng (<code>STALE_OR_UNAVAILABLE</code>).</strong> Hệ thống không suy diễn thiếu hàng khi chưa có snapshot kho tươi.
+  </div>
+  {% endif %}
   <section class="stats-grid" aria-label="Tổng quan nhu cầu thị trường">
     <div class="stat-card">
       <div class="stat-label">Bài Group đã quét (30 ngày)</div>
@@ -284,8 +344,8 @@
   <section class="card" style="margin-top: 16px;" aria-labelledby="group-roi-heading">
     <div class="card-header">
       <div>
-        <h2 id="group-roi-heading" class="card-title">Xếp hạng Hiệu quả (ROI) từng Group Facebook</h2>
-        <p class="card-desc">Nhận diện Group vàng (<code>GOLDEN_GROUP</code>) và Group spam nên tạm dừng (<code>SUGGEST_PAUSE</code>).</p>
+        <h2 id="group-roi-heading" class="card-title">Chỉ số Chuyển đổi theo Nguồn Group Facebook</h2>
+        <p class="card-desc">Đo theo số bài quét, khách nét và đơn <code>WON</code> gắn mã/nguồn (không phải ROI doanh thu tiền). Nhận diện <code>GOLDEN_GROUP</code> và <code>SUGGEST_PAUSE</code>.</p>
       </div>
     </div>
     <div class="table-wrapper">
@@ -318,8 +378,8 @@
   <section class="card" aria-labelledby="attr-codes-heading">
     <div class="card-header">
       <div>
-        <h2 id="attr-codes-heading" class="card-title">Mã ưu đãi Đo nguồn khách (Attribution Codes)</h2>
-        <p class="card-desc">Gắn mã ngắn (VD: <code>SV-T11</code>) vào bình luận &amp; Spec-Card để đo chính xác đơn hàng từ Group kể cả khi khách gọi điện / qua shop trực tiếp.</p>
+        <h2 id="attr-codes-heading" class="card-title">Mã ưu đãi Đo nguồn khách (Attribution theo Mã)</h2>
+        <p class="card-desc">Gắn mã ngắn (VD: <code>SV-T11</code>) để ghi nhận bằng chứng khách nhắc mã &amp; đơn <code>WON</code> có mã. Chỉ phản ánh phần đơn có bằng chứng mã (không đại diện 100% đơn thực tế).</p>
       </div>
     </div>
     <form method="post" action="/api/autosale/attribution/add" class="form-grid" style="align-items: end; margin-bottom: 14px;">
@@ -413,6 +473,7 @@
       </div>
     </div>
 
+    <div id="sc-status" role="status" aria-live="polite" style="margin-bottom: 10px; font-size: 12.5px; color: var(--muted);"></div>
     <div style="text-align: center; background: #09090c; padding: 16px; border-radius: var(--radius-md); border: 1px solid var(--border);">
       <img
         id="sc-preview-img"
@@ -445,13 +506,14 @@
         </div>
         <button type="submit" class="btn btn-primary btn-sm">So sánh ngay</button>
       </form>
-      <pre id="copilot-compare-out" class="pre-box" style="margin-top: 10px; min-height: 90px;">Chọn 2 mẫu máy và bấm So sánh ngay.</pre>
+      <pre id="copilot-compare-out" class="pre-box" role="status" aria-live="polite" style="margin-top: 10px; min-height: 90px;">Chọn 2 mẫu máy và bấm So sánh ngay.</pre>
+      <button type="button" class="btn btn-sm" style="margin-top: 6px;" data-copy-target="#copilot-compare-out">Sao chép nháp vào Inbox (Không tự gửi)</button>
     </section>
 
     <!-- 2. Tính trả góp -->
     <section class="card">
       <h2 class="card-title">2. Tính Trả góp 0% (/installment)</h2>
-      <p class="card-desc">Tính bằng công thức Python chính xác 100%, không bao giờ sai số.</p>
+      <p class="card-desc">Tính bằng công thức Python xác định từ giá kho thật.</p>
       <form id="copilot-installment-form" style="display: flex; flex-direction: column; gap: 10px;">
         <div class="field">
           <label for="ins-sku">Chọn máy</label>
@@ -465,13 +527,14 @@
         </div>
         <button type="submit" class="btn btn-primary btn-sm">Tính bảng trả góp</button>
       </form>
-      <pre id="copilot-installment-out" class="pre-box" style="margin-top: 10px; min-height: 90px;">Chọn máy và % trả trước để xuất bảng góp.</pre>
+      <pre id="copilot-installment-out" class="pre-box" role="status" aria-live="polite" style="margin-top: 10px; min-height: 90px;">Chọn máy và % trả trước để xuất bảng góp.</pre>
+      <button type="button" class="btn btn-sm" style="margin-top: 6px;" data-copy-target="#copilot-installment-out">Sao chép nháp vào Inbox (Không tự gửi)</button>
     </section>
 
-    <!-- 3. Định giá Thu cũ Đổi mới -->
+    <!-- 3. Tiếp nhận Thu cũ Đổi mới -->
     <section class="card">
       <h2 class="card-title">3. Thu cũ Đổi mới (/tradein)</h2>
-      <p class="card-desc">Ước tính khung giá thu máy cũ &amp; số tiền bù khi lên đời máy mới.</p>
+      <p class="card-desc">Tạo mẫu tiếp nhận thông tin máy cũ để Sale kiểm tra &amp; định giá thủ công (không tự bịa giá thu).</p>
       <form id="copilot-tradein-form" style="display: flex; flex-direction: column; gap: 8px;">
         <div class="field">
           <label for="ti-model">Tên máy cũ của khách</label>
@@ -507,9 +570,10 @@
             {% for it in sellable_items %}<option value="{{ it.sku }}">{{ it.model_name }} ({{ it.price_vnd|vnd }})</option>{% endfor %}
           </select>
         </div>
-        <button type="submit" class="btn btn-primary btn-sm">Ước tính thu cũ</button>
+        <button type="submit" class="btn btn-primary btn-sm">Tạo mẫu tiếp nhận thu cũ</button>
       </form>
-      <pre id="copilot-tradein-out" class="pre-box" style="margin-top: 10px; min-height: 90px;">Nhập thông tin máy cũ để ước tính giá thu &amp; tiền bù.</pre>
+      <pre id="copilot-tradein-out" class="pre-box" role="status" aria-live="polite" style="margin-top: 10px; min-height: 90px;">Nhập thông tin máy cũ để tạo phiếu tiếp nhận cho Sale định giá thủ công.</pre>
+      <button type="button" class="btn btn-sm" style="margin-top: 6px;" data-copy-target="#copilot-tradein-out">Sao chép nháp vào Inbox (Không tự gửi)</button>
     </section>
   </div>
 
@@ -564,10 +628,12 @@
             <td><strong>{{ conv.customer_name if conv else f.conversation_id }}</strong></td>
             <td>Bước {{ f.step_number }}</td>
             <td><code>{{ f.due_at.strftime('%H:%M %d/%m') if f.due_at else '—' }}</code></td>
-            <td><span class="badge {{ 'badge-ok' if f.status == 'SENT' else ('badge-info' if f.status == 'SCHEDULED' else 'badge-neutral') }}">{{ f.status }}</span></td>
+            <td><span class="badge {{ 'badge-ok' if f.status == 'SENT' else ('badge-warn' if f.status == 'QUEUED' else ('badge-info' if f.status in ['SCHEDULED', 'DRAFT_CREATED'] else 'badge-neutral')) }}">
+              {% if f.status == 'SCHEDULED' %}Đã lên lịch{% elif f.status == 'DRAFT_CREATED' %}Đã tạo nháp (Draft){% elif f.status == 'QUEUED' %}Đang chờ gửi (Queued){% elif f.status == 'SENT' %}Đã gửi (Sent){% elif f.status == 'CANCELLED_REPLIED' %}Đã hủy — Khách đã nhắn lại{% elif f.status == 'CANCELLED_CLOSED' %}Đã hủy — Đã đóng{% elif f.status == 'CANCELLED_HUMAN_ACTIVE' %}Đã hủy — Sale đang tiếp quản{% elif f.status == 'CANCELLED_MANUAL' %}Đã hủy thủ công{% else %}{{ f.status }}{% endif %}
+            </span></td>
             <td><div style="max-inline-size: 320px;">{{ f.draft_text or 'Sẽ tự soạn khi đến hạn theo giá kho mới nhất' }}</div></td>
             <td>
-              {% if f.status in ['SCHEDULED', 'DRAFT_CREATED'] %}
+              {% if f.status in ['SCHEDULED', 'DRAFT_CREATED', 'QUEUED'] %}
               <form method="post" action="/api/autosale/followups/{{ f.id }}/cancel">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="redirect_to" value="/ai-hub?tab=followup">
@@ -590,8 +656,8 @@
   <section class="card" aria-labelledby="kb-mem-heading">
     <div class="card-header">
       <div>
-        <h2 id="kb-mem-heading" class="card-title">Bộ nhớ Semantic Vector — Học cách chốt đơn từ Pancake ({{ kb_examples|length }} mẫu)</h2>
-        <p class="card-desc">Tự động ẩn danh PII (SĐT, ngân hàng, địa chỉ), phân loại phản đối và lập chỉ mục vector để AI &amp; Sale tra cứu tức thì.</p>
+        <h2 id="kb-mem-heading" class="card-title">Bộ nhớ Tri thức KB (Sparse Token Cosine) — Học cách tư vấn từ Pancake ({{ kb_examples|length }} mẫu)</h2>
+        <p class="card-desc">Tự động ẩn danh PII (SĐT, ngân hàng, địa chỉ) và xóa giá cũ; lập chỉ mục <strong>sparse token cosine</strong> để AI tham khảo phong cách tư vấn (không dùng làm nguồn giá/tồn kho).</p>
       </div>
     </div>
 
@@ -612,6 +678,29 @@
       <input type="search" name="kb_q" value="{{ kb_query }}" placeholder="Thử tìm tình huống (VD: bên kia bán rẻ hơn, ship tỉnh kiểm hàng, pin chai...)" style="max-inline-size: 420px;">
       <button type="submit" class="btn btn-primary btn-sm">Truy xuất Semantic</button>
     </form>
+
+    <!-- KB Retrieval Diagnostics (ChatbotX-inspired) -->
+    <details style="margin-bottom: 14px; border: 1px solid var(--border); border-radius: var(--radius-md); padding: 12px; background: var(--surface);">
+      <summary style="cursor: pointer; font-weight: 700; font-size: 13px; color: var(--brand);">
+        Kiểm thử &amp; Chẩn đoán chất lượng truy xuất KB (KB Diagnostics)
+      </summary>
+      <form id="kb-diagnose-form" data-csrf="{{ csrf_token }}" class="form-grid" style="margin-top: 10px; align-items: end;">
+        <div class="field">
+          <label for="kb-diag-query">Câu hỏi giả lập của khách</label>
+          <input type="text" id="kb-diag-query" name="query" placeholder="VD: pin chai không shop, ship tỉnh kiểm hàng không?" required>
+        </div>
+        <div class="field">
+          <label for="kb-diag-expected">Từ khóa kỳ vọng xuất hiện (tùy chọn)</label>
+          <input type="text" id="kb-diag-expected" name="expected_text" placeholder="VD: bao test 7 ngày, đồng kiểm">
+        </div>
+        <div class="field" style="max-width: 130px;">
+          <label for="kb-diag-thresh">Ngưỡng Cosine</label>
+          <input type="number" id="kb-diag-thresh" name="min_similarity" value="0.05" min="0" max="1" step="0.05">
+        </div>
+        <div><button type="submit" class="btn btn-primary btn-sm">Chạy chẩn đoán</button></div>
+      </form>
+      <pre id="kb-diagnose-out" class="pre-box" role="status" aria-live="polite" style="margin-top: 10px; min-height: 70px;">Nhập câu hỏi mẫu để kiểm tra điểm cosine, lý do khớp/hụt và thời gian truy xuất (ms).</pre>
+    </details>
 
     {% if kb_search_hits %}
     <div class="alert alert-ok" style="flex-direction: column; align-items: stretch; gap: 6px; margin-bottom: 14px;">

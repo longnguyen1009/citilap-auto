@@ -9,6 +9,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.ai.client import StatelessAIOrchestrator
@@ -274,12 +275,33 @@ def tag_conversation_sales_outcome(
     """08-validation-and-rollout.md §2: Manually tag conversation sales outcome (`QUALIFIED`, `WON`, `LOST` + order_code)."""
     if outcome not in ("QUALIFIED", "WON", "LOST"):
         raise ValueError(f"Invalid sales outcome: {outcome}")
-    conv = session.get(Conversation, conversation_id)
+    # Canonical lock order: lock (FOR NO KEY UPDATE — compatible with FK FOR KEY SHARE) & flush
+    # Conversation FIRST (same order as sync.py inbound) BEFORE locking AttributionCode rows.
+    conv = (
+        session.execute(
+            select(Conversation)
+            .where(Conversation.id == conversation_id)
+            .with_for_update(read=False, key_share=True)
+            .execution_options(populate_existing=True)
+        )
+        .scalar_one_or_none()
+    )
     if not conv:
         raise ValueError(f"Conversation {conversation_id} not found")
     conv.lead_outcome = outcome
     if order_code is not None:
         conv.order_code = order_code
+    session.flush()
+
+    from app.autosale.attribution import sync_conversation_won_attribution
+
+    sync_conversation_won_attribution(
+        session,
+        conversation=conv,
+        outcome=outcome,
+        order_code=conv.order_code,
+        commit=False,
+    )
     session.commit()
 
     if outcome in ("WON", "LOST"):
