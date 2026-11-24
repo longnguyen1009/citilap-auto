@@ -612,3 +612,203 @@
 
 ### 4. R5 — Honest Verification Matrix & Final Checks
 - Updated `docs/19-auto-sale-tech-proposals-and-ideas.md` with honest status header and full 8-feature + AI Director verification matrix (verified offline vs unverified live vs limits).
+
+
+---
+
+## RECEIVED R7
+
+- **Thời gian nhận:** 2026-11-24 01:26:00 +07:00
+- **Người thực hiện:** Antigravity
+- **Quản lý & Review:** Codex (theo `docs/22-antigravity-active-task.md`)
+- **Kiểm tra hiện trạng trước sửa:**
+  - `bridge/app/web/templates/inbox.html` đã có sẵn khối `#copilot-root` (từ R6), nhưng chưa hiển thị rõ trạng thái kho cũ (`CATALOG_STALE`) hoặc kho rỗng (`0` SKU `CON_HANG`) và chưa disable/chặn trạng thái copy/submit phù hợp khi kho rỗng/cũ; ngoài ra cần kiểm tra đủ tham số form trade-in/installment và trạng thái copy-only.
+  - `bridge/app/web/static/app.js`:
+    - `copyDraftToClipboard` hiện vẫn `showToast("Đã sao chép bản nháp...")` kể cả khi `navigator.clipboard` không tồn tại (`if (navigator.clipboard && ...) { await ... } showToast(...)`), và nút `[data-copy-target]` cho phép copy cả placeholder/loading/error text từ `<pre>`.
+    - Modal hội thoại (`#conv-messages-dialog`) hiện chưa có `AbortController` hoặc generation guard: response chậm của khách A có thể ghi đè tiêu đề/meta/tin nhắn của khách B, `action` form gửi được set ngay trước khi load xong (không khóa nút gửi khi đang tải/lỗi), và cần bảo vệ không đổi người nhận / không xóa nháp đang nhập do response trễ.
+- **Phạm vi R7 (chỉ R7, không nhận R8):**
+  1. Hoàn thiện Sale Copilot trong `/inbox` (`routes_ui.py`, `inbox.html`, và đồng bộ `ai_hub.html` nếu dùng chung `app.js` copy state) với trạng thái kho cũ (`CATALOG_STALE`) / kho rỗng (`CON_HANG` = 0) rõ ràng từ `CatalogAdapter`, chọn SKU từ `CatalogAdapter`, nháp chỉ copy không tự gửi, giữ tính toán giá/spec đúng `CatalogAdapter` và trade-in định giá thủ công.
+  2. Sửa `copyDraftToClipboard` và `[data-copy-target]` / `wireCopilot` trong `bridge/app/web/static/app.js`: chỉ báo thành công sau `navigator.clipboard.writeText` thành công; thiếu API hoặc bị từ chối hướng dẫn copy thủ công; không sao chép placeholder/loading/error thành bản tư vấn (chỉ copy kết quả thành công, đồng thời giữ `wireCopilot` chống race nếu gửi lại).
+  3. Sửa modal hội thoại `#conv-messages-dialog` trong `inbox.html` & `app.js`: dùng `AbortController` + generation counter tối thiểu để response chậm của khách A không ghi đè khách B, không đổi người nhận hay xóa nháp người dùng đang nhập; hiển thị lỗi HTTP/JSON rõ ràng; nút gửi chỉ sẵn sàng khi đúng hội thoại đã tải thành công.
+  4. Bổ sung kiểm tra offline: test UI/API offline (pytest) và check JS ngắn chạy bằng Node stdlib tập trung race modal, clipboard unavailable/rejected, không copy error/loading/placeholder.
+  5. Chạy `uv run pytest -q`, `uv run ruff check app tests`, `uv run mypy app`, `node --check app/web/static/app.js` và check JS mới; ghi `READY_FOR_REVIEW R7` rồi dừng sửa source chờ Codex review.
+
+
+---
+
+## READY_FOR_REVIEW R7
+
+- **Thời gian hoàn tất:** 2026-11-24 01:39:30 +07:00
+- **Trạng thái:** `READY_FOR_REVIEW R7` — đã dừng sửa source, chờ Codex review & chạy toàn suite (chưa nhận R8 hay task migration sau R7).
+
+### File thay đổi / bổ sung trong R7
+
+1. `bridge/app/api/routes_ui.py`
+   - Route `GET /inbox` truyền đầy đủ `sellable_items`, `catalog_stale`, và `catalog_error` từ `CatalogAdapter` vào `inbox.html`.
+2. `bridge/app/web/templates/inbox.html`
+   - Tái sử dụng khối Sale Copilot drawer & `#copilot-root` có sẵn trong `/inbox` (không dựng lại/không thêm framework).
+   - Thêm `#inbox-copilot-catalog-status` phân biệt rõ 3 trạng thái từ `CatalogAdapter`: kho tươi (liệt kê đúng SKU `CON_HANG`, loại `DAT_COC`/`HET_HANG`), kho rỗng (`CON_HANG = 0`), và kho cũ/lỗi tải (`CATALOG_STALE`).
+   - Tự khóa select/submit của `/compare` và `/installment` khi kho cũ hoặc rỗng; vẫn cho tiếp nhận `/tradein` định giá thủ công (không `target_sku`) và không tự bịa giá thu.
+   - Đặt `data-draft-state="idle"` trên các `<pre>` đầu ra và `disabled` mặc định trên nút `[data-copy-target]` (nhãn rõ "Không tự gửi").
+   - Đặt `#conv-modal-submit-btn` mặc định `disabled`, `action=""`, và `aria-live="polite"` trên `#conv-modal-messages`.
+3. `bridge/app/web/templates/ai_hub.html`
+   - Đồng bộ `data-draft-state="idle"` và `disabled` mặc định trên 3 nút `[data-copy-target]` của tab Copilot để nhất quán với logic copy dùng chung trong `app.js`.
+4. `bridge/app/web/static/app.js`
+   - `copyDraftToClipboard`: kiểm tra `navigator.clipboard` và `typeof navigator.clipboard.writeText === "function"`, chỉ báo toast thành công sau khi `await writeText(clean)` resolve thành công; khi thiếu API hoặc bị từ chối trả `false` và hướng dẫn sao chép thủ công (`Ctrl+C`), không báo thành công giả.
+   - `syncCopyButtonsForTarget`, `[data-copy-target]`, `wireCopilot`: quản lý `data-draft-state` (`idle` / `loading` / `ready` / `error`), lưu `data-draft-text` chỉ khi phản hồi thành công, giữ `copilotReqGen` chống race khi gửi lại; nút copy bị vô hiệu hóa và từ chối copy mọi trạng thái placeholder/loading/error.
+   - Modal hội thoại `#conv-messages-dialog`: bổ sung `AbortController` + bộ đếm `convRequestGen` + `activeConvId`/`lastOpenedConvId` + `setConvReplyReady(convId)` — chuyển nhanh A → B hủy request A và bỏ qua mọi response trễ của A (không ghi đè tiêu đề/meta/tin nhắn B, không đổi `action` người nhận, không xóa nháp Sale đang gõ cho B); đóng modal cũng abort request đang chạy và khóa nút gửi; lỗi HTTP/JSON hiển thị rõ và giữ nút gửi bị khóa + chặn submit.
+5. `bridge/tests/test_r7_inbox_copilot_and_modal.py` (mới)
+   - 3 ca regression offline: kiểm tra `/inbox` Copilot ở cả 3 trạng thái kho tươi / rỗng (`CON_HANG = 0`) / cũ (`CATALOG_STALE`) kèm API `/compare`, `/installment`, `/tradein` (định giá thủ công, từ chối `DAT_COC` và `CATALOG_STALE`); kiểm tra `GET /api/chat/{conv_id}/messages` (200 & 404); và chạy `node tests/check_r7_inbox_js.mjs`.
+6. `bridge/tests/check_r7_inbox_js.mjs` (mới)
+   - Script kiểm hành vi JS chạy thuần bằng Node stdlib (`vm`, `assert`): không copy placeholder/loading/HTTP error/domain error, xử lý `navigator.clipboard` thiếu/reject/pending, không tự gọi `/human-reply`, race modal A chậm vs B nhanh bảo toàn người nhận & nháp B, lỗi HTTP 500, lỗi JSON không hợp lệ, và đóng dialog trước khi response về.
+
+### Phân biệt kết quả kiểm thử
+
+- **Checks đã chạy độc lập bởi Codex (ghi nhận từ phiên điều phối R7):**
+  - `tests/test_r7_inbox_copilot_and_modal.py`: **3 passed** (`PASS`).
+  - `node tests/check_r7_inbox_js.mjs`: **PASS**.
+  - `uv run ruff check app tests`: **PASS**.
+  - `uv run mypy app`: **PASS** (47 source files).
+  - Chrome QA 9 trang (DB tạm, chặn HTTP ra ngoài): **HTTP 200**, `page_errors=[]`.
+- **Checks tự chạy bởi Antigravity ở lượt bàn giao này:**
+  - **Không chạy lại lệnh terminal** theo chỉ dẫn (tránh lặp/treo terminal); đã rà soát trực tiếp source và tests R7 (`routes_ui.py`, `inbox.html`, `ai_hub.html`, `app.js`, `test_r7_inbox_copilot_and_modal.py`, `check_r7_inbox_js.mjs`) xác nhận hoàn tất đúng phạm vi.
+  - **Full `uv run pytest -q`:** chưa chạy ở phía Antigravity — bàn giao để Codex chạy toàn suite kiểm chứng độc lập.
+
+### Giới hạn & lưu ý
+
+- Toàn bộ kiểm chứng hiện tại là offline trên SQLite tạm (chặn HTTP ra ngoài); chưa kiểm chứng live Facebook / Chatwoot / Google Sheets / 9Router và chưa chạy opt-in PostgreSQL trong lượt R7 này.
+- Không sửa `.env`, secrets, DB vận hành, migrations `0001`/`0002`; không cài dependency mới, không bật worker, không gửi tin nhắn thật, không commit/push; không nhận R8 hoặc task migration ngoài phạm vi R7.
+
+
+---
+
+## RECEIVED R8
+
+- **Thời gian nhận:** 2026-11-24 01:44:30 +07:00
+- **Người thực hiện:** Antigravity
+- **Quản lý & Review:** Codex (R7 đã nghiệm thu: 321 passed, 0 skipped có PostgreSQL test riêng; Ruff/Mypy47/JS/Node check PASS)
+- **Phạm vi R8 (chỉ R8 — không migration/Smart Delay/CRM, không nhận R9, không gọi terminal/run_command):**
+  1. `bridge/app/web/templates/inbox.html`: bỏ `<iframe>` Chatwoot tự tải và khung trống 560px (do Chatwoot trả `X-Frame-Options: SAMEORIGIN`); thay bằng liên kết mở Chatwoot ở tab riêng (`target="_blank"`, `rel="noopener noreferrer"`) gọn trên desktop/mobile; giữ nguyên xem tin nhắn Bridge, Sale tiếp quản, gửi người thật, và Sale Copilot.
+  2. Trạng thái kết nối Chatwoot trung thực trên `/inbox`: thiếu API token hiển thị rõ "Chưa cấu hình Chatwoot" kèm hướng dẫn cấu hình tại `/settings`; có token chỉ nói "Đã cấu hình" (không suy ra đã kết nối/xác minh); sửa copy/nhãn bản đồ kênh không suy 5 account seed/ID `#101–#105` hoặc `#100` đồng nghĩa đã kết nối thật; không tự gọi network trong `GET /inbox`, giữ nút kiểm tra kết nối thủ công của người dùng.
+  3. Bổ sung regression render offline vào `bridge/tests/test_r7_inbox_copilot_and_modal.py` kiểm tra không còn iframe Chatwoot, link mở tab mới có `target="_blank"` + `rel="noopener noreferrer"`, trạng thái chưa cấu hình vs đã cấu hình không tuyên bố đã xác minh, và giữ nguyên Copilot + modal Bridge.
+  4. Ghi `READY_FOR_REVIEW R8` vào `docs/21-antigravity-progress.md` (nêu rõ checks NOT RUN phía Antigravity để Codex chạy độc lập), dừng sửa source chờ Codex review.
+
+
+## READY_FOR_REVIEW R8
+
+- **Thời gian hoàn tất:** 2026-11-24 01:47:00 +07:00
+- **Trạng thái:** `READY_FOR_REVIEW R8` — đã dừng sửa source, chờ Codex chạy checks & review (chưa nhận R9 hay task migration/Smart Delay/CRM).
+
+### File thay đổi trong R8
+
+1. `bridge/app/web/templates/inbox.html`
+   - **Bỏ iframe Chatwoot & khung trống 560px:** xóa hoàn toàn khối `#embedded-chat-workspace` và `<iframe>` tự tải `chatwoot_base_url` (bị chặn bởi `X-Frame-Options: SAMEORIGIN` từ Chatwoot). Thay nút nhảy xuống iframe bằng liên kết mở tab riêng `#open-chatwoot-link` với `target="_blank"` và `rel="noopener noreferrer"` (fallback sang `/settings` nếu chưa đặt URL).
+   - **Trạng thái kết nối Chatwoot trung thực (không gọi network trong `GET /inbox`):**
+     - Khi thiếu `CHATWOOT_API_ACCESS_TOKEN`: hiển thị rõ banner & badge `Chưa cấu hình Chatwoot` kèm hướng dẫn cấu hình tại `/settings` và giữ nguyên nút thủ công `POST /api/inbox/test-chatwoot`.
+     - Khi có token: chỉ hiển thị `Đã cấu hình` và ghi rõ `chưa xác minh tự động khi tải trang`, không tuyên bố `Đã kết nối` hay đã xác minh.
+   - **Sửa nhãn bản đồ kênh tĩnh:** gỡ class `done` / badge `badge-ok` cứng và đổi nhãn `#101–#105` / `#100` / kênh mở rộng thành ánh xạ cục bộ trong Bridge (`ID mẫu #101–#105 (chưa xác minh)`, `ID mẫu #100 (chưa xác minh)`, `ánh xạ đã lưu (chưa xác minh)`), không suy 5 account seed đồng nghĩa 5 inbox thật đã kết nối.
+   - **Giữ nguyên tính năng & bảo mật:** giữ nguyên Sale Copilot drawer (`#copilot-root`), danh sách hội thoại, Handoff Sale/AI, trả lời thủ công, modal `#conv-messages-dialog`, auth/cookies/CSRF/CSP/`X-Frame-Options` và cấu hình Chatwoot.
+2. `bridge/tests/test_r7_inbox_copilot_and_modal.py`
+   - Thêm `test_r8_inbox_no_chatwoot_iframe_external_link_and_honest_status` kiểm tra cả 2 trạng thái chưa cấu hình và đã cấu hình token trên `/inbox`: không còn `<iframe>` hay `#embedded-chat-workspace`, có `#open-chatwoot-link` với `target="_blank"` + `rel="noopener noreferrer"`, trạng thái chưa cấu hình dẫn về `/settings`, trạng thái đã cấu hình chỉ nói `Đã cấu hình` + `chưa xác minh tự động` (không nói `Đã kết nối`, không gọi HTTP ra ngoài), nhãn seed không đánh `step-card done` / `5 Inbox (#101`, và vẫn giữ nguyên `#copilot-root` cùng `#conv-messages-dialog`.
+
+### Trạng thái kiểm thử
+
+- **Checks phía Antigravity:** **NOT RUN** (không gọi công cụ terminal/`run_command` trong lượt R8 theo yêu cầu điều phối để tránh kẹt CLI). Đã đọc đối chiếu trực tiếp `inbox.html` và `test_r7_inbox_copilot_and_modal.py`.
+- **Chờ Codex chạy độc lập:** `uv run pytest -q`, `uv run ruff check app tests`, `uv run mypy app`, `node --check app/web/static/app.js`, và `node tests/check_r7_inbox_js.mjs` (và Chrome QA nếu cần).
+
+### Giới hạn & lưu ý
+
+- Không sửa `.env`, secrets, DB vận hành, migrations `0001`/`0002`, auth/cookies/CSP/`X-Frame-Options`/proxy hay cấu hình Chatwoot; không cài dependency mới, không bật worker, không gửi mạng xã hội thật, không commit/push; chưa chạm R9 hay task migration sau R7.
+
+
+### Cập nhật sau Review R8 — READY_FOR_REVIEW R8 (lần 2 — copy polish)
+
+- **Thời gian cập nhật:** 2026-11-24 01:49:25 +07:00
+- **Đã chỉnh duy nhất 1 đoạn copy trong `bridge/app/web/templates/inbox.html`:** thay đoạn mô tả đầu thẻ Chatwoot (bỏ chi tiết `X-Frame-Options: SAMEORIGIN` / `iframe`) thành: *"Mở Chatwoot ở tab riêng để trực chat. CitiLap Bridge giữ lịch sử đã đồng bộ, quyền Sale/AI, trả lời thủ công và Sale Copilot ngay bên dưới."* (URL Chatwoot vẫn hiển thị riêng tại thẻ `Địa chỉ Chatwoot`). Không thay logic, test hay headers.
+- **Kiểm thử:**
+  - **Codex đã chạy trước copy polish:** 12 passed / 1 skipped (PG opt-in) cho tests R4/R6/R7/R8, Ruff và Node behavior PASS.
+  - **Antigravity lượt này:** **NOT RUN** (không gọi terminal theo chỉ dẫn).
+- **Trạng thái:** `READY_FOR_REVIEW R8` (lần 2 — copy polish) — dừng sửa source chờ Codex nghiệm thu (không nhận R9).
+
+
+---
+
+## RECEIVED R9
+
+- **Thời gian nhận:** 2026-11-24 01:51:30 +07:00
+- **Người thực hiện:** Antigravity
+- **Quản lý & Review:** Codex (R8 đã nghiệm thu: 12 tests liên quan PASS / 1 PG opt-in skipped, Ruff/Node PASS, Chrome layout 1440/390 không overflow và không iframe)
+- **Phạm vi R9 (chỉ R9 — formal migration `0004` cho 5 bảng thiếu, không CLI doctor/Smart Delay/CRM logic, không nhận R10, không gọi terminal/run_command):**
+  1. Tạo revision `0004_chatbotx_enhancements_tables` sau `0003_autosale_auxiliary_tables` với schema tĩnh hoàn toàn độc lập `Base`/models cho đúng 5 bảng thiếu (`inbound_message_batches`, `automation_circuit_windows`, `conversation_sla_states`, `deal_pipeline_items`, `deal_pipeline_activities`) khớp cột/type/nullability/FK/index/unique của `bridge/app/core/models.py`; không sửa `0001`/`0002`/`0003`.
+  2. Upgrade idempotent với DB đã chạy `init_db`/`create_all` trước đó (kiểm tra bảng/index hiện hữu trước khi tạo); fresh `upgrade head` đủ 100% bảng của `Base.metadata`; downgrade chỉ drop đúng 5 bảng của `0004` theo thứ tự ngược FK (`deal_pipeline_activities` trước `deal_pipeline_items`), giữ nguyên baseline/0003 và dữ liệu bảng khác.
+  3. Cập nhật assertion version `head` trong test migration hiện có (`bridge/tests/test_migrations.py` và test R6 nếu có) + bổ sung regression offline cho: fresh `0002 -> head` khớp toàn bộ `Base.metadata.tables`, `create_all` rồi `upgrade head` idempotent, `downgrade 0004 -> 0003` giữ baseline/0003 + `re-upgrade head`, kiểm FK/index/unique quan trọng của 5 bảng, và opt-in PostgreSQL schema test.
+  4. Ghi `READY_FOR_REVIEW R9` vào `docs/21-antigravity-progress.md` (ghi rõ checks NOT RUN phía Antigravity để Codex chạy độc lập), dừng sửa source và trả báo cáo.
+
+## CODEX — BLOCKED R9: Antigravity credit exhausted
+
+- Thời gian xác nhận: 2026-11-24 01:56:51 +07:00.
+- CLI Antigravity kết thúc exit 1: `Your AI credits balance is too low to continue`, `RESOURCE_EXHAUSTED`, HTTP 429.
+- Antigravity đã ghi RECEIVED R9 nhưng chưa tạo migration 0004 hay regression R9; chưa có READY_FOR_REVIEW R9. Codex không nghiệm thu R9 và không giao task kế tiếp.
+- R7 và R8 đã được Codex nghiệm thu theo docs/22. Giữ source đã kiểm; không thay .env, credentials, DB vận hành, không bật worker hoặc gửi thật.
+- Các findings Smart Delay/circuit breaker, CLI diagnostics ghi DB, CRM outcome lifecycle đã tái hiện trên dữ liệu tạm; chi tiết và thứ tự tiếp tục nằm trong docs/22-antigravity-active-task.md. Đây là việc chưa hoàn tất, không phải tính năng đã được nghiệm thu.
+
+## CODEX — kiểm chứng cuối R7/R8, 2026-11-24 02:07 +07:00
+
+- Đã đọc báo cáo R7 và hai báo cáo R8, review source, chạy regression và browser QA trước khi giao R9.
+- Full suite sau R8 phát hiện duy nhất assertion tiêu đề cũ trong `test_ui_and_playwright_login.py`; Codex cập nhật đúng tiêu đề mới, giữ nguyên auth/session/CSRF/CRUD assertions. Regression liên quan: 5 passed.
+- Chạy lại toàn suite với PostgreSQL test riêng: **322 passed, 0 skipped, 1 warning in 234.32s**.
+- Ruff PASS, Mypy PASS (47 files), JS syntax PASS, Node R7 behavior PASS, diff --check PASS. Browser QA 9 trang HTTP 200, không pageerror; Inbox 1440/390 không tràn ngang, không iframe.
+- Chấp nhận R7/R8. R9 vẫn BLOCKED do Antigravity credit exhausted HTTP 429, chưa có migration 0004, chưa giao task sau.
+- Container PostgreSQL test riêng đã dọn. Không thay runtime config/credentials/DB vận hành, không bật worker/live sends/restart server/commit/push. Backend mới kiểm qua server tạm; chưa triển khai vào phiên server đang chạy.
+- Bàn giao đầy đủ và findings còn lại: `docs/22-antigravity-active-task.md`.
+
+
+---
+
+## RECEIVED R9 (Tiếp tục sau khi khôi phục credit)
+
+- **Thời gian tiếp tục:** 2026-11-24 09:16:30 +07:00
+- **Người thực hiện:** Antigravity
+- **Quản lý & Review:** Codex (theo `docs/22-antigravity-active-task.md`)
+- **Phạm vi R9 (chỉ R9 — formal migration `0004_chatbotx_tables` cho 5 bảng thiếu, không CLI doctor/Smart Delay/CRM logic, không nhận R10, không chạy pytest/checks qua terminal để Codex kiểm thử độc lập):**
+  1. Tạo revision `0004_chatbotx_tables` (dài 20 ký tự ≤ 32 ký tự chuẩn `alembic_version.version_num` PostgreSQL) nối sau `0003_autosale_auxiliary_tables` với schema tĩnh hoàn toàn độc lập `Base`/models cho đúng 5 bảng thiếu:
+     - `inbound_message_batches`
+     - `automation_circuit_windows`
+     - `conversation_sla_states`
+     - `deal_pipeline_items`
+     - `deal_pipeline_activities`
+     khớp cột, kiểu dữ liệu, nullability, `server_default`, PK, FK (`ondelete="CASCADE"` / `"SET NULL"`), index (`ix_*`) và `UniqueConstraint("idempotency_key")` của `bridge/app/core/models.py`; không sửa migrations `0001`/`0002`/`0003`.
+  2. `upgrade()` idempotent với DB đã chạy `init_db()` / `create_all` trước migration (kiểm tra bảng hiện hữu qua `_existing_tables()` và index hiện hữu qua `_ensure_index()` trước khi tạo, đồng thời tương thích chế độ `--sql` offline compile). Fresh `upgrade head` đủ 100% bảng trong `Base.metadata.tables`. `downgrade()` chỉ drop đúng 5 bảng của `0004` theo thứ tự ngược FK (`deal_pipeline_activities` trước `deal_pipeline_items`), giữ nguyên baseline/0003 và dữ liệu các bảng khác.
+  3. Cập nhật assertion version `head` sang `"0004_chatbotx_tables"` trong `bridge/tests/test_migrations.py` và `bridge/tests/test_r6_migrations_cli_and_inbox_copilot.py` (không hạ bất kỳ contract test cũ nào), đồng thời bổ sung regression:
+     - `test_r9_alembic_0004_full_metadata_parity_fks_indexes_unique_and_downgrade_0003` trong `bridge/tests/test_r6_migrations_cli_and_inbox_copilot.py` (kiểm tra fresh SQLite `0002 -> head` đủ 100% `Base.metadata.tables`, kiểm tra đủ FK `ondelete`, 12 index `ix_*`, unique constraint `idempotency_key` + `IntegrityError` runtime, `downgrade 0004 -> 0003` giữ nguyên dữ liệu baseline/0003, `re-upgrade head`, và không leak bảng `Base.metadata` tương lai).
+     - Mở rộng `test_migrations.py` (`test_alembic_sqlite_upgrade_data_preservation_nullability_and_roundtrip`, `test_postgres_schema_bridge_native_compile_and_engine_options`, `test_pg_migrations_isolated_schema_opt_in`) kiểm tra đủ 5 bảng trong SQLite, PostgreSQL `--sql` compile, và PostgreSQL isolated schema opt-in (`head == Base.metadata.tables` + `downgrade 0004 -> 0003 -> head`).
+
+
+## READY_FOR_REVIEW R9
+
+- **Thời gian hoàn tất:** 2026-11-24 09:20:30 +07:00
+- **Trạng thái:** `READY_FOR_REVIEW R9` — đã dừng sửa source, chờ Codex chạy kiểm thử & review (chưa nhận R10 hay các mục Smart Delay / CLI doctor / CRM lifecycle).
+
+### File thay đổi / bổ sung trong R9
+
+1. `bridge/migrations/versions/0004_chatbotx_tables.py` (mới)
+   - Revision `0004_chatbotx_tables` (`down_revision = "0003_autosale_auxiliary_tables"`), không import `Base` hay ORM models.
+   - Tạo tĩnh và idempotent 5 bảng thiếu (`inbound_message_batches`, `automation_circuit_windows`, `conversation_sla_states`, `deal_pipeline_items`, `deal_pipeline_activities`) cùng toàn bộ FK (`ondelete="CASCADE"` / `"SET NULL"`), `UniqueConstraint("idempotency_key")`, và 12 index `ix_*`.
+   - `downgrade()` chỉ drop đúng 5 bảng của `0004` theo thứ tự ngược FK (`deal_pipeline_activities` trước `deal_pipeline_items`).
+2. `bridge/tests/test_migrations.py`
+   - Cập nhật assertion version `head` sang `"0004_chatbotx_tables"`, kiểm tra `set(Base.metadata.tables.keys()).issubset(set(insp_head.get_table_names()))` trên SQLite, kiểm tra lệnh `CREATE TABLE` của 5 bảng trong PostgreSQL native `--sql` compile, và bổ sung kiểm tra parity `Base.metadata.tables` + roundtrip `downgrade 0003 -> upgrade head` trong `test_pg_migrations_isolated_schema_opt_in`.
+3. `bridge/tests/test_r6_migrations_cli_and_inbox_copilot.py`
+   - Cập nhật assertion version `head` trong `test_alembic_0003_idempotent_on_preexisting_create_all_tables_and_roundtrip` sang `"0004_chatbotx_tables"` (giữ nguyên toàn bộ kiểm tra idempotency `init_db` trước `upgrade head` và roundtrip `0002`).
+   - Thêm `test_r9_alembic_0004_full_metadata_parity_fks_indexes_unique_and_downgrade_0003` kiểm tra fresh `0002 -> head` khớp 100% `Base.metadata.tables`, kiểm tra FK `ondelete`, 12 index, unique constraint `idempotency_key` (cả introspection và runtime `IntegrityError`), `downgrade 0004 -> 0003` bảo toàn bảng/dữ liệu baseline & `0003`, `re-upgrade head`, và không phụ thuộc `Base.metadata` động.
+4. `docs/21-antigravity-progress.md`
+   - Ghi nhận `RECEIVED R9 (Tiếp tục sau khi khôi phục credit)` và `READY_FOR_REVIEW R9`.
+
+### Trạng thái kiểm thử
+
+- **Checks phía Antigravity:** **NOT RUN** (theo chỉ dẫn điều phối R9 không chạy pytest/ruff/mypy qua terminal để Codex chạy kiểm thử độc lập).
+- **Chờ Codex chạy độc lập:** `uv run pytest -q`, opt-in PostgreSQL migration tests, `uv run ruff check app tests`, `uv run mypy app`, `node --check app/web/static/app.js`, `git diff --check`.
+
+### Giới hạn & lưu ý
+
+- Không sửa migrations `0001`, `0002`, `0003`; không chạy upgrade/downgrade trên DB vận hành; không sửa `.env`, secrets, credentials; không bật worker hay gửi mạng xã hội thật; không cài dependency mới; không commit/push.
+- Chưa chạm sang các findings chờ giao sau R9 (Smart Delay/circuit breaker, CLI doctor/automation-status read-only, CRM outcome lifecycle).

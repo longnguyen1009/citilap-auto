@@ -75,6 +75,10 @@ class Settings(BaseSettings):
     playwright_headless: bool = False
     playwright_channel: str = "chrome"
     slice_max_seconds: int = 15
+    enable_human_browser_pacing: bool = True
+    group_scan_min_interval_seconds: int = Field(default=180, ge=0, le=3600)
+    messenger_poll_min_interval_seconds: int = Field(default=25, ge=0, le=3600)
+    messenger_ai_window_hours: int = Field(default=24, ge=1, le=168)
 
     # Safety & Rate Limits (F1, F2)
     default_shadow_mode: bool = True
@@ -103,6 +107,19 @@ class Settings(BaseSettings):
     smart_delay_seconds: int = Field(default=0, ge=0, le=60)
     response_sla_target_seconds: int = Field(default=900, ge=60, le=86400)
 
+    # Javis OS-inspired Second Brain (Obsidian-compatible Markdown Vault)
+    brains_dir: str = str(Path(__file__).resolve().parents[2] / "data" / "brains")
+    default_brain_name: str = "CitiLap Default"
+    brain_memory_index_max_chars: int = Field(default=20000, ge=2000, le=100000)
+
+    # Javis OS-inspired Connectors Hub (Meta Pages/Messenger/Ads, Zalo Agent MCP, Pancake Chat)
+    connectors_state_dir: str = str(Path(__file__).resolve().parents[2] / "data" / "connectors")
+    meta_webhook_verify_token: str = "citilap_meta_verify_token"
+    meta_oauth_public_base_url: str = ""
+    zalo_cli_package: str = "https://codeload.github.com/blogminhquy/javis-zalo/tar.gz/refs/tags/v1.14.0"
+    pancake_api_base_url: str = "https://pages.fm/api"
+    pancake_webhook_secret: str = ""
+
     @model_validator(mode="after")
     def _resolve_repo_relative_paths(self) -> "Settings":
         for attr in (
@@ -110,6 +127,8 @@ class Settings(BaseSettings):
             "google_service_account_json_path",
             "profiles_base_dir",
             "media_cache_dir",
+            "brains_dir",
+            "connectors_state_dir",
         ):
             raw = str(getattr(self, attr) or "").strip()
             if not raw:

@@ -56,17 +56,21 @@ def test_alembic_0003_idempotent_on_preexisting_create_all_tables_and_roundtrip(
         assert inspect(eng).has_table("automation_job_states")
         assert inspect(eng).has_table("task_schedules")
 
-        # Upgrading to 0003 must succeed idempotently without TableAlreadyExists error
+        # Upgrading to head must succeed idempotently without TableAlreadyExists error
         command.upgrade(cfg, "head")
         with eng.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0003_autosale_auxiliary_tables"
+            assert ver == "0006_connector_tables"
 
-        # Downgrade 0003 -> 0002 drops auxiliary tables cleanly, then re-upgrade recreates them
+        # Downgrade head -> 0002 drops auxiliary tables cleanly, then re-upgrade recreates them
         command.downgrade(cfg, "0002_ai_usage_nullable")
         insp_down = inspect(eng)
         assert not insp_down.has_table("automation_job_states")
         assert not insp_down.has_table("task_schedules")
+        assert not insp_down.has_table("deal_pipeline_items")
+        assert not insp_down.has_table("deal_pipeline_activities")
+        assert not insp_down.has_table("customer_profiles")
+        assert not insp_down.has_table("external_connections")
         assert insp_down.has_table("accounts")
 
         command.upgrade(cfg, "head")
@@ -81,8 +85,220 @@ def test_alembic_0003_idempotent_on_preexisting_create_all_tables_and_roundtrip(
             "attribution_mentions",
             "attribution_won_orders",
             "automation_job_states",
+            "inbound_message_batches",
+            "automation_circuit_windows",
+            "conversation_sla_states",
+            "deal_pipeline_items",
+            "deal_pipeline_activities",
+            "customer_profiles",
+            "external_connections",
         ):
             assert insp_up.has_table(tbl)
+    finally:
+        eng.dispose()
+
+
+def test_r9_alembic_0004_full_metadata_parity_fks_indexes_unique_and_downgrade_0003(
+    tmp_path: Path,
+) -> None:
+    """
+    R9 regression:
+    - Fresh SQLite `0002 -> head` creates 100% of `Base.metadata.tables` without relying on `create_all`.
+    - Verifies columns, nullability, FKs (`ondelete`), indexes, and unique constraint on the 5 tables of `0004`.
+    - `downgrade 0004 -> 0003` drops only the 5 tables of `0004`, preserving baseline and `0003` tables + rows,
+      and re-upgrade to `head` restores all 5 tables.
+    - Revision `0004_chatbotx_tables` uses static schema definitions and never leaks future `Base.metadata` tables.
+    """
+    from importlib import import_module
+    from sqlalchemy import Column, Integer, Table
+    from sqlalchemy.exc import IntegrityError
+    from app.core.models import (
+        Account,
+        ChannelType,
+        Conversation,
+        DealPipelineActivity,
+        DealPipelineItem,
+    )
+
+    db_file = tmp_path / "r9_fresh_0004.sqlite"
+    db_url = f"sqlite:///{db_file}"
+    cfg = _alembic_cfg(db_url)
+
+    # 1. Upgrade fresh SQLite through 0002 -> head without init_db/create_all
+    command.upgrade(cfg, "0002_ai_usage_nullable")
+    command.upgrade(cfg, "head")
+
+    eng = make_engine(db_url)
+    SessionFactory = sessionmaker(bind=eng, autoflush=False, autocommit=False, expire_on_commit=False)
+    try:
+        insp = inspect(eng)
+        migrated_tables = set(insp.get_table_names()) - {"alembic_version"}
+        expected_tables = set(Base.metadata.tables.keys())
+        assert migrated_tables == expected_tables
+
+        with eng.connect() as conn:
+            ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+            assert ver == "0006_connector_tables"
+            assert len(ver) <= 32
+
+        # 2. Check FKs, indexes, and unique constraints on the 5 tables
+        expected_indexes = {
+            "inbound_message_batches": {
+                "ix_inbound_message_batches_account_id",
+                "ix_inbound_message_batches_due_at",
+                "ix_inbound_message_batches_status",
+            },
+            "automation_circuit_windows": {
+                "ix_automation_circuit_windows_rule_key",
+                "ix_automation_circuit_windows_contact_key",
+            },
+            "conversation_sla_states": {
+                "ix_conversation_sla_states_account_id",
+                "ix_conversation_sla_states_response_due_at",
+            },
+            "deal_pipeline_items": {
+                "ix_deal_pipeline_items_conversation_id",
+                "ix_deal_pipeline_items_discovered_post_id",
+                "ix_deal_pipeline_items_account_id",
+                "ix_deal_pipeline_items_stage_key",
+            },
+            "deal_pipeline_activities": {
+                "ix_deal_pipeline_activities_deal_id",
+            },
+        }
+        for tbl_name, exp_ix_names in expected_indexes.items():
+            actual_ix_names = {ix["name"] for ix in insp.get_indexes(tbl_name)}
+            assert exp_ix_names.issubset(actual_ix_names), f"Missing index on {tbl_name}: {exp_ix_names - actual_ix_names}"
+
+        fks_imb = insp.get_foreign_keys("inbound_message_batches")
+        assert any(
+            fk["referred_table"] == "conversations"
+            and fk.get("options", {}).get("ondelete", "").upper() == "CASCADE"
+            for fk in fks_imb
+        )
+        fks_sla = insp.get_foreign_keys("conversation_sla_states")
+        assert any(
+            fk["referred_table"] == "conversations"
+            and fk.get("options", {}).get("ondelete", "").upper() == "CASCADE"
+            for fk in fks_sla
+        )
+        fks_deal = insp.get_foreign_keys("deal_pipeline_items")
+        assert any(
+            fk["referred_table"] == "conversations"
+            and fk.get("options", {}).get("ondelete", "").upper() == "SET NULL"
+            for fk in fks_deal
+        )
+        assert any(
+            fk["referred_table"] == "discovered_posts"
+            and fk.get("options", {}).get("ondelete", "").upper() == "SET NULL"
+            for fk in fks_deal
+        )
+        fks_act = insp.get_foreign_keys("deal_pipeline_activities")
+        assert any(
+            fk["referred_table"] == "deal_pipeline_items"
+            and fk.get("options", {}).get("ondelete", "").upper() == "CASCADE"
+            for fk in fks_act
+        )
+
+        uqs_deal = insp.get_unique_constraints("deal_pipeline_items")
+        assert any("idempotency_key" in (uq.get("column_names") or []) for uq in uqs_deal)
+
+        # Runtime check: unique constraint & FK cascade on 0004 tables, plus seed baseline + 0003 data
+        now = utcnow()
+        with SessionFactory() as s:
+            s.add(Account(id="acc_r9", name="Sale R9", channel_type=ChannelType.PERSONAL.value, created_at=now))
+            s.flush()
+            s.add(
+                Conversation(
+                    id="conv_r9",
+                    channel_type=ChannelType.PERSONAL.value,
+                    account_id="acc_r9",
+                    external_thread_id="th_r9",
+                    created_at=now,
+                )
+            )
+            s.add(
+                AutomationJobState(
+                    job_name="due_followups",
+                    status="IDLE",
+                    updated_at=now,
+                )
+            )
+            s.add(
+                DealPipelineItem(
+                    id="deal_r9_1",
+                    conversation_id="conv_r9",
+                    account_id="acc_r9",
+                    customer_name="Khách R9",
+                    stage_key="NEW_LEAD",
+                    idempotency_key="idem:r9:1",
+                    stage_entered_at=now,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            s.flush()
+            s.add(
+                DealPipelineActivity(
+                    id="act_r9_1",
+                    deal_id="deal_r9_1",
+                    actor="owner_ui",
+                    action="CREATED",
+                    created_at=now,
+                )
+            )
+            s.commit()
+
+            # Duplicate idempotency_key on deal_pipeline_items must raise IntegrityError
+            s.add(
+                DealPipelineItem(
+                    id="deal_r9_dup",
+                    account_id="acc_r9",
+                    customer_name="Khách R9 Dup",
+                    stage_key="NEW_LEAD",
+                    idempotency_key="idem:r9:1",
+                    stage_entered_at=now,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            with pytest.raises(IntegrityError):
+                s.commit()
+            s.rollback()
+
+        # 3. Downgrade 0004 -> 0003 drops only 0004 tables and keeps baseline + 0003 data intact
+        command.downgrade(cfg, "0003_autosale_auxiliary_tables")
+        insp_0003 = inspect(eng)
+        for tbl_0004 in (
+            "inbound_message_batches",
+            "automation_circuit_windows",
+            "conversation_sla_states",
+            "deal_pipeline_items",
+            "deal_pipeline_activities",
+        ):
+            assert not insp_0003.has_table(tbl_0004)
+        assert insp_0003.has_table("accounts")
+        assert insp_0003.has_table("conversations")
+        assert insp_0003.has_table("automation_job_states")
+        assert insp_0003.has_table("task_schedules")
+
+        with SessionFactory() as s:
+            assert s.get(Account, "acc_r9") is not None
+            assert s.get(Conversation, "conv_r9") is not None
+            assert s.get(AutomationJobState, "due_followups") is not None
+
+        # 4. Re-upgrade 0003 -> head while future table is registered on Base.metadata (must not leak)
+        future_tbl = Table("r9_future_unreleased_table", Base.metadata, Column("id", Integer, primary_key=True))
+        try:
+            rev_0004 = import_module("migrations.versions.0004_chatbotx_tables")
+            assert not hasattr(rev_0004, "Base")
+            command.upgrade(cfg, "head")
+            insp_reup = inspect(eng)
+            assert not insp_reup.has_table(future_tbl.name)
+        finally:
+            Base.metadata.remove(future_tbl)
+
+        assert set(inspect(eng).get_table_names()) - {"alembic_version"} == set(Base.metadata.tables.keys())
     finally:
         eng.dispose()
 

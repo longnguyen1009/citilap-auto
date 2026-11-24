@@ -169,7 +169,7 @@ def test_web_login_flow_all_business_pages_and_group_add(
         ("/accounts", "5 Tài khoản Facebook Cá nhân"),
         ("/leads", "Danh sách bài khách cần mua laptop"),
         ("/leads?tab=groups", "Thêm Group Facebook mới"),
-        ("/inbox", "Chatwoot là Hộp Chat chính thức"),
+        ("/inbox", "Hộp Chat Chatwoot (Mở ở tab riêng)"),
         ("/publish", "Tạo bài đăng mới từ Kho máy còn hàng"),
         ("/system", "Khu vực Thử nghiệm nội bộ"),
     ):

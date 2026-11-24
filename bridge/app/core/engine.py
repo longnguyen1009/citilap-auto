@@ -556,6 +556,46 @@ def mark_account_checkpoint(
     return acc
 
 
+def mark_account_restricted(
+    session: Session, account_id: str, reason: str = "FB_ACTION_RESTRICTED"
+) -> Account:
+    """
+    Immediately pause an account (`status=RESTRICTED`, `stop_flag=True`) and cancel pending/leased
+    tasks when Facebook displays a temporary action block / rate-limit / Community Standards warning,
+    preventing automated retries from escalating a temporary warning into a permanent ban.
+    """
+    acc = session.execute(
+        select(Account)
+        .where(Account.id == account_id)
+        .with_for_update(read=False, key_share=True)
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if not acc:
+        raise ValueError(f"Account {account_id} not found")
+    acc.status = AccountStatus.RESTRICTED.value
+    acc.stop_flag = True
+    session.execute(
+        update(Task)
+        .where(
+            Task.account_id == account_id,
+            Task.status.in_([TaskStatus.PENDING.value, TaskStatus.LEASED.value]),
+        )
+        .values(status=TaskStatus.CANCELLED_STALE.value, error_message=reason)
+    )
+    session.add(
+        AuditLog(
+            actor="supervisor",
+            action="FB_RESTRICTION_DETECTED",
+            account_id=account_id,
+            result=AccountStatus.RESTRICTED.value,
+            details_json=json.dumps({"reason": reason}, ensure_ascii=False),
+            created_at=utcnow(),
+        )
+    )
+    session.commit()
+    return acc
+
+
 def acquire_account_lock(
     session: Session,
     account_id: str,

@@ -110,7 +110,51 @@ def format_vnd(amount: int | float | None) -> str:
     return f"{int(amount):,}đ".replace(",", ".")
 
 
+def humanize_task_error(error_message: str | None) -> str:
+    """Translate raw engine/Playwright error codes into plain Vietnamese for shop owners."""
+    raw = (error_message or "").strip()
+    if not raw:
+        return ""
+    up = raw.upper()
+    if up.startswith("AUTHOR_RECENTLY_CONTACTED"):
+        return "Bị chặn chống spam vì khách này vừa được tương tác trước đó (bấm Gửi lại nếu bạn xác nhận chưa có bình luận trên Facebook)."
+    if "DOM_COMMENT_VERIFICATION_FAILED" in up:
+        return "Đã gõ bình luận nhưng chưa xác nhận được bình luận hiện trên bài Facebook (hãy mở link bài kiểm tra hoặc bấm Gửi lại)."
+    if "MISSING_COMMENT_BOX_SELECTOR" in up:
+        return "Không tìm thấy ô bình luận trên bài viết (bài có thể đã bị khóa bình luận, xóa, hoặc nick chưa vào Group)."
+    if "MISSING_GROUP_COMPOSER_SELECTOR" in up:
+        return "Không mở được khung Tạo bài viết trong Group (hãy kiểm tra nick Sale đã tham gia Group và đang mở Chrome chưa)."
+    if "MISSING_GROUP_POST_SUBMIT_BUTTON" in up:
+        return "Đã nhập nội dung nhưng không tìm thấy nút 'Đăng' sáng trên Facebook Group."
+    if "DOM_GROUP_POST_VERIFICATION_FAILED" in up:
+        return "Đã bấm Đăng nhưng chưa xác nhận được bài xuất hiện (có thể đang chờ Admin Group duyệt — hãy kiểm tra trên Group)."
+    if "GROUP_MODE_NOT_AI_AUTO" in up:
+        return "Nick Sale đang ở chế độ Nháp/Tắt — hãy bật chế độ 'Tự động gửi trong hạn mức (AI_AUTO)' ở mục Tài khoản."
+    if "GROUP_COMMENT_DISABLED" in up:
+        return "Group này đang tắt quyền bình luận — hãy bật lại ở tab Danh sách Group."
+    if "GROUP_POST_DISABLED" in up:
+        return "Group này đang tắt quyền đăng bài — hãy bật lại ở tab Danh sách Group."
+    if "ACCOUNT_NOT_ASSIGNED_TO_GROUP" in up:
+        return "Nick Sale này không được phân công phụ trách Group này."
+    if "MIN_GAP_NOT_MET" in up:
+        return "Đang nghỉ giãn cách an toàn giữa 2 lượt gửi — hệ thống sẽ tự gửi ở chu kỳ kế tiếp."
+    if "HOURLY_COMMENT_LIMIT_REACHED" in up or "DAILY_COMMENT_LIMIT_REACHED" in up:
+        return "Nick Sale đã đạt giới hạn bình luận an toàn trong giờ/ngày hôm nay."
+    if "DAILY_POST_LIMIT_REACHED" in up:
+        return "Nick Sale đã đạt giới hạn đăng bài trong ngày hôm nay."
+    if "BLOCKED_CATALOG" in up:
+        return "Tạm chặn vì giá hoặc tình trạng tồn kho của máy vừa thay đổi trên Google Sheets."
+    if "CHECKPOINT" in up or "2FA" in up:
+        return "Facebook yêu cầu xác minh Checkpoint / 2FA — hãy xử lý trực tiếp trên cửa sổ Chrome."
+    if "MISSING_META_PAGE_CREDENTIALS" in up:
+        return "Chưa cấu hình Meta Page ID / Access Token cho Fanpage."
+    if "STOP_ALL" in up:
+        return "Hệ thống đang bật chế độ Tạm dừng toàn cục (STOP_ALL)."
+    return raw
+
+
 jinja_env.filters["vnd"] = format_vnd
+jinja_env.filters["humanize_error"] = humanize_task_error
 
 
 def render_html(

@@ -45,6 +45,7 @@ from app.core.models import (
     Account,
     AccountStatus,
     AuditLog,
+    AuthorLead,
     ChannelType,
     ContentTemplate,
     Conversation,
@@ -499,6 +500,153 @@ def run_quarantine_endpoint(
     )
 
 
+_CATALOG_BRAND_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Dell", ("dell", "latitude", "inspiron", "xps", "vostro", "precision", "alienware")),
+    ("Lenovo", ("lenovo", "thinkpad", "thinkbook", "legion", "ideapad", "loq", "yoga")),
+    ("HP", ("hp ", "hp-", "elitebook", "probook", "zbook", "pavilion", "victus", "omen", "envy", "spectre")),
+    ("Asus", ("asus", "vivobook", "zenbook", "tuf", "rog", "expertbook", "strix", "zephyrus")),
+    ("Acer", ("acer", "nitro", "predator", "swift", "aspire", "helios")),
+    ("MSI", ("msi", "katana", "cyborg", "stealth", "thin", "crosshair", "vector", "prestige", "modern")),
+    ("Apple / MacBook", ("macbook", "apple", "m1", "m2", "m3", "m4")),
+    ("Surface", ("surface",)),
+    ("LG", ("lg gram", "lg ")),
+    ("Gigabyte", ("gigabyte", "aorus")),
+    ("Razer", ("razer", "blade")),
+)
+
+
+def infer_catalog_brand(model_name: str, sku: str = "") -> str:
+    hay = f" {(model_name or '').lower()} {(sku or '').lower()} "
+    for brand_label, tokens in _CATALOG_BRAND_PATTERNS:
+        if any(tok in hay for tok in tokens):
+            return brand_label
+    return "Khác"
+
+
+def _release_same_post_author_retry_reservation(
+    db: Session,
+    *,
+    account_id: str,
+    fb_post_id: str,
+    stable_author_id: str,
+    actor: str = "owner_ui",
+) -> bool:
+    """
+    Operator-verified retry release: if an earlier attempt on the EXACT same `(account_id, fb_post_id)`
+    failed/uncertain/cancelled after reserving `AuthorLead`, release only that exact same-post
+    reservation so the operator's explicit retry isn't immediately self-blocked by F2 cooldown.
+    Never touches reservations belonging to a different post or different account.
+    """
+    lead = db.get(AuthorLead, stable_author_id)
+    if (
+        lead is None
+        or lead.last_commented_at is None
+        or lead.last_commented_by_account_id != account_id
+        or lead.last_commented_post_id != fb_post_id
+    ):
+        return False
+    lead.last_commented_at = None
+    db.add(
+        AuditLog(
+            actor=actor,
+            account_id=account_id,
+            action="OPERATOR_RETRY_AUTHOR_RELEASE",
+            result="RELEASED",
+            details_json=json.dumps(
+                {
+                    "author_id": stable_author_id,
+                    "fb_post_id": fb_post_id,
+                },
+                ensure_ascii=False,
+            ),
+            created_at=utcnow(),
+        )
+    )
+    return True
+
+
+def _humanize_publish_create_error(raw: str) -> str:
+    low = (raw or "").lower()
+    if "stop_all is active" in low or "is stopped" in low:
+        return "Tài khoản đang tạm dừng hoặc hệ thống đang bật STOP_ALL. Hãy bấm 'Bật cho phép chạy' trên thanh trên cùng trước."
+    if "not allowed to enqueue group_post" in low:
+        return "Nick Sale đang ở chế độ Nháp/Tắt nên chưa được phép đăng bài Group. Hãy vào mục Tài khoản (hoặc Săn khách) bật chế độ 'Tự động gửi (AI_AUTO)' cho nick này."
+    if "allow_post=false" in low:
+        return "Group này đang tắt quyền 'Cho đăng bài'. Hãy vào Săn khách → tab Danh sách Group và tích bật 'Đăng bài' cho Group này."
+    if "not assigned to group" in low:
+        return "Nick Sale bạn chọn không được phân công phụ trách Group này. Hãy chọn đúng nick Sale phụ trách Group hoặc đổi phân công Group."
+    if "not found" in low:
+        return f"Không tìm thấy dữ liệu đích/tài khoản ({raw})."
+    return raw
+
+
+@router.get("/api/catalog/search")
+def search_catalog_items_endpoint(
+    q: str = "",
+    brand: str = "",
+    price_range: str = "",
+    limit: int = 8,
+    offset: int = 0,
+    _auth: str = Depends(require_admin_read),
+) -> dict[str, Any]:
+    """Search & filter in-stock (CON_HANG) catalog items without rendering all products at once."""
+    all_items = catalog_adapter.get_sellable_items(limit=500)
+    brands_set: set[str] = set()
+    enriched: list[tuple[Any, str]] = []
+    for it in all_items:
+        b = infer_catalog_brand(it.model_name, it.sku)
+        brands_set.add(b)
+        enriched.append((it, b))
+
+    clean_q = q.strip().lower()
+    tokens = [tok for tok in clean_q.split() if tok]
+    clean_brand = brand.strip().lower()
+    clean_price = price_range.strip().lower()
+
+    matched: list[dict[str, Any]] = []
+    for it, b in enriched:
+        if clean_brand and b.lower() != clean_brand:
+            continue
+        p = int(it.price_vnd or 0)
+        if clean_price == "under_10" and p >= 10_000_000:
+            continue
+        if clean_price == "10_15" and not (10_000_000 <= p <= 15_000_000):
+            continue
+        if clean_price == "15_20" and not (15_000_000 < p <= 20_000_000):
+            continue
+        if clean_price == "over_20" and p <= 20_000_000:
+            continue
+        if tokens:
+            hay = f"{it.model_name} {it.sku} {it.specs_summary} {it.battery_test or ''} {b} {p}".lower()
+            if not all(tok in hay for tok in tokens):
+                continue
+        matched.append(
+            {
+                "sku": it.sku,
+                "model_name": it.model_name,
+                "brand": b,
+                "specs_summary": it.specs_summary,
+                "price_vnd": p,
+                "battery_test": it.battery_test or "",
+                "warranty_note": it.warranty_note or "",
+            }
+        )
+
+    safe_limit = max(1, min(30, int(limit)))
+    safe_offset = max(0, int(offset))
+    page_items = matched[safe_offset : safe_offset + safe_limit]
+    return {
+        "ok": True,
+        "stale": catalog_adapter.is_stale(),
+        "total_in_stock": len(all_items),
+        "total_matched": len(matched),
+        "offset": safe_offset,
+        "limit": safe_limit,
+        "brands": sorted(brands_set),
+        "items": page_items,
+    }
+
+
 @router.post("/api/catalog/refresh")
 def refresh_catalog_endpoint(
     request: Request,
@@ -856,6 +1004,7 @@ def approve_shadow_comment_endpoint(
     request: Request,
     post_id: str,
     edited_comment_text: str | None = Form(None),
+    dispatch_now: bool = Form(False),
     redirect_to: str = Form("/leads"),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
@@ -957,7 +1106,14 @@ def approve_shadow_comment_endpoint(
         TaskStatus.CANCELLED_STALE.value,
         TaskStatus.BLOCKED_CATALOG_CHANGED.value,
     ):
-        # Owner explicitly approved/retried this comment -> requeue cleanly to PENDING with latest text & snapshot
+        # Owner explicitly approved/retried this comment -> release same-post reservation & requeue to PENDING
+        _release_same_post_author_retry_reservation(
+            db,
+            account_id=account_id,
+            fb_post_id=post.fb_post_id,
+            stable_author_id=stable_author_id,
+            actor="owner_ui",
+        )
         task = existing_task
         task.account_id = account_id
         task.status = TaskStatus.PENDING.value
@@ -975,14 +1131,42 @@ def approve_shadow_comment_endpoint(
     post.status = DiscoveredPostStatus.NEW.value
     db.commit()
 
+    dispatch_summary: dict[str, Any] | None = None
+    if dispatch_now and not is_stop_all_enabled(db):
+        dispatch_summary = worker_manager.run_single_cycle()
+        db.refresh(task)
+        db.refresh(post)
+
     if "application/json" in (request.headers.get("Accept") or ""):
-        return {
+        out_json: dict[str, Any] = {
             "ok": True,
             "discovered_post_id": post.id,
             "status": post.status,
             "task_id": task.id,
+            "task_status": task.status,
         }
-    return _redirect_with_flash(redirect_to, "Đã duyệt bình luận và đưa vào hàng đợi gửi.", kind="ok")
+        if dispatch_summary is not None:
+            out_json["dispatch_summary"] = dispatch_summary
+        return out_json
+
+    if dispatch_summary is not None:
+        from app.api.templating import humanize_task_error
+
+        if task.status == TaskStatus.SUCCEEDED.value:
+            return _redirect_with_flash(redirect_to, "Đã gửi bình luận lên Facebook thành công!", kind="ok")
+        if task.status in (TaskStatus.FAILED.value, TaskStatus.CANCELLED_STALE.value, TaskStatus.UNCERTAIN.value):
+            err_vi = humanize_task_error(task.error_message) or task.status
+            return _redirect_with_flash(redirect_to, f"Chưa gửi được bình luận: {err_vi}", kind="warn")
+        return _redirect_with_flash(
+            redirect_to,
+            "Đã đưa bình luận vào hàng đợi gửi. Hãy đảm bảo cửa sổ Chrome của nick Sale đang mở và hết thời gian nghỉ giãn cách.",
+            kind="info",
+        )
+
+    worker_note = ""
+    if not worker_manager.status().get("running"):
+        worker_note = " (Lưu ý: Quét & Gửi tự động đang tắt — hãy bấm 'Bật Quét tự động' hoặc 'Gửi ngay hàng đợi'.)"
+    return _redirect_with_flash(redirect_to, f"Đã duyệt bình luận và đưa vào hàng đợi gửi.{worker_note}", kind="ok")
 
 
 @router.post("/api/discovered-posts/{post_id}/skip")
@@ -1175,6 +1359,7 @@ def create_publish_plan_endpoint(
     target_type: str = Form("GROUP"),
     target_id: str = Form("grp_sv"),
     skus_csv: str = Form("CL-DL-3520-01,CL-TP-T14G2-01"),
+    dispatch_now: bool = Form(False),
     redirect_to: str = Form("/publish"),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
@@ -1185,7 +1370,7 @@ def create_publish_plan_endpoint(
     if not skus:
         if "application/json" in (request.headers.get("Accept") or ""):
             raise HTTPException(status_code=400, detail="At least 1 SKU is required")
-        return _redirect_with_flash(redirect_to, "Hãy chọn ít nhất 1 mẫu máy còn hàng trước khi tạo bài.", kind="warn")
+        return _redirect_with_flash(redirect_to, "Hãy tìm và chọn ít nhất 1 mẫu máy còn hàng trước khi tạo bài.", kind="warn")
 
     publisher = MetaPagesPublisher()
     try:
@@ -1200,17 +1385,165 @@ def create_publish_plan_endpoint(
     except ValueError as exc:
         if "application/json" in (request.headers.get("Accept") or ""):
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return _redirect_with_flash(redirect_to, f"Không tạo được bài đăng: {exc}", kind="danger")
+        return _redirect_with_flash(
+            redirect_to,
+            f"Không tạo được bài đăng: {_humanize_publish_create_error(str(exc))}",
+            kind="danger",
+        )
+
+    dispatch_summary: dict[str, Any] | None = None
+    if dispatch_now and not is_stop_all_enabled(db):
+        dispatch_summary = worker_manager.run_single_cycle()
+        db.refresh(task)
+        db.refresh(plan)
 
     if "application/json" in (request.headers.get("Accept") or ""):
-        return {
+        out_res: dict[str, Any] = {
             "ok": True,
             "plan_id": plan.id,
             "task_id": task.id,
             "status": plan.status,
+            "task_status": task.status,
             "rendered_text": plan.rendered_text,
         }
+        if dispatch_summary is not None:
+            out_res["dispatch_summary"] = dispatch_summary
+        return out_res
+
+    if dispatch_summary is not None:
+        from app.api.templating import humanize_task_error
+
+        if task.status == TaskStatus.SUCCEEDED.value:
+            return _redirect_with_flash(
+                redirect_to,
+                f"Đã tạo và đăng bài {plan.id} lên Facebook thành công!",
+                kind="ok",
+            )
+        if task.status in (TaskStatus.FAILED.value, TaskStatus.CANCELLED_STALE.value, TaskStatus.UNCERTAIN.value):
+            err_vi = humanize_task_error(task.error_message) or task.status
+            return _redirect_with_flash(
+                redirect_to,
+                f"Đã tạo bài {plan.id} nhưng chưa đăng thành công: {err_vi}",
+                kind="warn",
+            )
+        return _redirect_with_flash(
+            redirect_to,
+            f"Đã tạo bài {plan.id} trong hàng đợi. Hãy đảm bảo Chrome của nick {account_id} đang mở và hết thời gian nghỉ giãn cách.",
+            kind="info",
+        )
+
     return _redirect_with_flash(redirect_to, f"Đã tạo kế hoạch đăng bài {plan.id} và đưa vào hàng đợi.", kind="ok")
+
+
+@router.post("/api/publish-plans/{plan_id}/retry")
+def retry_publish_plan_endpoint(
+    request: Request,
+    plan_id: str,
+    dispatch_now: bool = Form(True),
+    redirect_to: str = Form("/publish"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.api.templating import humanize_task_error
+    from app.core.models import PublishPlan
+
+    verify_admin_form_csrf(request, csrf_token)
+    plan = db.get(PublishPlan, plan_id)
+    if not plan:
+        raise HTTPException(status_code=404, detail="PublishPlan not found")
+
+    if is_stop_all_enabled(db):
+        return _redirect_with_flash(
+            redirect_to,
+            "Đang bật STOP_ALL toàn hệ thống. Hãy tắt STOP_ALL trước khi đăng lại.",
+            kind="warn",
+        )
+
+    snap = catalog_adapter.prepare_snapshot()
+    if snap is None or catalog_adapter.is_stale():
+        return _redirect_with_flash(redirect_to, "Kho máy đang cũ (CATALOG_STALE) — hãy làm mới kho máy trước.", kind="danger")
+
+    try:
+        rec_skus = json.loads(plan.referenced_skus_json or "[]")
+    except Exception:
+        rec_skus = []
+    snapshot_map: dict[str, dict[str, Any]] = {}
+    for sku in rec_skus:
+        it = snap.items_by_sku.get(str(sku))
+        if it is None or it.status != "CON_HANG":
+            plan.status = PublishPlanStatus.BLOCKED_CATALOG_CHANGED.value
+            db.commit()
+            return _redirect_with_flash(
+                redirect_to,
+                f"Không thể đăng lại vì máy {sku} hiện không còn CON_HANG trên kho.",
+                kind="danger",
+            )
+        snapshot_map[it.sku] = it.commercial_fingerprint()
+
+    existing_task = (
+        db.query(Task)
+        .filter(Task.publish_plan_id == plan.id)
+        .order_by(Task.created_at.desc())
+        .first()
+    )
+    task_type = TaskType.PAGE_POST.value if plan.target_type == "PAGE" else TaskType.GROUP_POST.value
+    payload_str = json.dumps(
+        {
+            "plan_id": plan.id,
+            "target_type": plan.target_type,
+            "target_id": plan.target_id,
+            "text": plan.rendered_text,
+            "image_urls": json.loads(plan.image_paths_json or "[]"),
+        },
+        ensure_ascii=False,
+    )
+    if existing_task is None:
+        task = Task(
+            id=f"tsk_pub_{uuid.uuid4().hex[:10]}",
+            account_id=plan.account_id,
+            publish_plan_id=plan.id,
+            origin=TaskOrigin.AI.value,
+            type=task_type,
+            priority=15,
+            idempotency_key=f"post:{plan.account_id}:{plan.id}:{uuid.uuid4().hex[:6]}",
+            status=TaskStatus.PENDING.value,
+            payload_json=payload_str,
+            referenced_skus_json=json.dumps(rec_skus),
+            catalog_snapshot_json=json.dumps(snapshot_map),
+            expected_policy_v=catalog_adapter.policy_version,
+            created_at=utcnow(),
+        )
+        db.add(task)
+    elif existing_task.status == TaskStatus.SUCCEEDED.value:
+        return _redirect_with_flash(redirect_to, f"Bài đăng {plan.id} đã được gửi thành công trước đó.", kind="info")
+    else:
+        task = existing_task
+        task.status = TaskStatus.PENDING.value
+        task.lease_owner = None
+        task.error_message = None
+        task.completed_at = None
+        task.payload_json = payload_str
+        task.referenced_skus_json = json.dumps(rec_skus)
+        task.catalog_snapshot_json = json.dumps(snapshot_map)
+        task.expected_policy_v = catalog_adapter.policy_version
+
+    plan.status = PublishPlanStatus.PLANNED.value
+    plan.updated_at = utcnow()
+    db.commit()
+
+    if dispatch_now:
+        worker_manager.run_single_cycle()
+        db.refresh(task)
+        if task.status == TaskStatus.SUCCEEDED.value:
+            return _redirect_with_flash(redirect_to, f"Đã đăng lại bài {plan.id} thành công!", kind="ok")
+        if task.status in (TaskStatus.FAILED.value, TaskStatus.CANCELLED_STALE.value, TaskStatus.UNCERTAIN.value):
+            return _redirect_with_flash(
+                redirect_to,
+                f"Thử đăng lại {plan.id} chưa thành công: {humanize_task_error(task.error_message) or task.status}",
+                kind="warn",
+            )
+    return _redirect_with_flash(redirect_to, f"Đã đưa bài đăng {plan.id} trở lại hàng đợi.", kind="ok")
 
 
 @router.post("/api/publish-plans/{plan_id}/state")
@@ -1825,17 +2158,44 @@ def test_chatwoot_connection_endpoint(
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
 ):
+    from app.config import REPO_ROOT
+
     verify_admin_form_csrf(request, csrf_token)
     res = ChatwootClient(dry_run=False).check_connection()
+
+    if res.get("ok") and res.get("account_id_auto_corrected") and res.get("detected_account_id"):
+        detected_aid = int(res["detected_account_id"])
+        settings.chatwoot_account_id = detected_aid
+        try:
+            env_path = REPO_ROOT / ".env"
+            if env_path.exists():
+                _upsert_env_file(env_path, {"CHATWOOT_ACCOUNT_ID": str(detected_aid)})
+        except Exception:
+            pass
+
     if "application/json" in (request.headers.get("Accept") or ""):
         return res
     if res.get("ok"):
         inboxes = res.get("inboxes") or []
-        return _redirect_with_flash(
-            redirect_to,
-            f"Kết nối Chatwoot thành công! Tìm thấy {len(inboxes)} Inbox đang hoạt động.",
-            kind="ok",
+        acct_id = res.get("account_id", settings.chatwoot_account_id)
+        auto_note = (
+            f" (đã tự động cập nhật Account ID sang #{acct_id})"
+            if res.get("account_id_auto_corrected")
+            else f" (Account #{acct_id})"
         )
+        if inboxes:
+            inbox_preview = ", ".join(
+                f"#{ib.get('id')} {ib.get('name') or ''}".strip()
+                for ib in inboxes[:5]
+                if isinstance(ib, dict)
+            )
+            msg = f"Kết nối Chatwoot thành công{auto_note}! Tìm thấy {len(inboxes)} Inbox: {inbox_preview}."
+        else:
+            msg = (
+                f"Kết nối Chatwoot thành công{auto_note}! Hiện chưa có Inbox nào trên Chatwoot — "
+                "hãy mở Chatwoot → Settings → Inboxes để tạo Inbox cho Fanpage / Sale."
+            )
+        return _redirect_with_flash(redirect_to, msg, kind="ok")
     return _redirect_with_flash(
         redirect_to,
         str(res.get("error") or "Không thể kết nối Chatwoot."),
@@ -2356,10 +2716,18 @@ def bulk_discovered_posts_action_endpoint(
                     )
                 )
             elif existing_task.status != TaskStatus.SUCCEEDED.value:
+                _release_same_post_author_retry_reservation(
+                    db,
+                    account_id=account_id,
+                    fb_post_id=post.fb_post_id,
+                    stable_author_id=stable_author_id,
+                    actor="owner_ui_bulk",
+                )
                 existing_task.account_id = account_id
                 existing_task.status = TaskStatus.PENDING.value
                 existing_task.lease_owner = None
                 existing_task.error_message = None
+                existing_task.completed_at = None
                 existing_task.payload_json = payload_str
                 existing_task.referenced_skus_json = json.dumps(rec_skus)
                 existing_task.catalog_snapshot_json = json.dumps(snapshot_map)

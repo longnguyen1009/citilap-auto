@@ -22,6 +22,7 @@ from app.core.models import (
     DiscoveredPost,
     DiscoveredPostStatus,
     HandoffState,
+    Message,
     MessengerMode,
     OutboundDispatch,
     SyncState,
@@ -373,15 +374,47 @@ class MessengerAIConsultant:
         if conv.handoff_state in (HandoffState.HUMAN_ACTIVE.value, HandoffState.WAITING_HUMAN.value):
             return {"action": f"SKIPPED_HANDOFF_{conv.handoff_state}", "task_id": None}
 
-        # 2. Run stateless AI workflow + Template Truth Guardrail
+        # 2. Gather multi-turn conversation history + CustomerProfile memory (Second Brain)
+        from app.brain.customer_profiles import get_customer_profile_context
+
+        recent_msgs = (
+            session.query(Message)
+            .filter(Message.conversation_id == conv.id)
+            .order_by(Message.created_at.desc())
+            .limit(8)
+            .all()
+        )
+        history_turns = [
+            f"{m.sender_origin}: {(m.content_text or '').strip()[:300]}"
+            for m in reversed(recent_msgs)
+            if (m.content_text or "").strip() and not (m.content_text or "").startswith("[NHÁP ")
+        ]
+        profile_ctx = get_customer_profile_context(session, conv.id)
+        customer_mem: dict[str, Any] = {
+            "channel_type": conv.channel_type,
+            "customer_name": conv.customer_name or "",
+            "source_tag": conv.source_tag or "",
+            "lead_outcome": conv.lead_outcome or "OPEN",
+        }
+        if profile_ctx:
+            customer_mem["distilled_profile"] = profile_ctx[:1500]
+
+        # Prefer Messenger-native `chat` templates (never tells an Inbox customer to "nhắn inbox"!),
+        # gracefully falling back to `comment` if a custom test DB only seeded `comment` templates.
+        chat_tpls = get_allowed_template_ids(session, persona_id=acc.persona_id, task_type="chat")
+        effective_task_type = "chat" if chat_tpls else "comment"
+
+        # 3. Run stateless AI workflow + Template Truth Guardrail
         ok, ai_output, info = self.ai.execute_stateless_workflow(
             session,
             account_id=acc.id,
             entity_id=conv.id,
-            task_type="comment",  # Uses approved persona intro/outro templates
+            task_type=effective_task_type,
             persona_id=acc.persona_id,
             customer_text=customer_text,
             catalog_adapter=self.catalog_adapter,
+            customer_memory=customer_mem,
+            conversation_history=history_turns,
         )
         if not ok or not ai_output:
             conv.handoff_state = HandoffState.WAITING_HUMAN.value
@@ -407,7 +440,11 @@ class MessengerAIConsultant:
                 "task_id": None,
             }
 
-        allowed_tpls = get_allowed_template_ids(session, persona_id=acc.persona_id, task_type="comment")
+        allowed_tpls = (
+            chat_tpls
+            if effective_task_type == "chat"
+            else get_allowed_template_ids(session, persona_id=acc.persona_id, task_type="comment")
+        )
         render_res = render_and_validate_ai_output(
             ai_output=ai_output,
             allowed_templates=allowed_tpls,

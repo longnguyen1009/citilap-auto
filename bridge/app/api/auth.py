@@ -187,7 +187,7 @@ def safe_redirect_path(target: str | None, fallback: str = "/") -> str:
     if not target:
         return fallback
     cleaned = target.strip()
-    allowed_prefixes = ("/", "/accounts", "/leads", "/inbox", "/publish", "/ai-hub", "/settings", "/system", "/extension")
+    allowed_prefixes = ("/", "/accounts", "/leads", "/inbox", "/publish", "/ai-hub", "/brain", "/connections", "/settings", "/system", "/extension")
     if cleaned.startswith("/") and not cleaned.startswith("//"):
         base = cleaned.split("?", 1)[0]
         if base in allowed_prefixes:

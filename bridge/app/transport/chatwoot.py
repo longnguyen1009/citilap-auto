@@ -241,43 +241,138 @@ class ChatwootClient:
         with httpx.Client(timeout=8.0) as client:
             return client.request(method, url, headers=self._headers(), **kwargs)
 
+    def _fetch_inboxes_for_account(self, account_id: int) -> tuple[httpx.Response, list[dict[str, Any]]]:
+        endpoint = f"{self.base_url}/api/v1/accounts/{account_id}/inboxes"
+        resp = self._request("GET", endpoint)
+        if resp.status_code != 200:
+            return resp, []
+        data = resp.json()
+        raw_inboxes = data.get("payload", data) if isinstance(data, dict) else data
+        inboxes = [
+            {
+                "id": item.get("id"),
+                "name": item.get("name"),
+                "channel_type": item.get("channel_type"),
+            }
+            for item in (raw_inboxes if isinstance(raw_inboxes, list) else [])
+            if isinstance(item, dict)
+        ]
+        return resp, inboxes
+
+    def _detect_profile_account_id(self) -> tuple[int | None, dict[str, Any]]:
+        """Query Chatwoot `/api/v1/profile` to detect the token owner's real account_id."""
+        try:
+            prof_resp = self._request("GET", f"{self.base_url}/api/v1/profile")
+            if prof_resp.status_code != 200:
+                return None, {}
+            prof = prof_resp.json()
+            if not isinstance(prof, dict):
+                return None, {}
+            raw_aid = prof.get("account_id")
+            if isinstance(raw_aid, int) and not isinstance(raw_aid, bool) and raw_aid > 0:
+                return raw_aid, prof
+            accts = prof.get("accounts")
+            if isinstance(accts, list):
+                for a in accts:
+                    if isinstance(a, dict):
+                        aid = a.get("id")
+                        if isinstance(aid, int) and not isinstance(aid, bool) and aid > 0:
+                            return aid, prof
+            return None, prof
+        except Exception:
+            return None, {}
+
     def check_connection(self) -> dict[str, Any]:
-        """Verify Chatwoot API reachability and list configured Inboxes (non-throwing)."""
+        """Verify Chatwoot API reachability, auto-detect mismatched account_id via /profile, and list Inboxes."""
         if not self.api_token or not self.api_token.strip():
             return {
                 "ok": False,
                 "reachable": False,
                 "inboxes": [],
-                "error": "Chưa cấu hình CHATWOOT_API_ACCESS_TOKEN trong file .env.",
+                "account_id": self.chatwoot_account_id,
+                "error": "Chưa cấu hình CHATWOOT_API_ACCESS_TOKEN trong Cài đặt (Settings) hoặc file .env.",
             }
-        endpoint = f"{self.base_url}/api/v1/accounts/{self.chatwoot_account_id}/inboxes"
         try:
-            resp = self._request("GET", endpoint)
+            resp, inboxes = self._fetch_inboxes_for_account(self.chatwoot_account_id)
+            if resp.status_code == 200:
+                return {
+                    "ok": True,
+                    "reachable": True,
+                    "inboxes": inboxes,
+                    "account_id": self.chatwoot_account_id,
+                    "detected_account_id": self.chatwoot_account_id,
+                    "account_id_auto_corrected": False,
+                    "error": None,
+                }
             if resp.status_code == 401:
                 return {
                     "ok": False,
                     "reachable": True,
                     "inboxes": [],
-                    "error": "Chatwoot từ chối xác thực (HTTP 401) — kiểm tra lại CHATWOOT_API_ACCESS_TOKEN.",
+                    "account_id": self.chatwoot_account_id,
+                    "error": "Chatwoot từ chối xác thực (HTTP 401) — API Access Token chưa đúng hoặc đã hết hạn.",
+                }
+            if resp.status_code in (403, 404):
+                detected_aid, prof = self._detect_profile_account_id()
+                if detected_aid is not None and detected_aid != self.chatwoot_account_id:
+                    retry_resp, retry_inboxes = self._fetch_inboxes_for_account(detected_aid)
+                    if retry_resp.status_code == 200:
+                        self.chatwoot_account_id = detected_aid
+                        return {
+                            "ok": True,
+                            "reachable": True,
+                            "inboxes": retry_inboxes,
+                            "account_id": detected_aid,
+                            "detected_account_id": detected_aid,
+                            "account_id_auto_corrected": True,
+                            "profile_name": prof.get("name") or prof.get("available_name"),
+                            "error": None,
+                        }
+                return {
+                    "ok": False,
+                    "reachable": True,
+                    "inboxes": [],
+                    "account_id": self.chatwoot_account_id,
+                    "detected_account_id": detected_aid,
+                    "error": (
+                        f"Chatwoot đang chạy nhưng không tìm thấy Account ID #{self.chatwoot_account_id} (HTTP {resp.status_code}). "
+                        + (
+                            f"Tài khoản thật trên Chatwoot là Account ID #{detected_aid} — hãy đổi CHATWOOT_ACCOUNT_ID={detected_aid}."
+                            if detected_aid
+                            else "Hãy kiểm tra lại CHATWOOT_ACCOUNT_ID trong Cài đặt."
+                        )
+                    ),
                 }
             resp.raise_for_status()
-            data = resp.json()
-            raw_inboxes = data.get("payload", data) if isinstance(data, dict) else data
-            inboxes = [
-                {
-                    "id": item.get("id"),
-                    "name": item.get("name"),
-                    "channel_type": item.get("channel_type"),
-                }
-                for item in (raw_inboxes if isinstance(raw_inboxes, list) else [])
-                if isinstance(item, dict)
-            ]
-            return {"ok": True, "reachable": True, "inboxes": inboxes, "error": None}
+            return {
+                "ok": False,
+                "reachable": True,
+                "inboxes": [],
+                "account_id": self.chatwoot_account_id,
+                "error": f"Chatwoot trả về HTTP {resp.status_code}.",
+            }
+        except httpx.ConnectError:
+            return {
+                "ok": False,
+                "reachable": False,
+                "inboxes": [],
+                "account_id": self.chatwoot_account_id,
+                "error": f"Không thể kết nối tới Chatwoot tại {self.base_url} (dịch vụ chưa chạy hoặc sai địa chỉ/cổng).",
+            }
+        except httpx.TimeoutException:
+            return {
+                "ok": False,
+                "reachable": False,
+                "inboxes": [],
+                "account_id": self.chatwoot_account_id,
+                "error": f"Kết nối tới Chatwoot tại {self.base_url} bị quá thời gian chờ (timeout).",
+            }
         except Exception as exc:
             return {
                 "ok": False,
                 "reachable": False,
                 "inboxes": [],
+                "account_id": self.chatwoot_account_id,
                 "error": f"Không kết nối được Chatwoot tại {self.base_url}: {type(exc).__name__}",
             }
 

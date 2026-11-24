@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.core.models import (
     Account,
+    AccountStatus,
     AutomationCircuitWindow,
     Conversation,
     HandoffState,
@@ -236,12 +237,31 @@ def flush_due_inbound_batches(
 ) -> dict[str, Any]:
     """
     Flush all `BUFFERING` batches whose `due_at <= now_utc` into a single coalesced
-    AI `MESSENGER_SEND` task per conversation (honoring `HUMAN_ACTIVE`, `AI_AUTO`,
-    `SyncState.READY`, and the per-contact circuit breaker).
+    AI `MESSENGER_SEND` task per conversation (honoring `STOP_ALL`, `Account.status == ACTIVE`,
+    `Account.stop_flag == False`, `HUMAN_ACTIVE`, `AI_AUTO`, `SyncState.READY`, and the
+    fail-closed per-contact circuit breaker).
     """
     now = _ensure_utc(now_utc)
     if not inspect(db.connection()).has_table(InboundMessageBatch.__tablename__):
         return {"ok": True, "flushed_count": 0, "tasks_created": 0, "items": []}
+
+    # Check STOP_ALL only when system_flags row exists; if explicitly TRUE, hold/skip task creation!
+    from app.core.models import SystemFlag
+
+    stop_flag_row = db.get(SystemFlag, "STOP_ALL")
+    stop_all_explicit = bool(
+        stop_flag_row is not None
+        and isinstance(stop_flag_row.value, str)
+        and stop_flag_row.value.strip().upper() != "FALSE"
+    )
+    if stop_all_explicit and create_ai_tasks:
+        return {
+            "ok": True,
+            "action": "SKIPPED_STOP_ALL",
+            "flushed_count": 0,
+            "tasks_created": 0,
+            "items": [],
+        }
 
     rows = (
         db.execute(
@@ -252,6 +272,7 @@ def flush_due_inbound_batches(
             )
             .order_by(InboundMessageBatch.due_at.asc())
             .limit(max(1, min(100, int(limit))))
+            .with_for_update(skip_locked=True)
         )
         .scalars()
         .all()
@@ -271,6 +292,8 @@ def flush_due_inbound_batches(
             create_ai_tasks
             and conv is not None
             and acc is not None
+            and not acc.stop_flag
+            and acc.status == AccountStatus.ACTIVE.value
             and acc.messenger_mode == MessengerMode.AI_AUTO.value
             and conv.handoff_state == HandoffState.AI_AUTO.value
             and conv.sync_state == SyncState.READY.value
@@ -308,6 +331,7 @@ def flush_due_inbound_batches(
                         payload_json=json.dumps(
                             {
                                 "customer_text": batch.combined_text,
+                                "external_thread_id": conv.external_thread_id,
                                 "batched_message_count": batch.message_count,
                                 "batched_message_ids": json.loads(batch.message_ids_json or "[]"),
                             },
@@ -319,6 +343,8 @@ def flush_due_inbound_batches(
                     tasks_created += 1
         elif conv is None:
             skipped_reason = "CONVERSATION_NOT_FOUND"
+        elif acc is None or acc.stop_flag or acc.status != AccountStatus.ACTIVE.value:
+            skipped_reason = "ACCOUNT_STOPPED_OR_INACTIVE"
         else:
             skipped_reason = f"NOT_AI_AUTO({conv.handoff_state})"
 
@@ -377,14 +403,15 @@ def try_acquire_contact_circuit(
     w_key = f"{clean_rule}:{clean_contact}"[:192]
 
     if not inspect(db.connection()).has_table(AutomationCircuitWindow.__tablename__):
+        # Fail-closed when circuit breaker table is missing so dropped/unmigrated table never spams outbound!
         return CircuitAcquireResult(
-            allowed=True,
+            allowed=False,
             rule_key=clean_rule,
             contact_key=clean_contact,
-            run_count=1,
+            run_count=0,
             limit=safe_limit,
             window_seconds=safe_window,
-            tripped_count=0,
+            tripped_count=1,
         )
 
     row = db.get(AutomationCircuitWindow, w_key)

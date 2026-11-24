@@ -1,0 +1,630 @@
+{% extends "base.html" %}
+{% block title %}Kết nối Meta, Zalo &amp; Pancake Hội thoại — CitiLap Auto{% endblock %}
+{% block page_title %}Kết nối Kênh — Meta, Zalo Agent MCP &amp; Pancake Hội thoại{% endblock %}
+{% block page_subtitle %}Kế thừa kiến trúc Javis OS (MIT): Meta Fanpage/Messenger OAuth &amp; Webhook · Meta Ads (Chỉ đọc) · Zalo Agent MCP quét QR nhiều nick Sale · Pancake Hội thoại (pages.fm) nối thẳng vào Hộp chat, Pancake KB &amp; AI Giám đốc{% endblock %}
+
+{% block content %}
+  <div id="connections-root" data-csrf="{{ csrf_token }}"></div>
+
+  <!-- Thanh chuyển 4 phân hệ Kết nối -->
+  <nav class="tabs-bar" aria-label="Phân hệ Kết nối">
+    <a href="/connections?tab=meta" class="tab-pill {{ 'active' if active_tab == 'meta' else '' }}" {% if active_tab == 'meta' %}aria-current="page"{% endif %}>
+      Meta Fanpage &amp; Messenger ({{ meta_pages|length }})
+    </a>
+    <a href="/connections?tab=ads" class="tab-pill {{ 'active' if active_tab == 'ads' else '' }}" {% if active_tab == 'ads' %}aria-current="page"{% endif %}>
+      Meta Ads — Chỉ đọc ({{ meta_ads|length }})
+    </a>
+    <a href="/connections?tab=zalo" class="tab-pill {{ 'active' if active_tab == 'zalo' else '' }}" {% if active_tab == 'zalo' %}aria-current="page"{% endif %}>
+      Zalo Agent MCP — Quét QR ({{ zalo_conns|length }})
+    </a>
+    <a href="/connections?tab=pancake" class="tab-pill {{ 'active' if active_tab == 'pancake' else '' }}" {% if active_tab == 'pancake' %}aria-current="page"{% endif %}>
+      Pancake Hội thoại ({{ pancake_conns|length }})
+    </a>
+  </nav>
+
+  {% if active_tab == 'meta' %}
+  <!-- ==================== TAB 1: META FANPAGE & MESSENGER ==================== -->
+  <section class="card" aria-labelledby="meta-endpoints-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="meta-endpoints-heading" class="card-title">Địa chỉ cấu hình trên Meta App (developers.facebook.com)</h2>
+        <p class="card-desc">Dán các địa chỉ này vào app Meta của bạn một lần duy nhất (yêu cầu tên miền HTTPS khi nhận Webhook thực tế).</p>
+      </div>
+    </div>
+    <div class="table-wrapper">
+      <table>
+        <tbody>
+          <tr>
+            <th style="width: 240px;">Callback Webhook URL</th>
+            <td><code>{{ webhook_url }}</code></td>
+            <td><button type="button" class="btn btn-sm" data-copy-text="{{ webhook_url }}">Chép</button></td>
+          </tr>
+          <tr>
+            <th>Verify Token</th>
+            <td><code>{{ verify_token }}</code></td>
+            <td><button type="button" class="btn btn-sm" data-copy-text="{{ verify_token }}">Chép</button></td>
+          </tr>
+          <tr>
+            <th>Valid OAuth Redirect URI</th>
+            <td><code>{{ oauth_callback_url }}</code></td>
+            <td><button type="button" class="btn btn-sm" data-copy-text="{{ oauth_callback_url }}">Chép</button></td>
+          </tr>
+          <tr>
+            <th>Link Chính sách Quyền riêng tư</th>
+            <td><code>{{ privacy_url }}</code></td>
+            <td><button type="button" class="btn btn-sm" data-copy-text="{{ privacy_url }}">Chép</button></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Cách 1: OAuth 1-click -->
+  <section class="card" aria-labelledby="meta-oauth-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="meta-oauth-heading" class="card-title">Cách 1 (Khuyên dùng): Đăng nhập Facebook OAuth 1-chạm</h2>
+        <p class="card-desc">Tự đổi mã sang Page Access Token không hết hạn, đăng ký Webhook Messenger + Bình luận Fanpage và cấp quyền cho AI Giám đốc.</p>
+      </div>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label for="meta-oauth-app-id">Meta App ID (dãy số)</label>
+        <input id="meta-oauth-app-id" type="text" placeholder="VD: 123456789012345">
+      </div>
+      <div class="field">
+        <label for="meta-oauth-app-secret">Meta App Secret (32 ký tự)</label>
+        <input id="meta-oauth-app-secret" type="password" placeholder="32 ký tự từ App Settings -> Basic">
+      </div>
+      <div class="field">
+        <label for="meta-oauth-comment-mode">Xử lý Bình luận Fanpage</label>
+        <select id="meta-oauth-comment-mode">
+          <option value="inbox_only">Hiện ở Hộp chat, Sale trả lời (Khuyên dùng)</option>
+          <option value="auto_reply">Tạo nháp AI trả lời công khai</option>
+          <option value="off">Tắt nhận bình luận</option>
+        </select>
+      </div>
+      <div class="field" style="grid-column: 1 / -1;">
+        <div class="inline-row" style="gap: 16px; flex-wrap: wrap;">
+          <label><input type="checkbox" id="meta-oauth-insights"> Xin thêm quyền đọc số liệu bài viết (<code>read_insights</code>)</label>
+          <label><input type="checkbox" id="meta-oauth-ads"> Xin thêm quyền đọc Meta Ads (<code>ads_read</code>)</label>
+        </div>
+      </div>
+      <div class="inline-row" style="grid-column: 1 / -1; gap: 10px;">
+        <button type="button" id="meta-oauth-start-btn" class="btn btn-primary">Đăng nhập Facebook &amp; Chọn Fanpage</button>
+        <span id="meta-oauth-status" style="font-size: 13px; color: var(--muted);"></span>
+      </div>
+    </div>
+
+    <div id="meta-oauth-pages-box" hidden style="margin-top: 14px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-subtle);">
+      <div id="meta-oauth-pages-list" style="display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px;"></div>
+      <button type="button" id="meta-oauth-finish-btn" class="btn btn-ok">Kết nối các Fanpage đã tick</button>
+    </div>
+  </section>
+
+  <!-- Cách 2: Dán token thủ công (Wizard) -->
+  <section class="card" aria-labelledby="meta-token-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="meta-token-heading" class="card-title">Cách 2: Dán Token từ Graph API Explorer (Tự đổi sang Token không hết hạn)</h2>
+        <p class="card-desc">Dán User Token hoặc Page Token bất kỳ — hệ thống tự kiểm tra <code>debug_token</code>, đổi sang Page Token vĩnh viễn và mã hóa Fernet lưu an toàn.</p>
+      </div>
+    </div>
+    <form method="post" action="/api/connections/meta/connect" class="form-grid">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="field">
+        <label for="meta-page-id">Page ID</label>
+        <input id="meta-page-id" type="text" name="page_id" placeholder="VD: 102938475612345" required>
+      </div>
+      <div class="field">
+        <label for="meta-app-id">App ID</label>
+        <input id="meta-app-id" type="text" name="app_id" placeholder="VD: 998877665544332" required>
+      </div>
+      <div class="field">
+        <label for="meta-app-secret">App Secret (32 ký tự)</label>
+        <input id="meta-app-secret" type="password" name="app_secret" required>
+      </div>
+      <div class="field">
+        <label for="meta-perm-level">Mức quyền</label>
+        <select id="meta-perm-level" name="perm_level">
+          <option value="full">Toàn quyền (Đọc + Trả lời + Đăng bài)</option>
+          <option value="safe">An toàn (Đọc + Nhận Webhook)</option>
+          <option value="readonly">Chỉ đọc</option>
+        </select>
+      </div>
+      <div class="field" style="grid-column: 1 / -1;">
+        <label for="meta-token-input">User Access Token hoặc Page Access Token (<code>EAA...</code>)</label>
+        <input id="meta-token-input" type="password" name="token" required>
+      </div>
+      <div class="inline-row" style="grid-column: 1 / -1;">
+        <button type="submit" class="btn btn-primary">Kết nối &amp; Kiểm tra Fanpage</button>
+      </div>
+    </form>
+  </section>
+
+  <!-- Danh sách Fanpage đã kết nối -->
+  <section class="card" aria-labelledby="meta-list-heading">
+    <div class="card-header">
+      <h2 id="meta-list-heading" class="card-title">Fanpage đã kết nối ({{ meta_pages|length }})</h2>
+    </div>
+    {% if meta_pages %}
+    <div style="display: flex; flex-direction: column; gap: 14px;">
+      {% for p in meta_pages %}
+      <article style="padding: 14px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-subtle);">
+        <div class="card-header" style="margin-bottom: 8px;">
+          <div>
+            <strong>{{ p.label }}</strong>
+            <code style="margin-left: 6px; font-size: 11.5px;">Page ID: {{ p.external_id }}</code>
+            <span class="badge {{ 'badge-ok' if p.enabled and p.status == 'CONNECTED' else 'badge-warn' }}" style="margin-left: 6px;">
+              {{ 'Đang bật' if p.enabled else 'Đang tắt' }} · {{ p.status }}
+            </span>
+          </div>
+          <div class="inline-row" style="gap: 6px; flex-wrap: wrap;">
+            <form method="post" action="/api/connections/meta/{{ p.id }}/check">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-sm">Kiểm tra</button>
+            </form>
+            <form method="post" action="/api/connections/meta/{{ p.id }}/repair">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-sm btn-primary">Sửa tự động</button>
+            </form>
+            <form method="post" action="/api/connections/{{ p.id }}/toggle">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/connections?tab=meta">
+              <button type="submit" class="btn btn-sm">{{ 'Tắt' if p.enabled else 'Bật' }}</button>
+            </form>
+            <form method="post" action="/api/connections/{{ p.id }}/delete" onsubmit="return confirm('Gỡ kết nối Fanpage {{ p.label }}?');">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/connections?tab=meta">
+              <button type="submit" class="btn btn-danger btn-sm">Gỡ</button>
+            </form>
+          </div>
+        </div>
+
+        {% if p.health and p.health.checks %}
+        <div class="inline-row" style="gap: 8px; flex-wrap: wrap; margin-bottom: 10px;">
+          {% for ck in p.health.checks %}
+          <span class="badge {{ 'badge-ok' if ck.status == 'ok' else ('badge-danger' if ck.status == 'error' else 'badge-warn') }}" title="{{ ck.detail }}">
+            {{ ck.title }}: {{ ck.detail }}
+          </span>
+          {% endfor %}
+        </div>
+        {% endif %}
+
+        <form method="post" action="/api/connections/meta/{{ p.id }}/settings" class="inline-row" style="gap: 8px; flex-wrap: wrap;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <label style="font-size: 12px; color: var(--muted);">Bình luận:</label>
+          <select name="comment_mode">
+            <option value="inbox_only" {% if p.comment_mode == 'inbox_only' %}selected{% endif %}>Vào Hộp chat (Sale trả lời)</option>
+            <option value="auto_reply" {% if p.comment_mode == 'auto_reply' %}selected{% endif %}>AI gợi ý nháp</option>
+            <option value="off" {% if p.comment_mode == 'off' %}selected{% endif %}>Tắt</option>
+          </select>
+          <label style="font-size: 12px; color: var(--muted);">Quyền:</label>
+          <select name="perm_level">
+            <option value="full" {% if p.perm_level == 'full' %}selected{% endif %}>Toàn quyền</option>
+            <option value="safe" {% if p.perm_level == 'safe' %}selected{% endif %}>An toàn</option>
+            <option value="readonly" {% if p.perm_level == 'readonly' %}selected{% endif %}>Chỉ đọc</option>
+          </select>
+          <button type="submit" class="btn btn-sm">Lưu chế độ</button>
+          <small style="color: var(--muted);">Đồng bộ gần nhất: {{ p.last_synced_at }}</small>
+        </form>
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p style="color: var(--muted);">Chưa kết nối Fanpage Meta nào. Hãy dùng Cách 1 (OAuth) hoặc Cách 2 (Dán token) ở trên.</p>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  {% if active_tab == 'ads' %}
+  <!-- ==================== TAB 2: META ADS (READ-ONLY) ==================== -->
+  <section class="card" aria-labelledby="ads-connect-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="ads-connect-heading" class="card-title">Kết nối Meta Ads Graph API (CHỈ ĐỌC — Không tiêu tiền)</h2>
+        <p class="card-desc">Cho phép AI Giám đốc &amp; chủ shop đọc chi tiêu quảng cáo, CTR, CPC, CPM và hiệu suất chiến dịch Facebook/Instagram. Mọi tool chỉ chạy GET.</p>
+      </div>
+      <span class="badge badge-ok">READ-ONLY</span>
+    </div>
+    <form method="post" action="/api/connections/ads/connect" class="form-grid">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="field">
+        <label for="ads-label">Tên gợi nhớ</label>
+        <input id="ads-label" type="text" name="label" value="Meta Ads CitiLap" required>
+      </div>
+      <div class="field">
+        <label for="ads-account-id">Ad Account ID mặc định (tùy chọn, vd: <code>act_123456</code>)</label>
+        <input id="ads-account-id" type="text" name="default_ad_account_id" placeholder="Bỏ trống = tự lấy tài khoản đầu tiên">
+      </div>
+      <div class="field" style="grid-column: 1 / -1;">
+        <label for="ads-token">Meta Access Token (có quyền <code>ads_read</code>)</label>
+        <input id="ads-token" type="password" name="access_token" required>
+      </div>
+      <div class="inline-row">
+        <button type="submit" class="btn btn-primary">Kết nối Meta Ads (Chỉ đọc)</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="card" aria-labelledby="ads-list-heading">
+    <div class="card-header">
+      <h2 id="ads-list-heading" class="card-title">Tài khoản Meta Ads đã kết nối ({{ meta_ads|length }})</h2>
+      {% if meta_ads %}
+      <div class="inline-row" style="gap: 8px;">
+        <select id="ads-date-preset">
+          <option value="today">Hôm nay</option>
+          <option value="yesterday">Hôm qua</option>
+          <option value="last_7d" selected>7 ngày qua</option>
+          <option value="last_30d">30 ngày qua</option>
+          <option value="this_month">Tháng này</option>
+        </select>
+        <button type="button" id="ads-load-insights-btn" class="btn btn-sm btn-primary">Xem số liệu Insights</button>
+      </div>
+      {% endif %}
+    </div>
+    {% if meta_ads %}
+    <div class="table-wrapper" style="margin-bottom: 12px;">
+      <table>
+        <thead><tr><th>Tên</th><th>Ad Account mặc định</th><th>Trạng thái</th><th>Thao tác</th></tr></thead>
+        <tbody>
+          {% for a in meta_ads %}
+          <tr>
+            <td><strong>{{ a.label }}</strong></td>
+            <td><code>{{ a.external_id or 'Tự động' }}</code></td>
+            <td><span class="badge {{ 'badge-ok' if a.enabled else 'badge-neutral' }}">{{ 'Đang bật' if a.enabled else 'Đang tắt' }}</span></td>
+            <td class="inline-row" style="gap: 6px;">
+              <form method="post" action="/api/connections/{{ a.id }}/toggle">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="redirect_to" value="/connections?tab=ads">
+                <button type="submit" class="btn btn-sm">{{ 'Tắt' if a.enabled else 'Bật' }}</button>
+              </form>
+              <form method="post" action="/api/connections/{{ a.id }}/delete" onsubmit="return confirm('Gỡ kết nối Meta Ads {{ a.label }}?');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="redirect_to" value="/connections?tab=ads">
+                <button type="submit" class="btn btn-danger btn-sm">Gỡ</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <pre id="ads-insights-output" style="padding: 12px; border-radius: var(--radius-sm); background: var(--surface-subtle); border: 1px solid var(--border); max-block-size: 320px; overflow: auto; font-size: 12px;">Bấm "Xem số liệu Insights" để đọc báo cáo chi tiêu &amp; chiến dịch trực tiếp từ Meta Graph API.</pre>
+    {% else %}
+    <p style="color: var(--muted);">Chưa kết nối tài khoản Meta Ads nào.</p>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  {% if active_tab == 'zalo' %}
+  <!-- ==================== TAB 3: ZALO AGENT MCP (QR LOGIN) ==================== -->
+  <section class="card" aria-labelledby="zalo-qr-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="zalo-qr-heading" class="card-title">Zalo Agent MCP (<code>javis-zalo</code> — Quét QR nhiều nick Sale)</h2>
+        <p class="card-desc">
+          Mỗi tài khoản Zalo chạy trong một thư mục phiên <code>HOME</code> cô lập riêng, chống quét trùng 1 nick hai lần, tự đồng bộ tin về <strong>Hộp chat CitiLap</strong> và cấp tool Zalo cho <strong>AI Giám đốc</strong> (luôn tuân thủ chốt <code>STOP_ALL</code>).
+        </p>
+      </div>
+      <span class="badge {{ 'badge-ok' if has_npx else 'badge-danger' }}">
+        {{ 'Node.js / npx sẵn sàng' if has_npx else 'Chưa thấy npx (cần Node.js 20+)' }}
+      </span>
+    </div>
+
+    <div class="alert alert-warn" role="note" style="margin-bottom: 14px;">
+      <span><strong>Lưu ý rủi ro (từ Javis OS):</strong> <code>javis-zalo</code> dùng API Zalo không chính thức qua <code>zca-js</code>. Nên dùng <strong>tài khoản Zalo Sale phụ</strong> và tránh gửi tin tự động hàng loạt để tránh bị hạn chế tài khoản.</span>
+    </div>
+
+    <div class="inline-row" style="gap: 10px; flex-wrap: wrap;">
+      <input id="zalo-qr-label" type="text" placeholder="Tên gợi nhớ (VD: Zalo Sale 1 — Laptop HN)" style="min-inline-size: 280px;">
+      <button type="button" id="zalo-qr-start-btn" class="btn btn-primary">+ Hiện mã QR đăng nhập Zalo</button>
+    </div>
+  </section>
+
+  <!-- Danh sách tài khoản Zalo đã kết nối -->
+  <section class="card" aria-labelledby="zalo-list-heading">
+    <div class="card-header">
+      <h2 id="zalo-list-heading" class="card-title">Tài khoản Zalo đã kết nối ({{ zalo_conns|length }})</h2>
+    </div>
+    {% if zalo_conns %}
+    <div style="display: flex; flex-direction: column; gap: 14px;">
+      {% for z in zalo_conns %}
+      <article style="padding: 14px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-subtle);">
+        <div class="card-header" style="margin-bottom: 8px;">
+          <div>
+            <strong>{{ z.label }}</strong>
+            {% if z.external_id %}<code style="margin-left: 6px; font-size: 11.5px;">ownId: {{ z.external_id }}</code>{% endif %}
+            {% if z.account_id %}<code style="margin-left: 6px; font-size: 11.5px;">Account: {{ z.account_id }}</code>{% endif %}
+            <span class="badge {{ 'badge-ok' if z.enabled else 'badge-neutral' }}" style="margin-left: 6px;">{{ 'Đang bật' if z.enabled else 'Đang tắt' }}</span>
+          </div>
+          <div class="inline-row" style="gap: 6px; flex-wrap: wrap;">
+            <form method="post" action="/api/connections/zalo/{{ z.id }}/sync">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-sm btn-primary">Nhập tin về Hộp chat</button>
+            </form>
+            <form method="post" action="/api/connections/{{ z.id }}/toggle">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/connections?tab=zalo">
+              <button type="submit" class="btn btn-sm">{{ 'Tắt' if z.enabled else 'Bật' }}</button>
+            </form>
+            <form method="post" action="/api/connections/{{ z.id }}/delete" onsubmit="return confirm('Gỡ kết nối Zalo {{ z.label }}?');">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/connections?tab=zalo">
+              <button type="submit" class="btn btn-danger btn-sm">Gỡ</button>
+            </form>
+          </div>
+        </div>
+        <div style="font-size: 12px; color: var(--muted); margin-bottom: 10px;">
+          Phiên cô lập: <code>{{ z.home_dir }}</code> · Đồng bộ gần nhất: {{ z.last_synced_at }}
+        </div>
+        <form method="post" action="/api/connections/zalo/{{ z.id }}/send" class="inline-row" style="gap: 8px; flex-wrap: wrap;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="text" name="thread_id" placeholder="Thread ID người/nhóm nhận" required style="max-inline-size: 200px;">
+          <select name="thread_type">
+            <option value="0">Chat riêng (0)</option>
+            <option value="1">Nhóm (1)</option>
+          </select>
+          <input type="text" name="message" placeholder="Nội dung gửi thử (tôn trọng STOP_ALL)..." required style="flex: 1; min-inline-size: 220px;">
+          <button type="submit" class="btn btn-sm">Gửi tin Zalo</button>
+        </form>
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p style="color: var(--muted);">Chưa kết nối tài khoản Zalo nào. Nhập tên gợi nhớ và bấm <strong>+ Hiện mã QR đăng nhập Zalo</strong> ở trên.</p>
+    {% endif %}
+  </section>
+
+  <!-- Native Modal: Live Zalo QR Scan -->
+  <dialog id="zalo-qr-dialog" closedby="any" aria-labelledby="zalo-qr-dialog-title">
+    <div class="dialog-body" style="text-align: center; min-inline-size: min(380px, 85dvw);">
+      <h1 id="zalo-qr-dialog-title" style="font-size: 17px; margin-top: 0;">Quét mã QR bằng App Zalo</h1>
+      <p id="zalo-qr-status" style="font-size: 13px; color: var(--muted);">Đang khởi tạo...</p>
+      <img id="zalo-qr-image" alt="Mã QR đăng nhập Zalo" hidden style="max-inline-size: 260px; margin: 12px auto; border-radius: 8px; background: #fff; padding: 8px;">
+      <div class="dialog-actions" style="justify-content: center; margin-top: 12px;">
+        <button type="button" id="zalo-qr-cancel-btn" class="btn" autofocus>Hủy / Đóng</button>
+      </div>
+    </div>
+  </dialog>
+  {% endif %}
+
+  {% if active_tab == 'pancake' %}
+  <!-- ==================== TAB 4: PANCAKE HỘI THOẠI (PAGES.FM) ==================== -->
+  <section class="card" aria-labelledby="pancake-guide-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="pancake-guide-heading" class="card-title">Pancake Hội thoại (<code>pages.fm</code> Public API v1/v2)</h2>
+        <p class="card-desc">
+          Kết nối trực tiếp trang bán hàng trên <strong>Pancake Hội thoại</strong>: đọc danh sách hội thoại/tin nhắn mới, đồng bộ 1 chạm vào <strong>Hộp chat CitiLap</strong> + <strong>Hồ sơ khách Second Brain</strong> + tự động nạp kiến thức tư vấn (đã lọc SĐT &amp; giá cũ) vào <strong>Pancake KB</strong>. Mặc định mở ở mức <strong>Chỉ đọc</strong> an toàn; khi nâng lên <strong>Toàn quyền</strong> luôn tuân thủ chốt <code>STOP_ALL</code> và không bao giờ đè hội thoại <code>HUMAN_ACTIVE</code>.
+        </p>
+      </div>
+      <span class="badge badge-ok">Mặc định: Chỉ đọc</span>
+    </div>
+    <div class="table-wrapper">
+      <table>
+        <tbody>
+          <tr>
+            <th style="width: 240px;">Pancake Webhook URL (tùy chọn)</th>
+            <td><code>{{ pancake_webhook_url }}</code></td>
+            <td><button type="button" class="btn btn-sm" data-copy-text="{{ pancake_webhook_url }}">Chép</button></td>
+          </tr>
+          <tr>
+            <th>Cách lấy Token trên Pancake</th>
+            <td colspan="2" style="font-size: 13px; color: var(--muted);">
+              <strong>Cách 1 (Khuyên dùng — không hết hạn):</strong> Vào <code>pages.fm</code> → Chọn Trang → <strong>Cài đặt</strong> → <strong>Công cụ</strong> → tạo <code>Page Access Token</code>.<br>
+              <strong>Cách 2 (Quét tự động nhiều Trang):</strong> Vào <code>pages.fm</code> → <strong>Tài khoản</strong> → <strong>Cài đặt cá nhân</strong> → copy <code>User Access Token</code> dán vào ô quét nhanh bên dưới.
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Công cụ quét nhanh danh sách Trang bằng User Access Token -->
+  <section class="card" aria-labelledby="pancake-discover-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="pancake-discover-heading" class="card-title">Quét nhanh danh sách Trang từ Pancake User Access Token (tùy chọn)</h2>
+        <p class="card-desc">Dán User Access Token để tự động liệt kê các Page đang quản lý và điền sẵn Page ID xuống form kết nối bên dưới.</p>
+      </div>
+    </div>
+    <div class="inline-row" style="gap: 10px; flex-wrap: wrap;">
+      <label for="pancake-discover-token" class="visually-hidden">Pancake User Access Token</label>
+      <input
+        id="pancake-discover-token"
+        type="password"
+        placeholder="Dán User Access Token từ pages.fm..."
+        autocorrect="off"
+        autocapitalize="none"
+        spellcheck="false"
+        style="flex: 1; min-inline-size: 280px;"
+      >
+      <button type="button" id="pancake-discover-btn" class="btn btn-primary">Quét danh sách Trang</button>
+    </div>
+    <p id="pancake-discover-status" role="status" aria-live="polite" style="font-size: 13px; color: var(--muted); margin-top: 8px;"></p>
+    <div id="pancake-discover-list" hidden style="display: flex; flex-direction: column; gap: 6px; margin-top: 10px;"></div>
+  </section>
+
+  <!-- Form kết nối Trang Pancake -->
+  <section class="card" aria-labelledby="pancake-connect-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="pancake-connect-heading" class="card-title">Kết nối Trang Pancake Hội thoại</h2>
+        <p class="card-desc">Token được mã hóa Fernet trên máy chủ và không bao giờ trả lại ra trình duyệt hay nhật ký AI.</p>
+      </div>
+    </div>
+    <form method="post" action="/api/connections/pancake/connect" aria-labelledby="pancake-connect-heading" class="form-grid">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="field">
+        <label for="pk-page-id">Page ID trên Pancake <span aria-hidden="true">*</span></label>
+        <input
+          id="pk-page-id"
+          type="text"
+          name="page_id"
+          placeholder="VD: 102938475612345"
+          required
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+          enterkeyhint="next"
+        >
+      </div>
+      <div class="field">
+        <label for="pk-label">Tên gợi nhớ</label>
+        <input id="pk-label" type="text" name="label" placeholder="VD: CitiLap Official — Pancake" enterkeyhint="next">
+      </div>
+      <div class="field" style="grid-column: 1 / -1;">
+        <div class="inline-row" style="justify-content: space-between;">
+          <label for="pk-page-token">Page Access Token (khuyên dùng — bỏ trống nếu dùng User Token)</label>
+          <button type="button" class="btn btn-sm" data-toggle-secret="pk-page-token" aria-pressed="false">Hiện token</button>
+        </div>
+        <input
+          id="pk-page-token"
+          type="password"
+          name="page_access_token"
+          placeholder="Dán Page Access Token lấy trong Cài đặt → Công cụ trên pages.fm"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+          aria-describedby="pk-token-help"
+        >
+        <span id="pk-token-help" style="font-size: 12px; color: var(--muted);">Nếu chưa có Page Access Token, bạn có thể nhập User Access Token ở ô dưới để hệ thống tự gọi API sinh Page Token.</span>
+      </div>
+      <div class="field" style="grid-column: 1 / -1;">
+        <label for="pk-user-token">Hoặc User Access Token (tùy chọn — tự sinh Page Token)</label>
+        <input
+          id="pk-user-token"
+          type="password"
+          name="user_access_token"
+          placeholder="Chỉ cần điền khi để trống Page Access Token ở trên"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+        >
+      </div>
+      <div class="field">
+        <label for="pk-perm-level">Mức quyền truy cập</label>
+        <select id="pk-perm-level" name="perm_level">
+          <option value="readonly" selected>Chỉ đọc — Đọc hội thoại, đồng bộ Hộp chat &amp; nạp KB (Khuyên dùng)</option>
+          <option value="safe">An toàn — Chỉ đọc + Nhận Webhook</option>
+          <option value="full">Toàn quyền — Đọc + Trả lời khách qua Pancake (tôn trọng STOP_ALL)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="pk-webhook-secret">Webhook Secret (tùy chọn — bảo vệ /api/webhooks/pancake)</label>
+        <input
+          id="pk-webhook-secret"
+          type="password"
+          name="webhook_secret"
+          placeholder="Chuỗi bí mật gửi kèm header X-Pancake-Webhook-Secret"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+        >
+      </div>
+      <div class="inline-row" style="grid-column: 1 / -1;">
+        <button type="submit" class="btn btn-primary">Kết nối &amp; Kiểm tra Pancake</button>
+      </div>
+    </form>
+  </section>
+
+  <!-- Danh sách Trang Pancake đã kết nối -->
+  <section class="card" aria-labelledby="pancake-list-heading">
+    <div class="card-header">
+      <h2 id="pancake-list-heading" class="card-title">Trang Pancake đã kết nối ({{ pancake_conns|length }})</h2>
+    </div>
+    {% if pancake_conns %}
+    <div style="display: flex; flex-direction: column; gap: 14px;">
+      {% for pk in pancake_conns %}
+      <article style="padding: 14px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-subtle);">
+        <div class="card-header" style="margin-bottom: 8px;">
+          <div>
+            <strong>{{ pk.label }}</strong>
+            <code style="margin-left: 6px; font-size: 11.5px;">Page ID: {{ pk.external_id }}</code>
+            {% if pk.account_id %}<code style="margin-left: 6px; font-size: 11.5px;">Account: {{ pk.account_id }}</code>{% endif %}
+            <span class="badge {{ 'badge-ok' if pk.enabled and pk.status == 'CONNECTED' else 'badge-warn' }}" style="margin-left: 6px;">
+              {{ 'Đang bật' if pk.enabled else 'Đang tắt' }} · {{ pk.perm_level }}
+            </span>
+          </div>
+          <div class="inline-row" style="gap: 6px; flex-wrap: wrap;">
+            <button type="button" class="btn btn-sm" data-pancake-preview="{{ pk.id }}">Xem hội thoại mới</button>
+            <form method="post" action="/api/connections/pancake/{{ pk.id }}/sync">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="also_ingest_kb" value="1">
+              <button type="submit" class="btn btn-sm btn-primary">Đồng bộ Hộp chat + Nạp KB</button>
+            </form>
+            <form method="post" action="/api/connections/{{ pk.id }}/toggle">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/connections?tab=pancake">
+              <button type="submit" class="btn btn-sm">{{ 'Tắt' if pk.enabled else 'Bật' }}</button>
+            </form>
+            <form method="post" action="/api/connections/{{ pk.id }}/delete" data-confirm-message="Gỡ kết nối Pancake '{{ pk.label }}'?">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/connections?tab=pancake">
+              <button type="submit" class="btn btn-danger btn-sm">Gỡ</button>
+            </form>
+          </div>
+        </div>
+
+        <form method="post" action="/api/connections/pancake/{{ pk.id }}/settings" class="inline-row" style="gap: 8px; flex-wrap: wrap; margin-bottom: 10px;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <label for="pk-perm-{{ pk.id }}" style="font-size: 12px; color: var(--muted);">Mức quyền:</label>
+          <select id="pk-perm-{{ pk.id }}" name="perm_level">
+            <option value="readonly" {% if pk.perm_level == 'readonly' %}selected{% endif %}>Chỉ đọc</option>
+            <option value="safe" {% if pk.perm_level == 'safe' %}selected{% endif %}>An toàn</option>
+            <option value="full" {% if pk.perm_level == 'full' %}selected{% endif %}>Toàn quyền (cho phép gửi tin)</option>
+          </select>
+          <button type="submit" class="btn btn-sm">Lưu quyền</button>
+          <small style="color: var(--muted);">Đồng bộ gần nhất: {{ pk.last_synced_at }}</small>
+        </form>
+
+        <form method="post" action="/api/connections/pancake/{{ pk.id }}/reply" class="inline-row" style="gap: 8px; flex-wrap: wrap;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <label for="pk-cid-{{ pk.id }}" class="visually-hidden">Conversation ID</label>
+          <input
+            id="pk-cid-{{ pk.id }}"
+            type="text"
+            name="conversation_id"
+            placeholder="Conversation ID"
+            required
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            style="max-inline-size: 200px;"
+          >
+          <label for="pk-act-{{ pk.id }}" class="visually-hidden">Loại trả lời</label>
+          <select id="pk-act-{{ pk.id }}" name="action">
+            <option value="reply_inbox">Trả lời Inbox</option>
+            <option value="reply_comment">Trả lời Bình luận</option>
+          </select>
+          <label for="pk-msg-{{ pk.id }}" class="visually-hidden">Nội dung tin nhắn</label>
+          <input
+            id="pk-msg-{{ pk.id }}"
+            type="text"
+            name="message"
+            placeholder="Nội dung trả lời qua Pancake (chỉ gửi khi Toàn quyền &amp; STOP_ALL tắt)..."
+            required
+            style="flex: 1; min-inline-size: 220px;"
+          >
+          <button type="submit" class="btn btn-sm">Gửi qua Pancake</button>
+        </form>
+      </article>
+      {% endfor %}
+    </div>
+
+    <div id="pancake-preview-panel" hidden style="margin-top: 14px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-subtle);">
+      <div class="inline-row" style="justify-content: space-between; margin-bottom: 8px;">
+        <strong id="pancake-preview-title">Hội thoại Pancake mới nhất</strong>
+        <span id="pancake-preview-status" role="status" aria-live="polite" style="font-size: 12px; color: var(--muted);"></span>
+      </div>
+      <div id="pancake-preview-list" style="display: flex; flex-direction: column; gap: 8px;"></div>
+    </div>
+    {% else %}
+    <p style="color: var(--muted);">Chưa kết nối trang Pancake Hội thoại nào. Hãy dán Page ID và Page Access Token ở trên để bắt đầu đồng bộ hội thoại và nạp Pancake KB tự động.</p>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  <script src="/static/connections.js" defer></script>
+{% endblock %}

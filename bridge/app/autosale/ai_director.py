@@ -34,6 +34,31 @@ from app.autosale.market_radar import compute_market_demand_report
 from app.autosale.multi_sale import fan_out_post_to_multiple_sales
 from app.autosale.reverse_matching import find_reverse_demand_matches
 from app.autosale.spec_card import generate_spec_card_png, validate_persona_id
+from app.brain import (
+    build_brain_prompt_context,
+    get_brain_root,
+    mine_golden_sales_exemplars,
+    run_curator,
+    run_learning_cycle,
+    search_brain,
+)
+from app.connectors import (
+    fb_page_comments,
+    fb_page_post,
+    fb_page_posts,
+    fb_page_reply_comment,
+    fb_page_send_messenger_reply,
+    list_connected_meta_pages,
+    list_pancake_connections,
+    list_zalo_connections,
+    meta_ads_read_insights,
+    pancake_get_messages,
+    pancake_list_conversations,
+    pancake_reply_conversation,
+    sync_pancake_to_inbox_and_kb,
+    zalo_list_threads,
+    zalo_send_message,
+)
 from app.catalog.adapter import CatalogAdapter, CatalogStatus
 from app.config import settings
 from app.core.engine import is_stop_all_enabled
@@ -164,6 +189,140 @@ class SendOwnerBriefingArgs(_StrictToolArgs):
         return cleaned
 
 
+class SearchSecondBrainArgs(_StrictToolArgs):
+    query: StrictStr = Field(min_length=1, max_length=300)
+    brain_name: StrictStr | None = Field(default=None, max_length=60)
+    limit: StrictInt = Field(default=5, ge=1, le=20)
+
+    @field_validator("query")
+    @classmethod
+    def _clean_query(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("query must not be blank")
+        return cleaned
+
+
+class RememberToSecondBrainArgs(_StrictToolArgs):
+    note: StrictStr = Field(min_length=5, max_length=3000)
+    brain_name: StrictStr | None = Field(default=None, max_length=60)
+
+    @field_validator("note")
+    @classmethod
+    def _clean_note(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("note must not be blank")
+        return cleaned
+
+
+class RunBrainLearningOrCuratorArgs(_StrictToolArgs):
+    action: StrictStr = Field(default="learn", min_length=1, max_length=24)  # learn | curator
+    brain_name: StrictStr | None = Field(default=None, max_length=60)
+
+    @field_validator("action")
+    @classmethod
+    def _clean_action(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if cleaned not in ("learn", "curator"):
+            raise ValueError("action must be 'learn' or 'curator'")
+        return cleaned
+
+
+class MineGoldenSalesRepliesArgs(_StrictToolArgs):
+    brain_name: StrictStr | None = Field(default=None, max_length=60)
+    limit_conversations: StrictInt = Field(default=50, ge=1, le=200)
+    distill_to_brain: bool = True
+
+
+class MetaListPagesArgs(_StrictToolArgs):
+    pass
+
+
+class MetaPageReadPostsCommentsArgs(_StrictToolArgs):
+    page_ref: StrictStr | None = Field(default=None, max_length=128)
+    post_id: StrictStr | None = Field(default=None, max_length=128)
+    limit: StrictInt = Field(default=10, ge=1, le=50)
+
+
+class MetaAdsReadInsightsArgs(_StrictToolArgs):
+    account_id: StrictStr | None = Field(default=None, max_length=64)
+    date_preset: StrictStr = Field(default="last_7d", max_length=32)
+    level: StrictStr = Field(default="account", max_length=24)
+
+
+class MetaPageReplyOrPostArgs(_StrictToolArgs):
+    action: StrictStr = Field(min_length=1, max_length=24)  # post | reply_comment | reply_messenger
+    message: StrictStr = Field(min_length=1, max_length=4000)
+    page_ref: StrictStr | None = Field(default=None, max_length=128)
+    target_id: StrictStr | None = Field(default=None, max_length=128)  # comment_id or recipient_psid
+    link: StrictStr | None = Field(default=None, max_length=512)
+
+    @field_validator("action")
+    @classmethod
+    def _clean_meta_action(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if cleaned not in ("post", "reply_comment", "reply_messenger"):
+            raise ValueError("action must be post | reply_comment | reply_messenger")
+        return cleaned
+
+
+class ZaloReadInboxOrThreadsArgs(_StrictToolArgs):
+    connection_id: StrictStr | None = Field(default=None, max_length=64)
+    mode: StrictStr = Field(default="connections", max_length=24)  # connections | threads
+
+    @field_validator("mode")
+    @classmethod
+    def _clean_zalo_mode(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if cleaned not in ("connections", "threads"):
+            raise ValueError("mode must be connections | threads")
+        return cleaned
+
+
+class ZaloSendMessageSafeArgs(_StrictToolArgs):
+    thread_id: StrictStr = Field(min_length=1, max_length=128)
+    message: StrictStr = Field(min_length=1, max_length=2000)
+    thread_type: StrictInt = Field(default=0, ge=0, le=1)
+    connection_id: StrictStr | None = Field(default=None, max_length=64)
+
+
+class PancakeListConversationsArgs(_StrictToolArgs):
+    connection_id: StrictStr | None = Field(default=None, max_length=64)
+    search: StrictStr | None = Field(default=None, max_length=120)
+    unread_first: bool = False
+    limit: StrictInt = Field(default=15, ge=1, le=50)
+
+
+class PancakeReadMessagesArgs(_StrictToolArgs):
+    conversation_id: StrictStr = Field(min_length=1, max_length=128)
+    customer_id: StrictStr | None = Field(default=None, max_length=128)
+    connection_id: StrictStr | None = Field(default=None, max_length=64)
+    limit: StrictInt = Field(default=30, ge=1, le=100)
+
+
+class PancakeSyncInboxAndKbArgs(_StrictToolArgs):
+    connection_id: StrictStr | None = Field(default=None, max_length=64)
+    limit_conversations: StrictInt = Field(default=10, ge=1, le=30)
+    also_ingest_kb: bool = True
+
+
+class PancakeReplySafeArgs(_StrictToolArgs):
+    conversation_id: StrictStr = Field(min_length=1, max_length=128)
+    message: StrictStr = Field(min_length=1, max_length=2000)
+    action: StrictStr = Field(default="reply_inbox", max_length=24)  # reply_inbox | reply_comment
+    comment_id: StrictStr | None = Field(default=None, max_length=128)
+    connection_id: StrictStr | None = Field(default=None, max_length=64)
+
+    @field_validator("action")
+    @classmethod
+    def _clean_pancake_action(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if cleaned not in ("reply_inbox", "reply_comment"):
+            raise ValueError("action must be reply_inbox | reply_comment")
+        return cleaned
+
+
 TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
     "analyze_catalog_and_demand": AnalyzeCatalogAndDemandArgs,
     "find_reverse_demand_matches": FindReverseDemandMatchesArgs,
@@ -173,6 +332,20 @@ TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
     "optimize_group_roi": OptimizeGroupRoiArgs,
     "fan_out_multi_sale_post": FanOutMultiSalePostArgs,
     "send_owner_briefing": SendOwnerBriefingArgs,
+    "search_second_brain": SearchSecondBrainArgs,
+    "remember_to_second_brain": RememberToSecondBrainArgs,
+    "run_brain_learning_or_curator": RunBrainLearningOrCuratorArgs,
+    "mine_golden_sales_replies": MineGoldenSalesRepliesArgs,
+    "meta_list_pages": MetaListPagesArgs,
+    "meta_page_read_posts_comments": MetaPageReadPostsCommentsArgs,
+    "meta_ads_read_insights": MetaAdsReadInsightsArgs,
+    "meta_page_reply_or_post": MetaPageReplyOrPostArgs,
+    "zalo_read_inbox_or_threads": ZaloReadInboxOrThreadsArgs,
+    "zalo_send_message_safe": ZaloSendMessageSafeArgs,
+    "pancake_list_conversations": PancakeListConversationsArgs,
+    "pancake_read_messages": PancakeReadMessagesArgs,
+    "pancake_sync_inbox_and_kb": PancakeSyncInboxAndKbArgs,
+    "pancake_reply_safe": PancakeReplySafeArgs,
 }
 
 
@@ -302,6 +475,219 @@ class AISalesDirector:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "search_second_brain",
+                "description": "Tra cứu bộ não Second Brain (Memory, Wiki, Skills, Sources) của CitiLap để lấy chính sách, kịch bản xử lý từ chối và kinh nghiệm bán hàng.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "brain_name": {"type": "string"},
+                        "limit": {"type": "integer", "default": 5},
+                    },
+                    "required": ["query"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "remember_to_second_brain",
+                "description": "Ghi nhớ một quy tắc kinh doanh hoặc kinh nghiệm bán hàng bền vững vào Second Brain (tự lọc secret, PII, giá cũ và git-commit undo được).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "note": {"type": "string"},
+                        "brain_name": {"type": "string"},
+                    },
+                    "required": ["note"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_brain_learning_or_curator",
+                "description": "Chạy một vòng Tự học (chưng cất tri thức từ hội thoại gần đây) hoặc Curator (dọn MEMORY.md và soát lỗi Wiki LINT không xóa file).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["learn", "curator"], "default": "learn"},
+                        "brain_name": {"type": "string"},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "mine_golden_sales_replies",
+                "description": "Khai thác các cặp hỏi-đáp thực chiến chất lượng cao từ tin nhắn nhân viên Sale thật (ưu tiên đơn WON) nạp vào Semantic KB & Wiki Second Brain (ẩn PII & lọc giá cũ).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "brain_name": {"type": "string"},
+                        "limit_conversations": {"type": "integer", "default": 50},
+                        "distill_to_brain": {"type": "boolean", "default": True},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "meta_list_pages",
+                "description": "Liệt kê các Fanpage Meta đã kết nối trong hệ thống CitiLap (chỉ đọc).",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "meta_page_read_posts_comments",
+                "description": "Đọc danh sách bài viết mới trên Fanpage hoặc bình luận của một post_id qua Meta Graph API (chỉ đọc).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "page_ref": {"type": "string"},
+                        "post_id": {"type": "string"},
+                        "limit": {"type": "integer", "default": 10},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "meta_ads_read_insights",
+                "description": "Đọc báo cáo chi tiêu, lượt hiển thị, CTR, CPC, chiến dịch Meta Ads (CHỈ ĐỌC, không tiêu tiền).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "account_id": {"type": "string"},
+                        "date_preset": {"type": "string", "default": "last_7d"},
+                        "level": {"type": "string", "default": "account"},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "meta_page_reply_or_post",
+                "description": "Đăng bài lên Fanpage, trả lời bình luận công khai hoặc trả lời tin nhắn Messenger (chặn khi STOP_ALL bật, cần FULL_AUTO hoặc chủ duyệt).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["post", "reply_comment", "reply_messenger"]},
+                        "message": {"type": "string"},
+                        "page_ref": {"type": "string"},
+                        "target_id": {"type": "string"},
+                        "link": {"type": "string"},
+                    },
+                    "required": ["action", "message"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "zalo_read_inbox_or_threads",
+                "description": "Liệt kê các nick Zalo Agent MCP đã kết nối hoặc danh sách hội thoại Zalo hiện có (chỉ đọc).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "connection_id": {"type": "string"},
+                        "mode": {"type": "string", "enum": ["connections", "threads"], "default": "connections"},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "zalo_send_message_safe",
+                "description": "Gửi tin nhắn qua Zalo Agent MCP (chặn khi STOP_ALL bật hoặc nick dừng, cần FULL_AUTO hoặc chủ duyệt).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "thread_id": {"type": "string"},
+                        "message": {"type": "string"},
+                        "thread_type": {"type": "integer", "default": 0},
+                        "connection_id": {"type": "string"},
+                    },
+                    "required": ["thread_id", "message"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "pancake_list_conversations",
+                "description": "Đọc danh sách hội thoại mới/chưa đọc trên Pancake Hội thoại (pages.fm) của các trang đã kết nối (chỉ đọc).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "connection_id": {"type": "string"},
+                        "search": {"type": "string"},
+                        "unread_first": {"type": "boolean", "default": False},
+                        "limit": {"type": "integer", "default": 15},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "pancake_read_messages",
+                "description": "Đọc chi tiết lịch sử tin nhắn trong một hội thoại Pancake (chỉ đọc).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "conversation_id": {"type": "string"},
+                        "customer_id": {"type": "string"},
+                        "connection_id": {"type": "string"},
+                        "limit": {"type": "integer", "default": 30},
+                    },
+                    "required": ["conversation_id"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "pancake_sync_inbox_and_kb",
+                "description": "Đồng bộ hội thoại Pancake về Hộp chat CitiLap, làm mới Hồ sơ khách và nạp kiến thức bán hàng (đã lọc PII/giá cũ) vào Pancake KB.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "connection_id": {"type": "string"},
+                        "limit_conversations": {"type": "integer", "default": 10},
+                        "also_ingest_kb": {"type": "boolean", "default": True},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "pancake_reply_safe",
+                "description": "Trả lời tin nhắn hoặc bình luận qua Pancake Hội thoại (chặn khi STOP_ALL bật, kết nối Chỉ đọc hoặc hội thoại HUMAN_ACTIVE; cần FULL_AUTO hoặc chủ duyệt).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "conversation_id": {"type": "string"},
+                        "message": {"type": "string"},
+                        "action": {"type": "string", "enum": ["reply_inbox", "reply_comment"], "default": "reply_inbox"},
+                        "comment_id": {"type": "string"},
+                        "connection_id": {"type": "string"},
+                    },
+                    "required": ["conversation_id", "message"],
+                },
+            },
+        },
     ]
 
     def __init__(self, *, catalog_adapter: CatalogAdapter):
@@ -368,6 +754,9 @@ class AISalesDirector:
             "send_owner_briefing",
             "optimize_group_roi",
             "fan_out_multi_sale_post",
+            "meta_page_reply_or_post",
+            "zalo_send_message_safe",
+            "pancake_reply_safe",
         }
         if valid_tool in stop_all_guarded_tools:
             caller_had_tx = db.in_transaction()
@@ -677,6 +1066,145 @@ class AISalesDirector:
                 sent = notifier.send_alert(title=title, body=summary)
                 return {"ok": bool(sent), "title": title}
 
+            if valid_tool == "search_second_brain":
+                b_root = get_brain_root(valid_args.get("brain_name"), auto_init=True)
+                hits = search_brain(b_root, str(valid_args["query"]), limit=int(valid_args["limit"]))
+                return {"ok": True, "brain": b_root.name, "hits_count": len(hits), "hits": hits}
+
+            if valid_tool == "remember_to_second_brain":
+                b_root = get_brain_root(valid_args.get("brain_name"), auto_init=True)
+                res = run_learning_cycle(
+                    db,
+                    b_root,
+                    source_text=f"Ghi nhớ: {valid_args['note']}",
+                    mode="auto",
+                    reason="ai_director",
+                )
+                return res
+
+            if valid_tool == "run_brain_learning_or_curator":
+                b_root = get_brain_root(valid_args.get("brain_name"), auto_init=True)
+                act = str(valid_args["action"])
+                if act == "curator":
+                    return run_curator(b_root)
+                return run_learning_cycle(db, b_root, reason="ai_director")
+
+            if valid_tool == "mine_golden_sales_replies":
+                b_root = get_brain_root(valid_args.get("brain_name"), auto_init=True)
+                return mine_golden_sales_exemplars(
+                    db,
+                    b_root,
+                    limit_conversations=int(valid_args["limit_conversations"]),
+                    distill_to_brain=bool(valid_args["distill_to_brain"]),
+                )
+
+            if valid_tool == "meta_list_pages":
+                pages = list_connected_meta_pages(db)
+                return {"ok": True, "pages_count": len(pages), "pages": pages}
+
+            if valid_tool == "meta_page_read_posts_comments":
+                post_id = valid_args.get("post_id")
+                if post_id:
+                    return fb_page_comments(
+                        db,
+                        post_id=str(post_id),
+                        page_ref=valid_args.get("page_ref"),
+                        limit=int(valid_args["limit"]),
+                    )
+                return fb_page_posts(
+                    db,
+                    page_ref=valid_args.get("page_ref"),
+                    limit=int(valid_args["limit"]),
+                )
+
+            if valid_tool == "meta_ads_read_insights":
+                return meta_ads_read_insights(
+                    db,
+                    account_id=valid_args.get("account_id"),
+                    date_preset=str(valid_args["date_preset"]),
+                    level=str(valid_args["level"]),
+                )
+
+            if valid_tool == "meta_page_reply_or_post":
+                m_act = str(valid_args["action"])
+                if m_act == "post":
+                    return fb_page_post(
+                        db,
+                        message=str(valid_args["message"]),
+                        page_ref=valid_args.get("page_ref"),
+                        link=valid_args.get("link"),
+                    )
+                target_id = str(valid_args.get("target_id") or "").strip()
+                if not target_id:
+                    return {"ok": False, "error": "MISSING_TARGET_ID"}
+                if m_act == "reply_comment":
+                    return fb_page_reply_comment(
+                        db,
+                        comment_id=target_id,
+                        message=str(valid_args["message"]),
+                        page_ref=valid_args.get("page_ref"),
+                    )
+                return fb_page_send_messenger_reply(
+                    db,
+                    recipient_psid=target_id,
+                    message=str(valid_args["message"]),
+                    page_ref=valid_args.get("page_ref"),
+                )
+
+            if valid_tool == "zalo_read_inbox_or_threads":
+                if str(valid_args["mode"]) == "threads":
+                    return zalo_list_threads(db, connection_id=valid_args.get("connection_id"))
+                conns = list_zalo_connections(db)
+                return {"ok": True, "connections_count": len(conns), "connections": conns}
+
+            if valid_tool == "zalo_send_message_safe":
+                return zalo_send_message(
+                    db,
+                    thread_id=str(valid_args["thread_id"]),
+                    message=str(valid_args["message"]),
+                    thread_type=int(valid_args["thread_type"]),
+                    connection_id=valid_args.get("connection_id"),
+                )
+
+            if valid_tool == "pancake_list_conversations":
+                if not valid_args.get("connection_id") and not list_pancake_connections(db):
+                    return {"ok": True, "connections_count": 0, "conversations": []}
+                return pancake_list_conversations(
+                    db,
+                    connection_id=valid_args.get("connection_id"),
+                    search=valid_args.get("search"),
+                    unread_first=bool(valid_args["unread_first"]),
+                    limit=int(valid_args["limit"]),
+                )
+
+            if valid_tool == "pancake_read_messages":
+                return pancake_get_messages(
+                    db,
+                    conversation_id=str(valid_args["conversation_id"]),
+                    customer_id=valid_args.get("customer_id"),
+                    connection_id=valid_args.get("connection_id"),
+                    limit=int(valid_args["limit"]),
+                )
+
+            if valid_tool == "pancake_sync_inbox_and_kb":
+                return sync_pancake_to_inbox_and_kb(
+                    db,
+                    connection_id=valid_args.get("connection_id"),
+                    limit_conversations=int(valid_args["limit_conversations"]),
+                    also_ingest_kb=bool(valid_args["also_ingest_kb"]),
+                )
+
+            if valid_tool == "pancake_reply_safe":
+                return pancake_reply_conversation(
+                    db,
+                    conversation_id=str(valid_args["conversation_id"]),
+                    message=str(valid_args["message"]),
+                    action=str(valid_args["action"]),
+                    comment_id=valid_args.get("comment_id"),
+                    connection_id=valid_args.get("connection_id"),
+                    allow_human_active=False,
+                )
+
             return {"ok": False, "error": f"UNKNOWN_TOOL:{valid_tool}"}
         except Exception as exc:
             try:
@@ -712,10 +1240,12 @@ class AISalesDirector:
             self._last_planner_reason = "offline_or_unconfigured"
             return None
         url = f"{settings.ninerouter_base_url.rstrip('/')}/chat/completions"
+        brain_ctx = build_brain_prompt_context(query=goal)
         system_prompt = (
             "Bạn là AI Giám đốc Kinh doanh Tự chủ (AI Sales Director) của shop laptop CitiLap. "
             "Nhiệm vụ của bạn là phân tích tình trạng kho máy, nhu cầu khách hàng, lịch chăm sóc và gọi các tool phù hợp "
             "để tăng doanh số bán laptop. Luôn tuân thủ giá thật trong kho, không bịa thông số."
+            + (f"\n\n{brain_ctx}" if brain_ctx else "")
         )
         user_prompt = (
             f"Mục tiêu hiện tại: {goal}\n"
@@ -903,6 +1433,17 @@ class AISalesDirector:
             "find_reverse_demand_matches",
             "generate_spec_card",
             "send_owner_briefing",
+            "search_second_brain",
+            "remember_to_second_brain",
+            "run_brain_learning_or_curator",
+            "mine_golden_sales_replies",
+            "meta_list_pages",
+            "meta_page_read_posts_comments",
+            "meta_ads_read_insights",
+            "zalo_read_inbox_or_threads",
+            "pancake_list_conversations",
+            "pancake_read_messages",
+            "pancake_sync_inbox_and_kb",
         }
 
         planned_actions: list[dict[str, Any]] = []

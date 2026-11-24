@@ -1,0 +1,558 @@
+{% extends "base.html" %}
+{% block title %}Second Brain — Bộ não Tri thức &amp; Tự học — CitiLap Auto{% endblock %}
+{% block page_title %}Second Brain — Bộ não Tri thức &amp; Tự học{% endblock %}
+{% block page_subtitle %}Kế thừa kiến trúc Javis OS (MIT): Markdown Vault chuẩn Obsidian · Đồ thị tri thức [[wikilink]] · Tự học an toàn Git 1-chạm Undo · Curator LINT · Kỹ năng &amp; Hồ sơ khách hàng{% endblock %}
+
+{% block content %}
+  <!-- Thanh chọn Multi-Brain & Tìm kiếm nhanh -->
+  <section class="card" aria-label="Quản lý đa bộ não Second Brain">
+    <div class="brain-toolbar">
+      <form method="get" action="/brain" class="inline-row" style="gap: 8px;">
+        <input type="hidden" name="tab" value="{{ active_tab }}">
+        <label for="brain-switcher" style="font-size: 13px; color: var(--muted); white-space: nowrap;">Bộ não đang mở:</label>
+        <select id="brain-switcher" name="brain" onchange="this.form.submit()" style="min-inline-size: 210px;">
+          {% for b in brains %}
+          <option value="{{ b.name }}" {% if b.name == active_brain %}selected{% endif %}>
+            {{ b.name }} ({{ b.note_count }} note){% if b.is_default %} ★{% endif %}
+          </option>
+          {% endfor %}
+        </select>
+        <button type="button" class="btn btn-sm" data-open-dialog="create-brain-dialog">+ Tạo Brain</button>
+        {% if active_brain != brains[0].name %}
+        <button type="button" class="btn btn-danger btn-sm" data-open-dialog="delete-brain-dialog">Xóa Brain</button>
+        {% endif %}
+      </form>
+
+      <form method="get" action="/brain" class="inline-row" style="gap: 6px; flex: 1; max-inline-size: 420px;">
+        <input type="hidden" name="brain" value="{{ active_brain }}">
+        <input type="hidden" name="tab" value="files">
+        <input type="search" name="q" value="{{ search_query }}" placeholder="Tìm trong Memory, Wiki, Skills, Sources...">
+        <button type="submit" class="btn btn-sm btn-primary">Tìm</button>
+      </form>
+    </div>
+
+    <!-- Dòng chỉ số sức khỏe Second Brain (theo Javis OS) -->
+    <div class="kpi-grid" style="margin-top: 12px;">
+      <div class="kpi-card">
+        <div class="kpi-label">Ký ức (Memory Facts)</div>
+        <div class="kpi-value">{{ stats.facts_count }}</div>
+        <div class="kpi-sub">MEMORY.md: {{ stats.memory_index_bytes }}B ({{ stats.memory_index_lines }} dòng)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Tri thức Wiki</div>
+        <div class="kpi-value">{{ stats.wiki_count }}</div>
+        <div class="kpi-sub">Nguồn gốc (Sources): {{ stats.sources_count }}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Đồ thị tri thức</div>
+        <div class="kpi-value">{{ stats.graph_nodes }} <small style="font-size: 13px; color: var(--muted);">note</small></div>
+        <div class="kpi-sub">{{ stats.graph_links }} liên kết [[wikilink]]</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Kỹ năng &amp; Git Undo</div>
+        <div class="kpi-value">{{ stats.skills_enabled }}/{{ stats.skills_total }}</div>
+        <div class="kpi-sub">
+          {% if stats.is_git %}Git sẵn sàng · {{ stats.learn_commits_count }} commit học{% else %}Chưa khởi tạo Git{% endif %}
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Thanh điều hướng 5 phân hệ Second Brain -->
+  <nav class="tabs-bar" aria-label="Phân hệ Second Brain">
+    <a href="/brain?brain={{ active_brain|urlencode }}&amp;tab=graph" class="tab-pill {{ 'active' if active_tab == 'graph' else '' }}" {% if active_tab == 'graph' %}aria-current="page"{% endif %}>
+      Đồ thị tri thức ({{ stats.graph_nodes }})
+    </a>
+    <a href="/brain?brain={{ active_brain|urlencode }}&amp;tab=files" class="tab-pill {{ 'active' if active_tab == 'files' else '' }}" {% if active_tab == 'files' %}aria-current="page"{% endif %}>
+      Tệp tin &amp; INGEST ({{ vault_files|length }})
+    </a>
+    <a href="/brain?brain={{ active_brain|urlencode }}&amp;tab=learn" class="tab-pill {{ 'active' if active_tab == 'learn' else '' }}" {% if active_tab == 'learn' %}aria-current="page"{% endif %}>
+      Tự học &amp; Curator ({{ learn_commits|length }})
+    </a>
+    <a href="/brain?brain={{ active_brain|urlencode }}&amp;tab=skills" class="tab-pill {{ 'active' if active_tab == 'skills' else '' }}" {% if active_tab == 'skills' %}aria-current="page"{% endif %}>
+      Kỹ năng Skills ({{ stats.skills_enabled }}/{{ stats.skills_total }})
+    </a>
+    <a href="/brain?brain={{ active_brain|urlencode }}&amp;tab=profiles" class="tab-pill {{ 'active' if active_tab == 'profiles' else '' }}" {% if active_tab == 'profiles' %}aria-current="page"{% endif %}>
+      Hồ sơ khách hàng ({{ profiles_map|length }})
+    </a>
+  </nav>
+
+  {% if active_tab == 'graph' %}
+  <!-- ==================== TAB 1: KNOWLEDGE GRAPH ==================== -->
+  <section class="card" aria-labelledby="brain-graph-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="brain-graph-heading" class="card-title">Đồ thị Tri thức ("Tinh vân bộ não" — 2D Canvas Offline)</h2>
+        <p class="card-desc" id="brain-graph-stats">Đang tải mạng lưới tri thức...</p>
+      </div>
+      <div class="inline-row" style="gap: 8px;">
+        <label style="font-size: 12.5px; color: var(--muted); display: inline-flex; align-items: center; gap: 5px;">
+          <input type="checkbox" id="brain-graph-orphans" checked>
+          Hiện note độc lập
+        </label>
+        <button type="button" id="brain-graph-timelapse" class="btn btn-sm">Timelapse</button>
+        <button type="button" id="brain-graph-fit" class="btn btn-sm">Canh giữa</button>
+      </div>
+    </div>
+
+    <div id="brain-graph-categories" class="brain-cat-bar" aria-label="Lọc theo danh mục thư mục"></div>
+
+    <div id="brain-graph-stage" class="brain-graph-stage" data-brain="{{ active_brain }}" data-csrf="{{ csrf_token }}"></div>
+    <p style="margin-top: 8px; font-size: 12px; color: var(--muted);">
+      Mẹo: Rê chuột lên một ngôi sao để rọi sáng các ghi chú liên kết <code>[[wikilink]]</code> · Bấm trực tiếp vào bất kỳ ngôi sao nào để mở trình soạn Markdown ngay lập tức.
+    </p>
+  </section>
+
+  <!-- Native Modal Note Editor (opened when clicking a node in the graph) -->
+  <dialog id="brain-note-dialog" closedby="any" aria-labelledby="brain-note-dialog-title" class="brain-modal-wide">
+    <div class="dialog-body">
+      <div class="card-header" style="margin-bottom: 8px;">
+        <div>
+          <h1 id="brain-note-dialog-title" style="font-size: 17px; margin: 0;">Ghi chú</h1>
+          <code id="brain-note-path" style="font-size: 12px; color: var(--muted);"></code>
+        </div>
+        <div class="inline-row" style="gap: 6px;">
+          <a id="brain-note-open-full" href="/brain?tab=files" class="btn btn-sm">Mở toàn trang</a>
+          <form method="dialog"><button type="submit" class="btn btn-sm">Đóng</button></form>
+        </div>
+      </div>
+      <textarea id="brain-note-content" class="brain-editor-textarea" rows="16" aria-label="Nội dung Markdown của ghi chú"></textarea>
+      <div class="dialog-actions" style="justify-content: space-between; align-items: center; margin-top: 10px;">
+        <span id="brain-note-status" style="font-size: 12.5px; color: var(--muted);"></span>
+        <div class="inline-row" style="gap: 8px;">
+          <form method="dialog"><button type="submit" class="btn">Hủy</button></form>
+          <button type="button" id="brain-note-save-btn" class="btn btn-primary">Lưu thay đổi</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+  {% endif %}
+
+  {% if active_tab == 'files' %}
+  <!-- ==================== TAB 2: FILES EXPLORER & INGEST ==================== -->
+  {% if search_query %}
+  <section class="card" aria-labelledby="brain-search-heading">
+    <div class="card-header">
+      <h2 id="brain-search-heading" class="card-title">Kết quả tìm kiếm cho "{{ search_query }}" ({{ search_hits|length }})</h2>
+      <a href="/brain?brain={{ active_brain|urlencode }}&amp;tab=files" class="btn btn-sm">Xóa bộ lọc</a>
+    </div>
+    {% if search_hits %}
+    <div class="table-wrapper">
+      <table>
+        <thead><tr><th>Tệp</th><th>Thư mục</th><th>Trích đoạn</th><th></th></tr></thead>
+        <tbody>
+          {% for h in search_hits %}
+          <tr>
+            <td><strong>{{ h.title }}</strong><br><code style="font-size: 11px;">{{ h.rel_path }}</code></td>
+            <td><span class="badge badge-info">{{ h.folder }}</span></td>
+            <td style="font-size: 12.5px;">{{ h.snippet }}</td>
+            <td><a href="/brain?brain={{ active_brain|urlencode }}&amp;tab=files&amp;file={{ h.rel_path|urlencode }}" class="btn btn-sm">Mở sửa</a></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p style="color: var(--muted);">Không tìm thấy ghi chú khớp từ khóa "{{ search_query }}".</p>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  <div class="brain-files-grid">
+    <!-- Left Tree -->
+    <section class="card" aria-labelledby="vault-tree-heading">
+      <div class="card-header">
+        <h2 id="vault-tree-heading" class="card-title">Cây thư mục Vault</h2>
+      </div>
+      <div class="inline-row" style="gap: 4px; flex-wrap: wrap; margin-bottom: 10px;">
+        {% for flt, lbl in [('', 'Tất cả'), ('memory', 'memory'), ('wiki', 'wiki'), ('sources', 'sources'), ('skills', 'skills'), ('agents', 'agents')] %}
+        <a href="/brain?brain={{ active_brain|urlencode }}&amp;tab=files{% if flt %}&amp;folder={{ flt }}{% endif %}"
+           class="btn btn-sm {{ 'btn-primary' if selected_folder == flt else '' }}">{{ lbl }}</a>
+        {% endfor %}
+      </div>
+      <ul class="brain-file-list">
+        {% for f in vault_files %}
+        <li>
+          <a href="/brain?brain={{ active_brain|urlencode }}&amp;tab=files&amp;file={{ f.rel_path|urlencode }}{% if selected_folder %}&amp;folder={{ selected_folder }}{% endif %}"
+             class="brain-file-item {{ 'is-active' if selected_file and selected_file.rel_path == f.rel_path else '' }}">
+            <span class="badge badge-neutral" style="font-size: 10px;">{{ f.folder }}</span>
+            <span>{{ f.rel_path }}</span>
+          </a>
+        </li>
+        {% endfor %}
+      </ul>
+    </section>
+
+    <!-- Right Editor & INGEST -->
+    <div style="display: flex; flex-direction: column; gap: 16px;">
+      <section class="card" aria-labelledby="vault-editor-heading">
+        <div class="card-header">
+          <div>
+            <h2 id="vault-editor-heading" class="card-title">Trình soạn ghi chú Markdown</h2>
+            <p class="card-desc">Hỗ trợ liên kết chéo <code>[[Ten-Trang-Wiki]]</code> để tự động nối cạnh trên Đồ thị tri thức.</p>
+          </div>
+          {% if selected_file %}
+          <form method="post" action="/api/brain/file/delete" onsubmit="return confirm('Xóa ghi chú {{ selected_file.rel_path }}?');">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="brain" value="{{ active_brain }}">
+            <input type="hidden" name="path" value="{{ selected_file.rel_path }}">
+            <button type="submit" class="btn btn-danger btn-sm">Xóa file</button>
+          </form>
+          {% endif %}
+        </div>
+
+        <form method="post" action="/api/brain/file/save" class="form-grid">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="brain" value="{{ active_brain }}">
+          <div class="field" style="grid-column: 1 / -1;">
+            <label for="file-rel-path">Đường dẫn tương đối trong Brain (vd: <code>wiki/Meo-Chot-Don.md</code>)</label>
+            <input id="file-rel-path" type="text" name="path" value="{{ selected_file.rel_path if selected_file else 'wiki/Ghi-chu-moi.md' }}" required>
+          </div>
+          <div class="field" style="grid-column: 1 / -1;">
+            <label for="file-md-content">Nội dung Markdown</label>
+            <textarea id="file-md-content" name="content" class="brain-editor-textarea" rows="14" required>{{ selected_file.content if selected_file else '' }}</textarea>
+          </div>
+          <div class="inline-row">
+            <button type="submit" class="btn btn-primary">Lưu ghi chú vào Brain</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card" aria-labelledby="ingest-heading">
+        <div class="card-header">
+          <div>
+            <h2 id="ingest-heading" class="card-title">INGEST — Tiêu hóa tài liệu vào Sources &amp; Wiki</h2>
+            <p class="card-desc">
+              Dán tài liệu đào tạo Sale, quy trình xử lý sự cố hoặc ghi chú kinh nghiệm. Hệ thống tự lọc bí mật (API key), ẩn SĐT/STK, bỏ giá lịch sử (Truth Guardrail), lưu bản gốc vào <code>sources/</code> và chưng cất sang <code>wiki/</code> kèm Git commit.
+            </p>
+          </div>
+        </div>
+        <form method="post" action="/api/brain/ingest" class="form-grid">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="brain" value="{{ active_brain }}">
+          <div class="field">
+            <label for="ingest-title">Tiêu đề tài liệu</label>
+            <input id="ingest-title" type="text" name="title" placeholder="VD: Kinh nghiệm chốt khách mua ThinkPad cũ" required>
+          </div>
+          <div class="field">
+            <label for="ingest-type">Loại nguồn</label>
+            <select id="ingest-type" name="source_type">
+              <option value="sop">Quy trình SOP nội bộ</option>
+              <option value="note">Ghi chú kinh nghiệm Sale</option>
+              <option value="faq">Câu hỏi thường gặp khách hàng</option>
+              <option value="market">Phân tích thị trường</option>
+            </select>
+          </div>
+          <div class="field" style="grid-column: 1 / -1;">
+            <label for="ingest-content">Nội dung nguyên liệu thô</label>
+            <textarea id="ingest-content" name="content" rows="5" placeholder="Dán nội dung tài liệu vào đây..." required></textarea>
+          </div>
+          <div class="inline-row" style="grid-column: 1 / -1; justify-content: space-between;">
+            <label style="font-size: 13px; display: inline-flex; align-items: center; gap: 6px;">
+              <input type="checkbox" name="distill_to_wiki" value="true" checked>
+              Tự động chưng cất bản tóm tắt sang <code>wiki/</code> có liên kết <code>[[wikilink]]</code>
+            </label>
+            <button type="submit" class="btn btn-primary">INGEST vào Second Brain</button>
+          </div>
+        </form>
+      </section>
+    </div>
+  </div>
+  {% endif %}
+
+  {% if active_tab == 'learn' %}
+  <!-- ==================== TAB 3: SELF-LEARNING & CURATOR ==================== -->
+  <section class="card" aria-labelledby="learn-ctrl-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="learn-ctrl-heading" class="card-title">Tự học An toàn &amp; Curator Wiki LINT</h2>
+        <p class="card-desc">
+          Bộ tách tri thức chỉ-đọc → chỉ code Python tin cậy được ghi file sau khi quét secret, chặn prompt-injection, ẩn PII và lọc giá cũ. Mọi lần ghi tạo 1 commit Git riêng để <strong>Hoàn tác 1 chạm</strong>.
+        </p>
+      </div>
+      <span class="badge {{ 'badge-ok' if learn_cfg.mode == 'auto' else 'badge-warn' }}">Chế độ: {{ learn_cfg.mode }}</span>
+    </div>
+
+    <!-- Cấu hình chế độ & công tắc học -->
+    <form method="post" action="/api/brain/learn/config" class="form-grid" style="margin-bottom: 16px;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="brain" value="{{ active_brain }}">
+      <div class="field">
+        <label for="learn-mode">Chế độ ghi</label>
+        <select id="learn-mode" name="mode">
+          <option value="dry-run" {% if learn_cfg.mode == 'dry-run' %}selected{% endif %}>dry-run (Chạy thử — chỉ ghi nhật ký, không đụng file)</option>
+          <option value="suggest" {% if learn_cfg.mode == 'suggest' %}selected{% endif %}>suggest (Đề xuất xem trước)</option>
+          <option value="auto" {% if learn_cfg.mode == 'auto' %}selected{% endif %}>auto (Tự ghi + Git commit undo được)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>Học loại tri thức nào</label>
+        <div class="inline-row" style="gap: 14px; padding-top: 6px; flex-wrap: wrap;">
+          <label><input type="checkbox" name="cap_memory" value="true" {% if learn_cfg.capabilities.memory %}checked{% endif %}> Ký ức (Memory)</label>
+          <label><input type="checkbox" name="cap_wiki" value="true" {% if learn_cfg.capabilities.wiki %}checked{% endif %}> Tri thức (Wiki)</label>
+          <label><input type="checkbox" name="cap_skill" value="true" {% if learn_cfg.capabilities.skill %}checked{% endif %}> Kỹ năng (Skill)</label>
+          <label><input type="checkbox" name="curator_enabled" value="true" {% if learn_cfg.curator_enabled %}checked{% endif %}> Curator</label>
+        </div>
+      </div>
+      <div class="inline-row" style="align-items: end;">
+        <button type="submit" class="btn">Lưu cấu hình</button>
+      </div>
+    </form>
+
+    <!-- Dạy trực tiếp ("Ghi nhớ điều này") hoặc Học từ hội thoại gần đây -->
+    <form method="post" action="/api/brain/learn/run" class="form-grid" style="margin-bottom: 14px;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="brain" value="{{ active_brain }}">
+      <div class="field" style="grid-column: 1 / -1;">
+        <label for="learn-source-text">Dạy nhanh Second Brain (bỏ trống để tự học từ hội thoại &amp; bài Group gần đây trong hệ thống)</label>
+        <textarea id="learn-source-text" name="source_text" rows="3" placeholder="VD: Ghi nhớ: Khách hỏi ThinkPad làm lập trình thì ưu tiên tư vấn bàn phím êm, pin bền và kiểm định 12 bước tại CitiLap."></textarea>
+      </div>
+      <div class="inline-row" style="grid-column: 1 / -1; gap: 8px; flex-wrap: wrap;">
+        <button type="submit" class="btn btn-primary">▶ Học ngay</button>
+      </div>
+    </form>
+
+    <div class="inline-row" style="gap: 10px; flex-wrap: wrap;">
+      <form method="post" action="/api/brain/learn/mine-golden">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="brain" value="{{ active_brain }}">
+        <button type="submit" class="btn btn-primary">★ Học từ Tin nhắn Sale Thật &amp; Đơn WON</button>
+      </form>
+      <form method="post" action="/api/brain/curator/run">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="brain" value="{{ active_brain }}">
+        <button type="submit" class="btn">Curator &amp; Soát lỗi Wiki LINT ngay</button>
+      </form>
+      <form method="post" action="/api/brain/learn/undo" onsubmit="return confirm('Hoàn tác (git revert) lần học gần nhất của brain {{ active_brain }}?');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="brain" value="{{ active_brain }}">
+        <button type="submit" class="btn btn-danger">↶ Hoàn tác lần học gần nhất (Git Revert)</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- Commit tự học gần nhất -->
+  <section class="card" aria-labelledby="learn-commits-heading">
+    <div class="card-header">
+      <h2 id="learn-commits-heading" class="card-title">Lịch sử Commit Tự học (Git Safety Net)</h2>
+    </div>
+    {% if learn_commits %}
+    <div class="table-wrapper">
+      <table>
+        <thead><tr><th>Mã Commit</th><th>Nội dung</th><th>Các file đã thay đổi</th></tr></thead>
+        <tbody>
+          {% for c in learn_commits %}
+          <tr>
+            <td><code>{{ c.hash }}</code></td>
+            <td>{{ c.subject }}</td>
+            <td style="font-size: 12px;">{% for f in c.files[:6] %}<code>{{ f }}</code> {% endfor %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p style="color: var(--muted);">Chưa có commit tự học nào trong brain này.</p>
+    {% endif %}
+  </section>
+
+  <!-- Nhật ký học & LINT -->
+  <section class="card" aria-labelledby="learn-logs-heading">
+    <div class="card-header">
+      <h2 id="learn-logs-heading" class="card-title">Nhật ký Tự học &amp; Báo cáo Wiki LINT</h2>
+    </div>
+    {% if learn_logs %}
+    <div style="display: flex; flex-direction: column; gap: 10px;">
+      {% for entry in learn_logs %}
+      <article style="padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-subtle);">
+        <div style="font-weight: 600; font-size: 13px; margin-bottom: 4px;">{{ entry.header }}</div>
+        <pre style="margin: 0; white-space: pre-wrap; font-family: inherit; font-size: 12.5px; color: var(--muted);">{{ entry.body }}</pre>
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p style="color: var(--muted);">Chưa có nhật ký học nào. Bấm <strong>▶ Học ngay</strong> hoặc <strong>Curator &amp; Soát lỗi Wiki LINT</strong> để bắt đầu.</p>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  {% if active_tab == 'skills' %}
+  <!-- ==================== TAB 4: SKILLS ROUTER ==================== -->
+  <section class="card" aria-labelledby="skills-list-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="skills-list-heading" class="card-title">Kỹ năng Bán hàng (Skills Router — <code>skills/&lt;slug&gt;/SKILL.md</code>)</h2>
+        <p class="card-desc">Mọi kỹ năng đang bật được tự động nạp vào ngữ cảnh AI Giám đốc. Mô tả giới hạn tối đa 150 ký tự để tối ưu token.</p>
+      </div>
+    </div>
+    <div class="table-wrapper">
+      <table>
+        <thead><tr><th>Kỹ năng</th><th>Nhóm</th><th>Mô tả định tuyến</th><th>Trạng thái</th><th>Thao tác</th></tr></thead>
+        <tbody>
+          {% for sk in skills %}
+          <tr>
+            <td><strong>{{ sk.name }}</strong><br><code style="font-size: 11px;">{{ sk.slug }}</code></td>
+            <td><span class="badge badge-info">{{ sk.group }}</span></td>
+            <td style="font-size: 12.5px;">{{ sk.description }}</td>
+            <td>
+              <span class="badge {{ 'badge-ok' if sk.enabled else 'badge-neutral' }}">{{ 'Đang bật' if sk.enabled else 'Đang tắt' }}</span>
+            </td>
+            <td class="inline-row" style="gap: 6px;">
+              <form method="post" action="/api/brain/skills/toggle">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="brain" value="{{ active_brain }}">
+                <input type="hidden" name="slug" value="{{ sk.slug }}">
+                <input type="hidden" name="enabled" value="{{ 'false' if sk.enabled else 'true' }}">
+                <button type="submit" class="btn btn-sm">{{ 'Tắt' if sk.enabled else 'Bật' }}</button>
+              </form>
+              {% if sk.enabled %}
+              <a href="/brain?brain={{ active_brain|urlencode }}&amp;tab=files&amp;file={{ sk.rel_path|urlencode }}" class="btn btn-sm">Sửa file</a>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card" aria-labelledby="skill-create-heading">
+    <div class="card-header">
+      <h2 id="skill-create-heading" class="card-title">Thêm hoặc Cập nhật Kỹ năng (Skill)</h2>
+    </div>
+    <form method="post" action="/api/brain/skills/save" class="form-grid">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="brain" value="{{ active_brain }}">
+      <div class="field">
+        <label for="sk-slug">Mã slug (ASCII không dấu)</label>
+        <input id="sk-slug" type="text" name="slug" placeholder="vd: tu-van-do-hoa" required>
+      </div>
+      <div class="field">
+        <label for="sk-name">Tên kỹ năng</label>
+        <input id="sk-name" type="text" name="name" placeholder="vd: Tư vấn Laptop Đồ họa" required>
+      </div>
+      <div class="field">
+        <label for="sk-group">Nhóm</label>
+        <input id="sk-group" type="text" name="group" value="Tư vấn">
+      </div>
+      <div class="field" style="grid-column: 1 / -1;">
+        <label for="sk-desc">Mô tả ngắn (tối đa 150 ký tự, nêu thẳng năng lực)</label>
+        <input id="sk-desc" type="text" name="description" maxlength="150" placeholder="Khai thác phần mềm đồ họa/render và đề xuất laptop GPU rời sẵn kho CitiLap." required>
+      </div>
+      <div class="field" style="grid-column: 1 / -1;">
+        <label for="sk-body">Quy trình chi tiết (Markdown)</label>
+        <textarea id="sk-body" name="body" rows="6" placeholder="## Khi nào dùng&#10;...&#10;&#10;## Quy trình&#10;1. ..." required></textarea>
+      </div>
+      <div class="inline-row">
+        <button type="submit" class="btn btn-primary">Lưu Kỹ năng</button>
+      </div>
+    </form>
+  </section>
+  {% endif %}
+
+  {% if active_tab == 'profiles' %}
+  <!-- ==================== TAB 5: CUSTOMER PROFILES ==================== -->
+  <section class="card" aria-labelledby="profiles-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="profiles-heading" class="card-title">Hồ sơ Khách hàng Chưng cất (Customer Profile Memory)</h2>
+        <p class="card-desc">
+          Tự động tóm tắt nhu cầu, dòng máy quan tâm, tầm ngân sách và băn khoăn của từng khách từ lịch sử Messenger/Inbox để AI &amp; Sale không phải đọc lại hàng chục tin cũ.
+        </p>
+      </div>
+      <form method="post" action="/api/brain/profiles/refresh">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="brain" value="{{ active_brain }}">
+        <button type="submit" class="btn btn-primary btn-sm">Cập nhật toàn bộ hồ sơ gần đây</button>
+      </form>
+    </div>
+
+    {% if conversations %}
+    <div style="display: flex; flex-direction: column; gap: 12px;">
+      {% for conv in conversations %}
+      {% set prof = profiles_map.get(conv.id) %}
+      <article style="padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-subtle);">
+        <div class="card-header" style="margin-bottom: 8px;">
+          <div>
+            <strong>{{ conv.customer_name or conv.external_thread_id }}</strong>
+            <code style="font-size: 11px; margin-left: 6px;">{{ conv.id }}</code>
+            <span class="badge badge-info" style="margin-left: 6px;">{{ conv.lead_outcome or 'Đang tư vấn' }}</span>
+          </div>
+          <form method="post" action="/api/brain/profiles/refresh">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="brain" value="{{ active_brain }}">
+            <input type="hidden" name="conversation_id" value="{{ conv.id }}">
+            <button type="submit" class="btn btn-sm">Tóm tắt lại</button>
+          </form>
+        </div>
+        <form method="post" action="/api/brain/profiles/save" style="display: flex; flex-direction: column; gap: 8px;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="brain" value="{{ active_brain }}">
+          <input type="hidden" name="conversation_id" value="{{ conv.id }}">
+          <input type="hidden" name="expected_version" value="{{ prof.version if prof else '' }}">
+          <textarea name="profile_text" rows="4" aria-label="Hồ sơ khách {{ conv.customer_name or conv.id }}" placeholder="Chưa có hồ sơ chưng cất. Bấm 'Tóm tắt lại' hoặc nhập ghi chú thủ công...">{{ prof.profile_text if prof else '' }}</textarea>
+          <div class="inline-row" style="justify-content: space-between;">
+            <small style="color: var(--muted);">
+              {% if prof %}Phiên bản v{{ prof.version }} · Nguồn: {{ prof.updated_by }}{% else %}Chưa khởi tạo hồ sơ{% endif %}
+            </small>
+            <button type="submit" class="btn btn-sm">Lưu hồ sơ</button>
+          </div>
+        </form>
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p style="color: var(--muted);">Chưa có hội thoại nào trong hệ thống.</p>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  <!-- Native Modal: Create Brain -->
+  <dialog id="create-brain-dialog" closedby="any" aria-labelledby="create-brain-title">
+    <div class="dialog-body">
+      <h1 id="create-brain-title" style="font-size: 17px; margin-top: 0;">Tạo Second Brain mới</h1>
+      <form method="post" action="/api/brain/create" class="form-grid">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field" style="grid-column: 1 / -1;">
+          <label for="new-brain-name">Tên bộ não mới (tối đa 60 ký tự)</label>
+          <input id="new-brain-name" type="text" name="name" maxlength="60" placeholder="VD: Kịch bản Sale Gaming" required autofocus>
+        </div>
+        <label style="grid-column: 1 / -1; font-size: 13px; display: inline-flex; align-items: center; gap: 6px;">
+          <input type="checkbox" name="seed_citilap" value="true" checked>
+          Khởi tạo sẵn bộ Chính sách &amp; Kịch bản chuẩn CitiLap
+        </label>
+        <div class="dialog-actions" style="grid-column: 1 / -1;">
+          <button type="button" class="btn" onclick="document.getElementById('create-brain-dialog').close()">Hủy</button>
+          <button type="submit" class="btn btn-primary">Tạo bộ não</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Native Modal: Delete Brain (destructive -> autofocus on Cancel) -->
+  <dialog id="delete-brain-dialog" closedby="any" aria-labelledby="delete-brain-title">
+    <div class="dialog-body">
+      <h1 id="delete-brain-title" style="font-size: 17px; margin-top: 0;">Chuyển Brain "{{ active_brain }}" vào thùng rác?</h1>
+      <p style="font-size: 13px; color: var(--muted);">
+        Bộ não sẽ được chuyển vào thư mục <code>.brain-trash</code> cục bộ (không xóa vĩnh viễn ngay). Gõ chính xác tên <strong>{{ active_brain }}</strong> để xác nhận.
+      </p>
+      <form method="post" action="/api/brain/delete" class="form-grid">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="name" value="{{ active_brain }}">
+        <div class="field" style="grid-column: 1 / -1;">
+          <label for="confirm-delete-brain">Gõ chính xác tên brain để xác nhận</label>
+          <input id="confirm-delete-brain" type="text" name="confirm_name" placeholder="{{ active_brain }}" required>
+        </div>
+        <div class="dialog-actions" style="grid-column: 1 / -1;">
+          <button type="button" class="btn" autofocus onclick="document.getElementById('delete-brain-dialog').close()">Hủy bỏ</button>
+          <button type="submit" class="btn btn-danger">Xác nhận xóa</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  {% if active_tab == 'graph' %}
+  <script src="/static/vendor/force-graph-1.51.4.min.js" defer></script>
+  <script src="/static/brain_graph.js" defer></script>
+  {% endif %}
+{% endblock %}

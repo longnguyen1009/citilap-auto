@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import random
 import threading
 import time
 import uuid
@@ -35,7 +36,9 @@ from app.core.models import (
     ChannelType,
     FacebookGroup,
     GroupMode,
+    MessengerMode,
     Task,
+    TaskStatus,
     TaskType,
     utcnow,
 )
@@ -71,6 +74,8 @@ class AccountWorkerOrchestrator:
         self.supervisor = pw_supervisor or supervisor
         self.scheduler = scheduler or FairnessScheduler(window_seconds=600, slice_seconds=15)
         self._group_rr_cursor: dict[str, int] = {}
+        self._group_last_scanned_mono: dict[tuple[str, str], float] = {}
+        self._messenger_last_polled_mono: dict[str, float] = {}
         self._group_rr_lock = threading.Lock()
 
     def run_account_tick(
@@ -227,11 +232,27 @@ class AccountWorkerOrchestrator:
                             .all()
                         )
                     grp = None
+                    is_real_pw_page = callable(getattr(getattr(page, "mouse", None), "wheel", None))
+                    min_scan_gap = float(settings.group_scan_min_interval_seconds) if is_real_pw_page else 0.0
+                    now_mono = time.monotonic()
                     if assigned_groups:
                         with self._group_rr_lock:
-                            cursor = self._group_rr_cursor.get(account_id, 0) % len(assigned_groups)
-                            grp = assigned_groups[cursor]
-                            self._group_rr_cursor[account_id] = (cursor + 1) % len(assigned_groups)
+                            start_cur = self._group_rr_cursor.get(account_id, 0) % len(assigned_groups)
+                            for offset in range(len(assigned_groups)):
+                                idx_cand = (start_cur + offset) % len(assigned_groups)
+                                cand = assigned_groups[idx_cand]
+                                last_scan = self._group_last_scanned_mono.get((account_id, cand.id), 0.0)
+                                if min_scan_gap <= 0 or (now_mono - last_scan) >= min_scan_gap:
+                                    grp = cand
+                                    self._group_rr_cursor[account_id] = (idx_cand + 1) % len(assigned_groups)
+                                    self._group_last_scanned_mono[(account_id, cand.id)] = now_mono
+                                    break
+                    if grp is None and assigned_groups and is_real_pw_page:
+                        return {
+                            "ok": True,
+                            "account_id": account_id,
+                            "action": "SKIPPED_GROUP_SCAN_COOLDOWN",
+                        }
                     if grp is not None:
                         driver = GroupPlaywrightDriver(pw_supervisor=self.supervisor)
                         pipeline = FacebookGroupPipeline(catalog_adapter=self.catalog_adapter)
@@ -953,6 +974,11 @@ class BackgroundWorkerManager:
                     "processed": 0,
                 }
             else:
+                if settings.smart_delay_seconds > 0:
+                    from app.autosale.smart_delay import flush_due_inbound_batches
+
+                    flush_due_inbound_batches(session, now_utc=now)
+
                 accounts = (
                     session.query(Account)
                     .filter(
@@ -962,6 +988,36 @@ class BackgroundWorkerManager:
                     .order_by(Account.id)
                     .all()
                 )
+
+                def _select_or_open_role_page(ctx: Any, fallback_page: Any, *, want_messenger: bool) -> Any:
+                    """
+                    Maintain separate persistent tabs inside a Sale's BrowserContext:
+                    - Tab A (`facebook.com`) for Group comments, posts, and Radar scans
+                    - Tab B (`messenger.com`) for Personal Messenger polling & replies
+                    Eliminates suspicious back-and-forth full-page reloads every 30s!
+                    """
+                    pages_attr = getattr(ctx, "pages", None)
+                    pages_list = pages_attr() if callable(pages_attr) else pages_attr
+                    if not isinstance(pages_list, list) or not pages_list:
+                        return fallback_page
+                    for p in pages_list:
+                        u = str(getattr(p, "url", "") or "").lower()
+                        if want_messenger and "messenger.com" in u:
+                            return p
+                        if not want_messenger and "messenger.com" not in u:
+                            return p
+                    new_page_fn = getattr(ctx, "new_page", None)
+                    if want_messenger and callable(new_page_fn) and len(pages_list) < 3:
+                        try:
+                            mp = new_page_fn()
+                            goto_fn = getattr(mp, "goto", None)
+                            if callable(goto_fn):
+                                goto_fn("https://www.messenger.com/", wait_until="domcontentloaded", timeout=25000)
+                            return mp
+                        except Exception:
+                            return fallback_page
+                    return fallback_page
+
                 def _run_one_account(acc_id: str, acc_channel: str) -> tuple[dict[str, Any], int]:
                     page: Any | None = None
                     handle = self.orchestrator.supervisor.active_contexts.get(acc_id)
@@ -981,10 +1037,48 @@ class BackgroundWorkerManager:
                                 target_account_id: str = acc_id,
                             ) -> dict[str, Any]:
                                 with factory() as pw_session:
+                                    acc_obj = pw_session.get(Account, target_account_id)
+                                    has_msg_task = (
+                                        pw_session.query(Task.id)
+                                        .filter(
+                                            Task.account_id == target_account_id,
+                                            Task.status == TaskStatus.PENDING.value,
+                                            Task.type == TaskType.MESSENGER_SEND.value,
+                                        )
+                                        .first()
+                                        is not None
+                                    )
+                                    has_other_task = (
+                                        pw_session.query(Task.id)
+                                        .filter(
+                                            Task.account_id == target_account_id,
+                                            Task.status == TaskStatus.PENDING.value,
+                                            Task.type != TaskType.MESSENGER_SEND.value,
+                                        )
+                                        .first()
+                                        is not None
+                                    )
+                                    now_m = time.monotonic()
+                                    last_m = self.orchestrator._messenger_last_polled_mono.get(target_account_id, 0.0)
+                                    poll_gap = float(settings.messenger_poll_min_interval_seconds)
+                                    due_msg_poll = (
+                                        acc_obj is not None
+                                        and acc_obj.messenger_mode != MessengerMode.HUMAN_ONLY.value
+                                        and not has_other_task
+                                        and (now_m - last_m) >= poll_gap
+                                    )
+                                    want_msg_tab = has_msg_task or due_msg_poll
+                                    if due_msg_poll:
+                                        self.orchestrator._messenger_last_polled_mono[target_account_id] = now_m
+                                    chosen_page = _select_or_open_role_page(
+                                        _ctx,
+                                        live_page,
+                                        want_messenger=want_msg_tab,
+                                    )
                                     return self.orchestrator.run_account_tick(
                                         pw_session,
                                         account_id=target_account_id,
-                                        page=live_page,
+                                        page=chosen_page,
                                         max_post_age_hours=max_post_age_hours,
                                     )
 
@@ -1154,7 +1248,8 @@ class BackgroundWorkerManager:
                                 }
                             )
                     with self._lock:
-                        wait_s = self._interval_seconds
+                        base_wait = self._interval_seconds
+                        wait_s = max(3.0, base_wait * random.uniform(0.88, 1.18))
                         self._next_tick_at = time.monotonic() + wait_s
                     self._stop_event.wait(wait_s)
                 with self._lock:

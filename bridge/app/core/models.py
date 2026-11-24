@@ -624,3 +624,50 @@ class DealPipelineActivity(Base):
     to_stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
     detail_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+# ==================== Javis OS-Inspired Second Brain Models ====================
+
+
+class CustomerProfile(Base):
+    """Distilled long-term memory profile per customer conversation (adapted from Javis OS customer_profile.py)."""
+    __tablename__ = "customer_profiles"
+
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
+    )
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    customer_name: Mapped[str] = mapped_column(String(256), default="")
+    profile_text: Mapped[str] = mapped_column(Text, default="")
+    last_message_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    updated_by: Mapped[str] = mapped_column(String(32), default="auto")  # auto | owner_ui
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+# ==================== Javis OS-Inspired External Connectors (Meta & Zalo MCP) ====================
+
+
+class ExternalConnection(Base):
+    """Encrypted external channel & API connector registry (meta_page | meta_ads | zalo_personal)."""
+    __tablename__ = "external_connections"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    connector_type: Mapped[str] = mapped_column(String(32), index=True)  # meta_page | meta_ads | zalo_personal
+    label: Mapped[str] = mapped_column(String(128), default="")
+    external_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)  # page_id / ad_account / zalo ownId
+    account_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("accounts.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    perm_level: Mapped[str] = mapped_column(String(16), default="safe")  # readonly | safe | full
+    comment_mode: Mapped[str] = mapped_column(String(24), default="inbox_only")  # inbox_only | auto_reply | off
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    status: Mapped[str] = mapped_column(String(32), default="CONNECTED")  # CONNECTED | NEEDS_AUTH | ERROR
+    home_dir: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    credentials_encrypted: Mapped[str] = mapped_column(Text, default="")
+    meta_json: Mapped[str] = mapped_column(Text, default="{}")
+    health_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

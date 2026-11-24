@@ -59,7 +59,7 @@ SAMPLE_CATALOG_FIXTURE_ROWS = [
 
 
 @pytest.fixture(autouse=True)
-def _isolate_offline_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolate_offline_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """
     Guarantee all pytest runs remain strictly offline:
     - Force test-only AI heuristic mode.
@@ -69,6 +69,8 @@ def _isolate_offline_tests(monkeypatch: pytest.MonkeyPatch) -> None:
       keeping FastAPI TestClient in-process ASGI transport working.
     """
     monkeypatch.setattr(settings, "ai_provider_mode", "heuristic_fallback")
+    monkeypatch.setattr(settings, "brains_dir", str(tmp_path / "brains"))
+    monkeypatch.setattr(settings, "connectors_state_dir", str(tmp_path / "connectors"))
     monkeypatch.setattr(settings, "telegram_bot_token", "")
     monkeypatch.setattr(settings, "telegram_chat_id", "")
     monkeypatch.setattr(settings, "chatwoot_api_access_token", "")

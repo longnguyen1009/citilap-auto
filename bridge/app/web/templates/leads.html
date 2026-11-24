@@ -4,6 +4,35 @@
 {% block page_subtitle %}Điều phối quét nền Real-Time đa Sale, lọc khách nét bằng AI và tự động bình luận đúng giá kho{% endblock %}
 
 {% block content %}
+  <!-- 0. Cảnh báo điều kiện sẵn sàng cho người mới (chỉ hiện khi có điều kiện đang chặn việc quét/gửi) -->
+  {% if stop_all %}
+  <div class="alert alert-danger" role="alert">
+    <div>
+      <strong>Hệ thống đang tạm dừng (STOP_ALL):</strong> Mọi lượt quét và gửi bình luận đang bị khóa. Hãy bấm <strong>Bật cho phép chạy</strong> ở góc phải trên cùng.
+    </div>
+  </div>
+  {% elif active_browsers_count == 0 %}
+  <div class="alert alert-warn" role="status">
+    <div>
+      <strong>Chưa có cửa sổ Chrome nick Sale nào đang mở:</strong> Hệ thống cần mở Chrome đã đăng nhập Facebook để quét bài và gửi bình luận thật.
+    </div>
+    <a href="/accounts" class="btn btn-primary btn-sm">Mở Chrome nick Sale →</a>
+  </div>
+  {% elif queued_tasks_count > 0 and not worker_status.running %}
+  <div class="alert alert-info" role="status">
+    <div>
+      <strong>Có {{ queued_tasks_count }} bình luận đang chờ gửi nhưng bộ gửi tự động đang tắt.</strong>
+      Hãy bấm <strong>Bật Quét tự động</strong> hoặc <strong>Gửi ngay hàng đợi</strong> bên dưới để đẩy bình luận lên Facebook.
+    </div>
+    <form method="post" action="/api/system/worker/toggle">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="redirect_to" value="/leads?tab={{ active_tab }}&status={{ status_filter }}">
+      <input type="hidden" name="action" value="tick">
+      <button type="submit" class="btn btn-ok btn-sm">Gửi ngay 1 lượt</button>
+    </form>
+  </div>
+  {% endif %}
+
   <!-- 1. Thanh điều khiển Quét nền Real-Time (Có thể thu gọn thành 1 dòng gọn gàng) -->
   <section
     id="realtime-scanner-root"
@@ -344,7 +373,7 @@
           </thead>
           <tbody id="leads-table-body">
             {% for item in lead_items %}
-            {% set st = post_status_labels.get(item.post.status, {'label': item.post.status, 'badge': 'neutral'}) %}
+            {% set st = item.effective_status_meta %}
             <tr>
               <td data-label="Chọn">
                 <input type="checkbox" value="{{ item.post.id }}" data-lead-checkbox aria-label="Chọn bài {{ item.post.id }}">
@@ -376,6 +405,9 @@
                     Hàng đợi: {{ item.task_meta.label }}
                   </span>
                 {% endif %}
+                {% if item.task_error_human %}
+                  <div class="error-hint-box">{{ item.task_error_human }}</div>
+                {% endif %}
                 {% if item.post.intent %}
                   {% if item.post.intent.startswith('SKIP:AI:') %}
                     {% set decision_text = 'AI bỏ qua — ' ~ item.post.intent[8:] %}
@@ -402,12 +434,15 @@
                 {% endif %}
               </td>
               <td data-label="Hành động">
-                <div style="display: flex; flex-direction: column; gap: 6px; min-inline-size: 145px;">
+                <div style="display: flex; flex-direction: column; gap: 6px; min-inline-size: 150px;">
                   {% if item.can_approve %}
                   <form method="post" action="/api/discovered-posts/{{ item.post.id }}/approve-comment">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="redirect_to" value="/leads?tab=leads&status={{ status_filter }}">
-                    <button type="submit" class="btn btn-ok btn-sm btn-block">Duyệt &amp; Gửi bình luận</button>
+                    <input type="hidden" name="dispatch_now" value="1">
+                    <button type="submit" class="btn btn-ok btn-sm btn-block">
+                      {{ 'Gửi lại bình luận ngay' if item.is_retry else 'Duyệt & Gửi ngay' }}
+                    </button>
                   </form>
                   <details style="font-size: 12px;">
                     <summary style="cursor: pointer; color: var(--brand); font-weight: 600;">Sửa câu chữ trước khi gửi</summary>

@@ -28,6 +28,7 @@ from app.core.models import (
     Account,
     AccountStatus,
     AuditLog,
+    Base,
     ChannelType,
     Conversation,
     FacebookGroup,
@@ -340,15 +341,23 @@ def test_alembic_sqlite_upgrade_data_preservation_nullability_and_roundtrip(
         with SessionFactory() as sess:
             assert (
                 sess.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0003_autosale_auxiliary_tables"
+                == "0006_connector_tables"
             )
             for aux_tbl in (
                 "task_schedules",
                 "attribution_mentions",
                 "attribution_won_orders",
                 "automation_job_states",
+                "inbound_message_batches",
+                "automation_circuit_windows",
+                "conversation_sla_states",
+                "deal_pipeline_items",
+                "deal_pipeline_activities",
+                "customer_profiles",
+                "external_connections",
             ):
                 assert insp_head.has_table(aux_tbl)
+            assert set(Base.metadata.tables.keys()).issubset(set(insp_head.get_table_names()))
             assert sess.get(Account, "acc_mig_1") is not None
             assert sess.get(FacebookGroup, "grp_mig_1") is not None
             assert sess.get(Task, "tsk_mig_1") is not None
@@ -452,6 +461,13 @@ def test_postgres_schema_bridge_native_compile_and_engine_options() -> None:
     assert "CONSTRAINT uq_conv_thread UNIQUE" in up_sql
     assert "ALTER TABLE audit_logs ALTER COLUMN tokens_in DROP NOT NULL" in up_sql
     assert "ALTER TABLE audit_logs ALTER COLUMN tokens_out DROP NOT NULL" in up_sql
+    assert "CREATE TABLE inbound_message_batches" in up_sql
+    assert "CREATE TABLE automation_circuit_windows" in up_sql
+    assert "CREATE TABLE conversation_sla_states" in up_sql
+    assert "CREATE TABLE deal_pipeline_items" in up_sql
+    assert "CREATE TABLE deal_pipeline_activities" in up_sql
+    assert "CREATE TABLE customer_profiles" in up_sql
+    assert "CREATE TABLE external_connections" in up_sql
 
     down_buf = io.StringIO()
     command.downgrade(
@@ -529,9 +545,40 @@ def test_pg_migrations_isolated_schema_opt_in() -> None:
         assert cols_pg["tokens_in"]["nullable"] is True
         assert cols_pg["tokens_out"]["nullable"] is True
 
+        pg_tables_head = set(inspect(mig_engine).get_table_names(schema=schema_name)) - {"alembic_version"}
+        assert pg_tables_head == set(Base.metadata.tables.keys())
+
         with SessionFactory() as sess:
+            assert (
+                sess.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0006_connector_tables"
+            )
             row = sess.query(AuditLog).filter(AuditLog.workflow_run_id == "pg_legacy").one()
             assert row.tokens_in is None and row.tokens_out is None
+
+        # Downgrade 0004 -> 0003 drops only the 5 ChatbotX tables and preserves 0003 + baseline
+        with mig_engine.begin() as conn:
+            cfg_0003 = _make_alembic_config()
+            cfg_0003.attributes["connection"] = conn
+            cfg_0003.attributes["target_schema"] = schema_name
+            command.downgrade(cfg_0003, "0003_autosale_auxiliary_tables")
+
+        pg_tables_0003 = set(inspect(mig_engine).get_table_names(schema=schema_name))
+        assert "automation_job_states" in pg_tables_0003
+        assert "accounts" in pg_tables_0003
+        assert "deal_pipeline_items" not in pg_tables_0003
+        assert "deal_pipeline_activities" not in pg_tables_0003
+
+        with mig_engine.begin() as conn:
+            cfg_rehead = _make_alembic_config()
+            cfg_rehead.attributes["connection"] = conn
+            cfg_rehead.attributes["target_schema"] = schema_name
+            command.upgrade(cfg_rehead, "head")
+
+        assert (
+            set(inspect(mig_engine).get_table_names(schema=schema_name)) - {"alembic_version"}
+            == set(Base.metadata.tables.keys())
+        )
 
         # Schema bootstrap + STOP_ALL=TRUE remains idempotent inside target schema
         init_db(mig_engine)

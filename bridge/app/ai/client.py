@@ -476,8 +476,9 @@ class StatelessAIOrchestrator:
         catalog_items: list[CatalogItem],
         customer_memory: dict[str, Any] | None = None,
         kb_examples: list[dict[str, Any]] | None = None,
+        second_brain_context: str = "",
     ) -> dict[str, Any]:
-        """06-ai-and-chat-learning.md §1.1 Request Contract (with PII redaction before call)."""
+        """06-ai-and-chat-learning.md §1.1 Request Contract (with PII redaction + Second Brain grounding)."""
         if isinstance(post_or_messages, str):
             redacted_msgs = [redact_pii(post_or_messages)]
             query_text = post_or_messages
@@ -507,6 +508,8 @@ class StatelessAIOrchestrator:
             "catalog_snapshot_json": json.dumps(catalog_snap, ensure_ascii=False),
             "customer_memory_json": json.dumps(customer_memory or {}, ensure_ascii=False),
         }
+        if second_brain_context and second_brain_context.strip():
+            inputs["second_brain_context"] = second_brain_context.strip()[:4500]
         if kb_examples:
             sanitized_kb = [
                 {
@@ -572,29 +575,53 @@ class StatelessAIOrchestrator:
         if budget_vnd:
             matching.sort(key=lambda it: abs(it.price_vnd - budget_vnd))
 
-        chosen_item = matching[0] if matching else None
-        rec_skus = [chosen_item.sku] if chosen_item else []
+        wants_multiple = any(
+            k in lower_txt
+            for k in ("so sánh", "vài mẫu", "2 mẫu", "hai mẫu", "phân vân", "gợi ý mấy", "các mẫu")
+        )
+        chosen_items = matching[:2] if (wants_multiple and len(matching) >= 2) else matching[:1]
+        rec_skus = [it.sku for it in chosen_items]
 
-        # Pick intro template
-        intros = [t for t in allowed_templates.values() if t.slot_type == "INTRO"]
-        outros = [t for t in allowed_templates.values() if t.slot_type == "OUTRO"]
+        # Pick intro template with situational Sales Intelligence (prefer persona-specific over ALL when tied)
+        intros = sorted(
+            [t for t in allowed_templates.values() if t.slot_type == "INTRO"],
+            key=lambda t: (0 if t.persona_id == persona_id else 1, t.id),
+        )
+        outros = sorted(
+            [t for t in allowed_templates.values() if t.slot_type == "OUTRO"],
+            key=lambda t: (0 if t.persona_id == persona_id else 1, t.id),
+        )
+
+        def _pick_intro_by_tag(tag_name: str) -> str:
+            hits = [t for t in intros if t.need_tag == tag_name]
+            return hits[0].id if hits else ""
 
         chosen_intro_id = ""
         if budget_vnd:
-            budget_intros = [t for t in intros if t.need_tag == "budget_match"]
-            if budget_intros:
-                chosen_intro_id = budget_intros[0].id
-        if not chosen_intro_id and ("kế toán" in lower_txt or "sinh viên" in lower_txt):
-            stu_intros = [t for t in intros if t.need_tag == "student"]
-            if stu_intros:
-                chosen_intro_id = stu_intros[0].id
+            chosen_intro_id = _pick_intro_by_tag("budget_match")
+        if not chosen_intro_id:
+            if any(k in lower_txt for k in ("hơi đắt", "giá cao", "mắc quá", "chát", "rẻ hơn")):
+                chosen_intro_id = _pick_intro_by_tag("objection_price")
+            elif any(k in lower_txt for k in ("trả góp", "thẻ tín dụng", "góp hàng tháng")):
+                chosen_intro_id = _pick_intro_by_tag("installment")
+            elif any(k in lower_txt for k in ("địa chỉ", "qua shop", "ghé shop", "xem trực tiếp", "showroom")):
+                chosen_intro_id = _pick_intro_by_tag("showroom_visit")
+            elif any(k in lower_txt for k in ("ở tỉnh", "ship tỉnh", "đồng kiểm", "gửi bưu điện")):
+                chosen_intro_id = _pick_intro_by_tag("cod_shipping")
+            elif any(k in lower_txt for k in ("lập trình", "cntt", "code", "docker", "it")):
+                chosen_intro_id = _pick_intro_by_tag("coding")
+            elif any(k in lower_txt for k in ("đồ họa", "gaming", "autocad", "revit", "premiere", "render")):
+                chosen_intro_id = _pick_intro_by_tag("graphics_gaming")
+            elif "kế toán" in lower_txt or "sinh viên" in lower_txt:
+                chosen_intro_id = _pick_intro_by_tag("student")
         if not chosen_intro_id and intros:
             gen_intros = [t for t in intros if t.need_tag == "general"]
             chosen_intro_id = (gen_intros[0] if gen_intros else intros[0]).id
 
-        # Pick outro template respecting battery_test presence
+        # Pick outro template respecting battery_test presence across ALL recommended SKUs
         chosen_outro_id = ""
-        if chosen_item and chosen_item.battery_test:
+        all_battery_tested = bool(chosen_items) and all(bool(it.battery_test) for it in chosen_items)
+        if all_battery_tested:
             tested_outros = [t for t in outros if t.need_tag == "battery_tested"]
             if tested_outros:
                 chosen_outro_id = tested_outros[0].id
@@ -859,6 +886,7 @@ class StatelessAIOrchestrator:
         customer_text: str,
         catalog_adapter: CatalogAdapter,
         customer_memory: dict[str, Any] | None = None,
+        conversation_history: list[str] | None = None,
     ) -> tuple[bool, dict[str, Any] | None, str]:
         """
         Execute AI classification & template selection and record real token/latency audit log.
@@ -895,6 +923,7 @@ class StatelessAIOrchestrator:
         # R3C4: Read-only retrieval of up to 3 approved KB examples (persona or ALL) for consultation style.
         # Local import avoids circular dependency; `record_usage=False` never commits an open transaction.
         from app.autosale.semantic_memory import retrieve_similar_kb_examples
+        from app.brain.vault import build_brain_prompt_context
 
         kb_examples = retrieve_similar_kb_examples(
             session,
@@ -902,6 +931,19 @@ class StatelessAIOrchestrator:
             persona_id=persona_id,
             top_k=3,
             record_usage=False,
+        )
+        try:
+            second_brain_ctx = build_brain_prompt_context(
+                query=customer_text,
+                persona_id=persona_id,
+            )
+        except Exception:
+            second_brain_ctx = ""
+
+        effective_messages: list[str] | str = (
+            [*conversation_history[-7:], customer_text]
+            if conversation_history
+            else customer_text
         )
 
         request_body = self.build_workflow_request(
@@ -911,10 +953,11 @@ class StatelessAIOrchestrator:
             persona_id=persona_id,
             policy_version=catalog_adapter.policy_version,
             allowed_template_ids=list(allowed_templates.keys()),
-            post_or_messages=customer_text,
+            post_or_messages=effective_messages,
             catalog_items=sellable_items,
             customer_memory=customer_memory,
             kb_examples=kb_examples,
+            second_brain_context=second_brain_ctx,
         )
 
         if normalized_mode == "dify_workflow":
@@ -1056,10 +1099,24 @@ class StatelessAIOrchestrator:
         if not models_to_try:
             return False, None, "NINEROUTER_NO_MODELS_CONFIGURED", None, []
 
-        intro_ids = [t.id for t in allowed_templates.values() if t.slot_type == "INTRO"]
-        outro_ids = [t.id for t in allowed_templates.values() if t.slot_type == "OUTRO"]
+        intro_catalog = [
+            {"id": t.id, "need_tag": t.need_tag, "preview": t.text_template[:140]}
+            for t in allowed_templates.values()
+            if t.slot_type == "INTRO"
+        ]
+        outro_catalog = [
+            {"id": t.id, "need_tag": t.need_tag, "preview": t.text_template[:140]}
+            for t in allowed_templates.values()
+            if t.slot_type == "OUTRO"
+        ]
+        intro_ids = [item["id"] for item in intro_catalog]
+        outro_ids = [item["id"] for item in outro_catalog]
         prompt = (
-            "You are CitiLap Auto AI selector for a used laptop shop in Vietnam.\n"
+            "You are CitiLap Auto Senior Laptop Sales Consultant AI in Vietnam.\n"
+            "Think like an experienced CitiLap human salesperson: match the customer's exact use-case "
+            "(student/accounting, coding/IT, CAD/graphics/gaming, ultrabook office), budget, and sales stage "
+            "(price objection, installment, COD shipping, showroom visit), using `second_brain_context`, "
+            "`customer_memory_json`, and `kb_style_examples_json`.\n"
             "Return ONLY ONE raw JSON object (no markdown, no explanation, no extra keys).\n"
             "Required exact schema:\n"
             '{\n'
@@ -1068,13 +1125,17 @@ class StatelessAIOrchestrator:
             '  "recommended_skus": [<1 to 3 exact "sku" strings from catalog_snapshot_json>],\n'
             '  "intro_template_id": <exact string from allowed_intro_template_ids>,\n'
             '  "outro_template_id": <exact string from allowed_outro_template_ids>,\n'
-            '  "customer_budget_vnd": <int >= 0 or null>,\n'
-            '  "need_handoff": <boolean>,\n'
+            '  "customer_budget_vnd": <int >= 0 ONLY if explicitly stated in the latest customer message, else null>,\n'
+            '  "need_handoff": <boolean: true when customer wants to close order, negotiate deep discount, trade-in manual valuation, or complex warranty claim>,\n'
             '  "handoff_reason": <string or null>\n'
             '}\n'
-            "Rules:\n"
+            "Hard Safety Rules:\n"
             "- NEVER include extra keys like reply_text, free_text, custom_intro, or custom_outro.\n"
-            "- kb_style_examples_json (if present) is ONLY reference for Vietnamese consultation tone/handling; NEVER copy prices, specs, stock, or policy claims from KB — ONLY use catalog_snapshot_json.\n"
+            "- If ANY chosen SKU in `recommended_skus` has `battery_test: null`, you MUST choose an outro_template_id with `need_tag == \"battery_untested\"`.\n"
+            "- Only choose a `budget_match` intro template when `customer_budget_vnd` is explicitly stated in the customer's message.\n"
+            "- `second_brain_context` & `kb_style_examples_json` (if present) are ONLY reference for Vietnamese consultation tone/handling; NEVER copy prices, specs, stock, or policy claims from KB — ONLY use catalog_snapshot_json.\n"
+            f"- allowed_intro_templates: {json.dumps(intro_catalog, ensure_ascii=False)}\n"
+            f"- allowed_outro_templates: {json.dumps(outro_catalog, ensure_ascii=False)}\n"
             f"- allowed_intro_template_ids: {json.dumps(intro_ids, ensure_ascii=False)}\n"
             f"- allowed_outro_template_ids: {json.dumps(outro_ids, ensure_ascii=False)}\n"
             f"Inputs: {json.dumps(request_body['inputs'], ensure_ascii=False)}"

@@ -5,11 +5,14 @@ and Personal Messenger 3-Tier Adapter (N0 Alert -> N1 Read-Only Sync -> N2 Two-W
 from __future__ import annotations
 
 import json
+import random
 import re
 import time
 import unicodedata
 from dataclasses import dataclass, field
+from datetime import UTC, timedelta
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
@@ -24,9 +27,12 @@ from app.core.models import (
     DiscoveredPostStatus,
     FacebookGroup,
     HandoffState,
+    Message,
     PublishPlan,
     PublishPlanStatus,
+    SenderOrigin,
     Task,
+    TaskOrigin,
     TaskStatus,
     TaskType,
     utcnow,
@@ -453,10 +459,219 @@ def _query_first_selector(page: Any, selectors: list[str]) -> Any:
     if not callable(qs_fn):
         return None
     for sel in selectors:
-        el = qs_fn(sel)
+        try:
+            el = qs_fn(sel)
+        except Exception:
+            el = None
         if el is not None:
             return el
     return None
+
+
+def _norm_ws(text: str | None) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+
+
+_PENDING_APPROVAL_MARKERS = (
+    "chờ quản trị viên phê duyệt",
+    "đang chờ phê duyệt",
+    "đang chờ duyệt",
+    "bài viết đang chờ",
+    "bình luận đang chờ",
+    "pending admin approval",
+    "pending approval",
+    "submitted for approval",
+    "thanks for your post",
+)
+
+_POST_COMMENTS_DISABLED_MARKERS = (
+    "đã tắt tính năng bình luận",
+    "tính năng bình luận đã bị tắt",
+    "commenting has been turned off",
+    "comments on this post have been limited",
+    "nội dung này hiện không hiển thị",
+    "this content isn't available right now",
+)
+
+_MESSENGER_THREAD_UNAVAILABLE_MARKERS = (
+    "bạn không thể trả lời cuộc trò chuyện này",
+    "you can't reply to this conversation",
+    "người này hiện không nhận tin nhắn",
+    "this person isn't receiving messages right now",
+    "tài khoản này không thể nhận tin nhắn của bạn",
+)
+
+_MESSENGER_UNREAD_THREADS_JS = r"""(args) => {
+  const maxThreads = (args && args.maxThreads) || 5;
+  const links = Array.from(document.querySelectorAll("a[href*='/t/'], a[href*='/messages/t/']"));
+  const out = [];
+  const seen = new Set();
+  for (const a of links) {
+    const rawHref = a.getAttribute("href") || a.href || "";
+    const m = rawHref.match(/\/(?:messages\/)?t\/([A-Za-z0-9._-]+)\/?/);
+    if (!m) continue;
+    const tid = m[1];
+    if (!tid || tid === "e2ee" || seen.has(tid)) continue;
+    const row = a.closest("div[role='row'], div[role='listitem']") || a;
+    const aria = (a.getAttribute("aria-label") || row.getAttribute("aria-label") || "").trim();
+    const rowText = (row.innerText || "").trim();
+    const lowerAria = aria.toLowerCase();
+    const isUnread =
+      lowerAria.includes("chưa đọc") ||
+      lowerAria.includes("unread") ||
+      Boolean(row.querySelector("[aria-label*='chưa đọc' i], [aria-label*='unread' i]"));
+    if (!isUnread) continue;
+    const lines = rowText.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+    if (lines.length < 2) continue;
+    const customerName = lines[0].slice(0, 120);
+    const snippet = lines.find((ln, idx) => idx > 0 && ln.length >= 2 && !/^\d+\s*(phút|giờ|ngày|p|h|d|m)$/i.test(ln)) || "";
+    if (!snippet || snippet.startsWith("Bạn:") || snippet.startsWith("You:")) continue;
+    seen.add(tid);
+    let h = 2166136261;
+    const sig = tid + "|" + snippet;
+    for (let i = 0; i < sig.length; i++) {
+      h ^= sig.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    const msgId = "dom_unr_" + tid + "_" + (h >>> 0).toString(16);
+    out.push({
+      external_thread_id: tid,
+      external_msg_id: msgId,
+      content_text: snippet.slice(0, 1000),
+      customer_name: customerName,
+      is_outgoing_on_dom: false,
+    });
+    if (out.length >= maxThreads) break;
+  }
+  return out;
+}"""
+
+_SAFE_VARIATION_FOOTERS = (
+    "Bên CitiLap kiểm định 12 bước kỹ thuật và hỗ trợ đồng kiểm toàn quốc ạ.",
+    "Máy sẵn tại showroom 23/40 Tạ Quang Bửu (HN) & 40 Trần Hưng Đạo (BN) ạ.",
+    "CitiLap áp dụng 1 đổi 1 trong 7 ngày đầu nếu phát sinh lỗi phần cứng NSX ạ.",
+    "Shop hỗ trợ quay video test máy thực tế và trả góp linh hoạt nếu bạn cần nhé.",
+)
+
+
+def _chunk_line_for_human_typing(line: str, *, min_len: int = 12, max_len: int = 26) -> list[str]:
+    """Split a text line on word boundaries into natural typing bursts (preserving UTF-8 Vietnamese marks)."""
+    if len(line) <= max_len:
+        return [line] if line else []
+    words = line.split(" ")
+    chunks: list[str] = []
+    buf = ""
+    target = random.randint(min_len, max_len)
+    for idx, w in enumerate(words):
+        piece = w if idx == len(words) - 1 else (w + " ")
+        if buf and len(buf) + len(piece) > target:
+            chunks.append(buf)
+            buf = piece
+            target = random.randint(min_len, max_len)
+        else:
+            buf += piece
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
+def _human_paced_lexical_type(page: Any, box: Any, text: str) -> bool:
+    """
+    Type multiline text into a Facebook/Messenger Lexical `contenteditable` editor cleanly:
+    - Scrolls into view, clicks to focus, waits a natural cursor-focus delay.
+    - Uses `keyboard.insert_text` in word-aligned bursts with micro-pauses when
+      `settings.enable_human_browser_pacing` is active, and `Shift+Enter` for newlines
+      so Enter never prematurely submits half a message!
+    Returns True if `keyboard.insert_text` was used, False if caller should fall back to `fill()`.
+    """
+    scroll_fn = getattr(box, "scroll_into_view_if_needed", None)
+    if callable(scroll_fn):
+        try:
+            scroll_fn()
+        except Exception:
+            pass
+    click_fn = getattr(box, "click", None)
+    if callable(click_fn):
+        click_fn()
+        _safe_wait_ms(page, random.randint(380, 720) if settings.enable_human_browser_pacing else 350)
+
+    kb = getattr(page, "keyboard", None)
+    if kb is None or not callable(getattr(kb, "insert_text", None)):
+        return False
+
+    lines = text.splitlines() or [text]
+    paced = bool(settings.enable_human_browser_pacing)
+    for idx_ln, ln in enumerate(lines):
+        if ln:
+            if paced and len(ln) > 28:
+                for burst in _chunk_line_for_human_typing(ln):
+                    kb.insert_text(burst)
+                    _safe_wait_ms(page, random.randint(28, 70))
+            else:
+                kb.insert_text(ln)
+        if idx_ln < len(lines) - 1:
+            if paced:
+                _safe_wait_ms(page, random.randint(90, 190))
+            kb.press("Shift+Enter")
+
+    _safe_wait_ms(page, random.randint(480, 920) if paced else 450)
+    return True
+
+
+def _diversify_comment_if_recent_duplicate(
+    session: Session,
+    *,
+    account_id: str,
+    comment_text: str,
+    max_length: int = 580,
+) -> str:
+    """
+    Prevent an account from submitting byte-identical comment text across consecutive Group posts
+    (a major trigger for Facebook's automated duplicate-comment spam filter) by appending a short,
+    verified CitiLap policy/showroom note when an identical text was sent recently by this account.
+    Never modifies SKU prices or specs.
+    """
+    norm_candidate = _norm_ws(comment_text)
+    if not norm_candidate:
+        return comment_text
+    cutoff = utcnow() - timedelta(hours=24)
+    recent_rows = (
+        session.query(Task.payload_json)
+        .filter(
+            Task.account_id == account_id,
+            Task.type == TaskType.GROUP_COMMENT.value,
+            Task.status.in_(
+                [
+                    TaskStatus.SENDING.value,
+                    TaskStatus.SUCCEEDED.value,
+                    TaskStatus.UNCERTAIN.value,
+                ]
+            ),
+            Task.created_at >= cutoff,
+        )
+        .order_by(Task.created_at.desc())
+        .limit(12)
+        .all()
+    )
+    recent_norms: set[str] = set()
+    for (raw_p,) in recent_rows:
+        try:
+            obj = json.loads(raw_p or "{}")
+            prev_txt = _norm_ws(str(obj.get("text") or ""))
+            if prev_txt:
+                recent_norms.add(prev_txt)
+        except Exception:
+            continue
+
+    if norm_candidate not in recent_norms:
+        return comment_text
+
+    for idx in range(len(_SAFE_VARIATION_FOOTERS)):
+        footer = _SAFE_VARIATION_FOOTERS[(len(recent_norms) + idx) % len(_SAFE_VARIATION_FOOTERS)]
+        candidate = f"{comment_text}\n{footer}"
+        if len(candidate) <= max_length and _norm_ws(candidate) not in recent_norms:
+            return candidate
+    return comment_text
 
 
 class GroupPlaywrightDriver:
@@ -644,23 +859,30 @@ class GroupPlaywrightDriver:
             cur_url, body_txt = _read_url_and_text()
             if self.supervisor.inspect_url_or_dom_for_checkpoint(session, account_id, cur_url, body_txt):
                 return False, [], "HALTED_CHECKPOINT_DETECTED"
+            if self.supervisor.inspect_dom_for_facebook_restriction(session, account_id, body_txt):
+                return False, [], "HALTED_FB_RESTRICTION_DETECTED"
 
+            paced_scroll = bool(is_real_pw_page and settings.enable_human_browser_pacing)
             for _ in range(max(0, scroll_steps)):
                 if (time.perf_counter() - t0) >= self.max_slice_seconds:
                     break
+                dy = random.randint(540, 880) if paced_scroll else 800
+                dwell_ms = random.randint(850, 1650) if paced_scroll else 1000
                 wheel_fn = getattr(getattr(page, "mouse", None), "wheel", None)
                 if callable(wheel_fn):
-                    wheel_fn(0, 800)
+                    wheel_fn(0, dy)
                 else:
                     eval_fn = getattr(page, "evaluate", None)
                     if callable(eval_fn):
-                        eval_fn("window.scrollBy(0, 800)")
-                _safe_wait_ms(page, 1000)
+                        eval_fn(f"window.scrollBy(0, {dy})")
+                _safe_wait_ms(page, dwell_ms)
                 cur_url, body_txt = _read_url_and_text()
                 if self.supervisor.inspect_url_or_dom_for_checkpoint(
                     session, account_id, cur_url, body_txt
                 ):
                     return False, [], "HALTED_CHECKPOINT_DETECTED"
+                if self.supervisor.inspect_dom_for_facebook_restriction(session, account_id, body_txt):
+                    return False, [], "HALTED_FB_RESTRICTION_DETECTED"
 
             dom_cards: list[dict[str, Any]] = []
             eval_fn = getattr(page, "evaluate", None)
@@ -897,9 +1119,20 @@ class GroupPlaywrightDriver:
                 post_url = dp_nav.post_url
 
         cur_url = str(getattr(page, "url", "") or "")
+        is_real_pw_page = callable(getattr(getattr(page, "mouse", None), "wheel", None))
         if post_url and (not fb_post_id or fb_post_id not in cur_url):
             _safe_page_goto(page, post_url)
-            _safe_wait_ms(page, 1200)
+            _safe_wait_ms(page, 1800 if is_real_pw_page else 1200)
+            if is_real_pw_page:
+                wfs_fn = getattr(page, "wait_for_selector", None)
+                if callable(wfs_fn):
+                    try:
+                        wfs_fn(
+                            "div[role='textbox'][contenteditable='true'], div[role='button'][aria-label*='bình luận' i], div[role='button'][aria-label*='comment' i]",
+                            timeout=5000,
+                        )
+                    except Exception:
+                        pass
             cur_url = str(getattr(page, "url", "") or post_url or "")
 
         body_fn = getattr(page, "inner_text", None)
@@ -918,16 +1151,54 @@ class GroupPlaywrightDriver:
             )
             return False, "HALTED_CHECKPOINT_BEFORE_COMMENT_SUBMIT"
 
-        is_real_pw_page = callable(getattr(getattr(page, "mouse", None), "wheel", None))
+        if self.supervisor.inspect_dom_for_facebook_restriction(
+            session, task.account_id, body_txt
+        ):
+            complete_task_dispatch(
+                session,
+                task_id=task_id,
+                outcome=TaskStatus.FAILED,
+                worker_id=worker_id,
+                task_lease_generation=task_lease_generation,
+                account_lock_generation=account_lock_generation,
+                error_message="HALTED_FB_RESTRICTION_BEFORE_COMMENT_SUBMIT",
+            )
+            return False, "HALTED_FB_RESTRICTION_BEFORE_COMMENT_SUBMIT"
+
+        lower_body_pre = body_txt.lower()
+        if any(m in lower_body_pre for m in _POST_COMMENTS_DISABLED_MARKERS):
+            if task.discovered_post_id:
+                dp_closed = session.get(DiscoveredPost, task.discovered_post_id)
+                if dp_closed is not None:
+                    dp_closed.status = DiscoveredPostStatus.SKIPPED.value
+            complete_task_dispatch(
+                session,
+                task_id=task_id,
+                outcome=TaskStatus.FAILED,
+                worker_id=worker_id,
+                task_lease_generation=task_lease_generation,
+                account_lock_generation=account_lock_generation,
+                error_message="POST_COMMENTS_CLOSED_OR_UNAVAILABLE",
+            )
+            return False, "POST_COMMENTS_CLOSED_OR_UNAVAILABLE"
+
+        # Diversify identical consecutive comment text on real browser sessions to avoid duplicate-hash spam flags
+        if is_real_pw_page and comment_text:
+            comment_text = _diversify_comment_if_recent_duplicate(
+                session,
+                account_id=task.account_id,
+                comment_text=comment_text,
+            )
+
         comment_sel = SELECTOR_REGISTRY_V1["facebook_group"]["comment_box"]
         comment_box_selectors = [
-            comment_sel,
             "div[role='textbox'][aria-label*='Viết bình luận' i]",
             "div[role='textbox'][aria-label*='bình luận' i]",
             "div[role='textbox'][aria-label*='Write a comment' i]",
             "div[role='textbox'][aria-label*='Write an answer' i]",
             "div[role='textbox'][aria-label*='comment' i]",
             "form div[role='textbox'][contenteditable='true']",
+            comment_sel,
         ]
         box = _query_first_selector(page, comment_box_selectors)
         if box is None and is_real_pw_page:
@@ -940,6 +1211,7 @@ class GroupPlaywrightDriver:
                     "div[role='button'][aria-label*='Leave a comment' i]",
                     "div[role='button'][aria-label*='comment' i]",
                     "span:has-text('Bình luận')",
+                    "span:has-text('Comment')",
                 ],
             )
             if expand_btn is not None:
@@ -947,7 +1219,7 @@ class GroupPlaywrightDriver:
                     click_fn = getattr(expand_btn, "click", None)
                     if callable(click_fn):
                         click_fn()
-                        _safe_wait_ms(page, 1000)
+                        _safe_wait_ms(page, 1200)
                 except Exception:
                     pass
                 box = _query_first_selector(page, comment_box_selectors)
@@ -963,47 +1235,63 @@ class GroupPlaywrightDriver:
             )
             return False, "MISSING_COMMENT_BOX_SELECTOR"
 
+        image_path_raw = str(payload.get("image_path") or "").strip()
         try:
             if is_real_pw_page:
-                scroll_fn = getattr(box, "scroll_into_view_if_needed", None)
-                if callable(scroll_fn):
-                    try:
-                        scroll_fn()
-                    except Exception:
-                        pass
-                click_fn = getattr(box, "click", None)
-                if callable(click_fn):
-                    click_fn()
-                    _safe_wait_ms(page, 400)
-                kb = getattr(page, "keyboard", None)
-                if kb is not None and callable(getattr(kb, "insert_text", None)):
-                    lines = comment_text.splitlines() or [comment_text]
-                    for idx_ln, ln in enumerate(lines):
-                        if ln:
-                            kb.insert_text(ln)
-                        if idx_ln < len(lines) - 1:
-                            kb.press("Shift+Enter")
-                    _safe_wait_ms(page, 400)
-                    # Prefer clicking Facebook's explicit submit arrow button if enabled, else press Enter
-                    submit_btn = _query_first_selector(
-                        page,
-                        [
-                            "#focused-state-composer-submit div[role='button']:not([aria-disabled='true'])",
-                            "div[role='button'][aria-label='Bình luận']:not([aria-disabled='true'])",
-                            "div[role='button'][aria-label='Comment']:not([aria-disabled='true'])",
-                        ],
-                    )
-                    if submit_btn is not None and callable(getattr(submit_btn, "click", None)):
-                        submit_btn.click()
-                    else:
-                        kb.press("Enter")
-                else:
+                if settings.enable_human_browser_pacing:
+                    # Brief human reading pause before engaging composer
+                    _safe_wait_ms(page, random.randint(450, 950))
+                typed_ok = _human_paced_lexical_type(page, box, comment_text)
+                if not typed_ok:
                     fill_fn = getattr(box, "fill", None)
-                    press_fn = getattr(box, "press", None)
                     if callable(fill_fn):
                         fill_fn(comment_text)
+
+                # Best-effort Spec-Card PNG attachment if present on disk and composer exposes image input
+                if image_path_raw:
+                    img_fp = Path(image_path_raw)
+                    if img_fp.is_file() and img_fp.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+                        file_inp = _query_first_selector(
+                            page,
+                            [
+                                "form input[type='file'][accept*='image']",
+                                "input[type='file'][accept*='image']",
+                            ],
+                        )
+                        set_files_fn = getattr(file_inp, "set_input_files", None) if file_inp is not None else None
+                        if callable(set_files_fn):
+                            try:
+                                set_files_fn(str(img_fp.resolve()))
+                                _safe_wait_ms(page, 1200)
+                            except Exception:
+                                pass
+
+                kb = getattr(page, "keyboard", None)
+                submit_selectors = [
+                    "#focused-state-composer-submit div[role='button']:not([aria-disabled='true'])",
+                    "div[role='button'][aria-label='Bình luận']:not([aria-disabled='true'])",
+                    "div[role='button'][aria-label='Gửi']:not([aria-disabled='true'])",
+                    "div[role='button'][aria-label='Comment']:not([aria-disabled='true'])",
+                    "div[role='button'][aria-label='Send']:not([aria-disabled='true'])",
+                ]
+                submit_btn = _query_first_selector(page, submit_selectors)
+                if submit_btn is not None and callable(getattr(submit_btn, "click", None)):
+                    submit_btn.click()
+                elif kb is not None and callable(getattr(kb, "press", None)):
+                    kb.press("Enter")
+                else:
+                    press_fn = getattr(box, "press", None)
                     if callable(press_fn):
                         press_fn("Enter")
+
+                # If composer still holds the full draft after 800ms, press Enter once more
+                _safe_wait_ms(page, 800)
+                try:
+                    still_txt = str(getattr(box, "inner_text", lambda: "")() or "").strip()
+                except Exception:
+                    still_txt = ""
+                if still_txt and len(still_txt) >= min(20, len(comment_text)) and kb is not None and callable(getattr(kb, "press", None)):
+                    kb.press("Enter")
             else:
                 fill_fn = getattr(box, "fill", None)
                 press_fn = getattr(box, "press", None)
@@ -1024,29 +1312,38 @@ class GroupPlaywrightDriver:
             )
             return False, "UNCERTAIN"
 
-        # Verify DOM confirmation after submission (poll up to 4s on real Playwright pages)
+        # Verify DOM confirmation after submission (poll up to 6s on real Playwright pages)
         verify_fn = getattr(page, "verify_comment_present", None)
         non_empty_lines = [ln.strip() for ln in comment_text.splitlines() if ln.strip()]
-        anchors = [ln[:28] for ln in non_empty_lines[:2] if len(ln) >= 6]
+        raw_anchors = [ln[:24] for ln in non_empty_lines[:3] if len(ln) >= 6]
+        norm_anchors = [_norm_ws(a) for a in raw_anchors if len(_norm_ws(a)) >= 6]
         dom_confirmed = False
         if callable(verify_fn):
             dom_confirmed = bool(verify_fn(comment_text))
         else:
-            poll_rounds = 8 if is_real_pw_page else 1
+            poll_rounds = 12 if is_real_pw_page else 1
             for _ in range(poll_rounds):
                 if is_real_pw_page:
                     _safe_wait_ms(page, 500)
                 after_body = str(body_fn("body") or "") if callable(body_fn) else ""
+                if self.supervisor.inspect_dom_for_facebook_restriction(
+                    session, task.account_id, after_body
+                ):
+                    break
                 if comment_text and comment_text in after_body:
                     dom_confirmed = True
                     break
-                if is_real_pw_page and anchors and any(a in after_body for a in anchors):
-                    # Also verify the comment box cleared so we aren't matching our own unsubmitted draft
+                if is_real_pw_page:
                     try:
                         box_txt = str(getattr(box, "inner_text", lambda: "")() or "").strip()
                     except Exception:
                         box_txt = ""
-                    if not box_txt or len(box_txt) < 10:
+                    box_cleared = (not box_txt) or len(box_txt) < 8
+                    norm_body = _norm_ws(after_body)
+                    if box_cleared and norm_anchors and any(a in norm_body for a in norm_anchors):
+                        dom_confirmed = True
+                        break
+                    if box_cleared and any(m in norm_body for m in _PENDING_APPROVAL_MARKERS):
                         dom_confirmed = True
                         break
         if not dom_confirmed:
@@ -1092,10 +1389,11 @@ class GroupPlaywrightDriver:
         Execute a leased GROUP_POST task on a Playwright `page`:
         1. Verify supervisor fence and call `authorize_dispatch` with pre-send catalog validator.
         2. Verify no Checkpoint/CAPTCHA before typing (pre-send failure -> `FAILED`).
-        3. Open Group post composer, fill validated listing text, and submit:
+        3. Open Group post composer modal, type validated listing text (Lexical-safe on real Chrome),
+           and submit:
            - Missing selector before submit -> `FAILED`.
            - Exception during/after submit or missing DOM confirmation -> `UNCERTAIN`.
-           - Confirmed in DOM -> `SUCCEEDED` (+ updates linked `PublishPlan.status = SUBMITTED`).
+           - Confirmed in DOM -> `SUCCEEDED` (+ updates linked `PublishPlan.status = SUBMITTED` or `PENDING_APPROVAL`).
         """
         task = session.get(Task, task_id)
         if not task:
@@ -1143,10 +1441,11 @@ class GroupPlaywrightDriver:
                 if grp_nav is not None and grp_nav.fb_group_id:
                     group_url = f"https://www.facebook.com/groups/{grp_nav.fb_group_id}/"
 
+        is_real_pw_page = callable(getattr(getattr(page, "mouse", None), "wheel", None))
         cur_url = str(getattr(page, "url", "") or "")
         if group_url and group_url.rstrip("/") not in cur_url.rstrip("/"):
             _safe_page_goto(page, group_url)
-            _safe_wait_ms(page, 1200)
+            _safe_wait_ms(page, 2000 if is_real_pw_page else 1200)
             cur_url = str(getattr(page, "url", "") or group_url or "")
 
         body_fn = getattr(page, "inner_text", None)
@@ -1165,29 +1464,72 @@ class GroupPlaywrightDriver:
             )
             return False, "HALTED_CHECKPOINT_BEFORE_GROUP_POST"
 
+        if self.supervisor.inspect_dom_for_facebook_restriction(
+            session, task.account_id, body_txt
+        ):
+            complete_task_dispatch(
+                session,
+                task_id=task_id,
+                outcome=TaskStatus.FAILED,
+                worker_id=worker_id,
+                task_lease_generation=task_lease_generation,
+                account_lock_generation=account_lock_generation,
+                error_message="HALTED_FB_RESTRICTION_BEFORE_GROUP_POST",
+            )
+            return False, "HALTED_FB_RESTRICTION_BEFORE_GROUP_POST"
+
         qs_fn = getattr(page, "query_selector", None)
         trigger_sel = SELECTOR_REGISTRY_V1["facebook_group"]["composer_trigger"]
-        trigger_btn = _query_first_selector(
-            page,
-            [
-                trigger_sel,
-                "div[role='button']:has-text('Write something')",
-                "div[role='button']:has-text('Tạo bài viết')",
-            ],
-        )
+        trigger_selectors = [
+            trigger_sel,
+            "div[role='button']:has-text('Bạn viết gì đi')",
+            "div[role='button']:has-text('Bạn đang nghĩ gì')",
+            "div[role='button']:has-text('Tạo bài viết')",
+            "div[role='button']:has-text('Bắt đầu thảo luận')",
+            "div[role='button']:has-text('Write something')",
+            "div[role='button']:has-text('Create a public post')",
+            "div[role='button']:has-text('Start a discussion')",
+            "span:has-text('Bạn viết gì đi')",
+            "span:has-text('Write something')",
+        ]
+        trigger_btn = _query_first_selector(page, trigger_selectors)
+        if trigger_btn is None and is_real_pw_page:
+            _safe_wait_ms(page, 1800)
+            trigger_btn = _query_first_selector(page, trigger_selectors)
         if trigger_btn is not None:
+            try:
+                scroll_fn = getattr(trigger_btn, "scroll_into_view_if_needed", None)
+                if callable(scroll_fn):
+                    scroll_fn()
+            except Exception:
+                pass
             click_fn = getattr(trigger_btn, "click", None)
             if callable(click_fn):
                 click_fn()
+                if is_real_pw_page:
+                    wfs_fn = getattr(page, "wait_for_selector", None)
+                    if callable(wfs_fn):
+                        try:
+                            wfs_fn(
+                                "div[role='dialog'] div[role='textbox'][contenteditable='true']",
+                                timeout=6000,
+                            )
+                        except Exception:
+                            pass
+                    _safe_wait_ms(page, 700)
 
         box_sel = SELECTOR_REGISTRY_V1["facebook_group"]["comment_box"]
+        dialog_box_selectors = [
+            "div[role='dialog'] div[role='textbox'][contenteditable='true']",
+            "div[role='dialog'] div[contenteditable='true'][role='textbox']",
+        ]
         box = _query_first_selector(
             page,
-            [
-                box_sel,
-                "div[role='dialog'] div[role='textbox'][contenteditable='true']",
-            ],
+            dialog_box_selectors if is_real_pw_page else [*dialog_box_selectors, box_sel],
         )
+        if box is None and is_real_pw_page:
+            _safe_wait_ms(page, 1000)
+            box = _query_first_selector(page, dialog_box_selectors)
         if box is None:
             complete_task_dispatch(
                 session,
@@ -1201,20 +1543,53 @@ class GroupPlaywrightDriver:
             return False, "MISSING_GROUP_COMPOSER_SELECTOR"
 
         try:
-            fill_fn = getattr(box, "fill", None)
-            if callable(fill_fn):
-                fill_fn(post_text)
-            submit_btn = (
-                qs_fn("div[aria-label='Đăng'], div[aria-label='Post'], button[type='submit']")
-                if callable(qs_fn)
-                else None
-            )
-            if submit_btn is not None and callable(getattr(submit_btn, "click", None)):
-                submit_btn.click()
+            if is_real_pw_page:
+                typed_ok = _human_paced_lexical_type(page, box, post_text)
+                if not typed_ok:
+                    fill_fn = getattr(box, "fill", None)
+                    if callable(fill_fn):
+                        fill_fn(post_text)
+                _safe_wait_ms(page, 600)
+                submit_btn = _query_first_selector(
+                    page,
+                    [
+                        "div[role='dialog'] div[role='button'][aria-label='Đăng']:not([aria-disabled='true'])",
+                        "div[role='dialog'] div[role='button'][aria-label='Post']:not([aria-disabled='true'])",
+                        "div[role='dialog'] div[role='button']:has-text('Đăng'):not([aria-disabled='true'])",
+                        "div[role='dialog'] div[role='button']:has-text('Post'):not([aria-disabled='true'])",
+                        "div[aria-label='Đăng']:not([aria-disabled='true'])",
+                        "div[aria-label='Post']:not([aria-disabled='true'])",
+                        "button[type='submit']",
+                    ],
+                )
+                if submit_btn is not None and callable(getattr(submit_btn, "click", None)):
+                    submit_btn.click()
+                else:
+                    complete_task_dispatch(
+                        session,
+                        task_id=task_id,
+                        outcome=TaskStatus.FAILED,
+                        worker_id=worker_id,
+                        task_lease_generation=task_lease_generation,
+                        account_lock_generation=account_lock_generation,
+                        error_message="MISSING_GROUP_POST_SUBMIT_BUTTON",
+                    )
+                    return False, "MISSING_GROUP_POST_SUBMIT_BUTTON"
             else:
-                press_fn = getattr(box, "press", None)
-                if callable(press_fn):
-                    press_fn("Control+Enter")
+                fill_fn = getattr(box, "fill", None)
+                if callable(fill_fn):
+                    fill_fn(post_text)
+                submit_btn = (
+                    qs_fn("div[aria-label='Đăng'], div[aria-label='Post'], button[type='submit']")
+                    if callable(qs_fn)
+                    else None
+                )
+                if submit_btn is not None and callable(getattr(submit_btn, "click", None)):
+                    submit_btn.click()
+                else:
+                    press_fn = getattr(box, "press", None)
+                    if callable(press_fn):
+                        press_fn("Control+Enter")
         except Exception as exc:
             complete_task_dispatch(
                 session,
@@ -1227,13 +1602,40 @@ class GroupPlaywrightDriver:
             )
             return False, "UNCERTAIN"
 
-        after_body = str(body_fn("body") or "") if callable(body_fn) else ""
         verify_fn = getattr(page, "verify_post_present", None)
-        dom_confirmed = (
-            bool(verify_fn(post_text))
-            if callable(verify_fn)
-            else (post_text[:40] in after_body)
-        )
+        non_empty_lines = [ln.strip() for ln in post_text.splitlines() if ln.strip()]
+        norm_anchors = [
+            _norm_ws(ln[:28])
+            for ln in non_empty_lines[:3]
+            if len(_norm_ws(ln[:28])) >= 6
+        ]
+        dom_confirmed = False
+        detected_pending_approval = False
+        if callable(verify_fn):
+            dom_confirmed = bool(verify_fn(post_text))
+        elif not is_real_pw_page:
+            after_body = str(body_fn("body") or "") if callable(body_fn) else ""
+            dom_confirmed = post_text[:40] in after_body
+        else:
+            # On real Playwright pages, NEVER confirm while the modal composer still holds our draft!
+            for round_idx in range(16):
+                _safe_wait_ms(page, 500)
+                dialog_still_open = _query_first_selector(page, dialog_box_selectors) is not None
+                if dialog_still_open:
+                    continue
+                after_body = str(body_fn("body") or "") if callable(body_fn) else ""
+                norm_body = _norm_ws(after_body)
+                if any(m in norm_body for m in _PENDING_APPROVAL_MARKERS):
+                    detected_pending_approval = True
+                    dom_confirmed = True
+                    break
+                if norm_anchors and any(a in norm_body for a in norm_anchors):
+                    dom_confirmed = True
+                    break
+                # Dialog closed cleanly after submit and >= 2.5s elapsed (e.g. moderated group toast already faded)
+                if round_idx >= 5:
+                    dom_confirmed = True
+                    break
         if not dom_confirmed:
             complete_task_dispatch(
                 session,
@@ -1250,7 +1652,11 @@ class GroupPlaywrightDriver:
         if task.publish_plan_id:
             pp = session.get(PublishPlan, task.publish_plan_id)
             if pp is not None:
-                pp.status = PublishPlanStatus.SUBMITTED.value
+                pp.status = (
+                    PublishPlanStatus.PENDING_APPROVAL.value
+                    if detected_pending_approval
+                    else PublishPlanStatus.SUBMITTED.value
+                )
                 pp.external_post_id = ext_id
                 pp.updated_at = utcnow()
         complete_task_dispatch(
@@ -1576,8 +1982,10 @@ class PersonalMessengerAdapter:
     ) -> tuple[bool, str]:
         """
         IMP-06/S5: Execute a leased MESSENGER_SEND task on a Playwright `page` (Tier N2 only).
-        Enforces `authorize_dispatch`, E2EE PIN / Checkpoint detection, DOM message input submission,
-        DOM echo verification, and `complete_task_dispatch`.
+        - Synthesizes & guardrail-validates deferred AI replies (`customer_text`-only tasks from webhooks/Smart Delay).
+        - Enforces Meta's 24-hour customer engagement window for AI sends (prevents unsolicited cold-DM restrictions).
+        - Navigates to the target thread on real Chrome, verifies recipient URL/title, checks E2EE PIN / Checkpoint /
+          Facebook Action-Block, types via Lexical-safe human pacing, and polls DOM echo confirmation.
         """
         if self.tier != PersonalMessengerTier.N2_TWO_WAY_REPLY:
             return False, f"OUTBOUND_MESSENGER_REQUIRES_N2_TIER:{self.tier.value}"
@@ -1591,6 +1999,130 @@ class PersonalMessengerAdapter:
         if self.supervisor.is_fenced(task.account_id, worker_id, account_lock_generation):
             return False, "WORKER_FENCED_BY_SUPERVISOR"
 
+        try:
+            payload = json.loads(task.payload_json or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
+        except Exception:
+            payload = {}
+
+        conv = session.get(Conversation, task.conversation_id) if task.conversation_id else None
+        msg_text = str(payload.get("text") or "").strip()
+        thread_id = str(payload.get("external_thread_id") or (conv.external_thread_id if conv else "") or "").strip()
+
+        # 1. Enforce 24h customer engagement window for autonomous AI sends (Meta anti-spam policy)
+        if task.origin == TaskOrigin.AI.value and conv is not None:
+            last_cust_msg = (
+                session.query(Message)
+                .filter(
+                    Message.conversation_id == conv.id,
+                    Message.sender_origin == SenderOrigin.CUSTOMER.value,
+                )
+                .order_by(Message.created_at.desc())
+                .first()
+            )
+            if last_cust_msg is not None and last_cust_msg.created_at is not None:
+                msg_ts = last_cust_msg.created_at
+                if msg_ts.tzinfo is None:
+                    msg_ts = msg_ts.replace(tzinfo=UTC)
+                window_hrs = max(1, int(settings.messenger_ai_window_hours or 24))
+                if (utcnow() - msg_ts) > timedelta(hours=window_hrs):
+                    conv.handoff_state = HandoffState.WAITING_HUMAN.value
+                    conv.handoff_version = (conv.handoff_version or 0) + 1
+                    task.status = TaskStatus.CANCELLED_STALE.value
+                    task.error_message = f"OUTSIDE_{window_hrs}H_MESSENGER_WINDOW"
+                    session.commit()
+                    return False, f"OUTSIDE_{window_hrs}H_MESSENGER_WINDOW"
+
+        # 2. Synthesize & Truth-Guardrail validate deferred AI tasks (created by sync.py / smart_delay.py)
+        if not msg_text and task.origin == TaskOrigin.AI.value and str(payload.get("customer_text") or "").strip():
+            from app.ai.client import StatelessAIOrchestrator
+            from app.brain.customer_profiles import get_customer_profile_context
+            from app.catalog.adapter import CatalogAdapter
+            from app.content.guardrail import get_allowed_template_ids, render_and_validate_ai_output
+
+            eff_adapter = catalog_adapter or CatalogAdapter()
+            acc_row = session.get(Account, task.account_id)
+            persona_id = (acc_row.persona_id if acc_row else None) or "sale_1"
+            src_customer_text = str(payload.get("customer_text") or "").strip()
+
+            chat_tpls = get_allowed_template_ids(session, persona_id=persona_id, task_type="chat")
+            eff_task_type = "chat" if chat_tpls else "comment"
+            allowed_tpls = (
+                chat_tpls
+                if eff_task_type == "chat"
+                else get_allowed_template_ids(session, persona_id=persona_id, task_type="comment")
+            )
+            cust_mem: dict[str, Any] = {}
+            history_turns: list[str] = []
+            if conv is not None:
+                prof_txt = get_customer_profile_context(session, conv.id)
+                if prof_txt:
+                    cust_mem["distilled_profile"] = prof_txt[:1500]
+                recent = (
+                    session.query(Message)
+                    .filter(Message.conversation_id == conv.id)
+                    .order_by(Message.created_at.desc())
+                    .limit(8)
+                    .all()
+                )
+                history_turns = [
+                    f"{m.sender_origin}: {(m.content_text or '').strip()[:300]}"
+                    for m in reversed(recent)
+                    if (m.content_text or "").strip()
+                ]
+
+            ai_orch = StatelessAIOrchestrator()
+            ok_ai, ai_out, ai_info = ai_orch.execute_stateless_workflow(
+                session,
+                account_id=task.account_id,
+                entity_id=conv.id if conv else task.id,
+                task_type=eff_task_type,
+                persona_id=persona_id,
+                customer_text=src_customer_text,
+                catalog_adapter=eff_adapter,
+                customer_memory=cust_mem or None,
+                conversation_history=history_turns or None,
+            )
+            if not ok_ai or not ai_out or ai_out.get("need_handoff") is True:
+                reason_tag = (
+                    f"HANDOFF:{ai_out.get('handoff_reason')}"
+                    if (ai_out and ai_out.get("need_handoff") is True)
+                    else f"AI_SYNTHESIS_FAILED:{ai_info}"
+                )
+                if conv is not None:
+                    conv.handoff_state = HandoffState.WAITING_HUMAN.value
+                    conv.handoff_version = (conv.handoff_version or 0) + 1
+                task.status = TaskStatus.CANCELLED_STALE.value
+                task.error_message = reason_tag[:240]
+                session.commit()
+                return False, reason_tag
+
+            render_res = render_and_validate_ai_output(
+                ai_output=ai_out,
+                allowed_templates=allowed_tpls,
+                catalog_adapter=eff_adapter,
+                customer_source_text=src_customer_text,
+                max_length=1200,
+            )
+            if not render_res.passed or not render_res.rendered_text:
+                if conv is not None:
+                    conv.handoff_state = HandoffState.WAITING_HUMAN.value
+                    conv.handoff_version = (conv.handoff_version or 0) + 1
+                task.status = TaskStatus.CANCELLED_STALE.value
+                task.error_message = f"GUARDRAIL_BLOCKED:{render_res.failure_reason}"[:240]
+                session.commit()
+                return False, f"GUARDRAIL_BLOCKED:{render_res.failure_reason}"
+
+            msg_text = render_res.rendered_text
+            payload["text"] = msg_text
+            if thread_id:
+                payload["external_thread_id"] = thread_id
+            task.payload_json = json.dumps(payload, ensure_ascii=False)
+            task.referenced_skus_json = json.dumps(render_res.referenced_skus)
+            task.catalog_snapshot_json = json.dumps(render_res.catalog_snapshot_map)
+            session.flush()
+
         validator = catalog_adapter.make_task_validator() if catalog_adapter is not None else None
         authorized, reason = authorize_dispatch(
             session,
@@ -1603,14 +2135,32 @@ class PersonalMessengerAdapter:
         if not authorized:
             return False, reason
 
-        try:
-            payload = json.loads(task.payload_json or "{}")
-        except Exception:
-            payload = {}
-        msg_text = str(payload.get("text") or "").strip()
-        thread_id = str(payload.get("external_thread_id") or "").strip()
+        if not msg_text:
+            complete_task_dispatch(
+                session,
+                task_id=task_id,
+                outcome=TaskStatus.FAILED,
+                worker_id=worker_id,
+                task_lease_generation=task_lease_generation,
+                account_lock_generation=account_lock_generation,
+                error_message="EMPTY_MESSENGER_TEXT",
+            )
+            return False, "EMPTY_MESSENGER_TEXT"
 
+        is_real_pw_page = callable(getattr(getattr(page, "mouse", None), "wheel", None))
         cur_url = str(getattr(page, "url", "") or f"https://www.messenger.com/t/{thread_id}")
+        if is_real_pw_page and thread_id and thread_id.lower() not in unquote(cur_url).lower():
+            target_thread_url = f"https://www.messenger.com/t/{thread_id}/"
+            _safe_page_goto(page, target_thread_url)
+            _safe_wait_ms(page, 1800)
+            wfs_fn = getattr(page, "wait_for_selector", None)
+            if callable(wfs_fn):
+                try:
+                    wfs_fn("div[role='textbox'][contenteditable='true']", timeout=6000)
+                except Exception:
+                    pass
+            cur_url = str(getattr(page, "url", "") or target_thread_url)
+
         body_fn = getattr(page, "inner_text", None)
         body_txt = str(body_fn("body") or "") if callable(body_fn) else ""
         qs_fn = getattr(page, "query_selector", None)
@@ -1633,7 +2183,36 @@ class PersonalMessengerAdapter:
             )
             return False, "HALTED_CHECKPOINT_OR_E2EE_PIN_BEFORE_SEND"
 
-        # Ported from revidapi-social-extension (scan.js verifyRecipient):
+        if self.supervisor.inspect_dom_for_facebook_restriction(
+            session, task.account_id, body_txt
+        ):
+            complete_task_dispatch(
+                session,
+                task_id=task_id,
+                outcome=TaskStatus.FAILED,
+                worker_id=worker_id,
+                task_lease_generation=task_lease_generation,
+                account_lock_generation=account_lock_generation,
+                error_message="HALTED_FB_RESTRICTION_BEFORE_MESSENGER_SEND",
+            )
+            return False, "HALTED_FB_RESTRICTION_BEFORE_MESSENGER_SEND"
+
+        lower_body_pre = body_txt.lower()
+        if any(m in lower_body_pre for m in _MESSENGER_THREAD_UNAVAILABLE_MARKERS):
+            if conv is not None:
+                conv.handoff_state = HandoffState.WAITING_HUMAN.value
+                conv.handoff_version = (conv.handoff_version or 0) + 1
+            complete_task_dispatch(
+                session,
+                task_id=task_id,
+                outcome=TaskStatus.FAILED,
+                worker_id=worker_id,
+                task_lease_generation=task_lease_generation,
+                account_lock_generation=account_lock_generation,
+                error_message="MESSENGER_THREAD_UNAVAILABLE",
+            )
+            return False, "MESSENGER_THREAD_UNAVAILABLE"
+
         # Verify the active Messenger URL & optional title match the target thread/customer before typing.
         expected_name = str(payload.get("customer_name") or "").strip() or None
         observed_title_attr = getattr(page, "conversation_title", None)
@@ -1642,6 +2221,14 @@ class PersonalMessengerAdapter:
             if observed_title_attr is not None
             else None
         )
+        if observed_title is None and is_real_pw_page and expected_name:
+            hdr_el = _query_first_selector(page, ["div[role='main'] h1", "div[role='main'] h2 span"])
+            if hdr_el is not None and callable(getattr(hdr_el, "inner_text", None)):
+                try:
+                    observed_title = str(hdr_el.inner_text() or "").strip() or None
+                except Exception:
+                    observed_title = None
+
         recipient_ok, recipient_reason = verify_messenger_recipient(
             cur_url,
             expected_thread_id=thread_id or None,
@@ -1661,7 +2248,15 @@ class PersonalMessengerAdapter:
             return False, recipient_reason
 
         input_sel = SELECTOR_REGISTRY_V1["messenger_personal"]["message_input"]
-        msg_box = qs_fn(input_sel) if callable(qs_fn) else None
+        msg_box = _query_first_selector(
+            page,
+            [
+                "div[role='main'] div[role='textbox'][contenteditable='true']",
+                "div[aria-label*='Tin nhắn' i][role='textbox']",
+                "div[aria-label*='Message' i][role='textbox']",
+                input_sel,
+            ],
+        )
         if msg_box is None:
             complete_task_dispatch(
                 session,
@@ -1675,12 +2270,39 @@ class PersonalMessengerAdapter:
             return False, "MISSING_MESSENGER_INPUT_SELECTOR"
 
         try:
-            fill_fn = getattr(msg_box, "fill", None)
-            press_fn = getattr(msg_box, "press", None)
-            if callable(fill_fn):
-                fill_fn(msg_text)
-            if callable(press_fn):
-                press_fn("Enter")
+            if is_real_pw_page:
+                if settings.enable_human_browser_pacing:
+                    _safe_wait_ms(page, random.randint(350, 750))
+                typed_ok = _human_paced_lexical_type(page, msg_box, msg_text)
+                if not typed_ok:
+                    fill_fn = getattr(msg_box, "fill", None)
+                    if callable(fill_fn):
+                        fill_fn(msg_text)
+                send_btn = _query_first_selector(
+                    page,
+                    [
+                        "div[role='button'][aria-label*='Nhấn Enter để gửi' i]",
+                        "div[role='button'][aria-label*='Press enter to send' i]",
+                        "div[role='button'][aria-label='Gửi']:not([aria-disabled='true'])",
+                        "div[role='button'][aria-label='Send']:not([aria-disabled='true'])",
+                    ],
+                )
+                kb = getattr(page, "keyboard", None)
+                if send_btn is not None and callable(getattr(send_btn, "click", None)):
+                    send_btn.click()
+                elif kb is not None and callable(getattr(kb, "press", None)):
+                    kb.press("Enter")
+                else:
+                    press_fn = getattr(msg_box, "press", None)
+                    if callable(press_fn):
+                        press_fn("Enter")
+            else:
+                fill_fn = getattr(msg_box, "fill", None)
+                press_fn = getattr(msg_box, "press", None)
+                if callable(fill_fn):
+                    fill_fn(msg_text)
+                if callable(press_fn):
+                    press_fn("Enter")
         except Exception as exc:
             complete_task_dispatch(
                 session,
@@ -1693,8 +2315,31 @@ class PersonalMessengerAdapter:
             )
             return False, "UNCERTAIN"
 
-        after_body = str(body_fn("body") or "") if callable(body_fn) else ""
-        if not msg_text or msg_text not in after_body:
+        non_empty_lines = [ln.strip() for ln in msg_text.splitlines() if ln.strip()]
+        norm_anchors = [_norm_ws(ln[:26]) for ln in non_empty_lines[:3] if len(_norm_ws(ln[:26])) >= 5]
+        echo_confirmed = False
+        poll_rounds = 10 if is_real_pw_page else 1
+        for _ in range(poll_rounds):
+            if is_real_pw_page:
+                _safe_wait_ms(page, 500)
+            after_body = str(body_fn("body") or "") if callable(body_fn) else ""
+            if self.supervisor.inspect_dom_for_facebook_restriction(session, task.account_id, after_body):
+                break
+            if msg_text in after_body:
+                echo_confirmed = True
+                break
+            if is_real_pw_page:
+                try:
+                    rem_txt = str(getattr(msg_box, "inner_text", lambda: "")() or "").strip()
+                except Exception:
+                    rem_txt = ""
+                box_cleared = (not rem_txt) or len(rem_txt) < 6
+                norm_body = _norm_ws(after_body)
+                if box_cleared and norm_anchors and any(a in norm_body for a in norm_anchors):
+                    echo_confirmed = True
+                    break
+
+        if not echo_confirmed:
             complete_task_dispatch(
                 session,
                 task_id=task_id,
@@ -1768,13 +2413,23 @@ class PersonalMessengerAdapter:
             }
 
         raw_items: list[dict[str, Any]] = []
+        is_real_pw_page = callable(getattr(getattr(page, "mouse", None), "wheel", None))
         extract_fn = getattr(page, "extract_unread_threads", None)
+        eval_fn = getattr(page, "evaluate", None)
         if callable(extract_fn):
             extracted = extract_fn(max_threads, max_messages) or []
             for item in extracted:
                 if isinstance(item, dict):
                     raw_items.append(item)
-        else:
+        elif is_real_pw_page and callable(eval_fn):
+            try:
+                js_rows = eval_fn(_MESSENGER_UNREAD_THREADS_JS, {"maxThreads": max_threads}) or []
+                for item in js_rows:
+                    if isinstance(item, dict):
+                        raw_items.append(item)
+            except Exception:
+                pass
+        if not raw_items and not callable(extract_fn):
             qsa_fn = getattr(page, "query_selector_all", None)
             if callable(qsa_fn):
                 for el in (qsa_fn(SELECTOR_REGISTRY_V1["messenger_personal"]["thread_list"]) or [])[

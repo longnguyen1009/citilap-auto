@@ -25,10 +25,11 @@
         </a>
 
         <nav class="rail-nav" aria-label="Điều hướng chính">
+          <div class="rail-group-label" aria-hidden="true">Hằng ngày</div>
           <ul class="nav-list">
             <li>
               <a href="/" class="nav-link" {% if active_nav=='overview' %}aria-current="page" {% endif %}
-                title="Tổng quan &amp; Bắt đầu">
+                title="Bước 0: Tổng quan &amp; Lộ trình bắt đầu nhanh">
                 <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
                   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M3 10.5 12 3l9 7.5"></path>
@@ -39,7 +40,7 @@
             </li>
             <li>
               <a href="/accounts" class="nav-link" {% if active_nav=='accounts' %}aria-current="page" {% endif %}
-                title="Tài khoản &amp; Trình duyệt">
+                title="Bước 1: Tài khoản Sale &amp; Mở Chrome đăng nhập Facebook">
                 <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
                   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path>
@@ -53,7 +54,7 @@
             </li>
             <li>
               <a href="/leads" class="nav-link" {% if active_nav=='leads' %}aria-current="page" {% endif %}
-                title="Săn khách Group">
+                title="Bước 2: Quét Group, duyệt &amp; gửi bình luận">
                 <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
                   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <circle cx="12" cy="12" r="9"></circle>
@@ -67,18 +68,8 @@
               </a>
             </li>
             <li>
-              <a href="/inbox" class="nav-link" {% if active_nav=='inbox' %}aria-current="page" {% endif %}
-                title="Hộp chat Chatwoot">
-                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
-                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
-                </svg>
-                <span class="nav-label">Hộp chat</span>
-              </a>
-            </li>
-            <li>
               <a href="/publish" class="nav-link" {% if active_nav=='publish' %}aria-current="page" {% endif %}
-                title="Đăng bài &amp; Kho mẫu">
+                title="Bước 3: Tìm máy trong kho &amp; Đăng bài Group / Fanpage">
                 <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
                   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M12 20h9"></path>
@@ -87,6 +78,21 @@
                 <span class="nav-label">Đăng bài</span>
               </a>
             </li>
+            <li>
+              <a href="/inbox" class="nav-link" {% if active_nav=='inbox' %}aria-current="page" {% endif %}
+                title="Bước 4: Hộp chat Chatwoot &amp; Chốt đơn">
+                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+                </svg>
+                <span class="nav-label">Hộp chat</span>
+              </a>
+            </li>
+          </ul>
+
+          <div class="rail-divider" role="separator"></div>
+          <div class="rail-group-label" aria-hidden="true">Mở rộng</div>
+          <ul class="nav-list">
             <li>
               <a href="/ai-hub" class="nav-link" {% if active_nav=='ai_hub' %}aria-current="page" {% endif %}
                 title="Trung tâm AI Tự chủ &amp; AUTO Sale">
@@ -97,6 +103,32 @@
                   <circle cx="15" cy="13" r="1"></circle>
                 </svg>
                 <span class="nav-label">AI Tự chủ</span>
+              </a>
+            </li>
+            <li>
+              <a href="/brain" class="nav-link" {% if active_nav=='brain' %}aria-current="page" {% endif %}
+                title="Second Brain — Bộ não tri thức, Đồ thị &amp; Tự học">
+                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="2.5"></circle>
+                  <circle cx="5" cy="6" r="2"></circle>
+                  <circle cx="19" cy="6" r="2"></circle>
+                  <circle cx="5" cy="18" r="2"></circle>
+                  <circle cx="19" cy="18" r="2"></circle>
+                  <path d="M6.8 7.3 10.2 10.3M17.2 7.3 13.8 10.3M6.8 16.7 10.2 13.7M17.2 16.7 13.8 13.7"></path>
+                </svg>
+                <span class="nav-label">Bộ não</span>
+              </a>
+            </li>
+            <li>
+              <a href="/connections" class="nav-link" {% if active_nav=='connections' %}aria-current="page" {% endif %}
+                title="Kết nối Meta (Fanpage, Messenger, Ads), Zalo &amp; Pancake">
+                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+                  <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+                </svg>
+                <span class="nav-label">Kết nối</span>
               </a>
             </li>
             <li>

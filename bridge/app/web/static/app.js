@@ -94,34 +94,360 @@
     });
   }
 
-  /* ==================== Publish Page SKU Checkbox Picker ==================== */
-  const skuCheckboxes = $$("[data-sku-checkbox]");
+  /* ==================== Publish Page: Search-First Product Picker & Target Sync ==================== */
+  const skuPickerRoot = $("#sku-picker-root");
   const skuHiddenInput = $("#skus-csv-input");
   const skuCountEl = $("#sku-selected-count");
-  if (skuCheckboxes.length && skuHiddenInput) {
-    const syncSkus = () => {
-      const selected = skuCheckboxes.filter((cb) => cb.checked).map((cb) => cb.value);
-      skuHiddenInput.value = selected.join(",");
+  if (skuPickerRoot && skuHiddenInput) {
+    const skuSearchInput = $("#sku-search-input");
+    const skuBrandFilter = $("#sku-brand-filter");
+    const skuPriceFilter = $("#sku-price-filter");
+    const skuClearBtn = $("#sku-clear-filter-btn");
+    const skuStatusEl = $("#sku-search-status");
+    const skuResultsGrid = $("#sku-results-grid");
+    const skuSelectedTray = $("#sku-selected-tray");
+    const skuLoadMoreWrap = $("#sku-load-more-wrap");
+    const skuLoadMoreBtn = $("#sku-load-more-btn");
+    const catalogDataEl = $("#catalog-items-data");
+    const publishForm = $("#publish-create-form");
+
+    let catalogItems = [];
+    try {
+      catalogItems = catalogDataEl ? JSON.parse(catalogDataEl.textContent || "[]") : [];
+    } catch (_) {
+      catalogItems = [];
+    }
+    const itemsBySku = new Map(catalogItems.map((it) => [String(it.sku), it]));
+    const selectedSkus = new Set();
+    let visibleLimit = 8;
+    const MAX_PICK = 3;
+
+    const formatVnd = (amount) => {
+      if (amount === null || amount === undefined || Number.isNaN(Number(amount))) return "—";
+      return `${Math.round(Number(amount)).toLocaleString("vi-VN")}đ`;
+    };
+
+    const syncSelectedUi = () => {
+      const arr = Array.from(selectedSkus);
+      skuHiddenInput.value = arr.join(",");
       if (skuCountEl) {
-        skuCountEl.textContent = `Đã chọn ${selected.length} máy`;
+        skuCountEl.textContent = `Đã chọn ${arr.length} máy`;
+        skuCountEl.className = `badge ${arr.length > 0 ? "badge-ok" : "badge-info"}`;
+      }
+      if (!skuSelectedTray) return;
+      skuSelectedTray.replaceChildren();
+      if (arr.length === 0) {
+        skuSelectedTray.hidden = true;
+        return;
+      }
+      skuSelectedTray.hidden = false;
+      const heading = document.createElement("div");
+      heading.className = "selected-sku-tray-title";
+      heading.textContent = `Máy đưa vào bài đăng (${arr.length}/${MAX_PICK}):`;
+      skuSelectedTray.appendChild(heading);
+
+      const chipsWrap = document.createElement("div");
+      chipsWrap.className = "selected-sku-chips";
+      for (const sku of arr) {
+        const it = itemsBySku.get(sku);
+        const chip = document.createElement("div");
+        chip.className = "selected-sku-chip";
+
+        const info = document.createElement("span");
+        info.textContent = it
+          ? `${it.model_name} · ${formatVnd(it.price_vnd)} (${sku})`
+          : sku;
+
+        const rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "btn btn-sm";
+        rmBtn.textContent = "Bỏ";
+        rmBtn.setAttribute("aria-label", `Bỏ chọn ${it ? it.model_name : sku}`);
+        rmBtn.addEventListener("click", () => {
+          selectedSkus.delete(sku);
+          syncSelectedUi();
+          renderFilteredResults();
+        });
+
+        chip.appendChild(info);
+        chip.appendChild(rmBtn);
+        chipsWrap.appendChild(chip);
+      }
+      skuSelectedTray.appendChild(chipsWrap);
+    };
+
+    const toggleSkuSelection = (sku) => {
+      if (selectedSkus.has(sku)) {
+        selectedSkus.delete(sku);
+      } else {
+        if (selectedSkus.size >= MAX_PICK) {
+          showToast(`Chỉ nên chọn tối đa ${MAX_PICK} máy mỗi bài để bài đăng gọn đẹp.`);
+          return false;
+        }
+        selectedSkus.add(sku);
+      }
+      syncSelectedUi();
+      return true;
+    };
+
+    const getFilteredItems = () => {
+      const q = (skuSearchInput ? skuSearchInput.value : "").trim().toLowerCase();
+      const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+      const brand = (skuBrandFilter ? skuBrandFilter.value : "").trim().toLowerCase();
+      const priceRange = (skuPriceFilter ? skuPriceFilter.value : "").trim();
+      const hasAnyFilter = Boolean(tokens.length || brand || priceRange);
+      if (!hasAnyFilter) {
+        return { hasAnyFilter: false, matches: [] };
+      }
+
+      const matches = catalogItems.filter((it) => {
+        if (brand && String(it.brand || "").toLowerCase() !== brand) return false;
+        const p = Number(it.price_vnd || 0);
+        if (priceRange === "under_10" && p >= 10000000) return false;
+        if (priceRange === "10_15" && (p < 10000000 || p > 15000000)) return false;
+        if (priceRange === "15_20" && (p <= 15000000 || p > 20000000)) return false;
+        if (priceRange === "over_20" && p <= 20000000) return false;
+        if (tokens.length) {
+          const hay = `${it.model_name || ""} ${it.sku || ""} ${it.specs_summary || ""} ${it.battery_test || ""} ${it.brand || ""} ${p}`.toLowerCase();
+          if (!tokens.every((tok) => hay.includes(tok))) return false;
+        }
+        return true;
+      });
+      return { hasAnyFilter: true, matches };
+    };
+
+    const renderFilteredResults = () => {
+      const { hasAnyFilter, matches } = getFilteredItems();
+      if (skuClearBtn) skuClearBtn.hidden = !hasAnyFilter;
+
+      if (!hasAnyFilter) {
+        if (skuResultsGrid) {
+          skuResultsGrid.replaceChildren();
+          skuResultsGrid.hidden = true;
+        }
+        if (skuLoadMoreWrap) skuLoadMoreWrap.hidden = true;
+        if (skuStatusEl) {
+          skuStatusEl.textContent = `Nhập từ khóa hoặc chọn Hãng / Tầm giá ở trên để tìm trong ${catalogItems.length} mẫu laptop đang sẵn hàng.`;
+        }
+        return;
+      }
+
+      if (skuResultsGrid) {
+        skuResultsGrid.replaceChildren();
+        const slice = matches.slice(0, visibleLimit);
+        for (const it of slice) {
+          const skuStr = String(it.sku);
+          const lbl = document.createElement("label");
+          lbl.className = "sku-option";
+          lbl.setAttribute("data-sku-option", "");
+          lbl.setAttribute(
+            "data-sku-search",
+            `${it.model_name || ""} ${skuStr} ${it.specs_summary || ""} ${it.price_vnd || ""}`.toLowerCase()
+          );
+
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.setAttribute("data-sku-checkbox", "");
+          cb.value = skuStr;
+          cb.checked = selectedSkus.has(skuStr);
+          cb.addEventListener("change", () => {
+            const changed = toggleSkuSelection(skuStr);
+            if (!changed) cb.checked = selectedSkus.has(skuStr);
+          });
+
+          const body = document.createElement("div");
+          const title = document.createElement("div");
+          title.style.fontWeight = "700";
+          title.style.fontSize = "13px";
+          title.textContent = it.model_name || skuStr;
+
+          const specs = document.createElement("div");
+          specs.style.fontSize = "12px";
+          specs.style.color = "var(--muted)";
+          specs.textContent = it.specs_summary || "";
+
+          const meta = document.createElement("div");
+          meta.style.fontSize = "12px";
+          meta.style.marginTop = "4px";
+          const priceStrong = document.createElement("strong");
+          priceStrong.style.color = "var(--ok-text)";
+          priceStrong.textContent = formatVnd(it.price_vnd);
+          meta.appendChild(priceStrong);
+          meta.appendChild(document.createTextNode(` · ${it.battery_test || "Chưa đo pin"} · `));
+          const skuCode = document.createElement("code");
+          skuCode.textContent = skuStr;
+          meta.appendChild(skuCode);
+
+          body.appendChild(title);
+          body.appendChild(specs);
+          body.appendChild(meta);
+          lbl.appendChild(cb);
+          lbl.appendChild(body);
+          skuResultsGrid.appendChild(lbl);
+        }
+        skuResultsGrid.hidden = slice.length === 0;
+      }
+
+      if (skuLoadMoreWrap) {
+        skuLoadMoreWrap.hidden = matches.length <= visibleLimit;
+      }
+      if (skuStatusEl) {
+        if (matches.length === 0) {
+          skuStatusEl.textContent = "Không tìm thấy mẫu máy nào khớp bộ lọc. Hãy thử từ khóa ngắn hơn hoặc bỏ bớt điều kiện lọc.";
+        } else {
+          const shown = Math.min(matches.length, visibleLimit);
+          skuStatusEl.textContent = `Tìm thấy ${matches.length} máy khớp bộ lọc (đang hiện ${shown} máy). Tick chọn tối đa ${MAX_PICK} máy để đưa vào bài đăng.`;
+        }
       }
     };
-    for (const cb of skuCheckboxes) {
-      cb.addEventListener("change", syncSkus);
-    }
-    syncSkus();
 
-    const skuSearchInput = $("#sku-search-input");
-    const skuOptions = $$("[data-sku-option]");
-    if (skuSearchInput && skuOptions.length) {
-      skuSearchInput.addEventListener("input", () => {
-        const q = skuSearchInput.value.trim().toLowerCase();
-        for (const opt of skuOptions) {
-          const hay = (opt.getAttribute("data-sku-search") || opt.textContent || "").toLowerCase();
-          opt.hidden = Boolean(q) && !hay.includes(q);
+    const resetAndRender = () => {
+      visibleLimit = 8;
+      renderFilteredResults();
+    };
+
+    if (skuSearchInput) skuSearchInput.addEventListener("input", resetAndRender);
+    if (skuBrandFilter) skuBrandFilter.addEventListener("change", resetAndRender);
+    if (skuPriceFilter) skuPriceFilter.addEventListener("change", resetAndRender);
+    if (skuClearBtn) {
+      skuClearBtn.addEventListener("click", () => {
+        if (skuSearchInput) skuSearchInput.value = "";
+        if (skuBrandFilter) skuBrandFilter.value = "";
+        if (skuPriceFilter) skuPriceFilter.value = "";
+        resetAndRender();
+        if (skuSearchInput) skuSearchInput.focus();
+      });
+    }
+    if (skuLoadMoreBtn) {
+      skuLoadMoreBtn.addEventListener("click", () => {
+        visibleLimit += 8;
+        renderFilteredResults();
+      });
+    }
+
+    for (const qBtn of $$("[data-sku-quick-price]")) {
+      qBtn.addEventListener("click", () => {
+        if (skuPriceFilter) skuPriceFilter.value = qBtn.getAttribute("data-sku-quick-price") || "";
+        if (skuBrandFilter) skuBrandFilter.value = "";
+        if (skuSearchInput) skuSearchInput.value = "";
+        resetAndRender();
+      });
+    }
+    for (const bBtn of $$("[data-sku-quick-brand]")) {
+      bBtn.addEventListener("click", () => {
+        if (skuBrandFilter) skuBrandFilter.value = bBtn.getAttribute("data-sku-quick-brand") || "";
+        if (skuPriceFilter) skuPriceFilter.value = "";
+        if (skuSearchInput) skuSearchInput.value = "";
+        resetAndRender();
+      });
+    }
+    for (const tBtn of $$("[data-sku-quick-q]")) {
+      tBtn.addEventListener("click", () => {
+        if (skuSearchInput) skuSearchInput.value = tBtn.getAttribute("data-sku-quick-q") || "";
+        if (skuBrandFilter) skuBrandFilter.value = "";
+        if (skuPriceFilter) skuPriceFilter.value = "";
+        resetAndRender();
+      });
+    }
+
+    if (publishForm) {
+      publishForm.addEventListener("submit", (e) => {
+        if (selectedSkus.size === 0) {
+          e.preventDefault();
+          showToast("Hãy tìm và tick chọn ít nhất 1 mẫu máy còn hàng trước khi tạo bài.");
+          if (skuSearchInput) skuSearchInput.focus();
         }
       });
     }
+
+    /* Smart sync between Nơi đăng (GROUP/PAGE), Group/Fanpage đích & Tài khoản phụ trách */
+    const targetTypeSel = $("#pub-target-type");
+    const targetIdSel = $("#pub-target-id");
+    const accountSel = $("#pub-account");
+    const readinessHint = $("#publish-readiness-hint");
+    const readinessDataEl = $("#publish-account-readiness-data");
+    let readinessMap = {};
+    try {
+      readinessMap = readinessDataEl ? JSON.parse(readinessDataEl.textContent || "{}") : {};
+    } catch (_) {
+      readinessMap = {};
+    }
+
+    const updateReadinessHint = () => {
+      if (!readinessHint || !targetTypeSel || !targetIdSel || !accountSel) return;
+      const mode = targetTypeSel.value;
+      const warnings = [];
+      const accInfo = readinessMap[accountSel.value];
+      const chosenTargetOpt = targetIdSel.options[targetIdSel.selectedIndex];
+
+      if (mode === "GROUP") {
+        if (chosenTargetOpt && chosenTargetOpt.getAttribute("data-allow-post") === "0") {
+          warnings.push("Group này đang tắt quyền 'Đăng bài' — hãy vào Săn khách → Danh sách Group để bật lại.");
+        }
+        if (accInfo) {
+          if (accInfo.stop_flag || accInfo.status !== "ACTIVE") {
+            warnings.push(`Nick ${accInfo.name} đang tạm dừng.`);
+          }
+          if (accInfo.group_mode !== "AI_AUTO") {
+            warnings.push(`Nick ${accInfo.name} đang ở chế độ Nháp (${accInfo.group_mode}) — cần chuyển sang 'Tự động gửi (AI_AUTO)' ở mục Tài khoản để đăng bài Group.`);
+          }
+          if (!accInfo.browser_running) {
+            warnings.push(`Cửa sổ Chrome của ${accInfo.name} hiện chưa mở — hãy mở Chrome ở mục Tài khoản để đăng bài ngay.`);
+          }
+        }
+      }
+      if (warnings.length) {
+        readinessHint.textContent = warnings.join(" ");
+        readinessHint.hidden = false;
+      } else {
+        readinessHint.textContent = "";
+        readinessHint.hidden = true;
+      }
+    };
+
+    const syncPublishTargets = () => {
+      if (!targetTypeSel || !targetIdSel || !accountSel) return;
+      const mode = targetTypeSel.value;
+      let firstVisibleTarget = null;
+      for (const opt of Array.from(targetIdSel.options)) {
+        const kind = opt.getAttribute("data-target-kind") || "GROUP";
+        const visible = kind === mode;
+        opt.hidden = !visible;
+        opt.disabled = !visible;
+        if (visible && !firstVisibleTarget) firstVisibleTarget = opt;
+      }
+      const curTargetOpt = targetIdSel.options[targetIdSel.selectedIndex];
+      if (!curTargetOpt || curTargetOpt.hidden) {
+        if (firstVisibleTarget) targetIdSel.value = firstVisibleTarget.value;
+      }
+
+      const wantChannel = mode === "PAGE" ? "FANPAGE" : "PERSONAL";
+      let firstVisibleAcc = null;
+      for (const opt of Array.from(accountSel.options)) {
+        const ch = opt.getAttribute("data-acc-channel") || "PERSONAL";
+        const visible = ch === wantChannel;
+        opt.hidden = !visible;
+        opt.disabled = !visible;
+        if (visible && !firstVisibleAcc) firstVisibleAcc = opt;
+      }
+
+      const activeTargetOpt = targetIdSel.options[targetIdSel.selectedIndex];
+      const assignedAcc = activeTargetOpt ? (activeTargetOpt.getAttribute("data-assigned-account") || "") : "";
+      if (assignedAcc && Array.from(accountSel.options).some((o) => o.value === assignedAcc && !o.hidden)) {
+        accountSel.value = assignedAcc;
+      } else if (!accountSel.options[accountSel.selectedIndex] || accountSel.options[accountSel.selectedIndex].hidden) {
+        if (firstVisibleAcc) accountSel.value = firstVisibleAcc.value;
+      }
+      updateReadinessHint();
+    };
+
+    if (targetTypeSel) targetTypeSel.addEventListener("change", syncPublishTargets);
+    if (targetIdSel) targetIdSel.addEventListener("change", syncPublishTargets);
+    if (accountSel) accountSel.addEventListener("change", updateReadinessHint);
+
+    syncSelectedUi();
+    syncPublishTargets();
+    renderFilteredResults();
   }
 
   /* ==================== Accounts Page Live Browser Login Polling ==================== */
@@ -549,25 +875,133 @@
     const convMeta = $("#conv-modal-meta");
     const convMsgsBox = $("#conv-modal-messages");
     const convReplyForm = $("#conv-modal-reply-form");
+    const convReplyInput = $("#conv-modal-reply-input");
+    const convSubmitBtn = convReplyForm ? convReplyForm.querySelector('button[type="submit"]') : null;
+
+    let convRequestGen = 0;
+    let convAbortController = null;
+    let activeConvId = "";
+    let lastOpenedConvId = "";
+
+    const setConvReplyReady = (convId) => {
+      const ready = Boolean(convId);
+      if (convReplyForm) {
+        if (ready) {
+          convReplyForm.setAttribute("action", `/api/chat/${encodeURIComponent(convId)}/human-reply`);
+          convReplyForm.setAttribute("data-loaded-conv-id", convId);
+        } else {
+          convReplyForm.setAttribute("action", "");
+          convReplyForm.removeAttribute("data-loaded-conv-id");
+        }
+      }
+      if (convSubmitBtn) {
+        convSubmitBtn.disabled = !ready;
+        if (!ready) convSubmitBtn.removeAttribute("aria-busy");
+      }
+    };
+
+    setConvReplyReady("");
+
+    convDialog.addEventListener("close", () => {
+      convRequestGen += 1;
+      activeConvId = "";
+      if (convAbortController) {
+        convAbortController.abort();
+        convAbortController = null;
+      }
+      setConvReplyReady("");
+    });
+
+    if (convReplyForm) {
+      convReplyForm.addEventListener("submit", (e) => {
+        const loadedId = convReplyForm.getAttribute("data-loaded-conv-id") || "";
+        const action = convReplyForm.getAttribute("action") || "";
+        if (!loadedId || !action || loadedId !== activeConvId || (convSubmitBtn && convSubmitBtn.disabled)) {
+          e.preventDefault();
+          showToast("Hội thoại chưa tải thành công — chưa thể gửi tin nhắn.");
+        }
+      });
+    }
 
     for (const btn of $$("[data-open-conv-modal]")) {
       btn.addEventListener("click", async () => {
         const convId = btn.getAttribute("data-open-conv-modal");
         if (!convId) return;
+
+        convRequestGen += 1;
+        const myGen = convRequestGen;
+        if (convAbortController) {
+          convAbortController.abort();
+        }
+        convAbortController = typeof AbortController === "function" ? new AbortController() : null;
+        const signal = convAbortController ? convAbortController.signal : undefined;
+
+        if (lastOpenedConvId && lastOpenedConvId !== convId && convReplyInput) {
+          convReplyInput.value = "";
+        }
+        activeConvId = convId;
+        lastOpenedConvId = convId;
+        setConvReplyReady("");
+
         if (convTitle) convTitle.textContent = "Đang tải hội thoại...";
         if (convMeta) convMeta.textContent = "";
         if (convMsgsBox) convMsgsBox.textContent = "Đang tải tin nhắn...";
-        if (convReplyForm) convReplyForm.setAttribute("action", `/api/chat/${encodeURIComponent(convId)}/human-reply`);
-        if (typeof convDialog.showModal === "function") convDialog.showModal();
+        if (typeof convDialog.showModal === "function" && !convDialog.open) {
+          convDialog.showModal();
+        }
 
         try {
           const res = await fetch(`/api/chat/${encodeURIComponent(convId)}/messages`, {
             headers: { Accept: "application/json" },
             cache: "no-store",
+            signal,
           });
-          if (!res.ok) throw new Error("HTTP " + res.status);
-          const data = await res.json();
-          const c = data.conversation || {};
+          if (myGen !== convRequestGen) return;
+
+          let data = null;
+          let jsonErr = false;
+          try {
+            data = await res.json();
+          } catch (_) {
+            jsonErr = true;
+            data = null;
+          }
+          if (myGen !== convRequestGen) return;
+
+          if (!res.ok) {
+            const errDetail = data && (data.detail || data.error);
+            if (convTitle) convTitle.textContent = "Không thể tải hội thoại";
+            if (convMeta) convMeta.textContent = "";
+            if (convMsgsBox) {
+              convMsgsBox.textContent = `Lỗi tải lịch sử tin nhắn (HTTP ${res.status}${errDetail ? `: ${errDetail}` : ""}).`;
+            }
+            setConvReplyReady("");
+            return;
+          }
+
+          if (jsonErr || !data || data.ok !== true || !data.conversation || typeof data.conversation !== "object") {
+            const errDetail = (data && (data.detail || data.error)) || (jsonErr ? "JSON không hợp lệ" : "thiếu dữ liệu hội thoại");
+            if (convTitle) convTitle.textContent = "Không thể tải hội thoại";
+            if (convMeta) convMeta.textContent = "";
+            if (convMsgsBox) {
+              convMsgsBox.textContent = `Lỗi phản hồi máy chủ: ${errDetail}.`;
+            }
+            setConvReplyReady("");
+            return;
+          }
+
+          const c = data.conversation;
+          const returnedId = c.id !== undefined && c.id !== null ? String(c.id) : "";
+          if (returnedId && returnedId !== convId) {
+            if (convTitle) convTitle.textContent = "Không thể tải hội thoại";
+            if (convMeta) convMeta.textContent = "";
+            if (convMsgsBox) {
+              convMsgsBox.textContent = "Dữ liệu hội thoại trả về không khớp người nhận đã chọn.";
+            }
+            setConvReplyReady("");
+            return;
+          }
+
           if (convTitle) convTitle.textContent = `Hội thoại: ${c.customer_name || convId}`;
           if (convMeta) {
             convMeta.textContent = `Kênh: ${c.channel_type || "-"} · Nick: ${c.account_id || "-"} · Quyền: ${c.handoff_state || "-"} · Nguồn: ${c.source_tag || "trực tiếp"}`;
@@ -609,8 +1043,13 @@
               }
             }
           }
-        } catch (_) {
+          setConvReplyReady(convId);
+        } catch (err) {
+          if (myGen !== convRequestGen || (err && err.name === "AbortError")) return;
+          if (convTitle) convTitle.textContent = "Không thể tải hội thoại";
+          if (convMeta) convMeta.textContent = "";
           if (convMsgsBox) convMsgsBox.textContent = "Không thể tải lịch sử tin nhắn. Hãy thử lại.";
+          setConvReplyReady("");
         }
       });
     }
@@ -669,7 +1108,18 @@
     refreshPreview();
   }
 
-  /* ==================== Sale Copilot Interactive Forms (/ai-hub?tab=copilot) ==================== */
+  /* ==================== Sale Copilot Interactive Forms (/ai-hub?tab=copilot & /inbox) ==================== */
+  function syncCopyButtonsForTarget(outEl) {
+    if (!outEl || !outEl.id) return;
+    const isReady = outEl.getAttribute("data-draft-state") === "ready";
+    const expectedSel = `#${outEl.id}`;
+    for (const btn of $$("[data-copy-target]")) {
+      if (btn.getAttribute("data-copy-target") === expectedSel) {
+        btn.disabled = !isReady;
+      }
+    }
+  }
+
   const copilotRoot = $("#copilot-root");
   if (copilotRoot) {
     const csrfVal = copilotRoot.getAttribute("data-csrf") || "";
@@ -678,13 +1128,26 @@
       const out = $(outId);
       if (!form || !out) return;
       const submitBtn = form.querySelector('button[type="submit"]');
+      if (!out.hasAttribute("data-draft-state")) {
+        out.setAttribute("data-draft-state", "idle");
+      }
+      syncCopyButtonsForTarget(out);
+
+      let copilotReqGen = 0;
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (submitBtn && submitBtn.disabled) return;
+        copilotReqGen += 1;
+        const myGen = copilotReqGen;
         if (submitBtn) {
           submitBtn.disabled = true;
           submitBtn.setAttribute("aria-busy", "true");
         }
+        out.setAttribute("data-draft-state", "loading");
+        out.removeAttribute("data-draft-text");
         out.textContent = "Đang tính toán từ dữ liệu kho...";
+        syncCopyButtonsForTarget(out);
+
         const fd = new FormData(form);
         fd.set("csrf_token", csrfVal);
         try {
@@ -699,18 +1162,31 @@
           } catch (_) {
             data = null;
           }
+          if (myGen !== copilotReqGen) return;
           if (!res.ok) {
             const errDetail = (data && (data.detail || data.error)) || `HTTP ${res.status}`;
+            out.setAttribute("data-draft-state", "error");
+            out.removeAttribute("data-draft-text");
             out.textContent = `Lỗi hệ thống (${res.status}): ${errDetail}`;
-          } else if (data && data.ok) {
-            out.textContent = data.copy_text || JSON.stringify(data, null, 2);
+          } else if (data && data.ok === true && typeof data.copy_text === "string" && data.copy_text.trim()) {
+            const draftText = data.copy_text.trim();
+            out.setAttribute("data-draft-state", "ready");
+            out.setAttribute("data-draft-text", draftText);
+            out.textContent = draftText;
           } else {
+            out.setAttribute("data-draft-state", "error");
+            out.removeAttribute("data-draft-text");
             out.textContent = `Lỗi dữ liệu: ${(data && (data.error || data.detail)) || "Không hợp lệ"}`;
           }
+          syncCopyButtonsForTarget(out);
         } catch (_) {
+          if (myGen !== copilotReqGen) return;
+          out.setAttribute("data-draft-state", "error");
+          out.removeAttribute("data-draft-text");
           out.textContent = "Không thể kết nối tới Copilot API. Vui lòng thử lại.";
+          syncCopyButtonsForTarget(out);
         } finally {
-          if (submitBtn) {
+          if (myGen === copilotReqGen && submitBtn) {
             submitBtn.disabled = false;
             submitBtn.removeAttribute("aria-busy");
           }
@@ -727,15 +1203,19 @@
     const clean = (text || "").trim();
     if (!clean) {
       showToast("Chưa có nội dung nháp để sao chép.");
-      return;
+      return false;
+    }
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+      showToast("Trình duyệt không hỗ trợ Clipboard API — hãy bôi đen nội dung nháp và sao chép thủ công (Ctrl+C).");
+      return false;
     }
     try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        await navigator.clipboard.writeText(clean);
-      }
+      await navigator.clipboard.writeText(clean);
       showToast("Đã sao chép bản nháp — dán vào Inbox để kiểm tra trước khi gửi (KHÔNG tự động gửi).");
+      return true;
     } catch (_) {
-      showToast("Không thể truy cập clipboard — hãy bôi đen và sao chép thủ công.");
+      showToast("Không thể truy cập clipboard — hãy bôi đen nội dung nháp và sao chép thủ công (Ctrl+C).");
+      return false;
     }
   }
 
@@ -743,7 +1223,23 @@
     btn.addEventListener("click", () => {
       const sel = btn.getAttribute("data-copy-target");
       const targetEl = sel ? $(sel) : null;
-      copyDraftToClipboard(targetEl ? targetEl.textContent : "");
+      if (!targetEl) {
+        showToast("Chưa có nội dung nháp để sao chép.");
+        return;
+      }
+      const state = targetEl.getAttribute("data-draft-state");
+      if (state !== "ready") {
+        if (state === "loading") {
+          showToast("Đang tải bản nháp — vui lòng đợi kết quả xong trước khi sao chép.");
+        } else if (state === "error") {
+          showToast("Không thể sao chép vì kết quả đang lỗi — hãy tạo nháp lại.");
+        } else {
+          showToast("Chưa có bản nháp hợp lệ để sao chép — hãy tạo kết quả thành công trước.");
+        }
+        return;
+      }
+      const draft = targetEl.getAttribute("data-draft-text") || targetEl.textContent || "";
+      copyDraftToClipboard(draft);
     });
   }
 
@@ -807,7 +1303,8 @@
 
   for (const form of $$('form[method="post"]')) {
     if (form.id && (form.id.startsWith("copilot-") || form.id === "kb-diagnose-form")) continue;
-    form.addEventListener("submit", () => {
+    form.addEventListener("submit", (e) => {
+      if (e.defaultPrevented) return;
       const btn = form.querySelector('button[type="submit"]');
       if (btn && !btn.disabled) {
         btn.disabled = true;

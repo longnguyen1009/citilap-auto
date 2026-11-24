@@ -25,7 +25,7 @@ chat Chatwoot{% endblock %}
           {{ 'Sẵn sàng' if step_catalog_ok else 'Cần kiểm tra' }}
         </span>
       </div>
-      <h3 class="step-title">1. Kết nối Kho máy &amp; AI</h3>
+      <h3 class="step-title">Kết nối Kho máy &amp; AI</h3>
       <p class="step-body">
         Đang có <strong>{{ sellable_count }} máy còn hàng</strong>
         (nguồn: <code>{{ catalog_source_label }}</code>). AI chạy chế độ <code>{{ ai_mode_label }}</code>.
@@ -33,47 +33,48 @@ chat Chatwoot{% endblock %}
       <a href="/settings" class="btn btn-sm">Mở Cài đặt App &amp; API →</a>
     </article>
 
-    <article class="step-card {{ 'done' if logged_in_sales_count > 0 else '' }}">
+    <article class="step-card {{ 'done' if logged_in_sales_count > 0 and running_browsers_count > 0 else '' }}">
       <div class="step-head">
         <span class="step-num">BƯỚC 2</span>
-        <span class="badge {{ 'badge-ok' if logged_in_sales_count > 0 else 'badge-warn' }}">
-          {{ logged_in_sales_count }}/{{ total_sales_count }} nick đã đăng nhập
+        <span class="badge {{ 'badge-ok' if running_browsers_count > 0 else ('badge-info' if logged_in_sales_count > 0 else 'badge-warn') }}">
+          {{ logged_in_sales_count }}/{{ total_sales_count }} nick đã đăng nhập · {{ running_browsers_count }} Chrome mở
         </span>
       </div>
-      <h3 class="step-title">Đăng nhập Facebook Sale</h3>
+      <h3 class="step-title">Mở Chrome &amp; Đăng nhập Facebook</h3>
       <p class="step-body">
-        Bấm mở Chrome từ Web App để đăng nhập từng nick Sale. Hệ thống tự xác nhận phiên bằng Playwright, không cần cài
-        Extension.
+        {% if running_browsers_count == 0 %}
+        <strong>Quan trọng:</strong> Hãy giữ ít nhất 1 cửa sổ Chrome của nick Sale đang mở thì hệ thống mới quét Group và gửi bình luận/đăng bài được.
+        {% else %}
+        Cửa sổ Chrome Sale đang mở sẵn sàng nhận lệnh quét bài, gửi bình luận và đăng bài Group.
+        {% endif %}
       </p>
-      <a href="/accounts" class="btn btn-primary btn-sm">Mở trình duyệt đăng nhập →</a>
+      <a href="/accounts" class="btn btn-primary btn-sm">
+        {{ 'Quản lý trình duyệt Sale →' if running_browsers_count > 0 else 'Mở Chrome đăng nhập ngay →' }}
+      </a>
     </article>
 
-    <article class="step-card {{ 'done' if active_groups_count > 0 else '' }}">
+    <article class="step-card {{ 'done' if active_groups_count > 0 and worker_status.running else '' }}">
       <div class="step-head">
         <span class="step-num">BƯỚC 3</span>
-        <span class="badge {{ 'badge-ok' if active_groups_count > 0 else 'badge-warn' }}">
-          {{ active_groups_count }} nhóm đang bật
+        <span class="badge {{ 'badge-ok' if worker_status.running else 'badge-warn' }}">
+          {{ 'Đang quét & gửi tự động' if worker_status.running else 'Đang tắt tự động' }}
         </span>
       </div>
-      <h3 class="step-title">Chọn Group &amp; Quét nền Real-Time</h3>
-      <p class="card-desc" style="margin: 0;">
-        <span class="badge {{ 'badge-ok' if worker_status.running else 'badge-neutral' }}">
-          {{ 'Đang quét nền Real-Time' if worker_status.running else 'Quét nền đang tắt' }}
-        </span>
-      </p>
+      <h3 class="step-title">Chọn Group &amp; Bật Quét / Gửi</h3>
       <p class="step-body">
-        Thêm hàng loạt Group Facebook muốn săn khách, chia đều cho các nick Sale và bật quét nền tự động theo thời gian
-        thực.
+        Đang bật <strong>{{ active_groups_count }} Group</strong>
+        {% if queued_tasks_count %} · <strong>{{ queued_tasks_count }} tác vụ đang chờ gửi</strong>{% endif %}.
+        Bật chạy nền để tự quét bài mới và gửi bình luận đã duyệt.
       </p>
       <div class="inline-row" style="gap: 6px;">
-        <a href="/leads" class="btn btn-sm">Quản lý Group &amp; Quét nền →</a>
+        <a href="/leads" class="btn btn-sm">Mở Săn khách →</a>
         <form method="post" action="/api/system/worker/toggle">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <input type="hidden" name="redirect_to" value="/">
           <input type="hidden" name="action" value="{{ 'stop' if worker_status.running else 'start' }}">
           <input type="hidden" name="interval_seconds" value="{{ worker_status.interval_seconds|int or 30 }}">
           <button type="submit" class="btn btn-sm {{ 'btn-danger' if worker_status.running else 'btn-ok' }}">
-            {{ 'Tắt quét' if worker_status.running else 'Bật quét nhanh' }}
+            {{ 'Tạm dừng' if worker_status.running else 'Bật chạy tự động' }}
           </button>
         </form>
       </div>
@@ -86,11 +87,14 @@ chat Chatwoot{% endblock %}
           {{ 'Đang hoạt động' if not stop_all else 'Đang tạm dừng' }}
         </span>
       </div>
-      <h3 class="step-title">Hộp chat Chatwoot &amp; Chạy thật</h3>
+      <h3 class="step-title">Đăng bài Group &amp; Hộp chat</h3>
       <p class="step-body">
-        Mọi tin nhắn từ 5 nick cá nhân &amp; Fanpage (và sau này Zalo, TikTok, Website) sẽ quy về Chatwoot.
+        Tìm máy trong kho để đăng bài lên Group/Fanpage, hoặc mở Chatwoot (Account #{{ chatwoot_account_id }}) để tư vấn và chốt đơn.
       </p>
-      <a href="/inbox" class="btn btn-sm">Xem Hộp chat Chatwoot →</a>
+      <div class="inline-row" style="gap: 6px;">
+        <a href="/publish" class="btn btn-sm">Đăng bài →</a>
+        <a href="/inbox" class="btn btn-sm">Hộp chat →</a>
+      </div>
     </article>
   </div>
 </section>
@@ -254,7 +258,7 @@ chat Chatwoot{% endblock %}
       </thead>
       <tbody>
         {% for item in recent_posts %}
-        {% set st = post_status_labels.get(item.post.status, {'label': item.post.status, 'badge': 'neutral'}) %}
+        {% set st = item.effective_status_meta %}
         <tr>
           <td data-label="Khách hàng">
             <strong>{{ item.post.author_name or item.post.author_id or 'Khách Facebook' }}</strong><br>
@@ -267,6 +271,9 @@ chat Chatwoot{% endblock %}
             <span class="badge badge-{{ st.badge }}">{{ st.label }}</span>
             {% if item.task_meta %}
             <br><span class="badge badge-{{ item.task_meta.badge }}" style="margin-top: 4px;">{{ item.task_meta.label }}</span>
+            {% endif %}
+            {% if item.task_error_human %}
+            <div class="error-hint-box">{{ item.task_error_human }}</div>
             {% endif %}
             {% if item.post.lead_score is not none %}
             <br><small style="color: var(--muted);">Độ phù hợp: <strong>{{ item.post.lead_score }}/100</strong></small>
@@ -288,7 +295,8 @@ chat Chatwoot{% endblock %}
               <form method="post" action="/api/discovered-posts/{{ item.post.id }}/approve-comment">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="redirect_to" value="/">
-                <button type="submit" class="btn btn-ok btn-sm btn-block">Duyệt &amp; Gửi</button>
+                <input type="hidden" name="dispatch_now" value="1">
+                <button type="submit" class="btn btn-ok btn-sm btn-block">{{ 'Gửi lại ngay' if item.is_retry else 'Duyệt & Gửi ngay' }}</button>
               </form>
               {% endif %}
               {% if item.can_skip %}

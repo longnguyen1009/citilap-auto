@@ -22,9 +22,9 @@ from app.api.auth import (
     verify_admin_auth,
     verify_admin_form_csrf,
 )
-from app.api.routes_ops import build_system_diagnostics
+from app.api.routes_ops import build_system_diagnostics, infer_catalog_brand
 from app.api.state import catalog_adapter, seed_initial_demo_data
-from app.api.templating import render_html
+from app.api.templating import POST_STATUS_LABELS, humanize_task_error, render_html
 from app.config import settings
 from app.core.engine import is_stop_all_enabled
 from app.core.kpi import compute_business_kpi_report, summarize_ai_token_usage
@@ -109,7 +109,7 @@ def _decorate_post_items(
         TaskStatus.SUCCEEDED.value: {"label": "Đã gửi thành công", "badge": "ok"},
         TaskStatus.UNCERTAIN.value: {"label": "Cần kiểm tra / Gửi lại", "badge": "danger"},
         TaskStatus.FAILED.value: {"label": "Gửi lỗi", "badge": "danger"},
-        TaskStatus.CANCELLED_STALE.value: {"label": "Đã hủy", "badge": "neutral"},
+        TaskStatus.CANCELLED_STALE.value: {"label": "Đã hủy — Bấm Gửi lại", "badge": "danger"},
         TaskStatus.BLOCKED_CATALOG_CHANGED.value: {"label": "Chặn do giá kho đổi", "badge": "danger"},
     }
     decorated: list[dict[str, Any]] = []
@@ -118,10 +118,37 @@ def _decorate_post_items(
         phones = extract_vn_phones(f"{p.content_text or ''} {p.author_name or ''}")
         latest_task = (tasks_by_post_id or {}).get(p.id)
         t_meta = task_status_meta.get(latest_task.status) if latest_task else None
+        task_error_human = (
+            humanize_task_error(latest_task.error_message)
+            if latest_task is not None and latest_task.error_message
+            else ""
+        )
+
+        # Truthful effective post status: never claim "Đã duyệt — Đang chờ gửi" when the latest task already failed/cancelled/uncertain!
+        effective_status_meta = POST_STATUS_LABELS.get(p.status, {"label": p.status, "badge": "neutral"})
+        is_retry = False
+        if p.status == DiscoveredPostStatus.NEW.value and latest_task is not None:
+            if latest_task.status == TaskStatus.SUCCEEDED.value:
+                effective_status_meta = POST_STATUS_LABELS[DiscoveredPostStatus.COMMENTED.value]
+            elif latest_task.status == TaskStatus.UNCERTAIN.value:
+                effective_status_meta = {"label": "Chưa xác nhận — Cần kiểm tra", "badge": "danger"}
+                is_retry = True
+            elif latest_task.status in (
+                TaskStatus.FAILED.value,
+                TaskStatus.CANCELLED_STALE.value,
+                TaskStatus.BLOCKED_CATALOG_CHANGED.value,
+            ):
+                effective_status_meta = {"label": "Gửi chưa thành công", "badge": "danger"}
+                is_retry = True
+
         can_approve = (
             p.status in (DiscoveredPostStatus.SHADOW_LOGGED.value, DiscoveredPostStatus.NEW.value)
             and bool(p.rendered_comment_text)
             and bool(p.fb_post_id)
+            and not (
+                latest_task is not None
+                and latest_task.status in (TaskStatus.PENDING.value, TaskStatus.LEASED.value, TaskStatus.SENDING.value, TaskStatus.SUCCEEDED.value)
+            )
         )
         can_skip = p.status not in (DiscoveredPostStatus.SKIPPED.value, DiscoveredPostStatus.COMMENTED.value)
         decorated.append(
@@ -130,9 +157,12 @@ def _decorate_post_items(
                 "group_name": grp.name if grp and grp.name else p.group_id,
                 "phones": phones,
                 "can_approve": can_approve,
+                "is_retry": is_retry,
                 "can_skip": can_skip,
                 "task": latest_task,
                 "task_meta": t_meta,
+                "task_error_human": task_error_human,
+                "effective_status_meta": effective_status_meta,
             }
         )
     return decorated
@@ -303,6 +333,12 @@ def overview_page(
         "heuristic_fallback": "Chế độ lọc nội bộ (Offline)",
     }
 
+    queued_tasks_count = (
+        db.query(Task)
+        .filter(Task.status.in_([TaskStatus.PENDING.value, TaskStatus.LEASED.value, TaskStatus.SENDING.value]))
+        .count()
+    )
+
     return render_html(
         request,
         "overview.html",
@@ -317,6 +353,9 @@ def overview_page(
             "total_sales_count": len(sale_profiles),
             "running_browsers_count": running_browsers_count,
             "active_groups_count": active_groups_count,
+            "queued_tasks_count": queued_tasks_count,
+            "chatwoot_configured": bool(settings.chatwoot_api_access_token.strip()),
+            "chatwoot_account_id": settings.chatwoot_account_id,
             "pending_posts_count": db.query(DiscoveredPost)
             .filter(DiscoveredPost.status == DiscoveredPostStatus.SHADOW_LOGGED.value)
             .count(),
@@ -670,6 +709,10 @@ def inbox_chatwoot_hub_page(
         else f"{str(request.base_url).rstrip('/')}/api/webhooks/chatwoot"
     )
 
+    sellable_items = catalog_adapter.get_sellable_items(limit=100)
+    catalog_stale = catalog_adapter.is_stale()
+    catalog_error = catalog_adapter.last_refresh_error
+
     return render_html(
         request,
         "inbox.html",
@@ -689,7 +732,9 @@ def inbox_chatwoot_hub_page(
             "chatwoot_webhook_auth_mode": settings.chatwoot_webhook_auth_mode,
             "webhook_url_hint": webhook_url_hint,
             "omnichannel_accounts": omnichannel_accounts,
-            "sellable_items": catalog_adapter.get_sellable_items(limit=100),
+            "sellable_items": sellable_items,
+            "catalog_stale": catalog_stale,
+            "catalog_error": catalog_error,
         },
         db=db,
         active_nav="inbox",
@@ -709,6 +754,8 @@ def publish_page(
     request: Request,
     db: Session = Depends(get_db),
 ) -> Response:
+    import json
+
     redir = _authorize_html_or_redirect(request)
     if redir is not None:
         return redir
@@ -718,9 +765,85 @@ def publish_page(
 
     accounts = db.query(Account).order_by(Account.id).all()
     groups = db.query(FacebookGroup).order_by(FacebookGroup.id).all()
-    sellable_items = catalog_adapter.get_sellable_items(limit=200)
+    groups_by_id = {g.id: g for g in groups}
+    sellable_items = catalog_adapter.get_sellable_items(limit=500)
     publish_plans = db.query(PublishPlan).order_by(PublishPlan.created_at.desc()).limit(40).all()
     templates = db.query(ContentTemplate).order_by(ContentTemplate.persona_id, ContentTemplate.id).all()
+
+    # Build lightweight brand list & JSON catalog payload for search-first product picker (never dump all cards into DOM)
+    catalog_brands_set: set[str] = set()
+    catalog_items_payload: list[dict[str, Any]] = []
+    for it in sellable_items:
+        brand = infer_catalog_brand(it.model_name, it.sku)
+        catalog_brands_set.add(brand)
+        catalog_items_payload.append(
+            {
+                "sku": it.sku,
+                "model_name": it.model_name,
+                "brand": brand,
+                "specs_summary": it.specs_summary,
+                "price_vnd": int(it.price_vnd or 0),
+                "battery_test": it.battery_test or "",
+            }
+        )
+
+    # Attach latest task status + humanized error to each publish plan
+    plan_ids = [pp.id for pp in publish_plans]
+    plan_tasks_by_id: dict[str, dict[str, Any]] = {}
+    if plan_ids:
+        pub_tasks = (
+            db.query(Task)
+            .filter(Task.publish_plan_id.in_(plan_ids))
+            .order_by(Task.created_at.desc())
+            .all()
+        )
+        task_meta_map = {
+            TaskStatus.PENDING.value: {"label": "Đang chờ đăng", "badge": "info"},
+            TaskStatus.LEASED.value: {"label": "Đang mở Group...", "badge": "warn"},
+            TaskStatus.SENDING.value: {"label": "Đang đăng bài...", "badge": "warn"},
+            TaskStatus.SUCCEEDED.value: {"label": "Đã đăng lên Facebook", "badge": "ok"},
+            TaskStatus.UNCERTAIN.value: {"label": "Cần kiểm tra trên Group", "badge": "danger"},
+            TaskStatus.FAILED.value: {"label": "Đăng lỗi", "badge": "danger"},
+            TaskStatus.CANCELLED_STALE.value: {"label": "Đã hủy", "badge": "danger"},
+            TaskStatus.BLOCKED_CATALOG_CHANGED.value: {"label": "Chặn do kho đổi", "badge": "danger"},
+        }
+        for t in pub_tasks:
+            if t.publish_plan_id and t.publish_plan_id not in plan_tasks_by_id:
+                plan_tasks_by_id[t.publish_plan_id] = {
+                    "task": t,
+                    "meta": task_meta_map.get(t.status, {"label": t.status, "badge": "neutral"}),
+                    "error_human": humanize_task_error(t.error_message) if t.error_message else "",
+                    "can_retry": t.status
+                    in (
+                        TaskStatus.FAILED.value,
+                        TaskStatus.UNCERTAIN.value,
+                        TaskStatus.CANCELLED_STALE.value,
+                        TaskStatus.BLOCKED_CATALOG_CHANGED.value,
+                    ),
+                }
+
+    # Live Sale browser & mode readiness map for publish guidance
+    account_readiness: dict[str, dict[str, Any]] = {}
+    for acc in accounts:
+        st = supervisor.get_account_session_state(acc.id) if acc.channel_type == ChannelType.PERSONAL.value else {}
+        account_readiness[acc.id] = {
+            "channel_type": acc.channel_type,
+            "name": acc.name or acc.id,
+            "group_mode": acc.group_mode,
+            "stop_flag": bool(acc.stop_flag),
+            "status": acc.status,
+            "browser_running": bool(st.get("browser_running")),
+            "login_state": st.get("login_state", "NOT_LOGGED_IN"),
+        }
+
+    pending_publish_tasks = (
+        db.query(Task)
+        .filter(
+            Task.publish_plan_id.isnot(None),
+            Task.status.in_([TaskStatus.PENDING.value, TaskStatus.LEASED.value, TaskStatus.SENDING.value]),
+        )
+        .count()
+    )
 
     return render_html(
         request,
@@ -728,8 +851,16 @@ def publish_page(
         {
             "accounts": accounts,
             "groups": groups,
+            "groups_by_id": groups_by_id,
             "sellable_items": sellable_items,
+            "total_sellable_count": len(sellable_items),
+            "catalog_brands": sorted(catalog_brands_set),
+            "catalog_items_json": json.dumps(catalog_items_payload, ensure_ascii=False).replace("<", "\\u003c"),
+            "sample_item": sellable_items[0] if sellable_items else None,
             "publish_plans": publish_plans,
+            "plan_tasks_by_id": plan_tasks_by_id,
+            "pending_publish_tasks": pending_publish_tasks,
+            "account_readiness_json": json.dumps(account_readiness, ensure_ascii=False).replace("<", "\\u003c"),
             "templates": templates,
         },
         db=db,

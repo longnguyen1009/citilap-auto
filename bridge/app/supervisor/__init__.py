@@ -14,13 +14,13 @@ from typing import Any, Callable, Protocol
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.core.engine import mark_account_checkpoint
+from app.core.engine import mark_account_checkpoint, mark_account_restricted
 from app.core.models import AuditLog, utcnow
 from app.notify import notifier
 
 # Versioned Selector Registry for Facebook Group & Personal Messenger
 SELECTOR_REGISTRY_V1: dict[str, Any] = {
-    "version": "sel_v1.2_20261121",
+    "version": "sel_v1.3_20261124",
     "checkpoint_patterns": [
         "/checkpoint/",
         "security_check",
@@ -29,6 +29,18 @@ SELECTOR_REGISTRY_V1: dict[str, Any] = {
         "e2ee_pin_prompt",
         "Nhập mã bảo mật",
         "Xác nhận danh tính của bạn",
+    ],
+    "facebook_restriction_patterns": [
+        "bạn tạm thời bị chặn",
+        "you're temporarily blocked",
+        "you’re temporarily blocked",
+        "chúng tôi hạn chế tần suất bạn",
+        "we restrict how often you can post, comment",
+        "we restrict certain activity to protect our community",
+        "hành động này đã bị chặn",
+        "action blocked",
+        "bình luận của bạn vi phạm tiêu chuẩn cộng đồng",
+        "your comment goes against our community standards",
     ],
     "facebook_group": {
         "feed_article": "div[role='feed'] div[role='article']",
@@ -400,7 +412,6 @@ class PlaywrightSupervisor:
                 launch_args = [
                     "--no-first-run",
                     "--no-default-browser-check",
-                    "--disable-blink-features=AutomationControlled",
                 ]
                 channels_to_try: list[str | None] = [
                     settings.playwright_channel or "chrome",
@@ -767,6 +778,38 @@ class PlaywrightSupervisor:
                 )
                 return True
         return False
+
+    def inspect_dom_for_facebook_restriction(
+        self,
+        session: Session,
+        account_id: str,
+        page_text_snippet: str = "",
+    ) -> str | None:
+        """
+        Detect Facebook soft rate-limit, temporary block, or Community Standards warning banners
+        in the page DOM. Immediately transitions account to `RESTRICTED` (`stop_flag=True`),
+        cancels pending tasks, and alerts the owner to let the account rest 24-48h.
+        """
+        if not page_text_snippet:
+            return None
+        lowered = page_text_snippet.lower()
+        for pat in SELECTOR_REGISTRY_V1.get("facebook_restriction_patterns", ()):
+            if pat.lower() in lowered:
+                mark_account_restricted(
+                    session,
+                    account_id=account_id,
+                    reason=f"Facebook restriction banner: {pat}",
+                )
+                notifier.send_alert(
+                    title=f"CẢNH BÁO FACEBOOK HẠN CHẾ TÍNH NĂNG ({account_id})",
+                    body=(
+                        f"Tài khoản `{account_id}` gặp thông báo hạn chế từ Facebook (`{pat}`).\n"
+                        "Hệ thống đã TỰ ĐỘNG TẠM DỪNG tài khoản (`RESTRICTED`) và hủy hàng đợi AI "
+                        "để bảo vệ nick không bị khóa nặng hơn. Khuyến nghị cho tài khoản nghỉ 24–48h."
+                    ),
+                )
+                return pat
+        return None
 
     def run_canary_selector_check(
         self,

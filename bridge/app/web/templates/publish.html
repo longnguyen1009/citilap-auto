@@ -4,15 +4,25 @@
 {% block page_subtitle %}Chọn máy trực tiếp từ danh sách còn hàng — hệ thống tự kiểm giá và cấu hình chính xác{% endblock %}
 
 {% block content %}
-  <!-- Tạo bài đăng trực quan bằng checkbox chọn máy -->
+  <!-- Hướng dẫn nhanh 3 bước cho người mới -->
+  <div class="alert alert-info" role="note">
+    <div>
+      <strong>Quy trình đăng bài 3 bước:</strong>
+      <strong>①</strong> Chọn nơi đăng (Group / Fanpage) và nick phụ trách →
+      <strong>②</strong> Tìm &amp; lọc 1–3 mẫu laptop cần bán (không hiện tràn lan toàn bộ kho) →
+      <strong>③</strong> Bấm <strong>Tạo &amp; Đăng ngay</strong> (nhớ mở cửa sổ Chrome cho nick Sale trước khi đăng Group).
+    </div>
+  </div>
+
+  <!-- Tạo bài đăng trực quan bằng bộ lọc tìm kiếm sản phẩm -->
   <section class="card" aria-labelledby="create-post-heading">
     <div class="card-header">
       <div>
         <h2 id="create-post-heading" class="card-title">Tạo bài đăng mới từ Kho máy còn hàng</h2>
-        <p class="card-desc">Tick chọn 1–3 mẫu laptop sẵn hàng bên dưới. Hệ thống tự ghép giá, cấu hình, tình trạng pin đúng theo Catalog và đưa vào hàng đợi.</p>
+        <p class="card-desc">Tìm và chọn 1–3 mẫu laptop sẵn hàng từ {{ total_sellable_count }} máy <code>CON_HANG</code>. Hệ thống tự ghép giá, cấu hình, tình trạng pin chuẩn xác theo kho.</p>
       </div>
       <div class="inline-row" style="gap: 8px;">
-        <span id="sku-selected-count" class="badge badge-info">Đã chọn 0 máy</span>
+        <span id="sku-selected-count" class="badge badge-info" role="status" aria-live="polite">Đã chọn 0 máy</span>
         <form method="post" action="/api/catalog/refresh">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <input type="hidden" name="redirect_to" value="/publish">
@@ -21,73 +31,143 @@
       </div>
     </div>
 
-    <form method="post" action="/api/publish-plans/create">
+    <form id="publish-create-form" method="post" action="/api/publish-plans/create" aria-labelledby="create-post-heading">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <input type="hidden" name="redirect_to" value="/publish">
       <input type="hidden" id="skus-csv-input" name="skus_csv" value="">
 
-      <div class="form-grid">
-        <div class="field">
-          <label for="pub-account">Tài khoản đăng bài</label>
-          <select id="pub-account" name="account_id">
-            {% for acc in accounts %}
-              <option value="{{ acc.id }}">{{ acc.name or acc.id }} ({{ 'Fanpage' if acc.channel_type == 'FANPAGE' else 'Sale cá nhân' }})</option>
-            {% endfor %}
-          </select>
-        </div>
+      <div class="publish-step-block">
+        <div class="publish-step-label">Bước 1 · Chọn nơi đăng &amp; nick phụ trách</div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="pub-target-type">Nơi đăng</label>
+            <select id="pub-target-type" name="target_type">
+              <option value="GROUP" selected>Đăng lên Group Facebook (qua Chrome Sale)</option>
+              <option value="PAGE">Đăng lên Fanpage chính (Meta API)</option>
+            </select>
+          </div>
 
-        <div class="field">
-          <label for="pub-target-type">Nơi đăng</label>
-          <select id="pub-target-type" name="target_type">
-            <option value="GROUP">Đăng lên Group Facebook</option>
-            <option value="PAGE">Đăng lên Fanpage (Meta API)</option>
-          </select>
-        </div>
+          <div class="field">
+            <label for="pub-target-id">Group / Fanpage đích</label>
+            <select id="pub-target-id" name="target_id">
+              {% for g in groups %}
+                <option
+                  value="{{ g.id }}"
+                  data-target-kind="GROUP"
+                  data-assigned-account="{{ g.assigned_account_id or '' }}"
+                  data-allow-post="{{ '1' if g.allow_post else '0' }}"
+                >{{ g.name }} ({{ g.assigned_account_id or 'Dùng chung' }}{% if not g.allow_post %} · Đang tắt đăng bài{% endif %})</option>
+              {% endfor %}
+              <option value="fanpage_main" data-target-kind="PAGE" data-assigned-account="acc_fanpage_main" data-allow-post="1">Fanpage Chính CitiLap</option>
+            </select>
+          </div>
 
-        <div class="field">
-          <label for="pub-target-id">Group / Page đích</label>
-          <select id="pub-target-id" name="target_id">
-            {% for g in groups %}
-              <option value="{{ g.id }}">{{ g.name }} ({{ g.assigned_account_id or 'chưa gán' }})</option>
-            {% endfor %}
-            <option value="fanpage_main">Fanpage Chính CitiLap</option>
-          </select>
+          <div class="field">
+            <label for="pub-account">Tài khoản đăng bài</label>
+            <select id="pub-account" name="account_id">
+              {% for acc in accounts %}
+                {% if acc.channel_type in ['PERSONAL', 'FANPAGE'] %}
+                <option value="{{ acc.id }}" data-acc-channel="{{ acc.channel_type }}">
+                  {{ acc.name or acc.id }} ({{ 'Fanpage' if acc.channel_type == 'FANPAGE' else 'Sale cá nhân' }})
+                </option>
+                {% endif %}
+              {% endfor %}
+            </select>
+          </div>
         </div>
+        <div id="publish-readiness-hint" class="alert alert-warn" role="status" aria-live="polite" style="margin-top: 10px; margin-bottom: 0;" hidden></div>
       </div>
 
-      <div style="margin-top: 14px;">
-        <div class="inline-row" style="justify-content: space-between; margin-bottom: 8px; gap: 10px;">
-          <label for="sku-search-input" style="margin: 0; font-size: 12.5px; font-weight: 700; color: var(--muted);">
-            Chọn máy đang sẵn hàng ({{ sellable_items|length }} máy):
-          </label>
-          <input
-            type="search"
-            id="sku-search-input"
-            placeholder="Tìm theo tên máy, SKU, cấu hình..."
-            autocomplete="off"
-            style="max-width: 280px;"
-          >
+      <div class="publish-step-block" style="margin-top: 16px;" id="sku-picker-root" data-total-stock="{{ total_sellable_count }}">
+        <div class="publish-step-label">Bước 2 · Tìm &amp; lọc sản phẩm để đưa vào bài đăng (tối đa 3 máy)</div>
+
+        <!-- Khay sản phẩm đã chọn -->
+        <div id="sku-selected-tray" class="selected-sku-tray" aria-live="polite" hidden></div>
+
+        <!-- Bộ lọc tìm kiếm sản phẩm (KHÔNG hiển thị tràn lan toàn bộ kho) -->
+        <search class="sku-filter-bar" aria-label="Bộ lọc tìm kiếm sản phẩm trong kho">
+          <div class="field" style="flex: 2; min-inline-size: 220px;">
+            <label for="sku-search-input">Tìm tên máy, mã SKU, CPU, RAM, card đồ họa</label>
+            <input
+              type="search"
+              id="sku-search-input"
+              placeholder="VD: ThinkPad T14, Legion RTX, Dell i5, MacBook M1..."
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+            >
+          </div>
+
+          <div class="field" style="flex: 1; min-inline-size: 145px;">
+            <label for="sku-brand-filter">Hãng laptop</label>
+            <select id="sku-brand-filter">
+              <option value="">Tất cả hãng ({{ catalog_brands|length }})</option>
+              {% for b in catalog_brands %}
+                <option value="{{ b }}">{{ b }}</option>
+              {% endfor %}
+            </select>
+          </div>
+
+          <div class="field" style="flex: 1; min-inline-size: 155px;">
+            <label for="sku-price-filter">Tầm giá</label>
+            <select id="sku-price-filter">
+              <option value="">Mọi tầm giá</option>
+              <option value="under_10">Dưới 10 triệu</option>
+              <option value="10_15">10 – 15 triệu</option>
+              <option value="15_20">15 – 20 triệu</option>
+              <option value="over_20">Trên 20 triệu</option>
+            </select>
+          </div>
+
+          <div class="field" style="flex: 0 0 auto; align-self: end;">
+            <button type="button" id="sku-clear-filter-btn" class="btn btn-sm" hidden>Xóa lọc</button>
+          </div>
+        </search>
+
+        <!-- Nút lọc nhanh cho người mới -->
+        <div class="inline-row" style="gap: 6px; margin-top: 8px; flex-wrap: wrap;" aria-label="Gợi ý lọc nhanh">
+          <span style="font-size: 12px; color: var(--muted);">Lọc nhanh:</span>
+          <button type="button" class="btn btn-sm" data-sku-quick-price="under_10">Dưới 10tr</button>
+          <button type="button" class="btn btn-sm" data-sku-quick-price="10_15">10–15tr</button>
+          <button type="button" class="btn btn-sm" data-sku-quick-q="rtx">Gaming / RTX</button>
+          <button type="button" class="btn btn-sm" data-sku-quick-brand="Lenovo">Lenovo / ThinkPad</button>
+          <button type="button" class="btn btn-sm" data-sku-quick-brand="Dell">Dell</button>
+          <button type="button" class="btn btn-sm" data-sku-quick-brand="Apple / MacBook">MacBook</button>
         </div>
-        <div class="sku-grid">
-          {% for item in sellable_items %}
-          <label class="sku-option" data-sku-option data-sku-search="{{ (item.model_name ~ ' ' ~ item.sku ~ ' ' ~ item.specs_summary ~ ' ' ~ item.price_vnd)|lower }}">
-            <input type="checkbox" data-sku-checkbox value="{{ item.sku }}" {% if loop.index == 1 %}checked{% endif %}>
+
+        <div id="sku-search-status" role="status" aria-live="polite" style="font-size: 12.5px; color: var(--muted); margin-top: 10px;">
+          Nhập từ khóa hoặc chọn Hãng / Tầm giá ở trên để tìm trong <strong>{{ total_sellable_count }}</strong> mẫu laptop đang sẵn hàng.
+        </div>
+
+        <!-- Khung kết quả lọc (chỉ hiển thị tối đa 8 máy khớp bộ lọc — KHÔNG đổ hết cả kho ra UI) -->
+        <div id="sku-results-grid" class="sku-grid" hidden>
+          {% if sample_item %}
+          <label class="sku-option" data-sku-option data-sku-search="{{ (sample_item.model_name ~ ' ' ~ sample_item.sku ~ ' ' ~ sample_item.specs_summary ~ ' ' ~ sample_item.price_vnd)|lower }}" hidden>
+            <input type="checkbox" data-sku-checkbox value="{{ sample_item.sku }}">
             <div>
-              <div style="font-weight: 700; font-size: 13px;">{{ item.model_name }}</div>
-              <div style="font-size: 12px; color: var(--muted);">{{ item.specs_summary }}</div>
-              <div style="font-size: 12px; margin-top: 4px;">
-                <strong style="color: var(--ok-text);">{{ item.price_vnd|vnd }}</strong>
-                · <span>{{ item.battery_test or 'Chưa đo pin' }}</span>
-                · <code>{{ item.sku }}</code>
-              </div>
+              <div style="font-weight: 700; font-size: 13px;">{{ sample_item.model_name }}</div>
+              <div style="font-size: 12px; color: var(--muted);">{{ sample_item.specs_summary }}</div>
             </div>
           </label>
-          {% endfor %}
+          {% endif %}
         </div>
+
+        <div id="sku-load-more-wrap" style="margin-top: 8px;" hidden>
+          <button type="button" id="sku-load-more-btn" class="btn btn-sm">Xem thêm kết quả</button>
+        </div>
+
+        <script type="application/json" id="catalog-items-data">{{ catalog_items_json|safe }}</script>
+        <script type="application/json" id="publish-account-readiness-data">{{ account_readiness_json|safe }}</script>
       </div>
 
-      <div style="margin-top: 14px;">
-        <button type="submit" class="btn btn-ok">Tạo bài đăng &amp; Đưa vào hàng đợi</button>
+      <div class="publish-step-block" style="margin-top: 16px;">
+        <div class="publish-step-label">Bước 3 · Tạo bài &amp; Đăng lên Facebook</div>
+        <div class="inline-row" style="gap: 10px;">
+          <button type="submit" name="dispatch_now" value="1" class="btn btn-ok">Tạo bài &amp; Đăng ngay lên Facebook</button>
+          <button type="submit" name="dispatch_now" value="0" class="btn btn-primary">Chỉ tạo bài &amp; Đưa vào hàng đợi</button>
+          <span style="font-size: 12px; color: var(--muted);">Hệ thống luôn kiểm giá lại trên Google Sheets trước khi đăng.</span>
+        </div>
       </div>
     </form>
   </section>
@@ -97,12 +177,14 @@
     <div class="card-header">
       <div>
         <h2 id="plans-heading" class="card-title">Lịch sử &amp; Trạng thái bài đăng ({{ publish_plans|length }})</h2>
-        <p class="card-desc">Theo dõi bài chờ duyệt, đã duyệt hoặc bị từ chối trên Group/Fanpage.</p>
+        <p class="card-desc">Theo dõi tiến trình gửi lên Group/Fanpage, xem lý do lỗi nếu có và bấm đăng lại trong 1 chạm.</p>
       </div>
       <form method="post" action="/api/publish/dispatch-now">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="redirect_to" value="/publish">
-        <button type="submit" class="btn btn-primary btn-sm">Chạy đăng bài đang chờ ngay</button>
+        <button type="submit" class="btn btn-primary btn-sm">
+          Chạy đăng bài đang chờ ngay{% if pending_publish_tasks %} ({{ pending_publish_tasks }}){% endif %}
+        </button>
       </form>
     </div>
 
@@ -113,14 +195,16 @@
           <tr>
             <th>Mã kế hoạch &amp; Tài khoản</th>
             <th>Đích đăng</th>
-            <th>Trạng thái</th>
+            <th>Trạng thái &amp; Tiến trình gửi</th>
             <th>Nội dung đã kiểm giá</th>
-            <th>Cập nhật duyệt bài</th>
+            <th>Thao tác</th>
           </tr>
         </thead>
         <tbody>
           {% for pp in publish_plans %}
           {% set pst = publish_status_labels.get(pp.status, {'label': pp.status, 'badge': 'neutral'}) %}
+          {% set pt = plan_tasks_by_id.get(pp.id) %}
+          {% set tgt_grp = groups_by_id.get(pp.target_id) %}
           <tr>
             <td data-label="Kế hoạch">
               <code>{{ pp.id }}</code><br>
@@ -128,10 +212,16 @@
             </td>
             <td data-label="Đích đăng">
               <span class="badge badge-neutral">{{ 'Group' if pp.target_type == 'GROUP' else 'Fanpage' }}</span><br>
-              <code>{{ pp.target_id }}</code>
+              <small>{{ tgt_grp.name if tgt_grp else pp.target_id }}</small>
             </td>
             <td data-label="Trạng thái">
               <span class="badge badge-{{ pst.badge }}">{{ pst.label }}</span>
+              {% if pt %}
+                <br><span class="badge badge-{{ pt.meta.badge }}" style="margin-top: 4px;">Hàng đợi: {{ pt.meta.label }}</span>
+                {% if pt.error_human %}
+                  <div class="error-hint-box">{{ pt.error_human }}</div>
+                {% endif %}
+              {% endif %}
             </td>
             <td data-label="Nội dung">
               <div class="pre-box">{{ pp.rendered_text[:280] }}</div>
@@ -147,8 +237,16 @@
               </details>
               {% endif %}
             </td>
-            <td data-label="Cập nhật">
+            <td data-label="Thao tác">
               <div style="display: flex; flex-direction: column; gap: 6px;">
+                {% if pt and pt.can_retry %}
+                <form method="post" action="/api/publish-plans/{{ pp.id }}/retry">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="redirect_to" value="/publish">
+                  <input type="hidden" name="dispatch_now" value="1">
+                  <button type="submit" class="btn btn-ok btn-sm btn-block">Đăng lại ngay</button>
+                </form>
+                {% endif %}
                 <form method="post" action="/api/publish-plans/{{ pp.id }}/state" class="inline-row">
                   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                   <input type="hidden" name="redirect_to" value="/publish">
