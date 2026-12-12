@@ -89,6 +89,37 @@
       <h2>Hiệu quả tư vấn</h2>
       <p>Toàn cửa hàng · 30 ngày gần nhất · Tỷ lệ chốt chỉ tính trên hội thoại đã có kết quả.</p>
     </header>
+    <details class="sales-tile">
+      <summary style="cursor:pointer"><strong>Kiểm soát AI Sale · {{ controls.rows|length }} tài khoản</strong>
+        {% if controls.stopped %} · Đang dừng toàn hệ thống{% endif %}
+      </summary>
+      <p>Chế độ này chỉ giới hạn quyền gửi hiện có. Chọn “Theo cấu hình hiện tại” để gỡ giới hạn bổ sung.</p>
+      <p><strong>Sale duyệt</strong> giữ lại câu trả lời để kiểm tra.
+        <strong>Tự động có điều kiện</strong> yêu cầu ít nhất 95/100 điểm, đúng mẫu còn hàng và ngữ cảnh mới nhất.
+        Cả hai chế độ đều yêu cầu Sale duyệt tin chăm sóc lại.</p>
+      <p>Đổi chế độ sẽ chặn tin AI đang chờ từ cấu hình cũ. Tin đã bắt đầu gửi không thể thu hồi.</p>
+      <div class="sales-grid">
+        {% for row in controls.rows %}
+        {% set acc = row.account %}
+        <form method="post" action="/api/brain/sales/control" class="sales-tile">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="account_id" value="{{ acc.id }}">
+          <input type="hidden" name="expected" value="{{ row.expected }}">
+          <strong>{{ acc.name }}</strong>
+          <small>{{ acc.channel_type }} · {{ acc.messenger_mode }}
+            {% if controls.stopped or acc.stop_flag or acc.status != 'ACTIVE' %} · Đang dừng
+            {% elif acc.messenger_mode != 'AI_AUTO' %} · Chưa bật tự gửi{% endif %}
+          </small>
+          <select aria-label="Chế độ gửi của {{ acc.name }}" name="mode" style="width:100%">
+            {% for key, label in controls.modes.items() %}
+            <option value="{{ key }}" {% if row.mode == key %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+          <button type="submit" class="btn">Lưu chế độ</button>
+        </form>
+        {% else %}<p>Chưa có tài khoản.</p>{% endfor %}
+      </div>
+    </details>
     {% set report = sales.report %}
     {% set ai = report.ai %}
     <div class="sales-grid">

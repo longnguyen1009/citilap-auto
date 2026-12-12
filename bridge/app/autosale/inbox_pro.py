@@ -1656,6 +1656,8 @@ def humanize_ai_failure_reason(raw_error: str) -> str:
     """Translate internal AI failure/handoff codes into clear operator-facing Vietnamese status."""
     raw = (raw_error or "").strip()
     upper = raw.upper()
+    if "INBOX_V5_" in upper:
+        return "Đã chặn tự gửi. Sale kiểm tra lại chế độ gửi, tin mới và thông tin kho."
     if "BLOCKED_SALES_REVIEW:" in upper:
         return "Cần Sale xử lý · " + raw.split("BLOCKED_SALES_REVIEW:", 1)[-1][:160]
     if "BRAIN_DRAFT_REVIEW" in upper:
@@ -2548,6 +2550,8 @@ def build_living_customer_memory(db: Session, conv: Conversation) -> dict[str, A
     from app.brain.customer_profiles import get_customer_profile_context
     from app.autosale.advisor_memory import boundary
 
+    from app.autosale.inbox_control import mode_for
+
     marker = boundary(db, conv.id)
     facts = customer_sales_facts(db, conv.id)
     waiting = bool(marker and not db.query(Message.id).filter(
@@ -2561,6 +2565,7 @@ def build_living_customer_memory(db: Session, conv: Conversation) -> dict[str, A
         "lead_outcome": conv.lead_outcome or "OPEN",
         "order_code": conv.order_code or "",
         "sales_facts": facts, "awaiting_new_turn": waiting,
+        "v5_mode": mode_for(db, conv.account_id),
         "living_conversation_context": "" if marker or facts.get("fresh_start") else (
             get_customer_profile_context(db, conv.id)[:4200]),
     }

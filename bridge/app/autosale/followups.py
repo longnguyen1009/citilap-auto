@@ -468,8 +468,11 @@ def process_due_followups(
                 )
                 .scalar_one_or_none()
             )
+            from app.autosale.inbox_control import mode_for
+
             can_auto_queue = (
                 autonomous_send
+                and mode_for(db, conv.account_id) == "inherit"
                 and not review_only
                 and not stop_all
                 and acc is not None

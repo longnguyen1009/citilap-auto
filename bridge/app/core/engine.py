@@ -1345,6 +1345,16 @@ def authorize_dispatch(
                 session.commit()
                 return False, "POLICY_VERSION_MISMATCH"
 
+    if task.type == TaskType.MESSENGER_SEND.value and task.origin == TaskOrigin.AI.value:
+        from app.autosale.inbox_control import dispatch_block
+
+        block = dispatch_block(session, task, conv if task.conversation_id else None)
+        if block:
+            task.status = TaskStatus.CANCELLED_STALE.value
+            task.error_message = block
+            session.commit()
+            return False, block
+
     # 5. Group AI gate (IMP-02 + IMP-03): allowlist AI_AUTO, fresh locked Group permissions,
     #    account assignment, and stable author ID requirement for GROUP_COMMENT
     stable_author_id: str | None = None

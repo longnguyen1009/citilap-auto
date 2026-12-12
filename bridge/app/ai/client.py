@@ -1835,6 +1835,10 @@ class StatelessAIOrchestrator:
                 if snap is not None:
                     assessed.extend(snap.items_by_sku[s].commercial_fingerprint() for s in sap_ve_skus)
                 quality = review(guidance, reply_txt, assessed, history=conversation_history)
+                from app.autosale.inbox_control import restrict_reply
+
+                restrict_reply(prior.get("v5_mode", "inherit"), guidance, quality, assessed,
+                               prior.get("lead_outcome", "OPEN"))
                 quality["round"] = round_idx
                 att_ref["sales_route"] = quality["route"]
                 att_ref["sales_score"] = quality["score"]

@@ -89,6 +89,7 @@ def second_brain_page(
     if db.query(Account).count() == 0:
         seed_initial_demo_data(db)
 
+    from app.autosale.inbox_control import panel
     from app.autosale.sales_coach import dashboard
 
     valid_tabs = ("graph", "files", "learn", "reason", "skills", "profiles", "sales")
@@ -140,6 +141,7 @@ def second_brain_page(
         "brain.html",
         {
             "active_tab": active_tab,
+            "controls": panel(db) if active_tab == "sales" else {},
             "sales": dashboard(db) if active_tab == "sales" else {},
             "active_brain": active_brain,
             "brains": brains,
@@ -288,6 +290,25 @@ def stock_action(
         db.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"ok": True}
+
+
+@router.post("/api/brain/sales/control")
+def sales_control(
+    request: Request, account_id: str = Form(...), mode: str = Form(...), expected: str = Form(...),
+    csrf_token: str | None = Form(None), _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.autosale.inbox_control import configure
+
+    verify_admin_form_csrf(request, csrf_token)
+    target = "/brain?tab=sales"
+    try:
+        changed = configure(db, account_id, mode, expected)
+        db.commit()
+    except ValueError as exc:
+        db.rollback()
+        return _redirect_flash(target, str(exc), kind="danger")
+    return _redirect_flash(target, "Đã cập nhật chế độ gửi." if changed else "Chế độ gửi không đổi.")
 
 
 @router.post("/api/brain/sales/examples")
