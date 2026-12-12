@@ -343,7 +343,7 @@ def process_due_followups(
     snap = catalog_adapter.prepare_snapshot()
     catalog_stale = snap is None or catalog_adapter.is_stale()
     policy_version = snap.policy_version if snap is not None else catalog_adapter.policy_version
-    sellable_items = [] if catalog_stale else catalog_adapter.get_sellable_items(limit=5)
+    sellable_items = [] if catalog_stale else catalog_adapter.get_sellable_items(limit=500)
 
     now = utcnow()
     candidates = db.execute(
@@ -374,7 +374,8 @@ def process_due_followups(
             )
             from app.autosale.inbox_pro import customer_sales_facts
 
-            if conv is not None and customer_sales_facts(db, conv.id).get("opt_out"):
+            facts = customer_sales_facts(db, conv.id) if conv is not None else {}
+            if facts.get("opt_out"):
                 cancel_followups_for_conversation(db, conversation_id=conv.id, reason="CUSTOMER_OPT_OUT")
                 continue
             if catalog_stale and conv is not None and conv.lead_outcome not in ("WON", "LOST"):
@@ -422,13 +423,41 @@ def process_due_followups(
                 processed.append({"id": row.id, "action": "CANCELLED"})
                 continue
 
+            from app.autosale.sales_coach import latest_question
+            from app.brain.sales_coach import followup_copy, ranked
+
+            latest = latest_question(db, conv.id)
+            guidance, choices = ranked(facts, latest, sellable_items)
+            copy = followup_copy(guidance, row.step_number)
+            if not copy:
+                row.status = "CANCELLED_MANUAL"
+                row.cancel_reason = "CONTEXT_" + guidance["intent_hint"].upper()
+                row.updated_at = utcnow()
+                db.commit()
+                processed.append({"id": row.id, "action": "CANCELLED"})
+                continue
+
+            # Preserve legacy imported schedules without any customer history.
+            legacy = not latest and not facts
+            review_only = not legacy and (
+                not choices or guidance["intent_hint"] in ("trust", "finance", "price_objection")
+                or bool(facts.get("target") and choices[0].price_vnd > facts["target"])
+            )
             draft_text, skus, snapshot_map, eff_policy_v = _compose_followup_message(
                 conv,
                 row.step_number,
                 catalog_adapter,
-                sellable_items=sellable_items,
+                sellable_items=sellable_items if legacy else ([] if review_only else choices),
                 policy_version=policy_version,
             )
+
+            if not legacy:
+                if review_only:
+                    draft_text = copy
+                else:
+                    item = choices[0]
+                    price = f"{item.price_vnd:,}đ".replace(",", ".")
+                    draft_text = f"Bên CitiLap đang có {item.model_name} ({item.specs_summary}) giá {price}. {copy}"
 
             stop_all = is_stop_all_enabled(db)
             acc = (
@@ -441,6 +470,7 @@ def process_due_followups(
             )
             can_auto_queue = (
                 autonomous_send
+                and not review_only
                 and not stop_all
                 and acc is not None
                 and acc.status == AccountStatus.ACTIVE.value

@@ -4013,6 +4013,7 @@
       }
       if (isSwitching) {
         toggleFind(false);
+        renderSalesCoach(null);
         if (facts) {
           facts.hidden = true;
           $("#pk-fact-values").replaceChildren();
@@ -4288,6 +4289,53 @@
       }
     };
 
+    function renderSalesCoach(card, cid) {
+      const panel = $("#pk-sales-coach");
+      if (!panel) return;
+      panel.replaceChildren();
+      panel.hidden = !card;
+      if (!card) return;
+      const add = (tag, label, parent = panel) => {
+        const node = document.createElement(tag);
+        node.textContent = label;
+        parent.appendChild(node);
+        return node;
+      };
+      const money = n => Number(n).toLocaleString("vi-VN") + " đ";
+      const action = (parent, label, instruction) => {
+        const btn = add("button", label, parent);
+        btn.type = "button";
+        btn.className = "btn btn-sm";
+        btn.addEventListener("click", () => {
+          if (!panel.contains(btn) || cid !== selectedConvId || !isConvReadyForSend(cid)) return;
+          runGuidedAiDraft({ explicitInstruction: instruction });
+        });
+        return btn;
+      };
+      const head = add("header", "");
+      add("small", "TRỢ LÝ SALE", head);
+      add("strong", card.stage, head);
+      if (card.budget) add("b", (card.hard_limit ? "Tối đa " : "Khoảng ") + money(card.budget));
+      if (card.concern && !card.blocked) add("small", "Khách từng lưu ý · " + card.concern);
+      add("div", card.next);
+      if (card.blocked) return;
+      if (card.stale) add("small", "Chờ kho cập nhật để gợi ý máy.");
+      else if (card.choices?.length) {
+        add("small", "Chọn máy để soạn nháp và kiểm tra lại giá");
+        for (const item of card.choices) {
+          const btn = action(panel, item.model,
+            "Kiểm tra lại SKU " + item.sku + " trong kho. Nếu phù hợp, nêu một lợi ích và một điểm cần cân nhắc theo nhu cầu khách. Không tự đổi mẫu.");
+          btn.classList.add("coach-model");
+          add("b", money(item.price), btn);
+          add("small", item.sku + " · " + (item.specs || ""), btn);
+        }
+      } else add("small", "Chưa đủ thông tin hoặc chưa có máy khớp trong kho.");
+      const actions = add("footer", "");
+      action(actions, "Nháp tư vấn", card.next);
+      action(actions, "Gỡ băn khoăn", "Bám vào điều khách thực sự lo, đưa cách kiểm chứng. Không hứa giảm giá hay cam kết chưa xác minh.");
+      if (card.follow) action(actions, "Nháp chăm sóc", "Viết tin chăm sóc ngắn theo cuộc trò chuyện. Gợi ý nếu phù hợp: " + card.follow);
+    }
+
     const loadCrmExtrasForConv = async (convId) => {
       if (!convId) return;
       crmExtrasGen += 1;
@@ -4307,6 +4355,14 @@
         for (const tb of pkTagBtns) {
           tb.disabled = false;
           tb.classList.toggle("is-selected", activeKeys.has(tb.getAttribute("data-pk-toggle-tag") || ""));
+        }
+        if ($("#pk-sales-coach")) {
+          fetch("/api/brain/sales/card/" + encodeURIComponent(convId), { cache: "no-store" })
+            .then(r => r.ok ? r.json() : null)
+            .catch(() => null)
+            .then(result => {
+              if (myGen === crmExtrasGen && convId === selectedConvId) renderSalesCoach(result?.card, convId);
+            });
         }
         renderNotesList(data.notes || []);
         renderCustomer360(data.customer_360 || null);

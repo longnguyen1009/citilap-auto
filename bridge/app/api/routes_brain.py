@@ -89,7 +89,9 @@ def second_brain_page(
     if db.query(Account).count() == 0:
         seed_initial_demo_data(db)
 
-    valid_tabs = ("graph", "files", "learn", "reason", "skills", "profiles")
+    from app.autosale.sales_coach import dashboard
+
+    valid_tabs = ("graph", "files", "learn", "reason", "skills", "profiles", "sales")
     active_tab = tab if tab in valid_tabs else "graph"
 
     brains = list_brains()
@@ -138,6 +140,7 @@ def second_brain_page(
         "brain.html",
         {
             "active_tab": active_tab,
+            "sales": dashboard(db) if active_tab == "sales" else {},
             "active_brain": active_brain,
             "brains": brains,
             "stats": stats,
@@ -229,6 +232,36 @@ async def brain_write_file_json_api(
 
 
 # ==================== Multi-Brain Management ====================
+
+
+@router.get("/api/brain/sales/card/{conversation_id}")
+def sales_card_endpoint(
+    conversation_id: str,
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.api.state import catalog_adapter
+    from app.autosale.sales_coach import coach_card
+
+    return {"card": coach_card(db, conversation_id, catalog_adapter)}
+
+
+@router.post("/api/brain/sales/review")
+def review_sales_example(
+    request: Request,
+    key: str = Form(...),
+    action: str = Form(...),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.autosale.sales_coach import review
+
+    verify_admin_form_csrf(request, csrf_token)
+    target = "/brain?tab=sales"
+    if action not in ("approve", "revoke") or not review(db, key, action == "approve"):
+        return _redirect_flash(target, "Mẫu chưa đủ dữ liệu để duyệt.", kind="danger")
+    return _redirect_flash(target, "Đã duyệt mẫu." if action == "approve" else "Đã ngừng dùng mẫu.")
 
 
 @router.post("/api/brain/create")

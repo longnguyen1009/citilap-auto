@@ -80,7 +80,57 @@
     <a href="/brain?brain={{ active_brain|urlencode }}&amp;tab=profiles" class="tab-pill {{ 'active' if active_tab == 'profiles' else '' }}" {% if active_tab == 'profiles' %}aria-current="page"{% endif %}>
       Hồ sơ khách hàng ({{ profiles_total_count }})
     </a>
+    <a href="/brain?brain={{ active_brain|urlencode }}&amp;tab=sales" class="tab-pill {{ 'active' if active_tab == 'sales' else '' }}" {% if active_tab == 'sales' %}aria-current="page"{% endif %}>Hiệu quả Sale</a>
   </nav>
+
+  {% if active_tab == 'sales' %}
+  <section class="sales-report">
+    <header>
+      <h2>Hiệu quả tư vấn</h2>
+      <p>Toàn cửa hàng · 30 ngày gần nhất · Tỷ lệ chốt chỉ tính trên hội thoại đã có kết quả.</p>
+    </header>
+    <div class="sales-grid">
+      {% for label,value,detail in [
+        ('Hội thoại mới',sales.total.total, sales.total.pending ~ ' chưa có kết quả'),
+        ('Tỷ lệ chốt',sales.total.win_rate, sales.total.won ~ ' chốt · ' ~ sales.total.lost ~ ' không chốt'),
+        ('Phản hồi trong 24 giờ',sales.follow.response_rate, sales.follow.answered ~ ' / ' ~ sales.follow.measured ~ ' lượt đủ thời gian đo')] %}
+      <article class="sales-tile"><strong>{{ label }}</strong><b>{{ value }}</b><small>{{ detail }}</small></article>
+      {% endfor %}
+    </div>
+    <p>Đã gửi {{ sales.follow.sent }} tin chăm sóc có xác nhận trong 30 ngày. Mỗi khách trong cùng hội thoại được tính tối đa một lượt mỗi 24 giờ. Dấu — nghĩa là chưa đủ dữ liệu.</p>
+    <div class="sales-tile sales-table">
+      <table>
+        <thead><tr><th>Kênh</th><th>Hội thoại</th><th>Đang mở</th><th>Chốt</th><th>Không chốt</th><th>Tỷ lệ chốt</th></tr></thead>
+        <tbody>
+        {% for name,row in sales.channels.items() %}
+        <tr><td>{{ name }}</td><td>{{ row.total }}</td><td>{{ row.pending }}</td><td>{{ row.won }}</td><td>{{ row.lost }}</td><td>{{ row.win_rate }}</td></tr>
+        {% else %}<tr><td colspan="6">Chưa có hội thoại mới trong kỳ.</td></tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <header>
+      <h2>Duyệt cách tư vấn cho AI</h2>
+      <p>Đối chiếu {{ sales.sample }} hội thoại có kết quả gần nhất trong kỳ (tối đa 300). Mỗi cách xử lý chỉ tính một lần khi nhân viên trả lời ngay sau khách và khớp từ khóa. Số liệu phản ánh mối liên hệ, chưa chứng minh nguyên nhân chốt đơn.</p>
+      <p>AI chỉ được tham khảo mẫu soạn sẵn bên dưới sau khi duyệt. Cần ít nhất một ca chốt. Nội dung chat gốc không được lưu vào kho mẫu này.</p>
+    </header>
+    <div class="sales-grid">
+      {% for lesson in sales.lessons %}
+      <article class="sales-tile">
+        <small>{{ lesson.won }} chốt · {{ lesson.lost }} không chốt</small>
+        <strong>{{ lesson.question }}</strong>
+        <span>{{ lesson.answer }}</span>
+        <form method="post" action="/api/brain/sales/review">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="key" value="{{ lesson.key }}">
+          <button class="btn btn-sm" name="action" value="{{ 'revoke' if lesson.enabled else 'approve' }}" {% if not lesson.enabled and not lesson.won %}disabled{% endif %}>
+            {{ 'Đã duyệt · Ngừng dùng' if lesson.enabled else ('Duyệt cho AI' if lesson.won else 'Chưa có ca chốt') }}
+          </button>
+        </form>
+      </article>
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
 
   {% if active_tab == 'graph' %}
   <!-- ==================== TAB 1: KNOWLEDGE GRAPH (FULL-VIEWPORT STAGE) ==================== -->

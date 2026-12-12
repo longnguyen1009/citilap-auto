@@ -4084,3 +4084,45 @@ dialog::backdrop {
   .pk-chat-main .pk-javis-mode-btn {padding-inline:6px}
   .pk-composer #pk-live-reply-input {font-size:16px}
 }
+
+/* Inbox coach and store-wide sales review */
+#pk-sales-coach:not([hidden]), .sales-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface-subtle);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+#pk-sales-coach { font-size: 13px; border-top: 2px solid var(--brand); }
+#pk-sales-coach header, #pk-sales-coach footer {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+#pk-sales-coach header { justify-content: space-between; }
+#pk-sales-coach header strong { color: var(--brand); }
+#pk-sales-coach small, .sales-report small, .sales-report p { color: var(--muted); font-size: 12px; }
+#pk-sales-coach .coach-model {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto;
+  white-space: normal;
+  height: auto;
+  padding: 9px;
+  text-align: left;
+  gap: 4px;
+}
+#pk-sales-coach .coach-model small { grid-column: 1 / -1; font-weight: 400; }
+.sales-report { display: grid; gap: 16px; min-width: 0; margin-block: 18px; }
+.sales-report h2, .sales-report p { margin: 4px 0; }
+.sales-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit,minmax(min(100%,280px),1fr)); }
+.sales-tile b { font-size: 28px; font-variant-numeric: tabular-nums; color: var(--brand); }
+.sales-tile form { margin-top: auto; }
+.sales-table { overflow-x: auto; }
+.sales-table table { width: 100%; white-space: nowrap; border-collapse: collapse; }
+.sales-table :is(td,th) { text-align: right; padding: 10px; border-bottom: 1px solid var(--border); }
+.sales-table :is(td,th):first-child { text-align: left; }
