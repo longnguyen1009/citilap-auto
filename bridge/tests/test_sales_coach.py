@@ -45,6 +45,10 @@ class TestCoach(unittest.TestCase):
         for text in ["đừng nhắn nữa", "để mình suy nghĩ", "máy bị lỗi", "gặp nhân viên", "gửi QR"]:
             guide = brain.plan(brain.memory([text]), text, [])
             self.assertEqual(coach.followup_copy(guide, 1), "", text)
+        for text in ["chỉ tham khảo thôi", "shop gửi nhầm rồi"]:
+            guide = brain.plan(brain.memory([text]), text, [])
+            self.assertFalse(coach.followup_copy(guide, 1))
+            self.assertFalse(coach.followup_copy(guide, 2))
         guide = brain.plan({}, "máy zin không", [])
         self.assertIn("video", coach.followup_copy(guide, 1))
         self.assertNotEqual(coach.followup_copy(guide, 1), coach.followup_copy(guide, 2))

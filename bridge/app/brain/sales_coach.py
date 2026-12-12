@@ -109,7 +109,9 @@ def ranked(facts: dict[str, Any], text: str, stock: list[Any], outcome: str = ""
 def followup_copy(guidance: dict[str, Any], step: int) -> str:
     intent = guidance["intent_hint"]
     facts = guidance["facts"]
-    if intent in ("stop", "human", "service", "pause", "close"):
+    if intent in ("stop", "human", "service", "pause", "browse", "close"):
+        return ""
+    if guidance.get("strategy", {}).get("cue") == "repair":
         return ""
     if step == 2:
         return "Nếu mình vẫn đang cân nhắc, em có thể so nhanh hai phương án theo nhu cầu của mình. Khi nào cần anh chị cứ nhắn nhé."

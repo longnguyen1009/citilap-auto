@@ -1,4 +1,4 @@
-"""Sales Brain V3.1–3.5. Pure, offline policy shared by inbox chat providers."""
+"""Sales Brain V4.1. Pure, offline policy shared by inbox chat providers."""
 from __future__ import annotations
 
 import re
@@ -38,10 +38,11 @@ PLAYBOOK = {
     "finance": "Dùng công cụ trả góp. Không tự tính tiền hàng tháng hoặc tự hứa duyệt hồ sơ.",
     "price": "Trả lời giá đúng SKU trước. Không vòng vo hoặc hỏi lại ngân sách.",
     "stock": "Xác minh đúng mã và đời trước. Phân biệt còn, sắp về và chưa xác minh.",
+    "browse": "Đưa một tiêu chí hữu ích để khách tự xem. Không xin số hay thúc mua.",
     "consult": "Đáp ý chính trước, hỏi tối đa một điều còn thiếu có thể thay đổi lựa chọn.",
 }
 INTENTS = (
-    ("stop", STOP), ("human", r"gap (?:nguoi that|quan ly|nhan vien)|noi chuyen voi sale"),
+    ("human", r"gap (?:nguoi that|quan ly|nhan vien)|noi chuyen voi sale"),
     ("service", r"bao hanh may da mua|may (?:bi|loi)|doi tra|khieu nai|da mua"),
     ("pause", r"suy nghi|can nhac|de (?:minh|anh|em) xem|chua chot|chua mua"),
     ("close", r"\b(?:chot (?:nhe|don|luon|phuong an|con|may)|gui (?:stk|qr)|muon coc|dat coc luon|lay con nay)\b"),
@@ -89,7 +90,16 @@ def products(text: str) -> list[str]:
 
 
 def remembers_stop(text: str) -> bool:
-    return bool(re.search(STOP, fold(text)))
+    # Preserve meaning before accent folding ("đúng", "dùng" and "đừng").
+    raw = unicodedata.normalize("NFC", text.lower())
+    raw = re.sub(r"\b(?:đúng|dùng|dụng|dũng)\b", "_", raw)
+    raw = re.sub(r"\b(?:không|ko|k) nhận (?:được|hàng|máy|quà|mã)\b", "_", raw)
+    clean = re.sub(r"\b(?:khong|ko|k) nhan (?:duoc|hang|may|qua|ma)\b", "_", fold(raw.replace("nhắn", "nhan_tin")))
+    clean = clean.replace("nhan_tin", "nhan")
+    return bool(re.search(STOP, clean) or re.search(
+        r"\b(?:khong|ko|k|chua) (?:muon |dong y |cho phep |tiep tuc )+(?:nhan tin|lien he|tu van|goi|nhan)\b",
+        clean,
+    ))
 
 
 def memory(turns: list[str], prior: Record | None = None) -> Record:
@@ -104,9 +114,30 @@ def memory(turns: list[str], prior: Record | None = None) -> Record:
         elif re.search(r"cho phep lien he lai|dong y nhan tin|tiep tuc tu van", t):
             state["opt_out"] = False
         codes = products(t)
-        if re.search(r"khong (?:lay|thich|chon|can)|bo qua", t) and codes:
-            rejected = products(re.split(r"[,;]|(?:doi|chuyen) sang|thay vao do", t)[0])
-            state["rejected"] = list(dict.fromkeys(rejected + state.get("rejected", [])))[:8]
+        # Bind negation to the corresponding clause, regardless of order.
+        if codes and re.search(r"\b(?:(?:khong|ko|k) (?:lay|thich|chon|can|phai)|bo qua|doi sang|chuyen sang)\b", t):
+            wanted, refused = [], []
+            for part in re.split(r"[,;]|\b(?:nhung|ma la|doi sang|chuyen sang|thay vao do)\b", t):
+                no = re.search(r"\b(?:(?:khong|ko|k) (?:lay|thich|chon|can|phai)|bo qua)\b", part)
+                if no:
+                    wanted.extend(products(part[:no.start()]))
+                    refused.extend(products(part[no.end():]))
+                else:
+                    wanted.extend(products(part))
+            if refused:
+                state["rejected"] = list(dict.fromkeys(refused + state.get("rejected", [])))[:8]
+                state["models"] = [m for m in state.get("models", []) if not compatible(refused, m)]
+                if not state["models"]:
+                    state.pop("models")
+            codes = wanted
+        if re.search(r"\b(?:tu van nham|gui nham|nham ma|sai mau|sai doi|hoi lai|noi roi|buc minh|that vong)\b", t):
+            state["repair"] = True
+        elif re.search(r"\b(?:dung roi|dung mau roi|ok roi|khong sao|da ro)\b", t):
+            state.pop("repair", None)
+        if re.search(r"\b(?:khong ranh|khong hieu|noi de hieu|giai thich don gian)\b", t):
+            state["simple"] = True
+        elif re.search(r"\b(?:thong so chi tiet|phan tich ky thuat)\b", t):
+            state.pop("simple", None)
         if re.search(r"ben khac|gia (?:hoi )?cao|re hon|mac qua|dat qua", t):
             state["last_concern"] = "Giá hoặc so sánh nơi bán"
         elif re.search(r"zin|chai pin|sua chua|sua main|video test", t):
@@ -115,10 +146,13 @@ def memory(turns: list[str], prior: Record | None = None) -> Record:
             state["last_request"] = "Ảnh hoặc video thực tế"
         if re.search(r"da (?:nhan|xem) (?:anh|video)", t):
             state.pop("last_request", None)
-        if codes and re.search(r"khong (?:lay|thich|chon|can)|bo qua|doi sang|chuyen sang", t):
-            clauses = re.split(r"[,;]|(?:doi|chuyen) sang|thay vao do", t)
-            codes = products(clauses[-1]) if len(clauses) > 1 else []
-            state.pop("models", None)
+        if re.search(r"\b(?:gui nham|tu van nham|nham ma)\b", t):
+            # Mentions of a wrong recommendation do not establish a preference.
+            corrected = []
+            for clause in re.split(r"[,;]|\b(?:nhung|ma la)\b", t):
+                if not re.search(r"gui nham|tu van nham|nham ma|khong lay", clause):
+                    corrected.extend(products(clause))
+            codes = corrected
         if re.search(r"mau khac|may khac|con khac|khong can dung ma", t):
             state.pop("models", None)
         elif codes:
@@ -164,18 +198,77 @@ def compatible(wanted: list[str], name: str) -> bool:
     return any(a == w or a.startswith(w + " ") for a in actual for w in wanted)
 
 
-def plan(state: Record, latest: str, stock: list[Record], outcome: str = "") -> Record:
+def recent_shop(history: list[str]) -> str:
+    """Ignore summaries, drafts and customer quotes. Never use shop text as customer facts."""
+    for turn in reversed(history[-12:]):
+        match = re.match(r"^\[\d+\] (?:SALE|TRỢ LÝ) CITILAP:\s*(.+)", turn, re.S)
+        if match and not match[1].startswith("["):
+            return fold(match[1][:900])
+    return ""
+
+
+def strategy(state: Record, intent: str, latest: str, shop: str, options: list[Record]) -> Record:
+    """Observable cues only. More recent explicit requests outrank inferred preferences."""
+    settled = re.search(r"\b(?:dung roi|dung mau roi|ok roi|khong sao|da ro)\b", latest)
+    repair = not settled and bool(state.get("repair") or re.search(r"gui nham|nham ma|tu van nham", shop))
+    if intent in ("stop", "human", "service", "close", "pause"):
+        cue = intent
+    elif repair and intent != "browse":
+        cue = "repair"
+    elif intent != "consult":
+        cue = intent
+    elif state.get("last_request"):
+        cue = "evidence"
+    elif re.search(r"phan van|lan tan|kho chon", latest):
+        cue = "compare"
+    elif state.get("models"):
+        cue = "selected"
+    else:
+        cue = "consult"
+    actions = {
+        "repair": "Xác nhận đúng yêu cầu. Nếu đã xin lỗi thì sửa thẳng vào vấn đề, không xin lỗi lặp lại.",
+        "evidence": "Ưu tiên yêu cầu ảnh hoặc video còn mở. Không nói đã gửi khi chưa có bằng chứng.",
+        "selected": "Bám đúng mẫu và đời khách chọn. Nêu lý do phù hợp với nhu cầu đã biết.",
+    }
+    step = actions.get(cue, PLAYBOOK.get(cue, PLAYBOOK[intent]))
+    if cue == "repair" and intent != "consult":
+        step += " " + PLAYBOOK[intent]
+    if state.get("models") and intent in ("consult", "stock", "price", "compare"):
+        if not options:
+            step += " Chưa có máy khớp trong lựa chọn đã kiểm tra. Xác minh lại, không tự đổi mẫu."
+        elif all((row["delta_vnd"] or 0) > 0 for row in options):
+            step += " Máy gợi ý vượt mức mong muốn. Nêu rõ phần chênh, xin phép trước khi mở rộng."
+    if cue in ("stop", "human"):
+        return dict(cue=cue, action=step, known=[], max_questions=0)
+    if state.get("simple"):
+        step += " Giải thích bằng ví dụ sử dụng, hạn chế thuật ngữ."
+    elif state.get("technical"):
+        step += " Dùng thông số liên quan đã xác minh, nêu giới hạn dữ liệu."
+    known = [key for key in ("target", "ceiling", "models", "needs") if state.get(key)]
+    return dict(cue=cue, action=step, known=known, max_questions=0 if cue in ("pause", "browse") else 1)
+
+
+def plan(state: Record, latest: str, stock: list[Record], outcome: str = "",
+         history: list[str] | None = None) -> Record:
     t = fold(latest)
     intent = next((i for i, pat in INTENTS if re.search(pat, t)), "consult")
-    if state.get("opt_out"):
+    if state.get("opt_out") or remembers_stop(latest):
         intent = "stop"
     elif outcome == "WON" and intent == "consult":
         intent = "service"
     if intent == "consult" and state.get("models") and re.search(r"con (?:do|nay|hom truoc)|con ko", t):
         intent = "stock"
-    style = "technical" if state.get("technical") else "simple"
+    if intent == "consult" and re.search(r"\b(?:tham khao|xem truoc|chua can gap)\b", t):
+        intent = "browse"
+    if intent == "price" and re.search(r"tgp|tdp|fps|vram|srgb|can nang|bao nhieu kg", t) and not re.search(
+        r"\bgia\b|nhieu tien", t
+    ):
+        intent = "consult"
+    style = "technical" if state.get("technical") and not state.get("simple") else "simple"
     candidates = []
     for item in stock:
+        if item.get("status", "CON_HANG") != "CON_HANG":
+            continue
         price = int(item.get("price_vnd") or 0)
         if not price or price > state.get("ceiling", price) or not compatible(state.get("models", []), item["model"]):
             continue
@@ -192,23 +285,53 @@ def plan(state: Record, latest: str, stock: list[Record], outcome: str = "") -> 
     stage = {
         "stop": "Dừng liên hệ", "human": "Chuyển Sale", "close": "Xác nhận mua",
         "visit": "Hẹn xem", "service": "Hỗ trợ sau mua", "price_objection": "Gỡ vướng giá",
-        "pause": "Cân nhắc", "trust": "Xác minh chất lượng", "compare": "So sánh",
+        "browse": "Đang tham khảo", "pause": "Cân nhắc", "trust": "Xác minh chất lượng", "compare": "So sánh",
         "price": "Báo giá", "stock": "Kiểm tra hàng",
     }.get(intent, "Tư vấn mẫu đã chọn" if state.get("models") else "Khảo sát nhu cầu")
+    options = [item for _, item in candidates[:3]]
+    if intent in ("stop", "human", "pause", "service") or outcome == "LOST":
+        options = []
+    decision = strategy(state, intent, t, recent_shop(history or []), options)
     return {
-        "stage": stage, "facts": state, "intent_hint": intent, "next_step": PLAYBOOK[intent],
+        "stage": stage, "facts": state, "intent_hint": intent, "next_step": decision["action"],
+        "strategy": decision,
         "style": style, "brief": len(t.split()) <= 12,
-        "shortlist": [item for _, item in candidates[:3]],
+        "shortlist": options,
     }
 
 
-def review(context: Record, reply: str, items: list[Record]) -> Record:
+def review(context: Record, reply: str, items: list[Record], history: list[str] | None = None) -> Record:
     """Deterministic quality checks. Never override the catalog or dispatch gates."""
     facts, intent = context["facts"], context["intent_hint"]
     text = fold(reply)
     hard = []
     scores = dict(intent=20, product=20, price=20, memory=15, style=10, concern=10, next_step=5)
     reasons = []
+    decision = context.get("strategy", {})
+    cue = decision.get("cue")
+    previous = recent_shop(history or [])
+
+    def normalized(value: str) -> str:
+        return re.sub(r"\W+", " ", value).strip()
+
+    if previous and len(text) > 20 and normalized(text) == normalized(previous):
+        hard.append("Trùng câu vừa trả lời")
+    if facts.get("models") and re.search(r"\b(?:quan tam|muon xem|thich|tim) (?:dong |mau |ma )?(?:may )?nao\b", text):
+        scores["memory"] = 0
+        reasons.append("Đã biết mẫu khách chọn")
+    if facts.get("needs") and re.search(r"nhu cau (?:la )?gi|dung (?:may )?(?:lam|de lam) gi", text):
+        scores["memory"] = 0
+        reasons.append("Đã biết mục đích sử dụng")
+    if cue in ("pause", "browse") and re.search(r"\b(?:so dien thoai|sdt|chot ngay|coc ngay|mua ngay)\b", text):
+        scores["next_step"] = 0
+        scores["concern"] = 0
+        reasons.append("Khách đang tham khảo, tránh thúc mua")
+    if cue == "repair" and not re.search(r"kiem tra|xac minh|doi chieu|xin loi", text) and not items:
+        scores["intent"] = 0
+        reasons.append("Chưa xử lý nhầm lẫn")
+    if decision.get("max_questions") == 0 and "?" in reply and scores["concern"]:
+        scores["concern"] = scores["next_step"] = 0
+        reasons.append("Nên để khách chủ động nhắn lại")
     if intent in ("stop", "human", "close"):
         hard.append(PLAYBOOK[intent])
     names = [str(it.get("model_name") or it.get("model") or "") for it in items]
@@ -218,6 +341,10 @@ def review(context: Record, reply: str, items: list[Record]) -> Record:
         hard.append("Khách đã từ chối mẫu này")
     if names and any(not any(compatible([model], name) for name in names) for model in products(text)):
         hard.append("Mã máy trong câu trả lời khác SKU")
+    if not names and facts.get("rejected") and any(
+        compatible(facts["rejected"], code) for code in products(text)
+    ):
+        hard.append("Nhắc lại máy khách đã loại")
     if not names and facts.get("models") and any(
         not any(compatible([code], wanted) or compatible([wanted], code) for wanted in facts["models"])
         for code in products(text)
@@ -258,8 +385,36 @@ def review(context: Record, reply: str, items: list[Record]) -> Record:
         evidence = r"(?<![\d.,])" + re.escape(hours) + r"\s*(?:gio|tieng|h)\b"
         if not items or not all(re.search(evidence, fold(str(it.get("battery_test") or ""))) for it in items):
             hard.append("Chưa có kết quả test pin phù hợp")
-    if intent == "stock" and not items and re.search(r"het hang|khong con|het may", text):
+    if (intent == "stock" or facts.get("models")) and not items and (
+        re.search(r"het hang|khong con hang|het may|khong con may", text) or (intent == "stock" and "khong con" in text)
+    ):
         hard.append("Không suy ra hết hàng khi chưa xác minh kho")
+    # Compare each quoted selling price, including extra amounts in otherwise valid replies.
+    prices = {int(i.get("price_vnd") or 0) for i in items}
+    for pos, amount in money_hits(text):
+        prefix = text[max(0, pos - 40):pos].strip()
+        if amount in (facts.get("target"), facts.get("ceiling")) and re.search(
+                r"(?:ngan sach|tam|toi da|khoang|muc chi)(?: cua (?:anh|chi|minh))?$", prefix):
+            continue
+        if re.search(r"\b(?:vuot|chenh|cao hon|thap hon|re hon)(?: khoang)?$", prefix) and any(
+            abs(price - limit) == amount for price in prices
+            for limit in [facts.get("target"), facts.get("ceiling")] if limit
+        ):
+            continue
+        if amount not in prices and (intent == "price" or re.search(
+                r"\b(?:gia|bao gia|ban|chi con|gia chi|gia la|gia con|gia ban|chot gia)\s*[:=-]?$", prefix)):
+            hard.append("Giá không có trong SKU đã kiểm tra")
+            break
+    if len(items) > 1:
+        for part in re.split(r"[\n;]|,\s+|\.\s+|\s+(?:còn|và)\s+", reply.lower()):
+            codes = products(fold(part))
+            quoted = [amount for _, amount in money_hits(fold(part))]
+            if len(codes) == 1 and len(quoted) == 1 and not any(
+                compatible(codes, name) and it.get("price_vnd") == quoted[0]
+                for name, it in zip(names, items)
+            ):
+                hard.append("Giá gắn sai mẫu khi so sánh")
+                break
     if len(items) == 1 and intent == "price":
         quoted = [v for _, v in money_hits(text)]
         if quoted and int(items[0].get("price_vnd") or 0) not in quoted:
@@ -297,6 +452,11 @@ def review(context: Record, reply: str, items: list[Record]) -> Record:
     if intent in ("service", "finance", "trust") and not hard:
         scores["product"] = min(scores["product"], 5)
         reasons.append("Sale kiểm tra trước khi gửi")
+    if facts.get("target") and items and all(
+        int(it.get("price_vnd") or 0) > facts["target"] for it in items
+    ) and not re.search(r"vuot|chenh|cao hon|them ngan sach", text):
+        scores["price"] = 0
+        reasons.append("Chưa nói rõ máy vượt ngân sách mong muốn")
     if hard:
         scores = {key: 0 for key in scores}
     score = sum(scores.values())
