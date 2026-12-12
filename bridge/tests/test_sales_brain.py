@@ -72,6 +72,17 @@ class SalesBrainTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(context(text)["intent_hint"], expected)
 
+    def test_v45_routing(self):
+        self.assertEqual(sum(brain.WEIGHTS.values()), 100)
+        for value, route in [(59, "handoff"), (60, "draft"), (74, "draft"), (75, "draft"),
+                             (89, "draft"), (90, "auto"), (100, "auto")]:
+            self.assertEqual(brain.quality_route(value, False, False), route)
+        self.assertEqual(brain.quality_route(100, True, False), "handoff")
+        self.assertEqual(brain.quality_route(100, False, True), "draft")
+        self.assertFalse(brain.review(context("trả góp"), "Em kiểm tra giúp nhé.", [])["retryable"])
+        self.assertTrue(brain.review(context("giá bao nhiêu"), "Em kiểm tra giúp nhé.", [])["retryable"])
+        self.assertTrue(brain.review(context("còn hàng"), "Dạ có", [dict(FP, status="HET_HANG")])["blocked"])
+
     def test_verified(self):
         c = context("Y7000 2024 còn ko ạ")
         reply = "Dạ sẵn hàng anh ơi! Em còn Legion 5 2024 Y7000 (i7-13650HX / RAM 24GB / SSD 512GB / RTX 4060 / 144Hz) giá 28.160.000đ."
@@ -81,7 +92,7 @@ class SalesBrainTests(unittest.TestCase):
         c = context("tầm 25tr", "giá bao nhiêu?")
         self.assertEqual(brain.review(c, "Em kiểm tra nhé.", [])["score"], 80)
         self.assertEqual(brain.review(c, "Em kiểm tra nhé.", [])["route"], "draft")
-        self.assertEqual(brain.review(c, "Ngân sách anh bao nhiêu?", [])["route"], "handoff")
+        self.assertEqual(brain.review(c, "Ngân sách anh bao nhiêu?", [])["route"], "draft")
         self.assertEqual(brain.review(context("tầm 25tr"), "Ngân sách bao nhiêu?", [])["route"], "draft")
 
     def test_claims(self):

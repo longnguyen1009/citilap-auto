@@ -25,7 +25,7 @@
   <div class="pk-conv-sidebar">
     <div class="pk-sidebar-dock">
       <div class="pk-sidebar-header-row">
-        <span class="pk-sidebar-heading">Kênh &amp; Page đang kết nối</span>
+        <span class="pk-sidebar-heading">Kênh bán hàng</span>
         <div class="pk-dock-icons">
           <button type="button" id="pk-sync-now-btn" class="btn btn-sm pk-icon-btn" title="Đồng bộ nhanh tin nhắn mới (Zalo, Meta, Pancake, Chatwoot)">↻</button>
           <a href="/connections" class="btn btn-sm pk-icon-btn" title="Mở trung tâm Kết nối Page / Zalo / Pancake">⇄</a>
@@ -135,6 +135,15 @@
       </search>
     </div>
 
+    <div class="pk-queue-bar">
+      <strong>Hội thoại <span id="pk-queue-total"></span></strong>
+      <select id="pk-queue-order" aria-label="Thứ tự hội thoại đã tải">
+        <option value="recent">Mặc định</option>
+        <option value="buy">Muốn mua trước</option>
+        <option value="priority">Ưu tiên xử lý</option>
+        <option value="unread">Chưa đọc trước</option>
+      </select>
+    </div>
     <div id="pk-conv-list" class="pk-conv-list" role="list">
       {% if conv_cards %}
         {% for item in conv_cards %}
@@ -146,6 +155,7 @@
           role="listitem"
           class="pk-conv-item {{ 'is-active' if c.id == selected_conv_id else '' }} {{ 'is-waiting' if c.handoff_state == 'WAITING_HUMAN' else '' }} {{ 'is-unread' if item.is_unread else '' }} is-who-{{ item.who or 'log' }}"
           data-pk-conv-item="{{ c.id }}"
+          data-last-origin="{{ item.last_sender_origin or '' }}"
           data-conv-name="{{ c.customer_name or c.external_thread_id }}"
           data-conv-channel="{{ item.channel_short }}"
           data-conv-account="{{ accounts_map.get(c.account_id, c.account_id) }}"
@@ -343,7 +353,7 @@
     <div id="pk-ai-draft-banner" class="pk-ai-draft-banner" role="region" aria-label="Bản nháp AI gợi ý" hidden>
       <div class="pk-ai-draft-head">
         <div class="inline-row" style="gap: 8px; flex-wrap: wrap;">
-          <strong style="font-size: 12px;">✨ Bản nháp A.I. đã kiểm giá kho (chưa gửi khách)</strong>
+          <strong style="font-size: 12px;">Nháp AI · Chưa gửi khách</strong>
           <label id="pk-ai-draft-learn-wrap" class="pk-ai-learn-toggle" title="Lưu cặp câu hỏi - trả lời đã duyệt vào Kho Tri Thức (tự che SĐT & tách giá động)" hidden>
             <input type="checkbox" id="pk-ai-draft-learn-chk" checked>
             <span>Cho A.I. học câu này</span>
@@ -356,6 +366,10 @@
           <button type="button" id="pk-ai-draft-dismiss-btn" class="btn btn-sm" aria-label="Ẩn nháp AI">×</button>
         </div>
       </div>
+      <details id="pk-grade" hidden>
+        <summary id="pk-grade-label"></summary>
+        <div id="pk-grade-body"></div>
+      </details>
       <div id="pk-ai-draft-text" class="sr-only"></div>
       <textarea
         id="pk-ai-draft-editor"
@@ -434,30 +448,21 @@
 
   <!-- CỘT 3: CRM & Copilot gọn sạch (Có thể thu gọn để đọc tin/ảnh rộng toàn màn) -->
   <aside class="pk-crm-panel" aria-label="Thông tin khách hàng và công cụ chốt đơn">
-    <section id="pk-sales-coach" aria-label="Trợ lý tư vấn" hidden></section>
+    <div id="pk-work-tabs" role="tablist" aria-label="Công cụ tư vấn">
+      <button type="button" role="tab" id="pk-tab-overview" aria-controls="pk-pane-overview" aria-selected="true" tabindex="0" title="Tổng quan (Alt+1)"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z"/></svg>Tổng quan</button>
+      <button type="button" role="tab" id="pk-tab-advice" aria-controls="pk-pane-advice" aria-selected="false" tabindex="-1" title="AI tư vấn (Alt+2)"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 2l2.6 7.4L22 12l-7.4 2.6L12 22l-2.6-7.4L2 12l7.4-2.6z"/></svg>AI tư vấn</button>
+      <button type="button" role="tab" id="pk-tab-stock" aria-controls="pk-pane-stock" aria-selected="false" tabindex="-1" title="Kho máy (Alt+3)"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 5h16v12H4z M2 20h20"/></svg>Kho máy</button>
+      <button type="button" role="tab" id="pk-tab-deal" aria-controls="pk-pane-deal" aria-selected="false" tabindex="-1" title="Chốt đơn (Alt+4)"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 7h16v14H4z M8 9V6a4 4 0 0 1 8 0v3 M9 15l2 2 4-4"/></svg>Chốt đơn</button>
+      <button type="button" role="tab" id="pk-tab-history" aria-controls="pk-pane-history" aria-selected="false" tabindex="-1" title="Lịch sử (Alt+5)"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-7L3 8 M3 3v5h5 M12 7v5l4 2"/></svg>Lịch sử</button>
+    </div>
+    <section class="pk-work-pane" role="tabpanel" id="pk-pane-overview" aria-labelledby="pk-tab-overview">
     <div id="pk-customer-facts" hidden>
       <strong>Khách đã nhắc</strong>
       <div id="pk-fact-values"></div>
       <small>Trích từ tin khách đã tải · Bấm để xem ngữ cảnh</small>
     </div>
-    <div class="pk-crm-block">
-      <div style="display: flex; flex-direction: column; gap: 4px;">
-        <label for="pk-yield-minutes-select" style="font-size: 11.5px; font-weight: 700; color: var(--muted);">
-          Khi Sale nhắn tay thì A.I. nhường
-        </label>
-        <select id="pk-yield-minutes-select" style="padding: 5px 8px; font-size: 12px;" {% if not selected_conv_id %}disabled{% endif %}>
-          <option value="-1">Nhường hẳn (Chuyển sang Sale trực)</option>
-          <option value="0">Không nhường (A.I. vẫn tự trả lời)</option>
-          <option value="5">Tạm nhường 5 phút rồi A.I. trực lại</option>
-          <option value="10">Tạm nhường 10 phút rồi A.I. trực lại</option>
-          <option value="30">Tạm nhường 30 phút rồi A.I. trực lại</option>
-          <option value="60">Tạm nhường 60 phút rồi A.I. trực lại</option>
-        </select>
-      </div>
-    </div>
-
     <details class="pk-crm-acc" open>
-      <summary>🧠 Hồ sơ khách &amp; Suy nghĩ A.I.</summary>
+      <summary>Hồ sơ &amp; nhận định tư vấn</summary>
       <div class="pk-crm-acc-body">
         <div class="inline-row" style="justify-content: space-between; margin-block-end: 6px; gap: 6px;">
           <button type="button" id="pk-expand-profile-btn" class="btn btn-sm" style="padding: 2px 7px; font-size: 11px;" title="Mở rộng khung theo dõi suy nghĩ A.I.">
@@ -484,86 +489,26 @@
         </div>
       </div>
     </details>
-
+    </section>
+    <section class="pk-work-pane" role="tabpanel" id="pk-pane-advice" aria-labelledby="pk-tab-advice" hidden>
+    <section id="pk-sales-coach" aria-label="Trợ lý tư vấn" hidden></section>
     <div class="pk-crm-block">
-      <div class="pk-crm-label">Thẻ phân loại &amp; Chốt đơn</div>
-      <div id="pk-crm-tags-box" class="pk-tag-palette" style="margin-block-end: 10px;">
-        {% for pt in preset_tags %}
-        <button
-          type="button"
-          class="pk-tag-toggle"
-          data-pk-toggle-tag="{{ pt.key }}"
-          style="--tag-color: {{ pt.color }};"
-          {% if not selected_conv_id %}disabled{% endif %}
-        >{{ pt.label }}</button>
-        {% endfor %}
-      </div>
-      <form
-        id="pk-outcome-form"
-        method="post"
-        action="{{ '/api/chat/' ~ selected_conv_id ~ '/outcome-form' if selected_conv_id else '' }}"
-        style="display: flex; flex-direction: column; gap: 6px;"
-      >
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="redirect_to" value="/inbox">
-        <div class="inline-row" style="gap: 6px;">
-          <label for="pk-outcome-select" class="visually-hidden">Kết quả bán hàng</label>
-          <select id="pk-outcome-select" name="outcome" style="flex: 1; padding: 6px 8px; font-size: 12px;" {% if not selected_conv_id %}disabled{% endif %}>
-            <option value="QUALIFIED" {% if conv_cards and conv_cards[0].conv.lead_outcome == 'QUALIFIED' %}selected{% endif %}>Khách nét</option>
-            <option value="WON" {% if conv_cards and conv_cards[0].conv.lead_outcome == 'WON' %}selected{% endif %}>Đã chốt đơn (WON)</option>
-            <option value="LOST" {% if conv_cards and conv_cards[0].conv.lead_outcome == 'LOST' %}selected{% endif %}>Chưa chốt (LOST)</option>
-          </select>
-          <label for="pk-order-code" class="visually-hidden">Mã đơn hàng</label>
-          <input
-            type="text"
-            id="pk-order-code"
-            name="order_code"
-            value="{{ conv_cards[0].conv.order_code if conv_cards and conv_cards[0].conv.order_code else '' }}"
-            placeholder="Mã đơn"
-            autocorrect="off"
-            autocapitalize="none"
-            spellcheck="false"
-            style="inline-size: 92px; padding: 6px 8px; font-size: 12px;"
-            {% if not selected_conv_id %}disabled{% endif %}
-          >
-        </div>
-        <button type="submit" class="btn btn-ok btn-sm" {% if not selected_conv_id %}disabled{% endif %}>Lưu kết quả đơn</button>
-      </form>
-    </div>
-
-    <div class="pk-crm-block">
-      <div class="pk-crm-label">Ghi chú nội bộ Sale</div>
-      <form id="pk-note-form" method="post" action="" style="display: flex; gap: 6px; margin-block-end: 8px;">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <label for="pk-note-input" class="visually-hidden">Thêm ghi chú nội bộ</label>
-        <input
-          type="text"
-          id="pk-note-input"
-          name="note_text"
-          placeholder="VD: Hẹn 19h qua xem T14..."
-          style="flex: 1; padding: 5px 8px; font-size: 12px;"
-          {% if not selected_conv_id %}disabled{% endif %}
-          required
-        >
-        <button type="submit" class="btn btn-sm" {% if not selected_conv_id %}disabled{% endif %}>Lưu</button>
-      </form>
-      <div id="pk-notes-list" class="pk-notes-list">
-        <small style="color: var(--muted);">Chưa có ghi chú nội bộ.</small>
+      <div style="display: flex; flex-direction: column; gap: 4px;">
+        <label for="pk-yield-minutes-select" style="font-size: 11.5px; font-weight: 700; color: var(--muted);">
+          Khi Sale nhắn tay thì A.I. nhường
+        </label>
+        <select id="pk-yield-minutes-select" style="padding: 5px 8px; font-size: 12px;" {% if not selected_conv_id %}disabled{% endif %}>
+          <option value="-1">Nhường hẳn (Chuyển sang Sale trực)</option>
+          <option value="0">Không nhường (A.I. vẫn tự trả lời)</option>
+          <option value="5">Tạm nhường 5 phút rồi A.I. trực lại</option>
+          <option value="10">Tạm nhường 10 phút rồi A.I. trực lại</option>
+          <option value="30">Tạm nhường 30 phút rồi A.I. trực lại</option>
+          <option value="60">Tạm nhường 60 phút rồi A.I. trực lại</option>
+        </select>
       </div>
     </div>
-
-    <details class="pk-crm-acc">
-      <summary>Hồ sơ 360 (SĐT) &amp; QA Coach</summary>
-      <div class="pk-crm-acc-body" style="display: flex; flex-direction: column; gap: 8px;">
-        <div id="pk-customer-360-box" class="pk-360-box">
-          <small style="color: var(--muted);">Tự động nhận diện SĐT 10 số khách nhắn để gộp lịch sử Group · Zalo · Pancake.</small>
-        </div>
-        <div id="pk-qa-retention-box" class="pk-360-box">
-          <small style="color: var(--muted);">Tự động gợi ý bước chốt còn thiếu &amp; nhắc lịch 3 ngày / 6 tháng khi đơn WON.</small>
-        </div>
-      </div>
-    </details>
-
+    </section>
+    <section class="pk-work-pane" role="tabpanel" id="pk-pane-stock" aria-labelledby="pk-tab-stock" hidden>
     <details class="pk-crm-acc" id="copilot-root" data-csrf="{{ csrf_token }}" open>
       <summary>Sale Copilot chuẩn giá kho</summary>
       <div class="pk-crm-acc-body">
@@ -655,6 +600,90 @@
         </details>
       </div>
     </details>
+    </section>
+    <section class="pk-work-pane" role="tabpanel" id="pk-pane-deal" aria-labelledby="pk-tab-deal" hidden>
+    <div class="pk-crm-block">
+      <div class="pk-crm-label">Thẻ phân loại &amp; Chốt đơn</div>
+      <div id="pk-crm-tags-box" class="pk-tag-palette" style="margin-block-end: 10px;">
+        {% for pt in preset_tags %}
+        <button
+          type="button"
+          class="pk-tag-toggle"
+          data-pk-toggle-tag="{{ pt.key }}"
+          style="--tag-color: {{ pt.color }};"
+          {% if not selected_conv_id %}disabled{% endif %}
+        >{{ pt.label }}</button>
+        {% endfor %}
+      </div>
+      <form
+        id="pk-outcome-form"
+        method="post"
+        action="{{ '/api/chat/' ~ selected_conv_id ~ '/outcome-form' if selected_conv_id else '' }}"
+        style="display: flex; flex-direction: column; gap: 6px;"
+      >
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect_to" value="/inbox">
+        <div class="inline-row" style="gap: 6px;">
+          <label for="pk-outcome-select" class="visually-hidden">Kết quả bán hàng</label>
+          <select id="pk-outcome-select" name="outcome" style="flex: 1; padding: 6px 8px; font-size: 12px;" {% if not selected_conv_id %}disabled{% endif %}>
+            <option value="QUALIFIED" {% if conv_cards and conv_cards[0].conv.lead_outcome == 'QUALIFIED' %}selected{% endif %}>Khách nét</option>
+            <option value="WON" {% if conv_cards and conv_cards[0].conv.lead_outcome == 'WON' %}selected{% endif %}>Đã chốt đơn (WON)</option>
+            <option value="LOST" {% if conv_cards and conv_cards[0].conv.lead_outcome == 'LOST' %}selected{% endif %}>Chưa chốt (LOST)</option>
+          </select>
+          <label for="pk-order-code" class="visually-hidden">Mã đơn hàng</label>
+          <input
+            type="text"
+            id="pk-order-code"
+            name="order_code"
+            value="{{ conv_cards[0].conv.order_code if conv_cards and conv_cards[0].conv.order_code else '' }}"
+            placeholder="Mã đơn"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            style="inline-size: 92px; padding: 6px 8px; font-size: 12px;"
+            {% if not selected_conv_id %}disabled{% endif %}
+          >
+        </div>
+        <button type="submit" class="btn btn-ok btn-sm" {% if not selected_conv_id %}disabled{% endif %}>Lưu kết quả đơn</button>
+      </form>
+    </div>
+    <button class="btn btn-sm" type="button" data-open-dialog="vietqr-deposit-dialog">Tạo phiếu cọc VietQR</button>
+    <button class="btn btn-sm" type="button" id="pk-jump-finance">Tính trả góp</button>
+    </section>
+    <section class="pk-work-pane" role="tabpanel" id="pk-pane-history" aria-labelledby="pk-tab-history" hidden>
+    <div class="pk-crm-block">
+      <div class="pk-crm-label">Ghi chú nội bộ Sale</div>
+      <form id="pk-note-form" method="post" action="" style="display: flex; gap: 6px; margin-block-end: 8px;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="pk-note-input" class="visually-hidden">Thêm ghi chú nội bộ</label>
+        <input
+          type="text"
+          id="pk-note-input"
+          name="note_text"
+          placeholder="VD: Hẹn 19h qua xem T14..."
+          style="flex: 1; padding: 5px 8px; font-size: 12px;"
+          {% if not selected_conv_id %}disabled{% endif %}
+          required
+        >
+        <button type="submit" class="btn btn-sm" {% if not selected_conv_id %}disabled{% endif %}>Lưu</button>
+      </form>
+      <div id="pk-notes-list" class="pk-notes-list">
+        <small style="color: var(--muted);">Chưa có ghi chú nội bộ.</small>
+      </div>
+    </div>
+
+    <details class="pk-crm-acc" open>
+      <summary>Hồ sơ 360 (SĐT) &amp; QA Coach</summary>
+      <div class="pk-crm-acc-body" style="display: flex; flex-direction: column; gap: 8px;">
+        <div id="pk-customer-360-box" class="pk-360-box">
+          <small style="color: var(--muted);">Tự động nhận diện SĐT 10 số khách nhắn để gộp lịch sử Group · Zalo · Pancake.</small>
+        </div>
+        <div id="pk-qa-retention-box" class="pk-360-box">
+          <small style="color: var(--muted);">Tự động gợi ý bước chốt còn thiếu &amp; nhắc lịch 3 ngày / 6 tháng khi đơn WON.</small>
+        </div>
+      </div>
+    </details>
+    </section>
   </aside>
 </section>
 

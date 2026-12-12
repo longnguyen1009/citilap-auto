@@ -1835,6 +1835,7 @@ class StatelessAIOrchestrator:
                 if snap is not None:
                     assessed.extend(snap.items_by_sku[s].commercial_fingerprint() for s in sap_ve_skus)
                 quality = review(guidance, reply_txt, assessed, history=conversation_history)
+                quality["round"] = round_idx
                 att_ref["sales_route"] = quality["route"]
                 att_ref["sales_score"] = quality["score"]
                 att_ref["sales_cue"] = guidance["strategy"]["cue"]
@@ -1842,6 +1843,19 @@ class StatelessAIOrchestrator:
                     last_err = "BLOCKED_SALES_REVIEW:" + quality["summary"]
                     att_ref["status"] = "sales_review_blocked"
                     break
+                if quality["retryable"] and round_idx == 1:
+                    # Share the existing two-round budget with the catalog guard.
+                    att_ref["status"] = "quality_retry"
+                    messages = [
+                        *messages,
+                        {"role": "assistant", "content": content},
+                        {"role": "user", "content": (
+                            "Soạn lại một lần. Sửa các điểm sau. " + " · ".join(quality["reasons"]) +
+                            ". Giữ đúng SKU, giá và yêu cầu khách. Không đủ dữ liệu thì xin xác minh. "
+                            "Chỉ trả JSON theo cấu trúc đã yêu cầu."
+                        )},
+                    ]
+                    continue
                 thought_txt = " · ".join(filter(None, [quality["summary"], redact_pii(thought_txt)[:200]]))
 
             raw_rid = raw_data.get("id")

@@ -51,7 +51,10 @@ class ChatContract(unittest.TestCase):
             self.assertEqual(audit["attempts"][0]["tokens_in"], 120)
             self.assertEqual(audit["attempts"][0]["tokens_out"], 30)
             self.assertEqual(audit["attempts"][0]["sales_route"], "draft")
-        self.assertEqual(self.provider.call_count, 3)
+            self.assertEqual(audit["attempts"][0]["status"], "quality_retry")
+            self.assertEqual(len(audit["attempts"]), 2)
+            self.assertEqual(result["quality"]["round"], 2)
+        self.assertEqual(self.provider.call_count, 6)
 
     def test_consent_and_human_requests_skip_model(self):
         for question in ("đừng liên hệ", "cho gặp nhân viên"):
@@ -63,6 +66,19 @@ class ChatContract(unittest.TestCase):
         self.assertTrue(ok)
         self.assertTrue(result["need_handoff"])
         self.provider.assert_called_once()
+
+    def test_review_rechecks_rewrite(self):
+        for second, allowed in [("Em kiểm tra máy theo mức anh đã nêu nhé.", True), ("Máy zin 100%", False)]:
+            def response(text):
+                return True, {"choices": [{"message": {"content": json.dumps({"reply_text": text})}}]}, {}
+            self.provider.side_effect = [response("Ngân sách anh bao nhiêu?"), response(second)]
+            ok, result, _ = self.run_chat("Mình xem máy nhé", "")
+            self.assertEqual(ok, allowed)
+            if allowed:
+                self.assertEqual(result["quality"]["route"], "auto")
+                self.assertEqual(result["reply_text"], second)
+            else:
+                self.assertIsNone(result)
 
     def test_manual_reset_does_not_replay_previous_message(self):
         result = self.ai.execute_autonomous_chat_reply(

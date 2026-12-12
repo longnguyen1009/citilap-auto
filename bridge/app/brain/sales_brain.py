@@ -1,4 +1,4 @@
-"""Sales Brain V4.4. Pure, offline policy shared by inbox chat providers."""
+"""Sales Brain V4.5. Pure, offline policy shared by inbox chat providers."""
 from __future__ import annotations
 
 import re
@@ -338,12 +338,32 @@ def plan(state: Record, latest: str, stock: list[Record], outcome: str = "",
     }
 
 
+WEIGHTS = dict(product=25, intent=20, memory=15, concern=10, style=10, next_step=10, policy=10)
+
+
+def quality_route(score: int, blocked: bool, manual: bool) -> str:
+    if blocked or score < 60:
+        return "handoff"
+    if manual or score < 90:
+        return "draft"
+    return "auto"
+
+
 def review(context: Record, reply: str, items: list[Record], history: list[str] | None = None) -> Record:
     """Deterministic quality checks. Never override the catalog or dispatch gates."""
     facts, intent = context["facts"], context["intent_hint"]
     text = fold(reply)
     hard = []
-    scores = dict(intent=20, product=20, price=20, memory=15, style=10, concern=10, next_step=5)
+    scores = WEIGHTS.copy()
+    manual = intent in ("service", "finance", "trust")
+    if not text.strip():
+        hard.append("Không có nội dung trả lời")
+    if any(it.get("status", "CON_HANG") not in ("CON_HANG", "SAP_VE") for it in items):
+        hard.append("SKU không đủ điều kiện tư vấn")
+    if any(it.get("status") == "SAP_VE" for it in items) and not re.search(
+        r"sap ve|dang ve|chua ve|chua co san|du kien ve", text
+    ):
+        hard.append("Chưa phân biệt máy sắp về với hàng sẵn")
     reasons = []
     decision = context.get("strategy", {})
     cue = decision.get("cue")
@@ -416,7 +436,8 @@ def review(context: Record, reply: str, items: list[Record], history: list[str] 
                 hard.append("Thông số chưa xác minh cho đúng SKU")
                 break
     if re.search(r"\b(?:\d+\s*fps|co mux|nang cap duoc|nang toi da|con khe trong)\b", text):
-        scores["product"] = 5
+        manual = True
+        scores["policy"] = 0
         reasons.append("Sale cần kiểm tra hiệu năng hoặc khả năng nâng cấp")
     if re.search(r"\b(?:con hang|san hang|dang san|co san|dang con may|con san)\b", text) and (
         not items or any(it.get("status", "CON_HANG") != "CON_HANG" for it in items)
@@ -483,9 +504,11 @@ def review(context: Record, reply: str, items: list[Record], history: list[str] 
         reasons.append("Hỏi lại ngân sách đã biết")
     if (context["brief"] and len(reply) > 360) or len(reply) > 680 or reply.count("?") > 1:
         scores["style"] = 0
+        if reply.count("?") > 1:
+            scores["next_step"] = 0
         reasons.append("Dài hoặc nhiều câu hỏi")
     if len(items) > 3:
-        scores["product"] = 5
+        scores["memory"] = 0
         reasons.append("Quá nhiều lựa chọn")
     if intent == "trust" and not re.search(r"kiem tra|video|test|anh thuc|xac minh|ky thuat", text):
         scores["concern"] = 0
@@ -502,16 +525,32 @@ def review(context: Record, reply: str, items: list[Record], history: list[str] 
         scores["intent"] = 0
         reasons.append("Chưa giải đáp địa chỉ hoặc giao nhận")
     if intent in ("service", "finance", "trust") and not hard:
-        scores["product"] = min(scores["product"], 5)
+        scores["policy"] = 0
         reasons.append("Sale kiểm tra trước khi gửi")
     if facts.get("target") and items and all(
         int(it.get("price_vnd") or 0) > facts["target"] for it in items
     ) and not re.search(r"vuot|chenh|cao hon|them ngan sach", text):
-        scores["price"] = 0
+        scores["product"] = min(scores["product"], 10)
         reasons.append("Chưa nói rõ máy vượt ngân sách mong muốn")
+    if intent == "compare" and len(items) >= 2 and not re.search(
+        r"\b(?:hon|chenh|doi lai|doi voi|uu tien|phu hop|neu|khac|trong khi)\b", text
+    ):
+        scores["memory"] = 0
+        reasons.append("Cần nêu điểm khác biệt theo nhu cầu")
+    if intent == "price_objection" and not re.search(
+        r"cau hinh|bao hanh|tinh trang|doi chieu|so sanh|cung doi|chenh", text
+    ):
+        scores["concern"] = scores["next_step"] = 0
+        reasons.append("Chưa xử lý băn khoăn về giá")
+    if re.search(r"\b(?:toi la ai|ngon ngu lon|system prompt|deep_thinking|sales_plan|catalog_adapter)\b", text):
+        hard.append("Có nội dung nội bộ trong câu trả lời")
     if hard:
         scores = {key: 0 for key in scores}
     score = sum(scores.values())
-    route = "handoff" if score < 75 else "draft" if score < 90 else "auto"
+    route = quality_route(score, bool(hard), manual)
     summary = f"{score}/100 · {context['stage']} · " + " · ".join(hard or reasons or [context["next_step"]])
-    return {"score": score, "route": route, "criteria": scores, "summary": summary}
+    return {
+        "score": score, "route": route, "criteria": scores, "maxima": WEIGHTS.copy(), "summary": summary,
+        "reasons": list(dict.fromkeys(hard or reasons)), "blocked": bool(hard),
+        "retryable": 75 <= score < 90 and not manual and not hard,
+    }

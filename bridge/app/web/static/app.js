@@ -200,6 +200,15 @@
         activeGalleryCount += 1;
       } else {
         flushGallery();
+        if (fullLabel === "Video đính kèm" || fullLabel === "Âm thanh đính kèm") {
+          const player = document.createElement(fullLabel.startsWith("Video") ? "video" : "audio");
+          player.controls = true;
+          player.preload = "none";
+          player.playsInline = true;
+          player.className = "pk-media-player";
+          player.src = attUrl;
+          container.appendChild(player);
+        }
         const fileLink = document.createElement("a");
         fileLink.href = attUrl;
         fileLink.target = "_blank";
@@ -2752,6 +2761,7 @@
     let loadedConvId = "";
     let loadedConvMeta = null;
     let loadedMessages = [];
+    const expandedMessages = new Set();
     let loadedHasMore = false;
     let loadedOldestCursor = "";
     let loadedLatestCursor = "";
@@ -2803,6 +2813,8 @@
       if (!hit) return;
       hit.classList.add("pk-focus-hit");
       if (jump) {
+        const more = hit.querySelector?.(".pk-read-toggle");
+        if (more?.getAttribute("aria-expanded") === "false") more.click();
         const rect = hit.getBoundingClientRect();
         const stream = pkMsgsBox.getBoundingClientRect();
         pkMsgsBox.scrollTop += rect.top - stream.top - Math.max(0, (stream.height - rect.height) / 2);
@@ -2901,6 +2913,110 @@
         try {
           localStorage.setItem("citilap_inbox_crm_collapsed", nextCollapsed ? "1" : "0");
         } catch (_) {}
+      });
+    }
+
+    // V4.6 — use the same mounted form nodes so tab switches keep unsaved edits.
+    const workTabs = $("#pk-work-tabs");
+    if (workTabs) {
+      const tabs = Array.from(workTabs.querySelectorAll('[role="tab"]'));
+      const selectTool = (tab, focus = true) => {
+        if (!tab) return;
+        for (const current of tabs) {
+          const active = current === tab;
+          current.setAttribute("aria-selected", String(active));
+          current.tabIndex = active ? 0 : -1;
+          document.getElementById(current.getAttribute("aria-controls")).hidden = !active;
+        }
+        workTabs.parentElement.scrollTop = 0;
+        if (focus) tab.focus({preventScroll: true});
+        try { localStorage.setItem("citilap_tool_tab", tab.id); } catch (_) {}
+      };
+      tabs.forEach((tab, index) => {
+        tab.addEventListener("click", () => selectTool(tab));
+        tab.addEventListener("keydown", ev => {
+          const next = {ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: tabs.length - 1}[ev.key];
+          if (typeof next !== "number") return;
+          ev.preventDefault();
+          selectTool(tabs[(next + tabs.length) % tabs.length]);
+        });
+      });
+      try { selectTool(tabs.find(t => t.id === localStorage.getItem("citilap_tool_tab")), false); } catch (_) {}
+      $("#pk-jump-finance")?.addEventListener("click", () => {
+        selectTool($("#pk-tab-stock"));
+        const form = $("#copilot-installment-form");
+        $("#copilot-root").open = true;
+        form.closest("details").open = true;
+        form.scrollIntoView({ block: "nearest" });
+      });
+      document.addEventListener("keydown", ev => {
+        if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing || document.querySelector("dialog[open]")) return;
+        if (/^[1-5]$/.test(ev.key)) {
+          ev.preventDefault();
+          applyCrmCollapsedState(false);
+          selectTool(tabs[Number(ev.key) - 1]);
+          workTabs.scrollIntoView({block:"nearest"});
+        } else if (ev.key.toLowerCase() === "k") {
+          ev.preventDefault();
+          pkConvSearch?.focus();
+        } else if (ev.key.toLowerCase() === "r") {
+          ev.preventDefault();
+          pkReplyInput?.focus();
+        }
+      });
+      if (pkConvSearch) pkConvSearch.title = "Tìm hội thoại (Alt+K)";
+      if (pkReplyInput) pkReplyInput.title = "Soạn trả lời (Alt+R)";
+    }
+
+    const queueOrder = $("#pk-queue-order");
+    function orderQueue(rows) {
+      if (!queueOrder) return;
+      $("#pk-queue-total").textContent = String(rows.length);
+      for (const row of rows) {
+        const snippet = row.querySelector("[data-conv-snippet]");
+        const customer = row.getAttribute("data-last-origin") === "CUSTOMER" &&
+          !pkConvSearch?.value.trim() && !["WON", "LOST"].includes(row.getAttribute("data-conv-outcome"));
+        const text = customer ? foldText(snippet?.textContent || "") : "";
+        const ready = !/\b(khong|chua|dung|ko|k|huy|thoi)\b/.test(text) &&
+          /\b(chot (don|luon|may|nhe)|lay con nay|gui (stk|qr)|muon coc|dat coc|qua shop luc)\b/.test(text);
+        const waiting = row.getAttribute("data-conv-handoff") === "WAITING_HUMAN";
+        const unread = row.getAttribute("data-conv-unread") === "1";
+        const rank = waiting ? 3 : ready ? 2 : unread ? 1 : 0;
+        row.setAttribute("data-ready-to-buy", ready ? "1" : "0");
+        row.setAttribute("data-queue-rank", String(rank));
+        const tags = row.querySelector(".pk-conv-tags");
+        if (!tags) continue;
+        let hint = tags.querySelector(".pk-buy-hint");
+        const model = text.match(/\b(?:[yr][ -]?[79]000p?|t1[46]s?|x1 carbon)(?: (?:20\d\d|gen ?\d+))?\b/i);
+        const budget = text.match(/\b(?:tam|ngan sach|toi da|duoi|khoang)\s*\d{1,3}(?:[.,]\d+)?\s*(?:trieu|tr|cu)\d*\b/);
+        const label = [ready ? "Muốn mua" : "", model?.[0].toUpperCase(), budget?.[0]].filter(Boolean).join(" · ");
+        if (!label) { hint?.remove(); continue; }
+        if (!hint) {
+          hint = document.createElement("span");
+          hint.className = "pk-buy-hint";
+          tags.prepend(hint);
+        }
+        hint.title = "Gợi ý từ tin khách gần nhất";
+        hint.textContent = label;
+      }
+      const attr = {unread: "data-conv-unread", buy: "data-ready-to-buy"}[queueOrder.value] || "data-queue-rank";
+      const rankOf = row => Number(row.getAttribute(attr));
+      if (queueOrder.value !== "recent") rows.sort((a,b) => rankOf(b) - rankOf(a));
+    }
+    if (queueOrder && pkConvList) {
+      try { queueOrder.value = localStorage.getItem("citilap_queue_order") || "recent"; } catch (_) {}
+      const rearrange = () => {
+        const rows = Array.from(pkConvList.querySelectorAll("[data-pk-conv-item]"));
+        rows.sort((a,b) => Number(a.dataset.queueIndex) - Number(b.dataset.queueIndex));
+        orderQueue(rows);
+        for (const row of rows) pkConvList.appendChild(row);
+      };
+      Array.from(pkConvList.querySelectorAll("[data-pk-conv-item]")).forEach((row,i) => row.dataset.queueIndex = i);
+      rearrange();
+      queueOrder.addEventListener("change", () => {
+        rearrange();
+        pkConvList.scrollTop = 0;
+        try { localStorage.setItem("citilap_queue_order", queueOrder.value); } catch (_) {}
       });
     }
 
@@ -3008,6 +3124,9 @@
       if (stockReply) stockReply.hidden = !(isErr && (price || model || /CATALOG|NO_SELLABLE/.test(reason)));
       if (pkAiActivityText) pkAiActivityText.textContent = isErr && (price || model)
         ? (price ? "Chưa gửi · Giá AI nêu chưa được xác minh. Hãy đối chiếu kho." : "Chưa gửi · Mẫu máy hoặc đời máy chưa khớp. Sale cần kiểm tra.")
+        : isErr && /BLOCKED_SALES_REVIEW/.test(reason) ? "Chưa gửi · " + (reason.match(/BLOCKED_SALES_REVIEW:([^)]{1,160})/)?.[1] || "Sale cần kiểm tra nội dung.")
+        : isErr && /CATALOG_STALE/.test(reason) ? "Kho chưa cập nhật. Hãy đồng bộ trước khi báo giá."
+        : isErr && /BLOCKED_UNKNOWN_SKU/.test(reason) ? "Chưa gửi · Mã máy chưa được xác nhận trong kho."
         : String(activity.label || "");
       if (pkAiActivityFixLink) {
         const hay = `${activity.detail || ""} ${activity.label || ""}`.toUpperCase();
@@ -3061,7 +3180,38 @@
       }
     };
 
+    const grade = $("#pk-grade");
+    let gradedText = "";
+    function showGrade(quality, text) {
+      if (!grade) return;
+      grade.hidden = !quality?.criteria;
+      gradedText = grade.hidden ? "" : text;
+      if (grade.hidden) return;
+      grade.open = false;
+      const names = {product:"Kho và giá", intent:"Ngữ cảnh", memory:"Nhu cầu", concern:"Băn khoăn",
+        style:"Diễn đạt", next_step:"Bước tiếp", policy:"Chính sách"};
+      const body = $("#pk-grade-body");
+      body.replaceChildren();
+      const label = quality.route === "auto" ? "Đạt kiểm tra" : "Sale cần duyệt";
+      $("#pk-grade-label").textContent = quality.score + "/100 · " + label + (quality.round === 2 ? " · Đã sửa một lần" : "");
+      grade.classList.toggle("needs-review", quality.route !== "auto");
+      for (const [key,value] of Object.entries(quality.criteria)) {
+        const chip = document.createElement("span");
+        chip.textContent = (names[key] || key) + " " + value + "/" + quality.maxima[key];
+        body.appendChild(chip);
+      }
+      for (const reason of quality.reasons || []) {
+        const line = document.createElement("strong");
+        line.textContent = reason;
+        body.appendChild(line);
+      }
+    }
+    if (grade && pkAiDraftEditor) pkAiDraftEditor.addEventListener("input", () => {
+      if (pkAiDraftEditor.value.trim() !== gradedText) showGrade(null);
+    });
+
     const clearAiDraftBanner = () => {
+      showGrade(null);
       if (!pkAiDraftBanner || !pkAiDraftTextEl) return;
       pkAiDraftBanner.hidden = true;
       pkAiDraftBanner.removeAttribute("data-conv-id");
@@ -3081,15 +3231,18 @@
         clearAiDraftBanner();
         return;
       }
+      const sameDraft = currentOriginalDraftText === clean && pkAiDraftBanner.getAttribute("data-conv-id") === convId;
+      if (gradedText !== clean || !sameDraft) showGrade(null);
+      if (!forceEditor && sameDraft && pkAiDraftEditor && pkAiDraftEditor.value.trim() !== clean) return;
       pkAiDraftBanner.setAttribute("data-conv-id", convId);
       pkAiDraftTextEl.textContent = clean;
-      if (!currentOriginalDraftText || forceEditor) {
+      if (!sameDraft || forceEditor) {
         currentOriginalDraftText = clean;
       }
       if (instruction) {
         currentDraftInstruction = instruction;
       }
-      if (pkAiDraftEditor && (forceEditor || document.activeElement !== pkAiDraftEditor || !pkAiDraftEditor.value)) {
+      if (pkAiDraftEditor && (forceEditor || !sameDraft || document.activeElement !== pkAiDraftEditor || !pkAiDraftEditor.value)) {
         pkAiDraftEditor.value = clean;
       }
       if (pkAiDraftLearnWrap) {
@@ -3382,6 +3535,46 @@
         const txt = document.createElement("div");
         appendSafeMessageContent(txt, m.content_text || "");
         bubble.appendChild(txt);
+        const message = String(m.content_text || "");
+        const messageConv = selectedConvId;
+        const key = JSON.stringify([messageConv, m.id]);
+        const toolbar = document.createElement("div");
+        toolbar.className = "pk-message-tools";
+        if (message.length > 520 || message.split("\n").length > 9) {
+          const more = document.createElement("button");
+          more.type = "button";
+          more.className = "pk-read-toggle";
+          const update = () => {
+            const open = expandedMessages.has(key);
+            txt.classList.toggle("pk-truncated", !open);
+            more.textContent = open ? "Thu gọn" : "Đọc tiếp";
+            more.setAttribute("aria-expanded", String(open));
+          };
+          more.addEventListener("click", () => {
+            if (expandedMessages.has(key)) expandedMessages.delete(key);
+            else expandedMessages.add(key);
+            update();
+          });
+          update();
+          toolbar.appendChild(more);
+        }
+        if (message.trim() && !hasErr && pkReplyInput && $("#pk-work-tabs")) {
+          const quote = document.createElement("button");
+          quote.type = "button";
+          quote.textContent = "Trích dẫn";
+          quote.title = "Chèn đoạn trích vào ô soạn tin";
+          quote.addEventListener("click", () => {
+            if (selectedConvId !== messageConv || !isConvReadyForSend(messageConv) || pkReplyInput.disabled) return;
+            const excerpt = message.replace(/\[([^\]]+)\]\([^)]+\)/g, "[$1]").replace(/\s+/g, " ").trim();
+            const line = "“" + excerpt.slice(0, 160) + (excerpt.length > 160 ? "…" : "") + "”\n";
+            if (!pkReplyInput.value.startsWith(line)) pkReplyInput.value = line + pkReplyInput.value;
+            pkReplyInput.dispatchEvent(new Event("input", {bubbles:true}));
+            pkReplyInput.focus();
+            saveCurrentDraft(messageConv);
+          });
+          toolbar.appendChild(quote);
+        }
+        if (toolbar.children.length) bubble.appendChild(toolbar);
         if (hasErr) {
           const stNote = document.createElement("div");
           stNote.className = "pk-bubble-delivery-note";
@@ -5180,6 +5373,7 @@
             instruction: rawInst,
             forceEditor: true,
           });
+          showGrade(data.quality, data.draft_text.trim());
           if (clearComposerInstruction && rawInst && pkReplyInput && pkReplyInput.value.trim() === rawInst) {
             pkReplyInput.value = "";
             saveCurrentDraft(targetConvId);
@@ -5731,9 +5925,14 @@
                     if (sn) sn.textContent = formatInboxSnippetText(it.last_message_text);
                     const tm = row.querySelector("[data-conv-time]");
                     if (tm) tm.textContent = it.last_message_at || "";
+                    if (queueOrder) {
+                      row.dataset.queueIndex = orderedRows.length;
+                      row.setAttribute("data-last-origin", it.last_sender_origin || "");
+                      row.setAttribute("data-conv-outcome", it.lead_outcome || "");
+                    }
                     orderedRows.push(row);
                   }
-                  // Reorder DOM so unread & newly messaged conversations immediately jump to the top
+                  orderQueue(orderedRows);
                   for (let i = orderedRows.length - 1; i >= 0; i -= 1) {
                     const targetRow = orderedRows[i];
                     const nextSibling = i + 1 < orderedRows.length ? orderedRows[i + 1] : null;

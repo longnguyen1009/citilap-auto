@@ -4126,3 +4126,85 @@ dialog::backdrop {
 .sales-table table { width: 100%; white-space: nowrap; border-collapse: collapse; }
 .sales-table :is(td,th) { text-align: right; padding: 10px; border-bottom: 1px solid var(--border); }
 .sales-table :is(td,th):first-child { text-align: left; }
+
+/* Inbox 4.6 — compact queue, conversation and sales workspace */
+.pk-queue-bar {
+  display:flex; align-items:center; justify-content:space-between; gap:6px;
+  padding:7px 12px; border-block:1px solid var(--border); background:var(--surface);
+  font-size:12px; flex:none;
+}
+#pk-queue-total { color:var(--muted); font-weight:500; font-variant-numeric:tabular-nums; }
+#pk-queue-order {
+  inline-size:auto; max-width:58%; min-height:28px; height:30px; padding:3px 7px;
+  font-size:12px; background:var(--surface-subtle); color:var(--text); border:1px solid var(--border);
+}
+.pk-queue-bar + .pk-conv-list .pk-conv-item {border-inline-start:0; border-block-end:1px solid var(--border)}
+.pk-conv-item[data-queue-rank="3"]:not(.is-active) {box-shadow:inset 3px 0 var(--danger-text)}
+.pk-conv-item[data-queue-rank="2"]:not(.is-active) {box-shadow:inset 3px 0 var(--ok-text)}
+.pk-buy-hint {
+  display:block; flex-basis:100%; color:var(--ok-text); font-size:11px; line-height:1.5;
+  font-weight:650; text-overflow:ellipsis; white-space:nowrap; overflow:hidden;
+}
+.pk-conv-sidebar .pk-conv-snippet {font-size:13px; color:var(--muted)}
+.pk-conv-sidebar .is-unread .pk-conv-snippet {color:var(--text); font-weight:600}
+.pk-conv-sidebar .pk-conv-select-btn {padding:12px 14px; gap:10px}
+.pk-conv-item .pk-avatar {width:36px; height:36px; font-size:14px}
+.pk-conv-item.is-active .pk-avatar {background:var(--brand); color:var(--brand-text)}
+#pk-work-tabs {
+  position:sticky; top:0; z-index:3; flex:none; display:grid; grid-template-columns:repeat(5,minmax(0,1fr));
+  background:var(--surface); border-bottom:1px solid var(--border); padding:6px 4px 0;
+}
+#pk-work-tabs button {
+  display:grid; justify-items:center; gap:5px; font-size:11px; line-height:1.2;
+  background:transparent; color:var(--muted); padding:9px 0; min-width:0;
+  border:0; border-bottom:2px solid transparent; font-weight:600; cursor:pointer;
+}
+#pk-work-tabs svg {fill:none; stroke:currentColor; stroke-width:1.7; stroke-linejoin:round; stroke-linecap:round}
+#pk-work-tabs button[aria-selected=true] {
+  color:var(--brand); background:var(--brand-soft); border-color:var(--brand); border-radius:9px 9px 0 0;
+}
+#pk-work-tabs button:hover {color:var(--text)}
+#pk-work-tabs button:focus-visible,.pk-message-tools button:focus-visible {outline:2px solid var(--brand); outline-offset:-2px}
+.pancake-workspace .pk-crm-panel {padding:0; gap:0; background:var(--surface)}
+.pk-work-pane:not([hidden]) {display:flex; flex-direction:column; gap:14px; flex:none; padding:14px; min-width:0}
+.pk-work-pane[hidden],#pk-grade[hidden] {display:none!important}
+.pk-work-pane > * {min-width:0; max-width:100%}
+.pk-work-pane .pk-crm-acc {border-radius:12px; background:var(--surface-subtle)}
+.pk-work-pane .pk-crm-acc > summary {font-size:13px; text-transform:none; letter-spacing:normal; color:var(--text)}
+.pk-work-pane .pk-customer-profile-textarea {height:clamp(210px,41dvh,480px); font-size:14px; line-height:1.6}
+.pk-work-pane #pk-sales-coach details {border-block:1px solid var(--border); padding:8px 0}
+.pk-work-pane #pk-sales-coach summary {font-weight:600; cursor:pointer}
+.pk-work-pane #pk-sales-coach textarea {min-height:84px; margin-bottom:7px}
+.pk-chat-main .pk-messages-stream {gap:13px; padding:18px clamp(12px,1.6vw,28px)}
+.pk-chat-main .pk-bubble {max-inline-size:min(82%,680px); line-height:1.6; padding:11px 15px 8px}
+.pk-chat-main .pk-bubble.is-customer {background:var(--surface-subtle)}
+.pk-chat-main .pk-bubble.is-sale {background:var(--info-bg); border-color:color-mix(in srgb,var(--info-text) 24%,var(--border))}
+.pk-chat-main .pk-bubble-meta {font-size:11px; font-weight:600; color:var(--muted)}
+.pk-chat-main .pk-bubble.is-grouped-prev {margin-block-start:-8px}
+.pk-truncated {max-height:12.8em; overflow:hidden; mask-image:linear-gradient(black 80%,transparent)}
+.pk-message-tools {display:flex; align-items:center; justify-content:flex-end; gap:12px; margin-top:3px}
+.pk-message-tools button {
+  padding:2px 0; background:transparent; color:var(--muted); font-size:11px; font-weight:600;
+  border:0; cursor:pointer; line-height:1.45;
+}
+.pk-message-tools button:hover,.pk-message-tools .pk-read-toggle {color:var(--text); text-decoration:underline}
+.pk-media-player {display:block; width:min(380px,100%); max-height:38vh; border-radius:10px; margin-block:8px}
+#pk-grade {font-size:12px; color:var(--ok-text); border-radius:8px; background:var(--ok-bg); padding:7px 10px}
+#pk-grade.needs-review {color:var(--warn-text); background:var(--warn-bg)}
+#pk-grade summary {font-weight:650; cursor:pointer}
+#pk-grade-body {display:flex; flex-wrap:wrap; gap:6px; margin-top:8px}
+#pk-grade-body span {background:var(--surface); color:var(--text); border-radius:6px; padding:4px 7px}
+#pk-grade-body strong {flex-basis:100%}
+.pk-chat-main .pk-composer {border-top:1px solid var(--border); background:var(--surface)}
+.pk-chat-main #pk-live-reply-input {border-radius:12px; padding:11px 13px; font-size:14px}
+@media (max-width:1140px) {
+  .pancake-workspace .pk-crm-panel {max-height:72dvh}
+  .pk-work-pane {padding:12px}
+}
+@media (max-width:760px) {
+  .pk-chat-main .pk-bubble {max-inline-size:94%}
+  .pk-chat-main #pk-live-reply-input {font-size:16px}
+  .pk-chat-main .pk-chat-header-actions {gap:4px}
+  .pk-message-tools button {min-height:30px}
+  #pk-work-tabs button {min-height:48px}
+}
