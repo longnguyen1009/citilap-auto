@@ -89,6 +89,28 @@
       <h2>Hiệu quả tư vấn</h2>
       <p>Toàn cửa hàng · 30 ngày gần nhất · Tỷ lệ chốt chỉ tính trên hội thoại đã có kết quả.</p>
     </header>
+    {% set report = sales.report %}
+    {% set ai = report.ai %}
+    <div class="sales-grid">
+      <article class="sales-tile">
+        <strong>Giá trị đơn chốt trên Kanban</strong>
+        <b>{{ report.revenue|vnd if report.revenue is not none else '—' }}</b>
+        <small>{{ report.valued }} / {{ report.won_deals }} thẻ chốt trong kỳ có ghi giá trị. Số tiền có thể lấy từ giá kho, chưa xác nhận thu tiền.</small>
+      </article>
+      <article class="sales-tile">
+        <strong>Chi phí AI chat ước tính</strong>
+        <b>{{ ai.cost|vnd if ai.cost is not none else '—' }}</b>
+        <small>{{ ai.tokens }} token đã ghi nhận · {{ ai.missing }} lượt thiếu dữ liệu</small>
+        <small>Giá tham chiếu mỗi triệu token vào / ra là {{ ai.price_in }} / {{ ai.price_out }} USD, tỷ giá {{ ai.fx }} đ/USD.</small>
+      </article>
+      <article class="sales-tile">
+        <strong>Điểm trung bình sau kiểm tra</strong>
+        <b>{{ (ai.score|string ~ '/100') if ai.graded else '—' }}</b>
+        <small>{{ ai.graded }} / {{ ai.runs }} lượt có điểm cuối · {{ ai.retries }} lượt yêu cầu viết lại</small>
+        <small>{{ ai.auto }} đủ điểm · {{ ai.draft }} giữ nháp · {{ ai.handoff }} chuyển Sale</small>
+      </article>
+    </div>
+    <p>AI chat tự chủ · {{ ai.failures }} lượt lỗi hoặc bị chặn · Thời gian trung bình {{ (ai.latency|string ~ ' ms') if ai.latency is not none else '—' }}. Điểm đạt chưa xác nhận tin đã gửi.</p>
     <div class="sales-grid">
       {% for label,value,detail in [
         ('Hội thoại mới',sales.total.total, sales.total.pending ~ ' chưa có kết quả'),
@@ -108,6 +130,53 @@
         </tbody>
       </table>
     </div>
+    <header>
+      <h2>Ai tham gia tư vấn?</h2>
+      <p>Phân nhóm theo nguồn tin trong hội thoại mới. Bỏ qua tin bắt đầu bằng dấu [ để loại nháp và thông báo. Khác biệt giữa các nhóm còn phụ thuộc vào loại khách, kênh và cách phân công.</p>
+    </header>
+    <div class="sales-grid">
+      {% for label,group in report.groups.items() %}
+      <article class="sales-tile">
+        <strong>{{ label }}</strong>
+        <b>{{ group.win_rate }}</b>
+        {% if group.won + group.lost %}
+        <meter style="width:100%" min="0" max="{{ group.won + group.lost }}" value="{{ group.won }}" aria-label="Tỷ lệ chốt của {{ label }}"></meter>
+        {% endif %}
+        <small>{{ group.won }} chốt · {{ group.lost }} không chốt · {{ group.pending }} đang mở</small>
+      </article>
+      {% else %}<p>Chưa có dữ liệu phân nhóm.</p>{% endfor %}
+    </div>
+    <header id="sales-learning">
+      <h2>Học từ hội thoại đã chốt</h2>
+      <p>Chọn tối đa một cặp hỏi đáp trực tiếp mỗi hội thoại từ 100 ca chốt có điểm QA cao nhất trong kỳ, tối thiểu 80/100. Chỉ duyệt khi mẫu dùng lại được và không có thông tin riêng của khách. Điểm QA đánh giá hội thoại, không xếp hạng nhân viên.</p>
+    </header>
+    <div class="sales-grid">
+      {% for ex in report.pending %}
+      <article class="sales-tile">
+        <small>Đã chốt · QA {{ ex.qa }}/100</small>
+        <strong>{{ ex.question }}</strong>
+        <span>{{ ex.answer }}</span>
+        <form method="post" action="/api/brain/sales/examples" class="inline-row">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="key" value="{{ ex.key }}">
+          <button class="btn btn-sm btn-primary" name="action" value="approve">Duyệt cho AI</button>
+          <button class="btn btn-sm" name="action" value="dismiss">Bỏ qua</button>
+        </form>
+      </article>
+      {% else %}<p>Chưa có cặp hỏi đáp mới đủ điều kiện.</p>{% endfor %}
+    </div>
+    {% if report.pending_count > 10 %}<small>Đang hiện 10 trên {{ report.pending_count }} mẫu. Duyệt hoặc bỏ qua để xem tiếp.</small>{% endif %}
+    <details class="sales-tile">
+      <summary>Mẫu thực tế đang sử dụng ({{ report.approved|length }})</summary>
+      {% for ex in report.approved %}
+      <form method="post" action="/api/brain/sales/examples">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="key" value="{{ ex.id }}">
+        <strong>{{ ex.customer_question }}</strong><p>{{ ex.sale_answer }}</p>
+        <button class="btn btn-sm" name="action" value="revoke">Ngừng sử dụng</button>
+      </form>
+      {% endfor %}
+    </details>
     <header>
       <h2>Duyệt cách tư vấn cho AI</h2>
       <p>Đối chiếu {{ sales.sample }} hội thoại có kết quả gần nhất trong kỳ (tối đa 300). Mỗi cách xử lý chỉ tính một lần khi nhân viên trả lời ngay sau khách và khớp từ khóa. Số liệu phản ánh mối liên hệ, chưa chứng minh nguyên nhân chốt đơn.</p>

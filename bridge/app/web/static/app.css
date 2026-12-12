@@ -4208,3 +4208,18 @@ dialog::backdrop {
   .pk-message-tools button {min-height:30px}
   #pk-work-tabs button {min-height:48px}
 }
+
+.pk-stock-alerts:not([hidden]) {
+  flex:none; padding:9px 12px; background:var(--ok-bg); color:var(--ok-text);
+  font-size:13px; border-bottom:1px solid var(--border);
+}
+.pk-stock-alerts summary {font-weight:650;cursor:pointer}
+#pk-stock-list {max-block-size:27dvh;overflow:auto;overscroll-behavior:contain}
+#pk-stock-list article {
+  background:var(--surface); color:var(--text); padding:10px; margin-top:8px;
+  border-radius:10px; line-height:1.5; overflow-wrap:anywhere;
+}
+#pk-stock-list p {margin:6px 0}
+#pk-stock-list .btn {margin:3px 4px 0 0}
+.sales-tile meter {accent-color:var(--brand)}
+.sales-tile summary {cursor:pointer;font-weight:650}

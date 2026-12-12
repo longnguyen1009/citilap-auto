@@ -4482,6 +4482,91 @@
       }
     };
 
+    const stockAlerts = $("#pk-stock-alerts");
+    let stockGeneration = 0;
+    async function changeStock(button, cid, version, action, signature = "") {
+      if (button.disabled) return;
+      button.disabled = true;
+      const body = new FormData();
+      body.set("csrf_token", pkCsrf);
+      body.set("version", String(version));
+      body.set("action", action);
+      body.set("signature", signature);
+      try {
+        const response = await fetch("/api/brain/sales/stock/" + encodeURIComponent(cid), {
+          method:"POST", body, headers:{Accept:"application/json"},
+        });
+        const data = await response.json();
+        if (!response.ok || !data.ok) {
+          showToast(typeof data.detail === "string" ? data.detail : "Chưa cập nhật được yêu cầu.");
+        } else {
+          showToast(action === "draft" ? "Đã lưu nháp vào hội thoại. Chưa gửi cho khách." :
+            action === "watch" ? "Đã theo dõi yêu cầu báo hàng." : "Đã dừng theo dõi.");
+        }
+        if (selectedConvId === cid) loadCrmExtrasForConv(cid);
+        await loadStockAlerts();
+      } catch (_) {
+        showToast("Chưa xác nhận được thay đổi. Vui lòng tải lại.");
+      } finally { button.disabled = false; }
+    }
+
+    async function loadStockAlerts() {
+      if (!stockAlerts || document.hidden) return;
+      const generation = ++stockGeneration;
+      try {
+        const res = await fetch("/api/brain/sales/stock", {cache:"no-store",headers:{Accept:"application/json"}});
+        if (!res.ok) throw new Error();
+        const data = await res.json();
+        if (generation !== stockGeneration) return;
+        const list = $("#pk-stock-list");
+        const items = data.items || [];
+        stockAlerts.hidden = !items.length && !data.watching && !data.stale;
+        $("#pk-stock-count").textContent = data.stale ? "Báo hàng · Chờ kho cập nhật" :
+          "Máy phù hợp · " + items.length + " / " + (data.watching || 0) + " yêu cầu";
+        list.replaceChildren();
+        if (!items.length) list.textContent = "Chưa có máy phù hợp được xác minh.";
+        for (const item of items) {
+          const card = document.createElement("article");
+          const heading = document.createElement("strong");
+          heading.textContent = item.customer + " · " + item.channel + " · " + item.sku;
+          const preview = document.createElement("p");
+          preview.textContent = item.draft;
+          card.append(heading, preview);
+          const save = document.createElement("button");
+          save.type = "button";
+          save.className = "btn btn-sm btn-primary";
+          save.textContent = "Lưu nháp báo hàng";
+          save.addEventListener("click", () => {
+            if (generation !== stockGeneration || !list.contains(card)) return;
+            changeStock(save, item.cid, item.version, "draft", item.signature);
+          });
+          const open = document.createElement("button");
+          open.type = "button";
+          open.className = "btn btn-sm";
+          open.textContent = "Xem khách";
+          open.addEventListener("click", () => {
+            const row = pkConvList?.querySelector('[data-pk-conv-item="' + CSS.escape(item.cid) + '"]');
+            if (row) {
+              activateConvItem(item.cid);
+              loadCrmExtrasForConv(item.cid);
+              row.scrollIntoView({block:"nearest"});
+            } else {
+              pkConvSearch.value = item.customer;
+              pkConvSearch.dispatchEvent(new Event("input", {bubbles:true}));
+              showToast("Đang tìm theo tên. Kiểm tra đúng khách và kênh trước khi gửi.");
+            }
+          });
+          card.append(save, open);
+          list.appendChild(card);
+        }
+      } catch (_) {
+        if (generation !== stockGeneration) return;
+        stockAlerts.hidden = false;
+        $("#pk-stock-count").textContent = "Báo hàng · Mất kết nối";
+        $("#pk-stock-list").replaceChildren();
+      }
+    }
+
     function renderSalesCoach(card, cid, linked = []) {
       const panel = $("#pk-sales-coach");
       if (!panel) return;
@@ -4565,6 +4650,19 @@
         change("Nhập từ " + name, "import", "Bạn đã xác minh " + name +
           " là cùng khách? Chỉ bổ sung nhu cầu còn thiếu từ hội thoại này.", peer.conversation_id);
       }
+      if (card.watch?.active || card.watch?.can_watch) {
+        const active = card.watch.active;
+        const watch = add("button", active ? "Dừng theo dõi máy" : "Theo dõi khi có máy phù hợp");
+        watch.type = "button";
+        watch.className = "btn btn-sm";
+        add("small", card.watch.expired ? "Yêu cầu cũ đã hết hiệu lực. Dừng theo dõi trước khi đăng ký lại." :
+          "Chỉ nhắc Sale khi kho có máy khớp. Yêu cầu hết hiệu lực khi có tin khách mới hoặc sau 30 ngày kể từ lúc khách nhờ báo.");
+        watch.addEventListener("click", () => {
+          if (cid !== selectedConvId || !panel.contains(watch)) return;
+          if (!active && !window.confirm("Khách đã yêu cầu báo khi có máy này? Hệ thống chỉ nhắc Sale, không tự gửi.")) return;
+          changeStock(watch, cid, card.version, active ? "cancel" : "watch");
+        });
+      } else if (card.watch?.done) add("small", "Đã tạo nháp báo hàng cho yêu cầu này.");
       if (card.waiting) {
         add("small", "Đã cập nhật bộ nhớ. Chờ khách nhắn lại để AI tiếp tục.");
         return;
@@ -6192,6 +6290,11 @@
       });
     }
 
+    if (stockAlerts) {
+      loadStockAlerts();
+      setInterval(loadStockAlerts, 90000);
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) loadStockAlerts(); });
+    }
     setInterval(() => {
       if (selectedConvId && !document.hidden) {
         sendPresenceHeartbeat(false);

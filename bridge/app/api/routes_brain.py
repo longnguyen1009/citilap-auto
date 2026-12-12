@@ -264,6 +264,52 @@ def change_sales_memory(
     return {"ok": True}
 
 
+@router.get("/api/brain/sales/stock")
+def stock_alerts(_auth: str = Depends(require_admin_read), db: Session = Depends(get_db)):
+    from app.api.state import catalog_adapter
+    from app.autosale.stock_watch import alerts
+
+    return alerts(db, catalog_adapter)
+
+
+@router.post("/api/brain/sales/stock/{conversation_id}")
+def stock_action(
+    request: Request, conversation_id: str, version: int = Form(...), action: str = Form(...),
+    signature: str = Form(""), csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read), db: Session = Depends(get_db),
+):
+    from app.api.state import catalog_adapter
+    from app.autosale.stock_watch import update_watch
+
+    verify_admin_form_csrf(request, csrf_token)
+    try:
+        update_watch(db, catalog_adapter, conversation_id, version, action, signature)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True}
+
+
+@router.post("/api/brain/sales/examples")
+def review_winning_example(
+    request: Request, key: str = Form(...), action: str = Form(...),
+    csrf_token: str | None = Form(None), _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from sqlalchemy.exc import IntegrityError
+    from app.autosale.sales_report import moderate
+
+    verify_admin_form_csrf(request, csrf_token)
+    try:
+        ok = moderate(db, key, action)
+    except IntegrityError:
+        db.rollback()
+        ok = False
+    if not ok:
+        return _redirect_flash("/brain?tab=sales", "Mẫu đã thay đổi hoặc đã được xử lý.", kind="danger")
+    return _redirect_flash("/brain?tab=sales", "Đã cập nhật kho mẫu tư vấn.")
+
+
 @router.post("/api/brain/sales/review")
 def review_sales_example(
     request: Request,

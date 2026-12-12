@@ -19,6 +19,7 @@ def latest_question(db, cid):
 
 def coach_card(db, cid, adapter):
     from app.autosale.inbox_pro import customer_sales_facts
+    from app.autosale.stock_watch import state
 
     conv = db.get(Conversation, cid)
     if not conv:
@@ -42,6 +43,7 @@ def coach_card(db, cid, adapter):
     return {
         "stage": {"WON": "Đã chốt", "LOST": "Không chốt"}.get(outcome, g["stage"]),
         "next": "Đã đóng cơ hội. Dừng chăm sóc bán hàng." if closed else g["next_step"],
+        "watch": state(db, conv, facts, latest, choices, stale),
         "version": conv.context_version, "waiting": waiting,
         "models": facts.get("models", []), "rejected": facts.get("rejected", []),
         "needs": [TASKS[key][0] for key in facts.get("needs", []) if key in TASKS],
@@ -128,6 +130,8 @@ def dashboard(db):
             replies[cid].append(as_utc(ts))
     touches = [dict(id=cid, at=as_utc(at), status=status, receipt=receipt, replies=replies[cid])
                for cid, at, status, receipt in receipts]
-    return dict(channels={k: outcomes(v) for k, v in sorted(channels.items())},
+    from app.autosale.sales_report import report
+
+    return dict(report=report(db, cutoff), channels={k: outcomes(v) for k, v in sorted(channels.items())},
                 total=outcomes([r for values in channels.values() for r in values]),
                 sample=sample, lessons=lessons, follow=engagement(touches, now))
