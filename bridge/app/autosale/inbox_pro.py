@@ -1,0 +1,2724 @@
+"""Pancake-Pro Inbox Features:
+1. Slash '/' Quick-Reply Shortcuts (`QuickReplyShortcut`) seeded from canonical `brand_policy.py` (zero invented prices).
+2. Folder-organized Image Library (`MediaFolder` + `MediaAsset`) with Pillow verification & traversal-safe storage.
+3. Colored Conversation Tags (`ConversationTagAssignment`) & Sticky Internal Notes (`ConversationInternalNote`).
+4. Structured Buyer Signal Extractor for `/leads` (use-case, budget chip, urgency, disguised-seller detection).
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import re
+import unicodedata
+import uuid
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageOps
+from sqlalchemy import and_, case, exists, func, inspect, not_, or_, select
+from sqlalchemy.orm import Session
+
+from app.autosale.brand_policy import CITILAP_BRAND, get_spec_card_showroom_line, get_spec_card_warranty_line
+from app.catalog.adapter import CatalogAdapter
+from app.config import REPO_ROOT, settings
+from app.content.guardrail import extract_verified_customer_budget_vnd, validate_manual_comment_edit
+from app.core.models import (
+    Account,
+    AccountStatus,
+    ChannelType,
+    Conversation,
+    ConversationInboxState,
+    ConversationInternalNote,
+    ConversationTagAssignment,
+    CustomerProfile,
+    ExternalConnection,
+    HandoffState,
+    MediaAsset,
+    MediaFolder,
+    Message,
+    QuickReplyShortcut,
+    SenderOrigin,
+    SyncState,
+    Task,
+    TaskOrigin,
+    TaskStatus,
+    TaskType,
+    utcnow,
+)
+
+MEDIA_LIBRARY_DIR = (REPO_ROOT / "data" / "media_library").resolve()
+VN_DISPLAY_TZ = timezone(timedelta(hours=7))
+
+
+def normalize_utc_datetime(dt: datetime | None) -> datetime | None:
+    """Treat naive datetimes from SQLite as UTC per models contract; convert aware datetimes to UTC."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def format_inbox_vn_timestamp(value: datetime | str | None) -> str:
+    """Format a datetime or ISO timestamp string for Inbox UI in fixed Vietnam time (UTC+7) as `HH:MM DD/MM`."""
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        dt: datetime | None = value
+    elif isinstance(value, str):
+        clean = value.strip()
+        if not clean:
+            return ""
+        try:
+            dt = datetime.fromisoformat(clean.replace("Z", "+00:00"))
+        except ValueError:
+            return ""
+    else:
+        return ""
+    dt_utc = normalize_utc_datetime(dt)
+    if dt_utc is None:
+        return ""
+    return dt_utc.astimezone(VN_DISPLAY_TZ).strftime("%H:%M %d/%m")
+
+
+def format_utc_iso_timestamp(dt: datetime | None) -> str | None:
+    """Serialize a stored datetime as explicit UTC ISO-8601 (never naive) for JS clients."""
+    dt_utc = normalize_utc_datetime(dt)
+    return dt_utc.isoformat() if dt_utc is not None else None
+MAX_MEDIA_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB raw input before automatic Pillow compression
+MAX_MEDIA_IMAGE_DIMENSION = 1600  # Max width/height in px after optimization
+PNG_TO_JPEG_THRESHOLD_BYTES = 250 * 1024  # Convert large opaque PNG photos (>250KB) to optimized JPEG
+ALLOWED_IMAGE_FORMATS: dict[str, tuple[str, str]] = {
+    "PNG": (".png", "image/png"),
+    "JPEG": (".jpg", "image/jpeg"),
+    "WEBP": (".webp", "image/webp"),
+}
+
+_SHORTCUT_SLUG_RE = re.compile(r"^[a-z0-9_-]{2,40}$")
+_SAFE_ASSET_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,120}$")
+_HARDCODED_PRICE_RE = re.compile(
+    r"(?:\b[1-9]\d{0,2}(?:[.,]\d{3}){2,}\s*(?:đ|d|vnđ|vnd)?\b|\b\d{1,2}(?:[.,]\d{1,2})?\s*(?:triệu|trieu|tr|củ)(?:\d{1,2})?\b)",
+    re.IGNORECASE,
+)
+
+# Canonical Pancake-style colored conversation tags
+PRESET_CONVERSATION_TAGS: tuple[dict[str, str], ...] = (
+    {"key": "hen-qua-shop", "label": "Hẹn qua shop", "color": "#22c55e"},
+    {"key": "can-tra-gop", "label": "Cần trả góp", "color": "#38bdf8"},
+    {"key": "ship-cod-tinh", "label": "Ship COD tỉnh", "color": "#f59e0b"},
+    {"key": "cho-video-test", "label": "Chờ video test", "color": "#a78bfa"},
+    {"key": "thu-cu-doi-moi", "label": "Thu cũ lên đời", "color": "#fb7185"},
+    {"key": "co-sdt", "label": "Có SĐT khách", "color": "#10b981"},
+    {"key": "da-gui-qr-coc", "label": "Đã tạo QR cọc", "color": "#eab308"},
+    {"key": "da-bao-gia", "label": "Đã báo giá", "color": "#94a3b8"},
+)
+
+DEFAULT_MEDIA_FOLDERS: tuple[tuple[str, str, str, str, int], ...] = (
+    ("fld_thinkpad", "ThinkPad & Lenovo", "thinkpad-lenovo", "#f59e0b", 1),
+    ("fld_dell", "Dell Latitude & XPS", "dell-xps", "#38bdf8", 2),
+    ("fld_gaming", "Gaming (Legion · ROG · Nitro)", "gaming-laptop", "#fb7185", 3),
+    ("fld_mac_hp", "MacBook · HP · Asus", "macbook-hp-asus", "#34d399", 4),
+    ("fld_showroom", "Showroom · Bảo hành · Feedback", "showroom-feedback", "#a78bfa", 5),
+)
+
+
+def _slugify(text: str) -> str:
+    norm = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode("ascii").lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", norm).strip("-")[:60]
+    return slug or f"folder-{uuid.uuid4().hex[:6]}"
+
+
+def normalize_shortcut_key(raw: str) -> str:
+    cleaned = unicodedata.normalize("NFKD", (raw or "").strip().lstrip("/")).encode("ascii", "ignore").decode("ascii")
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", cleaned).strip("-").lower()[:40]
+    if not _SHORTCUT_SLUG_RE.fullmatch(cleaned):
+        raise ValueError("Phím tắt phải từ 2–40 ký tự chữ/số (ví dụ: diachi, baohanh, shipcod).")
+    return cleaned
+
+
+def ensure_inbox_pro_defaults(db: Session) -> None:
+    """Idempotently seed default MediaFolders and canonical CitiLap '/' QuickReplyShortcuts."""
+    if db.query(MediaFolder).count() == 0:
+        for fid, name, slug, color, order in DEFAULT_MEDIA_FOLDERS:
+            db.add(
+                MediaFolder(
+                    id=fid,
+                    name=name,
+                    slug=slug,
+                    color=color,
+                    sort_order=order,
+                    created_at=utcnow(),
+                )
+            )
+        db.commit()
+
+    if db.query(QuickReplyShortcut).count() == 0:
+        showroom_line = get_spec_card_showroom_line()
+        warranty_line = get_spec_card_warranty_line()
+        hotline = CITILAP_BRAND.get("hotline", "")
+        defaults = [
+            (
+                "diachi",
+                "Địa chỉ Showroom & Giờ mở cửa",
+                "CHINH_SACH",
+                f"Dạ mời {{ten_khach}} ghé trực tiếp hệ thống CitiLap xem và test máy thoải mái ạ:\n📍 {showroom_line}\n☎️ Hotline hỗ trợ: {hotline}",
+            ),
+            (
+                "baohanh",
+                "Chính sách Bảo hành & Bao test",
+                "CHINH_SACH",
+                f"Dạ tại CitiLap mọi máy bán ra đều cam kết chuẩn chỉnh: {warranty_line}. Bên em hỗ trợ cài đặt phần mềm & vệ sinh máy miễn phí trọn đời ạ!",
+            ),
+            (
+                "shipcod",
+                "Ship COD toàn quốc được kiểm hàng",
+                "THANH_TOAN",
+                "Dạ ở tỉnh bên em có Ship COD toàn quốc — {ten_khach} nhận hàng được mở hộp kiểm tra ngoại hình, bật máy check đúng cấu hình & test pin ưng ý rồi mới thanh toán ạ!",
+            ),
+            (
+                "tragop",
+                "Hướng dẫn Trả góp CCCD / Thẻ tín dụng",
+                "THANH_TOAN",
+                "Dạ CitiLap hỗ trợ trả góp linh hoạt qua Thẻ tín dụng (kỳ hạn 3–6–9–12 tháng) hoặc duyệt nhanh qua CCCD gắn chip. {ten_khach} đang nhắm mẫu nào để em tính bảng góp chi tiết gửi mình xem luôn ạ?",
+            ),
+            (
+                "testmay",
+                "Hẹn quay Video test thực tế & Pin",
+                "CHOT_DON",
+                "Dạ máy hiện đang sẵn tại quầy, để em lấy máy chụp ảnh chi tiết 4 góc kèm thông số Health Pin thực tế gửi {ten_khach} xem ngay trong 3 phút nhé ạ!",
+            ),
+            (
+                "thucu",
+                "Tiếp nhận Thu cũ đổi mới (Định giá chuẩn)",
+                "CHOT_DON",
+                "Dạ bên em có hỗ trợ Thu cũ lên đời trợ giá tốt! {ten_khach} nhắn giúp em: (1) Tên model máy cũ, (2) Cấu hình CPU/RAM/SSD, và (3) Tình trạng ngoại hình/pin để kỹ thuật bên em báo khung thu nhé ạ.",
+            ),
+            (
+                "giu-may",
+                "Xác nhận giữ máy qua Showroom",
+                "CHAM_SOC",
+                "Dạ vâng ạ, em đã ghi chú giữ riêng mẫu này cho {ten_khach} để lát mình qua test trực tiếp. Khi nào gần tới cửa hàng mình nhắn em đón nhé ạ!",
+            ),
+        ]
+        for sc, title, cat, body in defaults:
+            db.add(
+                QuickReplyShortcut(
+                    id=f"qr_{sc}",
+                    shortcut=sc,
+                    title=title,
+                    category=cat,
+                    body_text=body,
+                    media_asset_ids_json="[]",
+                    usage_count=0,
+                    created_at=utcnow(),
+                    updated_at=utcnow(),
+                )
+            )
+        db.commit()
+
+
+def list_quick_replies_and_catalog_slash(
+    db: Session,
+    *,
+    q: str = "",
+    catalog_adapter: CatalogAdapter | None = None,
+) -> dict[str, Any]:
+    """
+    Return matching '/' canned shortcuts AND (when `q` matches laptop keywords or starts with `kho `)
+    live Truth-Guardrail-verified `CON_HANG` catalog snippets so Sales never type wrong prices!
+    """
+    ensure_inbox_pro_defaults(db)
+    clean_q = (q or "").strip().lstrip("/").lower()
+
+    rows = db.query(QuickReplyShortcut).order_by(QuickReplyShortcut.usage_count.desc(), QuickReplyShortcut.shortcut.asc()).all()
+    shortcuts_out: list[dict[str, Any]] = []
+    for r in rows:
+        hay = f"{r.shortcut} {r.title} {r.category} {r.body_text}".lower()
+        if clean_q and not clean_q.startswith("kho ") and clean_q not in hay:
+            continue
+        try:
+            media_ids = json.loads(r.media_asset_ids_json or "[]")
+        except Exception:
+            media_ids = []
+        shortcuts_out.append(
+            {
+                "id": r.id,
+                "shortcut": r.shortcut,
+                "trigger": f"/{r.shortcut}",
+                "title": r.title,
+                "category": r.category,
+                "body_text": r.body_text,
+                "media_asset_ids": media_ids if isinstance(media_ids, list) else [],
+                "usage_count": r.usage_count or 0,
+            }
+        )
+
+    catalog_slash: list[dict[str, Any]] = []
+    photo_packs: list[dict[str, Any]] = []
+    is_photo_cmd = clean_q == "anh" or clean_q.startswith("anh ")
+    if catalog_adapter is not None and not catalog_adapter.is_stale():
+        if is_photo_cmd:
+            cat_query = clean_q[4:].strip() if clean_q.startswith("anh ") else ""
+        else:
+            cat_query = clean_q[4:].strip() if clean_q.startswith("kho ") else (clean_q if clean_q != "kho" else "")
+        sellable = catalog_adapter.get_sellable_items(limit=200)
+        tokens = [t for t in cat_query.split() if t]
+        matched_items = []
+        for it in sellable:
+            if tokens:
+                hay_it = f"{it.model_name} {it.sku} {it.specs_summary} {it.battery_test or ''}".lower()
+                if not all(tok in hay_it for tok in tokens):
+                    continue
+            matched_items.append(it)
+            if len(matched_items) >= 6:
+                break
+
+        # Index real uploaded MediaAssets by uppercase SKU for A3 (/anh <SKU>)
+        assets_by_sku: dict[str, list[MediaAsset]] = {}
+        for a_row in db.query(MediaAsset).filter(MediaAsset.sku.isnot(None)).order_by(MediaAsset.created_at.desc()).all():
+            s_key = (a_row.sku or "").strip().upper()
+            if s_key:
+                assets_by_sku.setdefault(s_key, []).append(a_row)
+
+        for it in matched_items:
+            price_fmt = f"{int(it.price_vnd):,}".replace(",", ".") + "đ"
+            bat_part = f" · Pin: {it.battery_test}" if it.battery_test else ""
+            warr_part = f" · {it.warranty_note}" if it.warranty_note else ""
+            sku_photos = assets_by_sku.get(it.sku.upper(), [])[:4]
+            if is_photo_cmd or sku_photos:
+                photo_packs.append(
+                    {
+                        "sku": it.sku,
+                        "trigger": f"/anh {it.sku.lower()}",
+                        "title": (
+                            f"[Bộ {len(sku_photos)} ảnh thật] {it.model_name} — {price_fmt}"
+                            if sku_photos
+                            else f"[Gửi kèm thông số] {it.model_name} — {price_fmt}"
+                        ),
+                        "body_text": (
+                            f"📸 Dạ em gửi {{ten_khach}} bộ ảnh thực tế tại quầy của mẫu {it.model_name} ({it.sku})\n"
+                            f"• Cấu hình: {it.specs_summary}{bat_part}\n"
+                            f"• Giá chuẩn kho CitiLap: {price_fmt}"
+                        ),
+                        "media_assets": [
+                            {
+                                "id": pa.id,
+                                "title": pa.title,
+                                "sku": it.sku,
+                                "url": f"/api/media/files/{pa.id}",
+                            }
+                            for pa in sku_photos
+                        ],
+                    }
+                )
+            if not is_photo_cmd:
+                snippet = (
+                    f"💻 {it.model_name} ({it.sku})\n"
+                    f"• Cấu hình: {it.specs_summary}{bat_part}\n"
+                    f"• Giá chuẩn kho CitiLap: {price_fmt} (Sẵn hàng CON_HANG){warr_part}"
+                )
+                catalog_slash.append(
+                    {
+                        "sku": it.sku,
+                        "trigger": f"/kho {it.sku.lower()}",
+                        "title": f"[Kho sẵn] {it.model_name} — {price_fmt}",
+                        "body_text": snippet,
+                        "spec_card_url": f"/api/autosale/spec-card/{it.sku}?persona_id=sale_1",
+                    }
+                )
+
+    return {
+        "ok": True,
+        "shortcuts": [] if is_photo_cmd else shortcuts_out,
+        "catalog_items": catalog_slash,
+        "photo_packs": photo_packs[:6],
+    }
+
+
+def upsert_quick_reply_shortcut(
+    db: Session,
+    *,
+    shortcut: str,
+    title: str,
+    body_text: str,
+    category: str = "CHINH_SACH",
+    media_asset_ids: list[str] | None = None,
+) -> QuickReplyShortcut:
+    """Create or update a '/' shortcut while blocking hardcoded unverified prices via Truth Guardrail."""
+    ensure_inbox_pro_defaults(db)
+    key = normalize_shortcut_key(shortcut)
+    clean_title = (title or "").strip()[:160]
+    if not clean_title:
+        raise ValueError("Tiêu đề gợi ý nhanh không được để trống.")
+    ok_guard, cleaned_body = validate_manual_comment_edit(body_text or "")
+    if not ok_guard:
+        raise ValueError(
+            f"Nội dung phím tắt '/{key}' vi phạm quy tắc an toàn nội dung ({cleaned_body})."
+        )
+    if _HARDCODED_PRICE_RE.search(cleaned_body):
+        raise ValueError(
+            f"Nội dung phím tắt '/{key}' chứa giá tiền lưu cứng. "
+            "Để chèn giá máy chính xác từ kho CON_HANG, hãy gõ '/kho <tên máy>' trực tiếp trong khung chat!"
+        )
+    clean_cat = category if category in ("CHINH_SACH", "THANH_TOAN", "CHOT_DON", "CHAM_SOC") else "CHINH_SACH"
+    clean_media = [str(mid).strip() for mid in (media_asset_ids or []) if str(mid).strip()][:4]
+
+    existing = db.query(QuickReplyShortcut).filter(QuickReplyShortcut.shortcut == key).first()
+    if existing is not None:
+        existing.title = clean_title
+        existing.category = clean_cat
+        existing.body_text = cleaned_body
+        existing.media_asset_ids_json = json.dumps(clean_media)
+        existing.updated_at = utcnow()
+        db.commit()
+        db.refresh(existing)
+        return existing
+
+    row = QuickReplyShortcut(
+        id=f"qr_{uuid.uuid4().hex[:8]}",
+        shortcut=key,
+        title=clean_title,
+        category=clean_cat,
+        body_text=cleaned_body,
+        media_asset_ids_json=json.dumps(clean_media),
+        usage_count=0,
+        created_at=utcnow(),
+        updated_at=utcnow(),
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def create_media_folder(db: Session, *, name: str, color: str = "#f59e0b") -> MediaFolder:
+    ensure_inbox_pro_defaults(db)
+    clean_name = (name or "").strip()[:120]
+    if not clean_name:
+        raise ValueError("Tên thư mục ảnh không được để trống.")
+    base_slug = _slugify(clean_name)
+    slug = base_slug
+    idx = 2
+    while db.query(MediaFolder).filter(MediaFolder.slug == slug).first() is not None:
+        slug = f"{base_slug}-{idx}"
+        idx += 1
+    clean_color = color if re.fullmatch(r"#[0-9a-fA-F]{6}", color or "") else "#f59e0b"
+    folder = MediaFolder(
+        id=f"fld_{uuid.uuid4().hex[:8]}",
+        name=clean_name,
+        slug=slug,
+        color=clean_color,
+        sort_order=db.query(MediaFolder).count() + 1,
+        created_at=utcnow(),
+    )
+    db.add(folder)
+    db.commit()
+    db.refresh(folder)
+    return folder
+
+
+def save_uploaded_media_asset(
+    db: Session,
+    *,
+    folder_id: str,
+    raw_bytes: bytes,
+    original_filename: str = "image.png",
+    title: str = "",
+    sku: str | None = None,
+) -> MediaAsset:
+    """Validate uploaded bytes with Pillow (`PNG`/`JPEG`/`WEBP`), store safely in `MEDIA_LIBRARY_DIR`, and index in DB."""
+    ensure_inbox_pro_defaults(db)
+    folder = db.get(MediaFolder, folder_id)
+    if folder is None:
+        folder = db.query(MediaFolder).order_by(MediaFolder.sort_order.asc()).first()
+    if folder is None:
+        raise ValueError("Không tìm thấy thư mục lưu ảnh.")
+
+    if not raw_bytes:
+        raise ValueError("File ảnh tải lên đang rỗng.")
+    if len(raw_bytes) > MAX_MEDIA_UPLOAD_BYTES:
+        raise ValueError("Ảnh vượt quá giới hạn 20MB.")
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img_verify:
+            img_verify.verify()
+        with Image.open(io.BytesIO(raw_bytes)) as img_raw:
+            orig_fmt = (img_raw.format or "").upper()
+            img = ImageOps.exif_transpose(img_raw)
+            width, height = img.size
+            resized = False
+            if max(width, height) > MAX_MEDIA_IMAGE_DIMENSION:
+                img.thumbnail((MAX_MEDIA_IMAGE_DIMENSION, MAX_MEDIA_IMAGE_DIMENSION), Image.Resampling.LANCZOS)
+                width, height = img.size
+                resized = True
+
+            has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+            target_fmt = orig_fmt if orig_fmt in ALLOWED_IMAGE_FORMATS else "PNG"
+            if target_fmt == "PNG" and not has_alpha and len(raw_bytes) > PNG_TO_JPEG_THRESHOLD_BYTES:
+                target_fmt = "JPEG"
+
+            buf = io.BytesIO()
+            if target_fmt == "JPEG":
+                img.convert("RGB").save(buf, format="JPEG", quality=82, optimize=True, progressive=True)
+            elif target_fmt == "WEBP":
+                save_img = img.convert("RGBA") if has_alpha else img.convert("RGB")
+                save_img.save(buf, format="WEBP", quality=82, method=4)
+            else:
+                save_img = img.convert("RGBA") if has_alpha else img.convert("RGB")
+                save_img.save(buf, format="PNG", optimize=True, compress_level=9)
+                target_fmt = "PNG"
+
+            compressed_bytes = buf.getvalue()
+            if resized or target_fmt != orig_fmt or len(compressed_bytes) < len(raw_bytes):
+                raw_bytes = compressed_bytes
+                fmt = target_fmt
+            else:
+                fmt = orig_fmt if orig_fmt in ALLOWED_IMAGE_FORMATS else target_fmt
+    except Exception as exc:
+        raise ValueError(f"File tải lên không phải là ảnh hợp lệ ({type(exc).__name__}).") from exc
+
+    ext, mime = ALLOWED_IMAGE_FORMATS[fmt]
+    sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+    asset_id = f"med_{uuid.uuid4().hex[:10]}"
+    safe_fname = f"{asset_id}{ext}"
+
+    MEDIA_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+    dest_path = (MEDIA_LIBRARY_DIR / safe_fname).resolve()
+    if dest_path.parent != MEDIA_LIBRARY_DIR:
+        raise ValueError("Invalid media storage path.")
+    dest_path.write_bytes(raw_bytes)
+
+    # Optional Cloudflare R2 mirror for fast public CDN delivery to Facebook/Zalo (best-effort)
+    if settings.ai_provider_mode != "heuristic_fallback":
+        from app.catalog.r2_storage import build_r2_object_key, is_r2_configured, upload_bytes_to_r2
+
+        if is_r2_configured():
+            try:
+                upload_bytes_to_r2(
+                    object_key=build_r2_object_key(safe_fname),
+                    raw_bytes=raw_bytes,
+                    content_type=mime,
+                )
+            except Exception:
+                pass
+
+    stem = Path(original_filename or "anh-laptop").stem[:120]
+    clean_title = (title or "").strip()[:200] or stem or asset_id
+    clean_sku = (sku or "").strip()[:64] or None
+
+    asset = MediaAsset(
+        id=asset_id,
+        folder_id=folder.id,
+        sku=clean_sku,
+        title=clean_title,
+        file_name=safe_fname,
+        mime_type=mime,
+        width=int(width),
+        height=int(height),
+        size_bytes=len(raw_bytes),
+        sha256_hex=sha256_hex,
+        created_at=utcnow(),
+    )
+    db.add(asset)
+    db.commit()
+    db.refresh(asset)
+    return asset
+
+
+def resolve_media_asset_path(db: Session, asset_id: str) -> tuple[MediaAsset, Path]:
+    asset = db.get(MediaAsset, asset_id)
+    if asset is None or not _SAFE_ASSET_FILENAME_RE.fullmatch(asset.file_name or ""):
+        raise FileNotFoundError("Media asset not found")
+    full_path = (MEDIA_LIBRARY_DIR / asset.file_name).resolve()
+    if full_path.parent != MEDIA_LIBRARY_DIR or not full_path.is_file():
+        raise FileNotFoundError("Media file missing on disk")
+    return asset, full_path
+
+
+def list_media_library(
+    db: Session,
+    *,
+    folder_id: str = "",
+    q: str = "",
+) -> dict[str, Any]:
+    ensure_inbox_pro_defaults(db)
+    folders = db.query(MediaFolder).order_by(MediaFolder.sort_order.asc(), MediaFolder.created_at.asc()).all()
+    all_assets = db.query(MediaAsset).order_by(MediaAsset.created_at.desc()).all()
+
+    counts_by_folder: dict[str, int] = {}
+    for a in all_assets:
+        counts_by_folder[a.folder_id] = counts_by_folder.get(a.folder_id, 0) + 1
+
+    clean_q = (q or "").strip().lower()
+    filtered_assets: list[dict[str, Any]] = []
+    for a in all_assets:
+        if folder_id and folder_id != "ALL" and a.folder_id != folder_id:
+            continue
+        if clean_q:
+            hay = f"{a.title} {a.sku or ''} {a.file_name}".lower()
+            if clean_q not in hay:
+                continue
+        filtered_assets.append(
+            {
+                "id": a.id,
+                "folder_id": a.folder_id,
+                "sku": a.sku or "",
+                "title": a.title,
+                "url": f"/api/media/files/{a.id}",
+                "width": a.width,
+                "height": a.height,
+                "size_kb": max(1, round((a.size_bytes or 0) / 1024)),
+            }
+        )
+
+    return {
+        "ok": True,
+        "total_assets": len(all_assets),
+        "folders": [
+            {
+                "id": f.id,
+                "name": f.name,
+                "slug": f.slug,
+                "color": f.color,
+                "count": counts_by_folder.get(f.id, 0),
+            }
+            for f in folders
+        ],
+        "assets": filtered_assets[:80],
+    }
+
+
+def get_conversation_crm_extras(
+    db: Session,
+    conversation_id: str,
+    *,
+    viewer_tab_id: str = "",
+) -> dict[str, Any]:
+    from app.autosale.closing_suite import get_active_sale_viewers, get_customer_360_by_conversation
+    from app.autosale.retention_and_qa import (
+        evaluate_conversation_qa,
+        list_post_purchase_care_schedules,
+    )
+    from app.core.engine import is_stop_all_enabled
+
+    tags = (
+        db.query(ConversationTagAssignment)
+        .filter(ConversationTagAssignment.conversation_id == conversation_id)
+        .order_by(ConversationTagAssignment.created_at.asc())
+        .all()
+    )
+    notes = (
+        db.query(ConversationInternalNote)
+        .filter(ConversationInternalNote.conversation_id == conversation_id)
+        .order_by(ConversationInternalNote.created_at.desc())
+        .limit(20)
+        .all()
+    )
+    conv = db.get(Conversation, conversation_id)
+    is_fanpage_comment = bool(conv and (conv.external_thread_id or "").startswith("meta_cmt:"))
+    ist = get_inbox_states_map(db, [conversation_id]).get(conversation_id) or {}
+    acc = db.get(Account, conv.account_id) if conv is not None else None
+    yield_min = get_account_yield_minutes(db, conv.account_id) if conv is not None else -1
+    yield_until_dt = get_conversation_yield_until(db, conversation_id) if conv is not None else None
+    who_info = (
+        compute_conversation_who_state(
+            conv,
+            account=acc,
+            is_unread=bool(ist.get("is_unread")),
+            ai_draft_text=str(ist.get("ai_draft_text") or ""),
+            stop_all=is_stop_all_enabled(db),
+            yield_until=yield_until_dt,
+        )
+        if conv is not None
+        else {"who": "log", "who_code": "no_conv", "who_label": "Chưa chọn", "who_sentence": ""}
+    )
+    return {
+        "preset_tags": list(PRESET_CONVERSATION_TAGS),
+        "tags": [{"key": t.tag_key, "label": t.tag_label, "color": t.tag_color} for t in tags],
+        "notes": [
+            {
+                "id": n.id,
+                "author": n.author,
+                "note_text": n.note_text,
+                "created_at": format_inbox_vn_timestamp(n.created_at),
+            }
+            for n in notes
+        ],
+        "customer_profile": get_customer_profile_for_inbox(db, conversation_id),
+        "ai_chat_settings": {
+            "handoff_state": conv.handoff_state if conv is not None else HandoffState.HUMAN_ACTIVE.value,
+            "yield_minutes": yield_min,
+            "yield_until": format_inbox_vn_timestamp(yield_until_dt) if yield_until_dt else "",
+            "is_yielding": is_conversation_human_yielding(db, conversation_id),
+            **who_info,
+        },
+        "customer_360": get_customer_360_by_conversation(db, conversation_id),
+        "other_viewers": get_active_sale_viewers(conversation_id, exclude_tab_id=viewer_tab_id),
+        "is_fanpage_comment": is_fanpage_comment,
+        "retention_care": list_post_purchase_care_schedules(db, conversation_id=conversation_id),
+        "qa_summary": evaluate_conversation_qa(db, conversation_id=conversation_id),
+    }
+
+
+def toggle_conversation_tag(db: Session, *, conversation_id: str, tag_key: str) -> list[dict[str, str]]:
+    conv = db.get(Conversation, conversation_id)
+    if conv is None:
+        raise ValueError("Conversation not found")
+    clean_key = _slugify(tag_key)[:48]
+    preset = next((p for p in PRESET_CONVERSATION_TAGS if p["key"] == clean_key), None)
+    label = preset["label"] if preset else tag_key.strip()[:80]
+    color = preset["color"] if preset else "#f59e0b"
+
+    existing = (
+        db.query(ConversationTagAssignment)
+        .filter(
+            ConversationTagAssignment.conversation_id == conversation_id,
+            ConversationTagAssignment.tag_key == clean_key,
+        )
+        .first()
+    )
+    if existing is not None:
+        db.delete(existing)
+    else:
+        db.add(
+            ConversationTagAssignment(
+                id=f"ctag_{uuid.uuid4().hex[:8]}",
+                conversation_id=conversation_id,
+                tag_key=clean_key,
+                tag_label=label,
+                tag_color=color,
+                created_at=utcnow(),
+            )
+        )
+    db.commit()
+    return get_conversation_crm_extras(db, conversation_id)["tags"]
+
+
+def add_conversation_internal_note(
+    db: Session,
+    *,
+    conversation_id: str,
+    note_text: str,
+    author: str = "Sale",
+) -> dict[str, Any]:
+    conv = db.get(Conversation, conversation_id)
+    if conv is None:
+        raise ValueError("Conversation not found")
+    clean_note = (note_text or "").strip()[:1000]
+    if not clean_note:
+        raise ValueError("Nội dung ghi chú nội bộ không được để trống.")
+    note = ConversationInternalNote(
+        id=f"cnote_{uuid.uuid4().hex[:8]}",
+        conversation_id=conversation_id,
+        author=(author or "Sale").strip()[:64],
+        note_text=clean_note,
+        created_at=utcnow(),
+    )
+    db.add(note)
+    db.commit()
+    return get_conversation_crm_extras(db, conversation_id)
+
+
+_USE_CASE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Gaming", ("gaming", "game", "valorant", "lol", "cs2", "pubg", "fifa", "fc online", "rtx", "legion", "nitro", "victus", "tuf", "loq")),
+    ("Đồ họa / Kỹ thuật", ("đồ họa", "do hoa", "autocad", "cad", "revit", "render", "premiere", "pts", "photoshop", "3ds", "kiến trúc", "precision", "zbook", "p15", "p16")),
+    ("Kế toán / Văn phòng", ("kế toán", "ke toan", "excel", "misa", "phím số", "văn phòng", "van phong", "word", "mỏng nhẹ", "pin trâu", "thinkpad", "latitude", "xps", "zenbook")),
+    ("Lập trình / IT", ("code", "lập trình", "lap trinh", "it", "cntt", "docker", "linux", "16gb", "32gb")),
+    ("Sinh viên", ("sinh viên", "sinh vien", "tân sv", "đi học", "học tập", "kinh tế")),
+)
+
+
+def extract_lead_structured_signals(
+    content_text: str,
+    *,
+    stored_budget_vnd: int | None = None,
+    recommended_skus_json: str | None = None,
+    items_by_sku: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Extract clean visual chips (Budget, Use-Case, Matched SKU + Price, Urgency) for `/leads` table."""
+    low = (content_text or "").lower()
+    budget = stored_budget_vnd or extract_verified_customer_budget_vnd(content_text or "")
+    budget_label = ""
+    if budget and budget > 0:
+        if budget >= 1_000_000:
+            tr = budget / 1_000_000
+            budget_label = f"~{int(tr)}tr" if tr.is_integer() else f"~{tr:.1f}tr"
+
+    use_cases: list[str] = []
+    for label, kws in _USE_CASE_RULES:
+        if any(kw in low for kw in kws):
+            use_cases.append(label)
+        if len(use_cases) >= 2:
+            break
+
+    is_urgent = any(
+        u in low for u in ("cần gấp", "mua ngay", "lấy ngay", "lấy luôn", "trong hôm nay", "chiều nay", "tối nay", "sẵn tiền")
+    )
+
+    matched_skus_info: list[dict[str, Any]] = []
+    if recommended_skus_json and items_by_sku:
+        try:
+            skus = json.loads(recommended_skus_json)
+        except Exception:
+            skus = []
+        if isinstance(skus, list):
+            for s in skus[:2]:
+                it = items_by_sku.get(str(s))
+                if it is not None:
+                    matched_skus_info.append(
+                        {
+                            "sku": it.sku,
+                            "model_name": it.model_name,
+                            "price_vnd": it.price_vnd,
+                            "spec_card_url": f"/api/autosale/spec-card/{it.sku}?persona_id=sale_1",
+                        }
+                    )
+
+    return {
+        "budget_vnd": budget,
+        "budget_label": budget_label,
+        "use_cases": use_cases,
+        "is_urgent": is_urgent,
+        "matched_skus": matched_skus_info,
+    }
+
+
+# ==================== Pancake-Style Unread State, Outbound Dedup & Auto AI_AUTO / AI_DRAFT ====================
+
+_MEDIA_MD_TAG_RE = re.compile(r"\[Ảnh đính kèm:[^\]]*\]\(/api/media/(?:files|inbound)/[A-Za-z0-9_.-]+\)")
+
+
+def normalize_message_text_for_dedup(text: str | None) -> str:
+    """Normalize outbound text for echo/duplicate detection (strips media markdown links & collapses whitespace)."""
+    stripped = _MEDIA_MD_TAG_RE.sub("", str(text or ""))
+    return re.sub(r"\s+", " ", stripped).strip().lower()
+
+
+def find_matching_recent_outbound_message(
+    db: Session,
+    *,
+    conversation_id: str,
+    content_text: str,
+    remote_msg_id: str | None = None,
+    window_seconds: int = 180,
+) -> Message | None:
+    """
+    Detect if an incoming Meta/Pancake echo (`is_echo=True` / `is_self=True`) corresponds to an
+    outbound `Message` already recorded by CitiLap UI (`m_hum_ui_*`) or AI (`m_ai_*`) within the
+    last `window_seconds`. Prevents duplicate bubbles when sending once from Inbox!
+    """
+    from datetime import timedelta
+
+    clean_mid = (remote_msg_id or "").strip()
+    if clean_mid:
+        from app.core.models import OutboundDispatch
+
+        disp = (
+            db.query(OutboundDispatch)
+            .filter(
+                OutboundDispatch.external_msg_id.in_(
+                    [clean_mid, f"meta_out_{clean_mid}", f"pk_out_{clean_mid}"]
+                )
+            )
+            .first()
+        )
+        if disp is not None:
+            # Find the corresponding local outbound Message (if any)
+            recent_out = (
+                db.query(Message)
+                .filter(
+                    Message.conversation_id == conversation_id,
+                    Message.sender_origin != SenderOrigin.CUSTOMER.value,
+                )
+                .order_by(Message.created_at.desc())
+                .limit(10)
+                .all()
+            )
+            norm_in = normalize_message_text_for_dedup(content_text)
+            for m in recent_out:
+                if normalize_message_text_for_dedup(m.content_text) == norm_in:
+                    return m
+            if recent_out:
+                return recent_out[0]
+
+        from app.core.models import Task
+
+        recent_tasks = (
+            db.query(Task)
+            .filter(Task.conversation_id == conversation_id)
+            .order_by(Task.created_at.desc())
+            .limit(12)
+            .all()
+        )
+        for t in recent_tasks:
+            try:
+                tp = json.loads(t.payload_json or "{}")
+            except Exception:
+                tp = {}
+            sent_ids = tp.get("sent_meta_message_ids") if isinstance(tp, dict) else None
+            if isinstance(sent_ids, list) and clean_mid in sent_ids:
+                local_mid = str(tp.get("local_message_id") or "").strip()
+                if local_mid:
+                    local_msg = db.get(Message, local_mid)
+                    if local_msg is not None:
+                        return local_msg
+                fallback_out = (
+                    db.query(Message)
+                    .filter(
+                        Message.conversation_id == conversation_id,
+                        Message.sender_origin != SenderOrigin.CUSTOMER.value,
+                    )
+                    .order_by(Message.created_at.desc())
+                    .first()
+                )
+                if fallback_out is not None:
+                    return fallback_out
+
+    norm_in = normalize_message_text_for_dedup(content_text)
+    if not norm_in:
+        return None
+    cutoff = utcnow() - timedelta(seconds=max(30, int(window_seconds)))
+    recent_out = (
+        db.query(Message)
+        .filter(
+            Message.conversation_id == conversation_id,
+            Message.sender_origin != SenderOrigin.CUSTOMER.value,
+        )
+        .order_by(Message.created_at.desc())
+        .limit(12)
+        .all()
+    )
+    for m in recent_out:
+        m_dt = m.created_at
+        if m_dt is not None:
+            if m_dt.tzinfo is None:
+                from datetime import UTC
+
+                m_dt = m_dt.replace(tzinfo=UTC)
+            if m_dt < cutoff:
+                continue
+        if normalize_message_text_for_dedup(m.content_text) == norm_in:
+            return m
+    return None
+
+
+def _has_inbox_state_table(db: Session) -> bool:
+    try:
+        return bool(inspect(db.connection()).has_table(ConversationInboxState.__tablename__))
+    except Exception:
+        return False
+
+
+def mark_conversation_unread(
+    db: Session,
+    conversation_id: str,
+    *,
+    increment: bool = True,
+    manual: bool = False,
+    commit: bool = False,
+) -> dict[str, Any]:
+    """Mark a conversation as unread (either on new customer message or manual Pancake-style button)."""
+    if not conversation_id or not _has_inbox_state_table(db):
+        return {"is_unread": True, "unread_count": 1, "marked_unread_manually": manual}
+    now = utcnow()
+    row = db.get(ConversationInboxState, conversation_id)
+    if row is None:
+        row = ConversationInboxState(
+            conversation_id=conversation_id,
+            is_unread=True,
+            unread_count=1,
+            marked_unread_manually=bool(manual),
+            last_customer_message_at=None if manual else now,
+            updated_at=now,
+        )
+        db.add(row)
+    else:
+        row.is_unread = True
+        if manual:
+            row.marked_unread_manually = True
+            row.unread_count = max(1, int(row.unread_count or 0))
+        else:
+            row.last_customer_message_at = now
+            row.unread_count = int(row.unread_count or 0) + (1 if increment else 0)
+            if row.unread_count <= 0:
+                row.unread_count = 1
+        row.updated_at = now
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+    return {
+        "is_unread": bool(row.is_unread),
+        "unread_count": int(row.unread_count or 0),
+        "marked_unread_manually": bool(row.marked_unread_manually),
+    }
+
+
+def mark_conversation_read(
+    db: Session,
+    conversation_id: str,
+    *,
+    expected_context_version: int | None = None,
+    last_seen_message_id: str | None = None,
+    commit: bool = False,
+) -> dict[str, Any]:
+    """
+    Mark a conversation as read when a Sale opens & renders it or replies.
+    If `expected_context_version` or `last_seen_message_id` is provided and newer messages
+    have already arrived, preserve unread state and report `stale=True`.
+    """
+    if not conversation_id or not _has_inbox_state_table(db):
+        return {
+            "is_unread": False,
+            "unread_count": 0,
+            "marked_unread_manually": False,
+            "marked_read": True,
+            "stale": False,
+        }
+    clean_last_seen = (last_seen_message_id or "").strip()
+    has_watermark = expected_context_version is not None or bool(clean_last_seen)
+    if has_watermark:
+        from sqlalchemy import select
+
+        conv_stmt = (
+            select(Conversation)
+            .where(Conversation.id == conversation_id)
+            .execution_options(populate_existing=True)
+        )
+        if db.bind is not None and db.bind.dialect.name == "postgresql":
+            conv_stmt = conv_stmt.with_for_update()
+        conv = db.execute(conv_stmt).scalar_one_or_none()
+    else:
+        conv = db.get(Conversation, conversation_id)
+
+    cur_cv = int(conv.context_version or 0) if conv is not None else 0
+    is_stale = False
+    if expected_context_version is not None and conv is not None and cur_cv > int(expected_context_version):
+        is_stale = True
+    if not is_stale and clean_last_seen:
+        latest_msg = (
+            db.query(Message)
+            .filter(Message.conversation_id == conversation_id)
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .first()
+        )
+        if latest_msg is not None and latest_msg.id != clean_last_seen:
+            is_stale = True
+
+    if has_watermark:
+        from sqlalchemy import select as _select_state
+
+        row = db.execute(
+            _select_state(ConversationInboxState)
+            .where(ConversationInboxState.conversation_id == conversation_id)
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+    else:
+        row = db.get(ConversationInboxState, conversation_id)
+    if is_stale:
+        return {
+            "is_unread": bool(row.is_unread) if row is not None else True,
+            "unread_count": int(row.unread_count or 0) if row is not None else 1,
+            "marked_unread_manually": bool(row.marked_unread_manually) if row is not None else False,
+            "marked_read": False,
+            "stale": True,
+            "context_version": cur_cv,
+        }
+
+    now = utcnow()
+    if row is None:
+        row = ConversationInboxState(
+            conversation_id=conversation_id,
+            is_unread=False,
+            unread_count=0,
+            marked_unread_manually=False,
+            last_read_at=now,
+            updated_at=now,
+        )
+        db.add(row)
+    else:
+        row.is_unread = False
+        row.unread_count = 0
+        row.marked_unread_manually = False
+        row.last_read_at = now
+        row.updated_at = now
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+    return {
+        "is_unread": False,
+        "unread_count": 0,
+        "marked_unread_manually": False,
+        "marked_read": True,
+        "stale": False,
+        "context_version": cur_cv,
+    }
+
+
+def save_conversation_ai_draft(
+    db: Session,
+    conversation_id: str,
+    *,
+    draft_text: str,
+    context_version: int | None = None,
+    commit: bool = False,
+) -> None:
+    if not conversation_id or not _has_inbox_state_table(db):
+        return
+    now = utcnow()
+    row = db.get(ConversationInboxState, conversation_id)
+    if row is None:
+        row = ConversationInboxState(
+            conversation_id=conversation_id,
+            ai_draft_text=(draft_text or "").strip()[:3000],
+            ai_draft_context_version=context_version,
+            ai_draft_updated_at=now,
+            updated_at=now,
+        )
+        db.add(row)
+    else:
+        row.ai_draft_text = (draft_text or "").strip()[:3000]
+        row.ai_draft_context_version = context_version
+        row.ai_draft_updated_at = now
+        row.updated_at = now
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+
+
+def clear_conversation_ai_draft(
+    db: Session,
+    conversation_id: str,
+    *,
+    commit: bool = False,
+) -> None:
+    if not conversation_id or not _has_inbox_state_table(db):
+        return
+    row = db.get(ConversationInboxState, conversation_id)
+    if row is not None and row.ai_draft_text:
+        row.ai_draft_text = None
+        row.ai_draft_updated_at = utcnow()
+        row.updated_at = utcnow()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
+
+
+def get_inbox_states_map(db: Session, conversation_ids: list[str]) -> dict[str, dict[str, Any]]:
+    if not conversation_ids or not _has_inbox_state_table(db):
+        return {}
+    rows = (
+        db.query(ConversationInboxState)
+        .filter(ConversationInboxState.conversation_id.in_(conversation_ids))
+        .all()
+    )
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        out[r.conversation_id] = {
+            "is_unread": bool(r.is_unread),
+            "unread_count": int(r.unread_count or 0),
+            "marked_unread_manually": bool(r.marked_unread_manually),
+            "ai_draft_text": (r.ai_draft_text or "").strip(),
+            "ai_draft_context_version": r.ai_draft_context_version,
+            "ai_draft_updated_at": format_inbox_vn_timestamp(r.ai_draft_updated_at),
+        }
+    return out
+
+
+def fold_vietnamese_search_text(text: str | None) -> str:
+    """Normalize text for Vietnamese diacritic-insensitive, case-insensitive Inbox search."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    raw = raw.replace("đ", "d").replace("Đ", "d")
+    decomposed = unicodedata.normalize("NFKD", raw)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return re.sub(r"\s+", " ", stripped).strip().lower()
+
+
+def _collect_folded_search_matched_conv_ids(
+    db: Session,
+    candidate_convs: list[tuple[str, str | None, str | None, str | None, str | None]],
+    folded_q: str,
+) -> set[str]:
+    """Scan bounded candidates for accent-insensitive matches across conversations, messages, notes & profiles."""
+    if not folded_q or not candidate_convs:
+        return set()
+    matched_ids: set[str] = set()
+    candidate_ids: list[str] = []
+    for cid, cname, ext_tid, order_code, src_tag in candidate_convs:
+        candidate_ids.append(cid)
+        if any(folded_q in fold_vietnamese_search_text(val) for val in (cname, ext_tid, order_code, src_tag)):
+            matched_ids.add(cid)
+
+    remaining = [cid for cid in candidate_ids if cid not in matched_ids]
+    if remaining:
+        for cid, msg_txt in (
+            db.query(Message.conversation_id, Message.content_text)
+            .filter(Message.conversation_id.in_(remaining))
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(2000)
+            .all()
+        ):
+            if cid not in matched_ids and folded_q in fold_vietnamese_search_text(msg_txt):
+                matched_ids.add(cid)
+
+    remaining = [cid for cid in candidate_ids if cid not in matched_ids]
+    if remaining:
+        for cid, note_txt in (
+            db.query(ConversationInternalNote.conversation_id, ConversationInternalNote.note_text)
+            .filter(ConversationInternalNote.conversation_id.in_(remaining))
+            .limit(1000)
+            .all()
+        ):
+            if cid not in matched_ids and folded_q in fold_vietnamese_search_text(note_txt):
+                matched_ids.add(cid)
+
+    remaining = [cid for cid in candidate_ids if cid not in matched_ids]
+    if remaining:
+        for cid, prof_txt in (
+            db.query(CustomerProfile.conversation_id, CustomerProfile.profile_text)
+            .filter(CustomerProfile.conversation_id.in_(remaining))
+            .all()
+        ):
+            if cid not in matched_ids and folded_q in fold_vietnamese_search_text(prof_txt):
+                matched_ids.add(cid)
+
+    return matched_ids
+
+
+def find_matched_message_snippets_by_conv(
+    db: Session,
+    conv_ids: list[str],
+    search_q: str,
+    *,
+    max_chars: int = 80,
+) -> dict[str, str]:
+    """Return the newest matching message excerpt per conversation when searching by query."""
+    clean_q = (search_q or "").strip()
+    if not clean_q or not conv_ids:
+        return {}
+    folded_q = fold_vietnamese_search_text(clean_q)
+    lower_q = clean_q.lower()
+    out: dict[str, str] = {}
+    for cid, raw_txt in (
+        db.query(Message.conversation_id, Message.content_text)
+        .filter(Message.conversation_id.in_(conv_ids))
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .all()
+    ):
+        if cid in out:
+            continue
+        cleaned = _MEDIA_MD_TAG_RE.sub("", str(raw_txt or ""))
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if not cleaned:
+            continue
+        is_match = (lower_q in cleaned.lower()) or (bool(folded_q) and folded_q in fold_vietnamese_search_text(cleaned))
+        if not is_match:
+            continue
+        if len(cleaned) <= max_chars:
+            excerpt = cleaned
+        else:
+            pos = cleaned.lower().find(lower_q)
+            if pos < 0:
+                pos = 0
+            start = max(0, pos - 20)
+            end = start + max_chars
+            if end > len(cleaned):
+                end = len(cleaned)
+                start = max(0, end - max_chars)
+            excerpt = ("..." if start > 0 else "") + cleaned[start:end].strip() + ("..." if end < len(cleaned) else "")
+        out[cid] = f"🔍 {excerpt}"
+        if len(out) >= len(conv_ids):
+            break
+    return out
+
+
+def fetch_latest_messages_and_counts(
+    db: Session,
+    conv_ids: list[str],
+) -> tuple[dict[str, Message], dict[str, int]]:
+    """
+    Fetch ONLY the message count and latest `Message` row per conversation via SQL aggregation + join,
+    avoiding loading full message histories of all conversations into Python RAM on every poll.
+    """
+    if not conv_ids:
+        return {}, {}
+
+    agg_rows = (
+        db.query(
+            Message.conversation_id,
+            func.count(Message.id),
+        )
+        .filter(Message.conversation_id.in_(conv_ids))
+        .group_by(Message.conversation_id)
+        .all()
+    )
+    msg_count_by_conv: dict[str, int] = {str(cid): int(cnt or 0) for cid, cnt in agg_rows}
+    if not msg_count_by_conv:
+        return {}, {}
+
+    latest_subq = (
+        db.query(
+            Message.conversation_id.label("cid"),
+            func.max(Message.created_at).label("max_dt"),
+        )
+        .filter(Message.conversation_id.in_(conv_ids))
+        .group_by(Message.conversation_id)
+        .subquery()
+    )
+    last_msg_by_conv: dict[str, Message] = {}
+    for m_row in (
+        db.query(Message)
+        .join(
+            latest_subq,
+            and_(
+                Message.conversation_id == latest_subq.c.cid,
+                Message.created_at == latest_subq.c.max_dt,
+            ),
+        )
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .all()
+    ):
+        if m_row.conversation_id not in last_msg_by_conv:
+            last_msg_by_conv[m_row.conversation_id] = m_row
+
+    # Handle edge-case rows whose `created_at` is NULL across all messages
+    missing_cids = [cid for cid in msg_count_by_conv if cid not in last_msg_by_conv]
+    if missing_cids:
+        for m_row in (
+            db.query(Message)
+            .filter(Message.conversation_id.in_(missing_cids))
+            .order_by(Message.id.desc())
+            .all()
+        ):
+            if m_row.conversation_id not in last_msg_by_conv:
+                last_msg_by_conv[m_row.conversation_id] = m_row
+
+    return last_msg_by_conv, msg_count_by_conv
+
+
+_CONNECTOR_ACCOUNT_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("acc_meta_", ("meta_page",)),
+    ("acc_pancake_", ("pancake_chat", "pancake")),
+    ("acc_zalo_", ("zalo_personal",)),
+    ("acc_zalooa_", ("zalo_oa",)),
+    ("acc_tiktok_", ("tiktok_business", "tiktok_shop")),
+)
+
+
+def _derive_connector_account_id(connector_type: str, external_id: str) -> str:
+    ext = (external_id or "").strip()
+    if not ext:
+        return ""
+    if connector_type == "meta_page":
+        return f"acc_meta_{ext[:24]}"
+    if connector_type in ("pancake_chat", "pancake"):
+        return f"acc_pancake_{ext}"
+    if connector_type == "zalo_personal":
+        return f"acc_zalo_{ext[:24]}"
+    if connector_type == "zalo_oa":
+        return f"acc_zalooa_{ext[:20]}"
+    if connector_type in ("tiktok_business", "tiktok_shop"):
+        return f"acc_tiktok_{ext[:20]}"
+    return ""
+
+
+def _disabled_thread_prefixes_for_connection(connector_type: str, external_id: str) -> tuple[str, ...]:
+    ext = (external_id or "").strip()
+    if not ext:
+        return ()
+    if connector_type == "meta_page":
+        return (f"meta_msg:{ext}:", f"meta_cmt:{ext}:")
+    if connector_type in ("pancake_chat", "pancake"):
+        return (f"pancake:{ext}:",)
+    if connector_type == "zalo_personal":
+        return (f"zalo:{ext}:",)
+    if connector_type == "zalo_oa":
+        return (f"zalo_oa:{ext}:",)
+    if connector_type in ("tiktok_business", "tiktok_shop"):
+        return (f"tiktok:{ext}:",)
+    return ()
+
+
+def _get_connection_filter_state(db: Session) -> dict[str, Any]:
+    conn_rows = db.query(
+        ExternalConnection.id,
+        ExternalConnection.connector_type,
+        ExternalConnection.external_id,
+        ExternalConnection.account_id,
+        ExternalConnection.enabled,
+    ).all()
+    types_with_conns: set[str] = set()
+    enabled_account_ids: set[str] = set()
+    enabled_account_ids_by_type: dict[str, set[str]] = {}
+    disabled_account_ids: set[str] = set()
+    disabled_source_tags: set[str] = set()
+    disabled_thread_prefixes: list[str] = []
+
+    for cid, ctype, ext_id, acc_id, enabled in conn_rows:
+        ctype_s = str(ctype or "").strip()
+        ext_s = str(ext_id or "").strip()
+        acc_s = str(acc_id or "").strip()
+        derived_acc = _derive_connector_account_id(ctype_s, ext_s)
+        if ctype_s:
+            types_with_conns.add(ctype_s)
+        if enabled:
+            for cand in (acc_s, derived_acc):
+                if cand:
+                    enabled_account_ids.add(cand)
+                    enabled_account_ids_by_type.setdefault(ctype_s, set()).add(cand)
+        else:
+            for cand in (acc_s, derived_acc):
+                if cand:
+                    disabled_account_ids.add(cand)
+            if cid and ctype_s:
+                disabled_source_tags.add(f"src:{ctype_s}:{cid}")
+            disabled_thread_prefixes.extend(_disabled_thread_prefixes_for_connection(ctype_s, ext_s))
+
+    disabled_account_ids -= enabled_account_ids
+    paused_connector_acc_ids = {
+        str(row[0])
+        for row in db.query(Account.id)
+        .filter(
+            Account.status == AccountStatus.PAUSED.value,
+            or_(*[Account.id.like(f"{pfx}%") for pfx, _ in _CONNECTOR_ACCOUNT_PREFIXES]),
+        )
+        .all()
+        if row[0]
+    }
+    return {
+        "types_with_conns": types_with_conns,
+        "enabled_account_ids": enabled_account_ids,
+        "enabled_account_ids_by_type": enabled_account_ids_by_type,
+        "disabled_account_ids": disabled_account_ids,
+        "disabled_source_tags": disabled_source_tags,
+        "disabled_thread_prefixes": list(dict.fromkeys(disabled_thread_prefixes)),
+        "paused_connector_acc_ids": paused_connector_acc_ids,
+    }
+
+
+def _apply_active_connection_filter(db: Session, query: Any) -> Any:
+    state = _get_connection_filter_state(db)
+    excluded_acc_ids = set(state["disabled_account_ids"]) | set(state["paused_connector_acc_ids"])
+    if excluded_acc_ids:
+        query = query.filter(not_(Conversation.account_id.in_(excluded_acc_ids)))
+
+    disabled_tags: set[str] = state["disabled_source_tags"]
+    if disabled_tags:
+        query = query.filter(
+            or_(
+                Conversation.source_tag.is_(None),
+                not_(Conversation.source_tag.in_(disabled_tags)),
+            )
+        )
+
+    for th_pfx in state["disabled_thread_prefixes"]:
+        query = query.filter(
+            or_(
+                Conversation.external_thread_id.is_(None),
+                not_(Conversation.external_thread_id.like(f"{th_pfx}%")),
+            )
+        )
+
+    types_with_conns: set[str] = state["types_with_conns"]
+    enabled_by_type: dict[str, set[str]] = state["enabled_account_ids_by_type"]
+    for pfx, ctypes in _CONNECTOR_ACCOUNT_PREFIXES:
+        if any(ct in types_with_conns for ct in ctypes):
+            allowed_accs: set[str] = set()
+            for ct in ctypes:
+                allowed_accs.update(enabled_by_type.get(ct, set()))
+            if allowed_accs:
+                query = query.filter(
+                    or_(
+                        not_(Conversation.account_id.like(f"{pfx}%")),
+                        Conversation.account_id.in_(allowed_accs),
+                    )
+                )
+            else:
+                query = query.filter(not_(Conversation.account_id.like(f"{pfx}%")))
+    return query
+
+
+def list_active_inbox_accounts(db: Session) -> list[dict[str, str]]:
+    """Return active Page / Channel accounts eligible for the Inbox Page/Account filter dropdown."""
+    state = _get_connection_filter_state(db)
+    excluded_acc_ids = set(state["disabled_account_ids"]) | set(state["paused_connector_acc_ids"])
+    types_with_conns: set[str] = state["types_with_conns"]
+    enabled_by_type: dict[str, set[str]] = state["enabled_account_ids_by_type"]
+    enabled_acc_ids: set[str] = state["enabled_account_ids"]
+
+    conv_acc_ids = {
+        str(row[0])
+        for row in db.query(Conversation.account_id).distinct().all()
+        if row[0]
+    }
+    accounts = (
+        db.query(Account)
+        .filter(Account.status != AccountStatus.PAUSED.value)
+        .order_by(Account.name.asc(), Account.id.asc())
+        .all()
+    )
+    items: list[dict[str, str]] = []
+    for acc in accounts:
+        if acc.id in excluded_acc_ids:
+            continue
+        orphaned = False
+        for pfx, ctypes in _CONNECTOR_ACCOUNT_PREFIXES:
+            if acc.id.startswith(pfx) and any(ct in types_with_conns for ct in ctypes):
+                allowed: set[str] = set()
+                for ct in ctypes:
+                    allowed.update(enabled_by_type.get(ct, set()))
+                if acc.id not in allowed:
+                    orphaned = True
+                break
+        if orphaned:
+            continue
+        if acc.id not in enabled_acc_ids and acc.id not in conv_acc_ids:
+            continue
+        if acc.id.startswith("acc_pancake_"):
+            eff_channel = "PANCAKE"
+            ch_label = "Pancake"
+        elif acc.channel_type == ChannelType.FANPAGE.value:
+            eff_channel = "FANPAGE"
+            ch_label = "Fanpage"
+        elif acc.channel_type == ChannelType.ZALO.value:
+            eff_channel = "ZALO"
+            ch_label = "Zalo"
+        elif acc.channel_type == ChannelType.PERSONAL.value:
+            eff_channel = "PERSONAL"
+            ch_label = "FB cá nhân"
+        elif acc.channel_type == ChannelType.TIKTOK.value:
+            eff_channel = "TIKTOK"
+            ch_label = "TikTok"
+        else:
+            eff_channel = acc.channel_type or ""
+            ch_label = eff_channel or "Khác"
+        items.append(
+            {
+                "id": acc.id,
+                "name": (acc.name or acc.id).strip(),
+                "channel_type": eff_channel,
+                "channel_label": ch_label,
+            }
+        )
+    return items
+
+
+def query_inbox_conversations_window(
+    db: Session,
+    *,
+    channel: str | None = "",
+    account_id: str = "",
+    q: str = "",
+    handoff: str = "",
+    outcome: str = "",
+    limit: int = 60,
+    include_disconnected: bool = False,
+) -> list[Conversation]:
+    """
+    Select the bounded Inbox conversation window with SQL-side filtering and ordering
+    BEFORE applying `limit`, so returning customers with recent messages or unread state
+    never disappear behind a Conversation.created_at cutoff.
+    """
+    valid_channels = (
+        ChannelType.PERSONAL.value,
+        ChannelType.FANPAGE.value,
+        ChannelType.ZALO.value,
+        ChannelType.TIKTOK.value,
+        ChannelType.WEBSITE.value,
+    )
+    clean_ch = (channel or "").strip()
+    query = db.query(Conversation)
+    if not include_disconnected:
+        query = _apply_active_connection_filter(db, query)
+
+    clean_acc_id = (account_id or "").strip()
+    if clean_acc_id:
+        query = query.filter(Conversation.account_id == clean_acc_id)
+
+    if clean_ch == "PANCAKE":
+        query = query.filter(
+            or_(
+                Conversation.account_id.like("acc_pancake_%"),
+                Conversation.external_thread_id.like("pancake:%"),
+            )
+        )
+    elif clean_ch == ChannelType.FANPAGE.value:
+        query = query.filter(
+            and_(
+                Conversation.channel_type == ChannelType.FANPAGE.value,
+                not_(Conversation.account_id.like("acc_pancake_%")),
+                not_(Conversation.external_thread_id.like("pancake:%")),
+            )
+        )
+    elif clean_ch in valid_channels:
+        query = query.filter(Conversation.channel_type == clean_ch)
+
+    clean_handoff = (handoff or "").strip()
+    if clean_handoff in {h.value for h in HandoffState}:
+        query = query.filter(Conversation.handoff_state == clean_handoff)
+
+    clean_outcome = (outcome or "").strip()
+    if clean_outcome in ("QUALIFIED", "WON", "LOST"):
+        query = query.filter(Conversation.lead_outcome == clean_outcome)
+
+    last_msg_subq = (
+        db.query(
+            Message.conversation_id.label("conversation_id"),
+            func.max(Message.created_at).label("last_msg_at"),
+        )
+        .group_by(Message.conversation_id)
+        .subquery()
+    )
+    query = query.outerjoin(
+        last_msg_subq,
+        last_msg_subq.c.conversation_id == Conversation.id,
+    )
+    activity_at = func.coalesce(last_msg_subq.c.last_msg_at, Conversation.created_at)
+
+    search_q = (q or "").strip()
+    if search_q:
+        like_pat = f"%{search_q}%"
+        sql_search_clause = or_(
+            Conversation.customer_name.ilike(like_pat),
+            Conversation.external_thread_id.ilike(like_pat),
+            Conversation.order_code.ilike(like_pat),
+            Conversation.source_tag.ilike(like_pat),
+            exists().where(and_(Message.conversation_id == Conversation.id, Message.content_text.ilike(like_pat))),
+            exists().where(
+                and_(
+                    ConversationInternalNote.conversation_id == Conversation.id,
+                    ConversationInternalNote.note_text.ilike(like_pat),
+                )
+            ),
+            exists().where(
+                and_(
+                    CustomerProfile.conversation_id == Conversation.id,
+                    CustomerProfile.profile_text.ilike(like_pat),
+                )
+            ),
+        )
+        folded_q = fold_vietnamese_search_text(search_q)
+        extra_ids: set[str] = set()
+        if folded_q:
+            candidate_rows = (
+                query.with_entities(
+                    Conversation.id,
+                    Conversation.customer_name,
+                    Conversation.external_thread_id,
+                    Conversation.order_code,
+                    Conversation.source_tag,
+                )
+                .order_by(activity_at.desc().nullslast(), Conversation.created_at.desc().nullslast(), Conversation.id.desc())
+                .limit(500)
+                .all()
+            )
+            extra_ids = _collect_folded_search_matched_conv_ids(
+                db,
+                [(r[0], r[1], r[2], r[3], r[4]) for r in candidate_rows],
+                folded_q,
+            )
+        if extra_ids:
+            query = query.filter(or_(sql_search_clause, Conversation.id.in_(extra_ids)))
+        else:
+            query = query.filter(sql_search_clause)
+
+    order_clauses: list[Any] = []
+    if _has_inbox_state_table(db):
+        query = query.outerjoin(
+            ConversationInboxState,
+            ConversationInboxState.conversation_id == Conversation.id,
+        )
+        unread_rank = case((ConversationInboxState.is_unread.is_(True), 1), else_=0)
+        order_clauses.append(unread_rank.desc())
+    order_clauses.extend(
+        [
+            activity_at.desc().nullslast(),
+            Conversation.created_at.desc().nullslast(),
+            Conversation.id.desc(),
+        ]
+    )
+
+    safe_limit = max(1, int(limit))
+    return query.order_by(*order_clauses).limit(safe_limit).all()
+
+
+def humanize_ai_failure_reason(raw_error: str) -> str:
+    """Translate internal AI failure/handoff codes into clear operator-facing Vietnamese status."""
+    raw = (raw_error or "").strip()
+    upper = raw.upper()
+    if "NO_SELLABLE_CATALOG_ITEMS" in upper or "CATALOG_STALE" in upper:
+        return (
+            "AI tạm dừng trả lời: Kho hàng đang trống (0 máy CON_HANG) hoặc chưa đồng bộ Sheet. "
+            "Hãy kiểm tra tab Google Sheet trong Cài đặt."
+        )
+    if "STOP_ALL" in upper:
+        return "AI đang tạm dừng do công tắc STOP_ALL đang bật."
+    if "CIRCUIT_BREAKER" in upper:
+        return "AI đang tạm nghỉ chống spam cho hội thoại này."
+    if "HUMAN_YIELD" in upper:
+        return "AI đang tạm nhường vì Sale vừa nhắn tay."
+    if any(tok in upper for tok in ("TIMEOUT", "502", "503", "429", "CONNECTION", "PROVIDER_EXCEPTION")):
+        return "AI gặp lỗi kết nối/quá tải nhà cung cấp LLM. Bấm 'AI soạn' hoặc thử lại sau vài giây."
+    if "GUARDRAIL" in upper:
+        return f"Chốt kiểm giá kho chặn câu trả lời AI ({raw[:120]})."
+    return f"AI chưa gửi được tin: {raw[:180]}" if raw else "AI chưa thể trả lời hội thoại này."
+
+
+def _compute_ai_activity_from_task(
+    task: Task | None,
+    *,
+    latest_msg_origin: str = "",
+    latest_msg_created_at: datetime | None = None,
+    latest_non_customer_at: datetime | None = None,
+) -> dict[str, Any] | None:
+    if task is None:
+        return None
+    st = str(task.status or "").strip().upper()
+    if st == TaskStatus.PENDING.value:
+        return {
+            "phase": "queued",
+            "level": "working",
+            "label": "AI đang xếp hàng chờ xử lý...",
+            "detail": "",
+        }
+    if st == TaskStatus.LEASED.value:
+        return {
+            "phase": "thinking",
+            "level": "working",
+            "label": "AI đang suy nghĩ & kiểm tra kho giá chuẩn...",
+            "detail": "",
+        }
+    if st == TaskStatus.SENDING.value:
+        return {
+            "phase": "sending",
+            "level": "working",
+            "label": "AI đang gửi tin nhắn tới khách...",
+            "detail": "",
+        }
+    if st in (TaskStatus.CANCELLED_STALE.value, TaskStatus.FAILED.value, TaskStatus.UNCERTAIN.value):
+        err_msg = str(task.error_message or "").strip()
+        if not err_msg:
+            return None
+        upper_err = err_msg.upper()
+        # Ignore intentional cancellation caused by human takeover or obsolete context
+        if any(
+            skip in upper_err
+            for skip in ("HANDOFF_NO_LONGER_AI_AUTO", "HUMAN_ACTIVE", "CONVERSATION_ARCHIVED", "CANCELLED AFTER AI FAILURE")
+        ):
+            return None
+        task_ts = normalize_utc_datetime(task.created_at)
+        reply_ts = normalize_utc_datetime(latest_non_customer_at)
+        if reply_ts is not None and task_ts is not None and reply_ts > task_ts:
+            return None
+        cust_ts = normalize_utc_datetime(latest_msg_created_at)
+        if latest_msg_origin == SenderOrigin.CUSTOMER.value and cust_ts is not None and task_ts is not None:
+            if abs((task_ts - cust_ts).total_seconds()) > 900 and task_ts < cust_ts:
+                return None
+        return {
+            "phase": "blocked",
+            "level": "error",
+            "label": humanize_ai_failure_reason(err_msg),
+            "detail": err_msg[:240],
+        }
+    return None
+
+
+def get_effective_conversation_ai_activity(
+    db: Session,
+    conv_id: str,
+    *,
+    latest_msg_origin: str = "",
+    latest_msg_created_at: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Resolve real-time AI activity from live in-memory state + latest AI Task in DB."""
+    from app.core.realtime_bus import get_conversation_ai_activity
+
+    mem_act = get_conversation_ai_activity(conv_id)
+    if mem_act is not None and mem_act.get("level") == "working":
+        return mem_act
+
+    latest_task = (
+        db.query(Task)
+        .filter(
+            Task.conversation_id == conv_id,
+            Task.origin == TaskOrigin.AI.value,
+            Task.type == TaskType.MESSENGER_SEND.value,
+        )
+        .order_by(Task.created_at.desc(), Task.id.desc())
+        .first()
+    )
+    latest_reply = (
+        db.query(Message.created_at)
+        .filter(
+            Message.conversation_id == conv_id,
+            Message.sender_origin != SenderOrigin.CUSTOMER.value,
+        )
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .first()
+    )
+    task_act = _compute_ai_activity_from_task(
+        latest_task,
+        latest_msg_origin=latest_msg_origin,
+        latest_msg_created_at=latest_msg_created_at,
+        latest_non_customer_at=latest_reply[0] if latest_reply else None,
+    )
+    if task_act is not None:
+        return task_act
+    if mem_act is not None:
+        return mem_act
+    return None
+
+
+def get_effective_ai_activities_map(
+    db: Session,
+    conv_ids: list[str],
+    last_msg_by_conv: dict[str, Message],
+) -> dict[str, dict[str, Any]]:
+    """Batch-resolve effective AI activity across a conversation window in O(1) SQL queries."""
+    from app.core.realtime_bus import get_conversation_ai_activity
+
+    result: dict[str, dict[str, Any]] = {}
+    if not conv_ids:
+        return result
+
+    need_db: list[str] = []
+    mem_fallback: dict[str, dict[str, Any]] = {}
+    for cid in conv_ids:
+        mem_act = get_conversation_ai_activity(cid)
+        if mem_act is not None and mem_act.get("level") == "working":
+            result[cid] = mem_act
+        else:
+            if mem_act is not None:
+                mem_fallback[cid] = mem_act
+            need_db.append(cid)
+
+    if need_db:
+        latest_task_by_conv: dict[str, Task] = {}
+        for t in (
+            db.query(Task)
+            .filter(
+                Task.conversation_id.in_(need_db),
+                Task.origin == TaskOrigin.AI.value,
+                Task.type == TaskType.MESSENGER_SEND.value,
+            )
+            .order_by(Task.created_at.desc(), Task.id.desc())
+            .limit(len(need_db) * 3)
+            .all()
+        ):
+            if t.conversation_id and t.conversation_id not in latest_task_by_conv:
+                latest_task_by_conv[t.conversation_id] = t
+
+        for cid in need_db:
+            lm = last_msg_by_conv.get(cid)
+            lm_origin = str(lm.sender_origin or "") if lm else ""
+            lm_created = lm.created_at if lm else None
+            non_cust_at = lm.created_at if (lm and lm_origin != SenderOrigin.CUSTOMER.value) else None
+            task_act = _compute_ai_activity_from_task(
+                latest_task_by_conv.get(cid),
+                latest_msg_origin=lm_origin,
+                latest_msg_created_at=lm_created,
+                latest_non_customer_at=non_cust_at,
+            )
+            if task_act is not None:
+                result[cid] = task_act
+            elif cid in mem_fallback:
+                result[cid] = mem_fallback[cid]
+    return result
+
+
+def trigger_ai_for_inbound_conversation(
+    db: Session,
+    *,
+    conversation_id: str,
+    customer_text: str,
+    catalog_adapter: CatalogAdapter | None = None,
+    commit: bool = False,
+) -> dict[str, Any]:
+    """
+    Honor Conversation.handoff_state (`AI_AUTO` vs `AI_DRAFT`) on inbound customer messages across
+    ALL channels (Meta Fanpage Webhook/Polling, Pancake, Zalo, Chatwoot, Manual Mode Switch):
+    - `AI_AUTO`: atomically queues a `MESSENGER_SEND` AI task (idempotent per context_version).
+    - `AI_DRAFT`: generates a Truth-Guardrail AI draft reply and persists it to `ConversationInboxState`
+      so Sales see it immediately in the Inbox with 1-click "Dùng nháp" (NEVER auto-sent!).
+    - `HUMAN_ACTIVE` / `WAITING_HUMAN` / `STOP_ALL` / stopped account: safely no-ops.
+    """
+    from app.core.engine import is_stop_all_enabled
+
+    if is_stop_all_enabled(db):
+        return {"ok": False, "action": "SKIPPED_STOP_ALL"}
+
+    conv = (
+        db.execute(
+            select(Conversation)
+            .where(Conversation.id == conversation_id)
+            .execution_options(populate_existing=True)
+        )
+        .scalar_one_or_none()
+    )
+    if conv is None or conv.sync_state != SyncState.READY.value:
+        return {"ok": False, "action": "SKIPPED_CONV_NOT_READY"}
+
+    acc = (
+        db.execute(
+            select(Account)
+            .where(Account.id == conv.account_id)
+            .execution_options(populate_existing=True)
+        )
+        .scalar_one_or_none()
+    )
+    if acc is None or acc.stop_flag or acc.status != AccountStatus.ACTIVE.value:
+        return {"ok": False, "action": "SKIPPED_ACCOUNT_INACTIVE"}
+
+    clean_text = (customer_text or "").strip()
+    if not clean_text:
+        return {"ok": False, "action": "SKIPPED_EMPTY_TEXT"}
+
+    if conv.handoff_state == HandoffState.AI_AUTO.value:
+        if is_conversation_human_yielding(db, conv.id):
+            return {"ok": False, "action": "SKIPPED_HUMAN_YIELD_COOLDOWN"}
+        from app.core.models import MessengerMode
+
+        if acc.messenger_mode != MessengerMode.AI_AUTO.value:
+            return {
+                "ok": False,
+                "action": f"SKIPPED_ACCOUNT_MODE:{acc.messenger_mode}",
+                "error": f"Tài khoản đang ở chế độ {acc.messenger_mode} (chưa bật AI_AUTO ở cấp tài khoản).",
+            }
+        idem_key = f"msg:{conv.id}:{conv.context_version}"
+        existing_task = db.query(Task).filter(Task.idempotency_key == idem_key).first()
+        if existing_task is not None:
+            return {"ok": True, "action": "AI_AUTO_ALREADY_QUEUED", "task_id": existing_task.id}
+
+        from app.autosale.smart_delay import try_acquire_contact_circuit
+
+        cb = try_acquire_contact_circuit(
+            db,
+            rule_key="ai_messenger_reply",
+            contact_key=conv.id,
+            limit=20,
+            window_seconds=60,
+            now_utc=utcnow(),
+            commit=False,
+        )
+        if not cb.allowed:
+            return {"ok": False, "action": "SKIPPED_CIRCUIT_BREAKER"}
+
+        task_id = f"tsk_ai_{uuid.uuid4().hex[:10]}"
+        ai_task = Task(
+            id=task_id,
+            account_id=conv.account_id,
+            conversation_id=conv.id,
+            origin=TaskOrigin.AI.value,
+            type=TaskType.MESSENGER_SEND.value,
+            priority=5,
+            idempotency_key=idem_key,
+            status=TaskStatus.PENDING.value,
+            expected_handoff_v=conv.handoff_version,
+            expected_context_v=conv.context_version,
+            expected_policy_v=settings.current_policy_version,
+            payload_json=json.dumps({"customer_text": clean_text}, ensure_ascii=False),
+            created_at=utcnow(),
+        )
+        db.add(ai_task)
+        if commit:
+            db.commit()
+        else:
+            db.flush()
+        from app.core.realtime_bus import set_conversation_ai_activity, wake_connector_outbound
+
+        set_conversation_ai_activity(
+            conv.id,
+            phase="queued",
+            label="AI đã nhận tin, đang xếp hàng xử lý...",
+        )
+        wake_connector_outbound()
+        return {"ok": True, "action": "AI_AUTO_TASK_QUEUED", "task_id": task_id}
+
+    if conv.handoff_state == HandoffState.AI_DRAFT.value:
+        from app.core.realtime_bus import (
+            clear_conversation_ai_activity,
+            set_conversation_ai_activity,
+        )
+
+        expected_hv = conv.handoff_version
+        expected_cv = conv.context_version
+
+        def _is_draft_conv_still_current() -> bool:
+            fresh_c = db.get(Conversation, conv.id)
+            if fresh_c is None:
+                return False
+            db.refresh(fresh_c)
+            return (
+                fresh_c.handoff_state == HandoffState.AI_DRAFT.value
+                and fresh_c.handoff_version == expected_hv
+                and fresh_c.context_version == expected_cv
+            )
+
+        def _fail_ai_draft(action_str: str, err_str: str) -> dict[str, Any]:
+            if _is_draft_conv_still_current():
+                clear_conversation_ai_draft(db, conv.id, commit=commit)
+            set_conversation_ai_activity(
+                conv.id,
+                phase="blocked",
+                level="error",
+                label=humanize_ai_failure_reason(action_str),
+                detail=err_str,
+            )
+            return {"ok": False, "action": action_str, "error": err_str}
+
+        set_conversation_ai_activity(
+            conv.id,
+            phase="drafting",
+            label="AI đang đọc hội thoại & soạn nháp...",
+        )
+
+        if catalog_adapter is None:
+            from app.api.state import catalog_adapter as shared_catalog_adapter
+
+            catalog_adapter = shared_catalog_adapter
+        if catalog_adapter.is_stale():
+            return _fail_ai_draft("SKIPPED_CATALOG_STALE", "Kho dữ liệu đang cũ (CATALOG_STALE), AI chưa thể soạn nháp.")
+
+        from app.ai.client import StatelessAIOrchestrator
+        from app.content.guardrail import get_allowed_template_ids, render_and_validate_ai_output
+
+        persona_id = (acc.persona_id or "sale_1")
+        allowed_tpls = get_allowed_template_ids(db, persona_id=persona_id, task_type="chat")
+        eff_type = "chat"
+        if not allowed_tpls:
+            allowed_tpls = get_allowed_template_ids(db, persona_id="sale_1", task_type="chat")
+        if not allowed_tpls:
+            eff_type = "comment"
+            allowed_tpls = (
+                get_allowed_template_ids(db, persona_id=persona_id, task_type="comment")
+                or get_allowed_template_ids(db, persona_id="sale_1", task_type="comment")
+            )
+
+        recent_msgs = (
+            db.query(Message)
+            .filter(Message.conversation_id == conv.id)
+            .order_by(Message.created_at.desc())
+            .limit(24)
+            .all()
+        )
+        history_turns = build_conversation_history_with_profile(db, conv.id, recent_msgs)
+        ai = StatelessAIOrchestrator()
+        if settings.ai_provider_mode in ("direct_9router", "cloud_ai"):
+            try:
+                ok_auto, auto_out, auto_info = ai.execute_autonomous_chat_reply(
+                    db,
+                    account_id=conv.account_id,
+                    entity_id=conv.id,
+                    persona_id=persona_id,
+                    customer_text=clean_text,
+                    catalog_adapter=catalog_adapter,
+                    conversation_history=history_turns,
+                    customer_memory=build_living_customer_memory(db, conv),
+                )
+            except Exception as exc:
+                from app.brain.customer_profiles import record_ai_consultation_thought
+
+                err_msg = f"Lỗi AI provider ({type(exc).__name__})."
+                try:
+                    record_ai_consultation_thought(
+                        db,
+                        conversation_id=conv.id,
+                        paused_reason=err_msg,
+                        commit=commit,
+                    )
+                except Exception:
+                    pass
+                return _fail_ai_draft(
+                    f"AI_DRAFT_FAILED:PROVIDER_EXCEPTION:{type(exc).__name__}",
+                    err_msg,
+                )
+            if not ok_auto or not auto_out or auto_out.get("need_handoff") is True:
+                from app.brain.customer_profiles import record_ai_consultation_thought
+
+                handoff_why = (
+                    str(auto_out.get("handoff_reason") or "").strip()
+                    if isinstance(auto_out, dict)
+                    else ""
+                )
+                thought_why = (
+                    str(auto_out.get("deep_thinking") or auto_out.get("ai_thought_summary") or "").strip()
+                    if isinstance(auto_out, dict)
+                    else ""
+                )
+                updated_ctx_why = (
+                    str(auto_out.get("updated_customer_context") or "").strip()
+                    if isinstance(auto_out, dict)
+                    else ""
+                )
+                pause_label = (
+                    handoff_why
+                    or (f"AI chưa thể soạn nháp ({auto_info}).")
+                )
+                try:
+                    record_ai_consultation_thought(
+                        db,
+                        conversation_id=conv.id,
+                        thought_summary=thought_why,
+                        updated_context=updated_ctx_why,
+                        paused_reason=pause_label,
+                        commit=commit,
+                    )
+                except Exception:
+                    pass
+                return _fail_ai_draft(f"AI_DRAFT_FAILED:{auto_info}", pause_label)
+            if not _is_draft_conv_still_current():
+                return {"ok": False, "action": "AI_DRAFT_STALE_CONTEXT"}
+            auto_draft = str(auto_out["reply_text"])
+            save_conversation_ai_draft(
+                db,
+                conv.id,
+                draft_text=auto_draft,
+                context_version=expected_cv,
+                commit=commit,
+            )
+            try:
+                from app.brain.customer_profiles import record_ai_consultation_thought
+
+                all_ref = list(
+                    dict.fromkeys(
+                        [*(auto_out.get("referenced_skus") or []), *(auto_out.get("sap_ve_skus") or [])]
+                    )
+                )
+                record_ai_consultation_thought(
+                    db,
+                    conversation_id=conv.id,
+                    thought_summary=str(auto_out.get("deep_thinking") or auto_out.get("ai_thought_summary") or "").strip(),
+                    updated_context=str(auto_out.get("updated_customer_context") or "").strip(),
+                    referenced_skus=all_ref,
+                    reply_preview=auto_draft[:160],
+                    commit=commit,
+                )
+            except Exception:
+                pass
+            clear_conversation_ai_activity(conv.id, emit_event=True)
+            return {"ok": True, "action": "AI_DRAFT_GENERATED", "draft_text": auto_draft}
+
+        try:
+            ok_ai, ai_out, ai_info = ai.execute_stateless_workflow(
+                db,
+                account_id=conv.account_id,
+                entity_id=conv.id,
+                task_type=eff_type,
+                persona_id=persona_id,
+                customer_text=clean_text,
+                catalog_adapter=catalog_adapter,
+                conversation_history=history_turns,
+            )
+        except Exception as exc:
+            return _fail_ai_draft(f"AI_DRAFT_FAILED:PROVIDER_EXCEPTION:{type(exc).__name__}", f"Lỗi AI provider ({type(exc).__name__}).")
+
+        if (not ok_ai or not ai_out) and ai_info == "NO_SELLABLE_CATALOG_ITEMS":
+            from app.content.guardrail import generate_conversational_out_of_stock_reply
+
+            oos_draft = generate_conversational_out_of_stock_reply(
+                customer_text=clean_text,
+                conversation_history=history_turns,
+            )
+            if not _is_draft_conv_still_current():
+                return {"ok": False, "action": "AI_DRAFT_STALE_CONTEXT"}
+            save_conversation_ai_draft(
+                db,
+                conv.id,
+                draft_text=oos_draft,
+                context_version=expected_cv,
+                commit=commit,
+            )
+            clear_conversation_ai_activity(conv.id, emit_event=True)
+            return {
+                "ok": True,
+                "action": "AI_DRAFT_GENERATED_OUT_OF_STOCK",
+                "draft_text": oos_draft,
+            }
+
+        if not ok_ai or not ai_out or ai_out.get("need_handoff") is True:
+            return _fail_ai_draft(f"AI_DRAFT_FAILED:{ai_info}", f"AI chưa thể soạn nháp ({ai_info}).")
+        render_res = render_and_validate_ai_output(
+            ai_output=ai_out,
+            allowed_templates=allowed_tpls,
+            catalog_adapter=catalog_adapter,
+            customer_source_text=clean_text,
+            max_length=1200,
+        )
+        if not render_res.passed or not render_res.rendered_text:
+            return _fail_ai_draft(
+                f"AI_DRAFT_GUARDRAIL_BLOCKED:{render_res.failure_reason}",
+                f"Chốt kiểm giá chặn nháp AI ({render_res.failure_reason}).",
+            )
+        if not _is_draft_conv_still_current():
+            return {"ok": False, "action": "AI_DRAFT_STALE_CONTEXT"}
+        save_conversation_ai_draft(
+            db,
+            conv.id,
+            draft_text=render_res.rendered_text,
+            context_version=expected_cv,
+            commit=commit,
+        )
+        clear_conversation_ai_activity(conv.id, emit_event=True)
+        return {"ok": True, "action": "AI_DRAFT_GENERATED", "draft_text": render_res.rendered_text}
+
+    return {"ok": False, "action": f"SKIPPED_HANDOFF:{conv.handoff_state}"}
+
+
+# ==================== Javis OS Chatbot v5 Integration: Who State, Yield Cooldown, Profile & Media Cache ====================
+
+INBOUND_MEDIA_CACHE_DIR = (MEDIA_LIBRARY_DIR / "inbound_cache").resolve()
+_SAFE_INBOUND_CACHE_FILENAME_RE = re.compile(r"^inb_[0-9a-f]{16}\.(?:jpg|png|gif|webp)$")
+ALLOWED_YIELD_MINUTES: tuple[int, ...] = (-1, 0, 5, 10, 30, 60)
+STAFF_AUTO_REPLY_SECONDS = 10
+MAX_INBOUND_IMAGE_CACHE_BYTES = 15 * 1024 * 1024
+MAX_INBOUND_IMAGE_REDIRECTS = 3
+
+_GENERIC_BINARY_CONTENT_TYPES = frozenset(
+    {
+        "",
+        "application/octet-stream",
+        "binary/octet-stream",
+        "application/binary",
+        "application/x-binary",
+        "application/unknown",
+        "application/download",
+        "application/force-download",
+    }
+)
+
+
+def _flag_key(prefix: str, raw_id: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_.:-]+", "_", (raw_id or "").strip())
+    candidate = f"{prefix}:{clean}"
+    if len(candidate) <= 64:
+        return candidate
+    digest = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:16]
+    return f"{prefix}:{clean[:30]}:{digest}"[:64]
+
+
+def get_account_yield_minutes(db: Session, account_id: str) -> int:
+    """
+    Return Javis-style 'Bạn nhắn tay thì A.I. nhường' setting for an Account:
+    - `-1`: Nhường hẳn (chuyển sang Sale trực `HUMAN_ACTIVE` — default, preserves all existing safety contracts)
+    - `0`: Không nhường (AI vẫn trực các tin tiếp theo)
+    - `5 | 10 | 30 | 60`: AI tạm nhường N phút kể từ lúc Sale nhắn tay, sau đó tự đỡ lại
+    """
+    from app.core.models import SystemFlag
+
+    if not account_id:
+        return -1
+    row = db.get(SystemFlag, _flag_key("yield_cfg", account_id))
+    if row is None:
+        return -1
+    try:
+        val = int(str(row.value or "-1").strip())
+    except ValueError:
+        return -1
+    return val if val in ALLOWED_YIELD_MINUTES else -1
+
+
+def set_account_yield_minutes(db: Session, account_id: str, yield_minutes: int, *, commit: bool = True) -> int:
+    from app.core.models import SystemFlag
+
+    if yield_minutes not in ALLOWED_YIELD_MINUTES:
+        raise ValueError(f"Mức nhường không hợp lệ ({yield_minutes}). Chọn -1, 0, 5, 10, 30 hoặc 60.")
+    key = _flag_key("yield_cfg", account_id)
+    now = utcnow()
+    row = db.get(SystemFlag, key)
+    if row is None:
+        row = SystemFlag(key=key, value=str(yield_minutes), updated_at=now)
+        db.add(row)
+    else:
+        row.value = str(yield_minutes)
+        row.updated_at = now
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+    return yield_minutes
+
+
+def get_conversation_yield_until(db: Session, conversation_id: str) -> datetime | None:
+    from app.core.models import SystemFlag
+
+    if not conversation_id:
+        return None
+    row = db.get(SystemFlag, _flag_key("yield_until", conversation_id))
+    if row is None or not (row.value or "").strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(row.value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return normalize_utc_datetime(parsed)
+
+
+def clear_conversation_yield_window(db: Session, conversation_id: str, *, commit: bool = False) -> None:
+    from app.core.models import SystemFlag
+
+    if not conversation_id:
+        return
+    row = db.get(SystemFlag, _flag_key("yield_until", conversation_id))
+    if row is not None:
+        db.delete(row)
+        if commit:
+            db.commit()
+        else:
+            db.flush()
+
+
+def record_human_yield_window(
+    db: Session,
+    conversation_id: str,
+    *,
+    minutes: int,
+    now_utc: datetime | None = None,
+    commit: bool = False,
+) -> datetime | None:
+    from app.core.models import SystemFlag
+
+    if not conversation_id or minutes <= 0:
+        clear_conversation_yield_window(db, conversation_id, commit=commit)
+        return None
+    now = normalize_utc_datetime(now_utc) or utcnow()
+    until_dt = now + timedelta(minutes=min(240, max(1, int(minutes))))
+    key = _flag_key("yield_until", conversation_id)
+    row = db.get(SystemFlag, key)
+    if row is None:
+        row = SystemFlag(key=key, value=until_dt.isoformat(), updated_at=now)
+        db.add(row)
+    else:
+        row.value = until_dt.isoformat()
+        row.updated_at = now
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+    return until_dt
+
+
+def is_conversation_human_yielding(
+    db: Session,
+    conversation_id: str,
+    *,
+    now_utc: datetime | None = None,
+) -> bool:
+    until_dt = get_conversation_yield_until(db, conversation_id)
+    if until_dt is None:
+        return False
+    now = normalize_utc_datetime(now_utc) or utcnow()
+    if now >= until_dt:
+        clear_conversation_yield_window(db, conversation_id, commit=False)
+        return False
+    return True
+
+
+def is_likely_channel_auto_greeting(
+    db: Session,
+    conversation_id: str,
+    *,
+    echo_timestamp: datetime | None = None,
+) -> bool:
+    """
+    Ported from Javis OS `chatbot_runtime.note_staff_message` (`STAFF_AUTO_REPLY_S = 10`):
+    When a channel sends a welcome message before any customer message or an instant auto-reply
+    within 10s of the customer's message, detect it so timed-yield bots don't mistake it for a human Sale.
+    """
+    last_cust = (
+        db.query(Message)
+        .filter(
+            Message.conversation_id == conversation_id,
+            Message.sender_origin == SenderOrigin.CUSTOMER.value,
+        )
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .first()
+    )
+    if last_cust is None or last_cust.created_at is None:
+        return True
+    cust_dt = normalize_utc_datetime(last_cust.created_at)
+    echo_dt = normalize_utc_datetime(echo_timestamp) or utcnow()
+    if cust_dt is None:
+        return False
+    return abs((echo_dt - cust_dt).total_seconds()) < STAFF_AUTO_REPLY_SECONDS
+
+
+def compute_conversation_who_state(
+    conv: Conversation,
+    *,
+    account: Account | None = None,
+    is_unread: bool = False,
+    ai_draft_text: str = "",
+    stop_all: bool = False,
+    yield_until: datetime | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, str]:
+    """
+    Ported from Javis OS `server/inbox_state.py`:
+    Single server-computed state (`who` in `you | ai | owner | log`) + human-readable Vietnamese
+    explanation (`who_sentence`) so list rows, thread bars, and filter counts never disagree.
+    """
+    now = normalize_utc_datetime(now_utc) or utcnow()
+    ho = conv.handoff_state or HandoffState.HUMAN_ACTIVE.value
+    has_draft = bool((ai_draft_text or "").strip())
+    acc_stopped = bool(
+        stop_all
+        or (account is not None and (account.stop_flag or account.status != AccountStatus.ACTIVE.value))
+    )
+    yielding = yield_until is not None and yield_until > now
+
+    if ho == HandoffState.WAITING_HUMAN.value:
+        return {
+            "who": "you",
+            "who_code": "waiting_human",
+            "who_label": "Cần bạn",
+            "who_sentence": "A.I. đã chuyển hội thoại này để Sale trực tiếp xử lý.",
+        }
+    if has_draft:
+        return {
+            "who": "you",
+            "who_code": "draft_ready",
+            "who_label": "Cần bạn",
+            "who_sentence": "A.I. đã soạn sẵn bản nháp chuẩn giá kho — chờ bạn duyệt gửi.",
+        }
+    if ho == HandoffState.HUMAN_ACTIVE.value:
+        if is_unread:
+            return {
+                "who": "you",
+                "who_code": "waiting_you",
+                "who_label": "Cần bạn",
+                "who_sentence": "Khách đang chờ bạn trả lời (chế độ Tôi trả lời).",
+            }
+        return {
+            "who": "owner",
+            "who_code": "you",
+            "who_label": "Bạn đang trực",
+            "who_sentence": "Bạn đang trực tiếp trả lời cuộc chat này (A.I. tạm nghỉ).",
+        }
+    if acc_stopped:
+        if is_unread:
+            return {
+                "who": "you",
+                "who_code": "bot_off_waiting",
+                "who_label": "Cần bạn",
+                "who_sentence": "Tài khoản/STOP_ALL đang tạm dừng gửi tự động — khách đang chờ.",
+            }
+        return {
+            "who": "log",
+            "who_code": "bot_off",
+            "who_label": "Chỉ ghi nhận",
+            "who_sentence": "Đang tạm dừng gửi tự động trên kênh này.",
+        }
+    if ho == HandoffState.AI_AUTO.value and yielding and yield_until is not None:
+        rem_min = max(1, round((yield_until - now).total_seconds() / 60))
+        return {
+            "who": "owner",
+            "who_code": "yielding",
+            "who_label": "A.I. đang nhường",
+            "who_sentence": f"Bạn vừa nhắn tay — A.I. tạm nhường thêm ~{rem_min} phút rồi tự trực lại.",
+        }
+    if ho == HandoffState.AI_DRAFT.value:
+        return {
+            "who": "ai",
+            "who_code": "draft_mode",
+            "who_label": "A.I. soạn nháp",
+            "who_sentence": "Khách nhắn tới A.I. sẽ tự soạn nháp chuẩn giá kho (không tự gửi).",
+        }
+    return {
+        "who": "ai",
+        "who_code": "ai",
+        "who_label": "A.I. tự trả lời",
+        "who_sentence": "A.I. đang tự động trả lời theo chuẩn giá kho CatalogAdapter.",
+    }
+
+
+def summarize_who_counts(items: list[dict[str, Any]]) -> dict[str, int]:
+    counts = {"you": 0, "ai": 0, "owner": 0, "log": 0, "all": 0}
+    for it in items:
+        w = str(it.get("who") or "log")
+        if w in ("you", "ai", "owner", "log"):
+            counts[w] += 1
+        counts["all"] += 1
+    return counts
+
+
+def get_customer_profile_for_inbox(db: Session, conversation_id: str) -> dict[str, Any]:
+    """Return Javis-style distilled CustomerProfile + AI thought/pause reason for the right-hand Info panel."""
+    from app.brain.customer_profiles import extract_paused_reason_from_profile
+    from app.core.models import CustomerProfile
+
+    if not conversation_id:
+        return {"profile_text": "", "paused_reason": "", "version": 0, "updated_by": "", "updated_at": ""}
+    try:
+        if not inspect(db.connection()).has_table(CustomerProfile.__tablename__):
+            return {"profile_text": "", "paused_reason": "", "version": 0, "updated_by": "", "updated_at": ""}
+    except Exception:
+        return {"profile_text": "", "paused_reason": "", "version": 0, "updated_by": "", "updated_at": ""}
+    prof = db.get(CustomerProfile, conversation_id)
+    if prof is None:
+        return {
+            "profile_text": "",
+            "summary_text": "",
+            "paused_reason": "",
+            "has_profile": False,
+            "version": 0,
+            "updated_by": "",
+            "updated_at": "",
+        }
+    clean_txt = (prof.profile_text or "").strip()
+    paused_reason = extract_paused_reason_from_profile(clean_txt)
+    return {
+        "profile_text": clean_txt,
+        "summary_text": clean_txt,
+        "paused_reason": paused_reason,
+        "has_profile": bool(clean_txt),
+        "version": int(prof.version or 1),
+        "updated_by": prof.updated_by or "auto",
+        "updated_at": format_inbox_vn_timestamp(prof.updated_at),
+    }
+
+
+def build_living_customer_memory(db: Session, conv: Conversation) -> dict[str, Any]:
+    """Return full living conversation memory (`CustomerProfile` + metadata) for autonomous AI chat."""
+    from app.brain.customer_profiles import get_customer_profile_context
+
+    return {
+        "conversation_id": conv.id,
+        "channel_type": conv.channel_type,
+        "customer_name": conv.customer_name or "",
+        "source_tag": conv.source_tag or "",
+        "lead_outcome": conv.lead_outcome or "OPEN",
+        "order_code": conv.order_code or "",
+        "living_conversation_context": get_customer_profile_context(db, conv.id)[:4200],
+    }
+
+
+def build_conversation_history_with_profile(
+    db: Session,
+    conversation_id: str,
+    recent_msgs: list[Message],
+) -> list[str]:
+    """
+    Prepend the FULL living `CustomerProfile` context (preserving line structure up to 3600 chars)
+    and full chronological messages so returning customers are understood instantaneously.
+    """
+    turns: list[str] = []
+    prof = get_customer_profile_for_inbox(db, conversation_id)
+    prof_text = str(prof.get("profile_text") or "").strip()
+    if prof_text:
+        turns.append(f"[NGỮ CẢNH HỘI THOẠI & HỒ SƠ KHÁCH HÀNG A.I. ĐÃ GHI NHỚ]:\n{prof_text[:3600]}")
+    turn_idx = 0
+    for m in reversed(recent_msgs):
+        txt = (m.content_text or "").strip()
+        if not txt:
+            continue
+        turn_idx += 1
+        orig = str(m.sender_origin or "")
+        if orig == SenderOrigin.CUSTOMER.value:
+            role_lbl = "KHÁCH"
+        elif orig == SenderOrigin.AI.value:
+            role_lbl = "TRỢ LÝ CITILAP"
+        else:
+            role_lbl = "SALE CITILAP"
+        turns.append(f"[{turn_idx}] {role_lbl}: {txt[:900]}")
+    return turns
+
+
+def learn_confirmed_reply_from_inbox(
+    db: Session,
+    *,
+    conversation_id: str,
+    sent_text: str,
+    instruction: str = "",
+    original_draft: str = "",
+) -> dict[str, Any]:
+    """
+    Ported from Javis OS `chatbot_runtime.learn_from_owner` (2026-11-19):
+    When a Sale/Owner sends a reply guided by an instruction or edited from an AI draft (and leaves
+    'AI học câu này' enabled), store the Q&A pair in CitiLap's PII-redacted, price-stripped Semantic KB
+    (`ingest_pancake_conversations_to_kb`) so future AI turns reuse the confirmed phrasing without ever
+    memorizing stale hardcoded prices!
+    """
+    clean_sent = _MEDIA_MD_TAG_RE.sub("", str(sent_text or "")).strip()
+    clean_inst = " ".join(str(instruction or "").split())[:500]
+    clean_draft = _MEDIA_MD_TAG_RE.sub("", str(original_draft or "")).strip()
+    if len(clean_sent) < 12:
+        return {"learned": False, "reason": "too_short"}
+    has_owner_decision = bool(clean_inst) or (bool(clean_draft) and clean_sent != clean_draft)
+    if not has_owner_decision:
+        return {"learned": False, "reason": "nothing_new"}
+
+    last_cust = (
+        db.query(Message)
+        .filter(
+            Message.conversation_id == conversation_id,
+            Message.sender_origin == SenderOrigin.CUSTOMER.value,
+        )
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .first()
+    )
+    cust_q = _MEDIA_MD_TAG_RE.sub("", str(last_cust.content_text if last_cust else "")).strip()
+    prompt_key = cust_q or clean_inst
+    if len(prompt_key) < 4:
+        return {"learned": False, "reason": "no_customer_question"}
+
+    from app.autosale.semantic_memory import ingest_pancake_conversations_to_kb
+
+    conv = db.get(Conversation, conversation_id)
+    acc = db.get(Account, conv.account_id) if conv is not None else None
+    persona = (acc.persona_id if acc and acc.persona_id else None) or "ALL"
+    kb_cid = f"owner_learn_{conversation_id}_{hashlib.sha256((prompt_key + '|' + clean_sent).encode('utf-8')).hexdigest()[:10]}"
+    try:
+        res = ingest_pancake_conversations_to_kb(
+            db,
+            conversations=[
+                {
+                    "conversation_id": kb_cid[:120],
+                    "messages": [
+                        {"sender": "customer", "text": prompt_key[:2000]},
+                        {"sender": "sale", "text": clean_sent[:2000]},
+                    ],
+                }
+            ],
+            persona_id=persona,
+            approved_by="owner_inbox_confirmed",
+            train_ratio=1.0,
+        )
+        added = int(res.get("kb_examples_added") or 0)
+        return {"learned": added > 0, "kb_examples_added": added, "reason": "ok" if added > 0 else "duplicate_or_filtered"}
+    except Exception as exc:
+        return {"learned": False, "reason": f"error:{type(exc).__name__}"}
+
+
+def sniff_image_mime(head: bytes) -> str:
+    """
+    Ported from Javis OS `server/image_vision.py`:
+    Sniff real image MIME type from magic bytes so Zalo/CDN `application/octet-stream` photos are recognized,
+    while HTML error pages masquerading as binary are rejected.
+    """
+    b = bytes(head or b"")
+    if b[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if b[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if b[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
+
+
+def cache_inbound_remote_image(
+    raw_url: str | None,
+    *,
+    client: Any | None = None,
+    max_bytes: int = MAX_INBOUND_IMAGE_CACHE_BYTES,
+) -> tuple[str | None, str]:
+    """
+    Ported from Javis OS `image_vision.fetch_image`:
+    Safely download & cache an external HTTPS chat image into `INBOUND_MEDIA_CACHE_DIR` so short-lived
+    Facebook/Zalo/Pancake CDN URLs do not break (`403`/`410`) when Sales reopen the chat later.
+    - Enforces `sanitize_safe_https_attachment_url` on the initial URL AND every redirect hop (`follow_redirects=False`).
+    - Sniffs magic bytes (`JPEG`/`PNG`/`GIF`/`WEBP`) + verifies via Pillow.
+    - Returns `("/api/media/inbound/<file_name>", "")` on success, or `(None, reason)` on failure.
+    - Automatically skipped in offline `heuristic_fallback` mode unless an explicit mock `client` is passed.
+    """
+    from app.connectors.meta_graph import sanitize_safe_https_attachment_url
+
+    safe_url = sanitize_safe_https_attachment_url(raw_url)
+    if not safe_url:
+        return None, "URL ảnh không phải HTTPS công khai an toàn."
+
+    stem = f"inb_{hashlib.sha256(safe_url.encode('utf-8')).hexdigest()[:16]}"
+    if INBOUND_MEDIA_CACHE_DIR.is_dir():
+        for existing in INBOUND_MEDIA_CACHE_DIR.glob(f"{stem}.*"):
+            if _SAFE_INBOUND_CACHE_FILENAME_RE.fullmatch(existing.name) and existing.is_file() and existing.stat().st_size > 0:
+                return f"/api/media/inbound/{existing.name}", ""
+
+    if client is None and settings.ai_provider_mode == "heuristic_fallback":
+        return None, "offline_mode"
+
+    import httpx
+
+    own_client = client is None
+    cli = client or httpx.Client(timeout=httpx.Timeout(20.0, connect=8.0), follow_redirects=False)
+    buf = bytearray()
+    ctype = ""
+    cur_url = safe_url
+    try:
+        for _hop in range(MAX_INBOUND_IMAGE_REDIRECTS + 1):
+            with cli.stream("GET", cur_url) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("location") or ""
+                    nxt_raw = str(resp.url.join(loc)) if loc else ""
+                    nxt_safe = sanitize_safe_https_attachment_url(nxt_raw)
+                    if not nxt_safe:
+                        return None, "Chuyển hướng ảnh tới địa chỉ không an toàn — đã chặn."
+                    cur_url = nxt_safe
+                    continue
+                if resp.status_code != 200:
+                    return None, f"Máy chủ ảnh trả HTTP {resp.status_code}"
+                ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                if not (ctype.startswith("image/") or ctype in _GENERIC_BINARY_CONTENT_TYPES):
+                    return None, f" Nội dung không phải ảnh ({ctype})"
+                for chunk in resp.iter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        return None, "Ảnh vượt giới hạn dung lượng cache."
+                break
+        else:
+            return None, "Ảnh chuyển hướng quá nhiều lần."
+    except Exception as exc:
+        return None, f"{type(exc).__name__}"
+    finally:
+        if own_client:
+            cli.close()
+
+    if not buf:
+        return None, "Ảnh rỗng."
+    sniffed = sniff_image_mime(bytes(buf[:16]))
+    if not sniffed:
+        return None, "Dữ liệu tải về không khớp định dạng ảnh chuẩn."
+    try:
+        with Image.open(io.BytesIO(bytes(buf))) as im_chk:
+            im_chk.verify()
+    except Exception:
+        return None, "Ảnh bị hỏng hoặc không đọc được."
+
+    ext_map = {
+        "image/jpeg": ".jpg",
+        "image/png": ".png",
+        "image/gif": ".gif",
+        "image/webp": ".webp",
+    }
+    ext = ext_map.get(sniffed, ".jpg")
+    fname = f"{stem}{ext}"
+    INBOUND_MEDIA_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    dest = (INBOUND_MEDIA_CACHE_DIR / fname).resolve()
+    if dest.parent != INBOUND_MEDIA_CACHE_DIR:
+        return None, "Đường dẫn lưu cache không hợp lệ."
+    dest.write_bytes(bytes(buf))
+    return f"/api/media/inbound/{fname}", ""
+
+
+def resolve_cached_inbound_image_path(file_name: str) -> tuple[Path, str]:
+    clean = (file_name or "").strip()
+    if not _SAFE_INBOUND_CACHE_FILENAME_RE.fullmatch(clean):
+        raise FileNotFoundError("Invalid cached image filename")
+    full = (INBOUND_MEDIA_CACHE_DIR / clean).resolve()
+    if full.parent != INBOUND_MEDIA_CACHE_DIR or not full.is_file():
+        raise FileNotFoundError("Cached inbound image not found")
+    mime_map = {
+        ".jpg": "image/jpeg",
+        ".png": "image/png",
+        ".gif": "image/gif",
+        ".webp": "image/webp",
+    }
+    return full, mime_map.get(full.suffix.lower(), "image/jpeg")
+

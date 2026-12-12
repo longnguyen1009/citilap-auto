@@ -4,7 +4,9 @@ from __future__ import annotations
 import html
 import inspect
 import json
+import os
 import queue
+import shutil
 import threading
 import time
 from dataclasses import dataclass, field
@@ -936,6 +938,38 @@ class PlaywrightSupervisor:
         )
         session.commit()
         return True, "CANARY_OK"
+
+
+def detect_available_browser_channel() -> dict[str, Any]:
+    """
+    Detect installed Chromium browser channel on host (Javis OS PR #2254 parity):
+    prefers Google Chrome, then falls back to Microsoft Edge (`msedge`) on Windows, then Playwright Chromium.
+    """
+    configured = (settings.playwright_channel or "").strip().lower()
+    if os.name == "nt":
+        chrome_paths = (
+            Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "Google" / "Chrome" / "Application" / "chrome.exe",
+            Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Google" / "Chrome" / "Application" / "chrome.exe",
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "Application" / "chrome.exe",
+        )
+        edge_paths = (
+            Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+        )
+        has_chrome = any(p.is_file() for p in chrome_paths if str(p))
+        has_edge = any(p.is_file() for p in edge_paths if str(p))
+        if configured == "msedge" and has_edge:
+            return {"channel": "msedge", "label": "Microsoft Edge", "executable_found": True}
+        if has_chrome:
+            return {"channel": "chrome", "label": "Google Chrome", "executable_found": True}
+        if has_edge:
+            return {"channel": "msedge", "label": "Microsoft Edge (Fallback)", "executable_found": True}
+        return {"channel": None, "label": "Playwright Chromium", "executable_found": False}
+    return {
+        "channel": configured or "chrome",
+        "label": "Chromium / Chrome",
+        "executable_found": bool(shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("microsoft-edge")),
+    }
 
 
 supervisor = PlaywrightSupervisor()

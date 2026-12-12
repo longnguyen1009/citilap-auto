@@ -7,9 +7,11 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.api.auth import (
+    require_admin_json_mutation,
     require_admin_read,
     safe_redirect_path,
     verify_admin_form_csrf,
@@ -59,8 +61,11 @@ from app.core.models import (
     FacebookGroup,
     FollowUpSchedule,
     KBExample,
+    PostPurchaseCareSchedule,
+    SaleQaAuditReport,
     utcnow,
 )
+from app.core.realtime_bus import publish_realtime_event
 from app.core.worker import get_automation_jobs_status, reconcile_automation_job
 from app.db import get_db
 
@@ -88,8 +93,35 @@ def ai_hub_page(
     if db.query(Account).count() == 0:
         seed_initial_demo_data(db)
 
-    valid_tabs = ("director", "reverse", "radar", "speccard", "copilot", "followup", "memory", "schedules")
+    valid_tabs = (
+        "director",
+        "reverse",
+        "radar",
+        "speccard",
+        "copilot",
+        "followup",
+        "retention",
+        "qa",
+        "memory",
+        "schedules",
+    )
     active_tab = tab if tab in valid_tabs else "director"
+
+    from app.autosale.retention_and_qa import (
+        bootstrap_retention_for_existing_won_orders,
+        get_qa_dashboard_snapshot,
+        list_post_purchase_care_schedules,
+    )
+
+    decisions_total_count = int(db.query(func.count(AIAgentDecision.id)).scalar() or 0)
+    proposed_decisions_count = int(
+        db.query(func.count(AIAgentDecision.id)).filter(AIAgentDecision.status == "PROPOSED").scalar() or 0
+    )
+    followups_total_count = int(db.query(func.count(FollowUpSchedule.id)).scalar() or 0)
+    retention_total_count = int(db.query(func.count(PostPurchaseCareSchedule.id)).scalar() or 0)
+    kb_examples_total_count = int(db.query(func.count(KBExample.id)).scalar() or 0)
+    avg_qa_raw = db.query(func.avg(SaleQaAuditReport.overall_score)).scalar()
+    qa_avg_score = round(float(avg_qa_raw)) if avg_qa_raw is not None else 0
 
     sellable_items = catalog_adapter.get_sellable_items(limit=200)
     personal_accounts = (
@@ -97,28 +129,165 @@ def ai_hub_page(
         .filter(Account.channel_type == ChannelType.PERSONAL.value)
         .order_by(Account.id)
         .all()
+        if active_tab in ("radar", "schedules")
+        else []
     )
-    groups = db.query(FacebookGroup).order_by(FacebookGroup.id).all()
-    decisions = db.query(AIAgentDecision).order_by(AIAgentDecision.created_at.desc()).limit(40).all()
-    reverse_matches = find_reverse_demand_matches(
-        db, catalog_adapter=catalog_adapter, sku_filter=sku or None, min_score=50, limit=25
+    groups = db.query(FacebookGroup).order_by(FacebookGroup.id).all() if active_tab == "radar" else []
+
+    decisions = (
+        db.query(AIAgentDecision).order_by(AIAgentDecision.created_at.desc()).limit(40).all()
+        if active_tab == "director"
+        else []
     )
-    market_radar = compute_market_demand_report(db, catalog_adapter=catalog_adapter, days=30)
-    followups = db.query(FollowUpSchedule).order_by(FollowUpSchedule.due_at.asc()).limit(50).all()
-    open_conversations = (
-        db.query(Conversation)
-        .filter((Conversation.lead_outcome.is_(None)) | (~Conversation.lead_outcome.in_(["WON", "LOST"])))
-        .order_by(Conversation.created_at.desc())
-        .limit(40)
-        .all()
+    automation_jobs = get_automation_jobs_status(db) if active_tab == "director" else []
+
+    needs_you_cards: list[dict[str, Any]] = []
+    waiting_cards: list[dict[str, Any]] = []
+    if active_tab == "director":
+        from datetime import UTC as _UTC
+
+        now_utc = utcnow()
+        _tool_labels = {
+            "draft_proactive_outreach": "Gửi nháp hỏi thăm khách cũ khớp máy",
+            "schedule_or_run_followups": "Chạy lịch hỏi thăm 24h/72h",
+            "fan_out_multi_sale_comment": "Phủ bình luận nhiều Sale",
+            "zalo_send_message_safe": "Gửi tin Zalo chăm khách",
+            "generate_spec_card": "Tạo ảnh Spec-Card báo giá",
+            "pause_underperforming_group": "Tạm dừng Group kém hiệu quả",
+        }
+        for dec in decisions:
+            if dec.status != "PROPOSED":
+                continue
+            created = dec.created_at
+            if created is not None:
+                c_utc = created.replace(tzinfo=_UTC) if created.tzinfo is None else created.astimezone(_UTC)
+                mins = max(0, int((now_utc - c_utc).total_seconds() // 60))
+                wait_txt = f"{mins} phút" if mins < 60 else f"{mins // 60} giờ"
+            else:
+                wait_txt = "vừa xong"
+            needs_you_cards.append(
+                {
+                    "kind": "decision",
+                    "id": dec.id,
+                    "title": f"Duyệt để chạy: {_tool_labels.get(dec.tool_name, dec.tool_name)}",
+                    "tool_name": dec.tool_name,
+                    "body": (dec.reasoning or "AI đề xuất hành động tăng đơn hàng.").strip(),
+                    "wait_text": wait_txt,
+                }
+            )
+        for job in automation_jobs:
+            if job.get("needs_reconcile") or job.get("status") in ("UNCERTAIN", "FAILED"):
+                needs_you_cards.append(
+                    {
+                        "kind": "job_error",
+                        "id": str(job.get("job_name") or ""),
+                        "title": f"Kiểm tra lịch chạy: {job.get('job_name')}",
+                        "tool_name": str(job.get("job_name") or ""),
+                        "body": str(job.get("last_error") or "Lịch chạy đang dừng ở trạng thái cần đối soát trước khi mở lại."),
+                        "wait_text": str(job.get("status") or "UNCERTAIN"),
+                    }
+                )
+            elif job.get("enabled") and job.get("status") == "IDLE":
+                waiting_cards.append(
+                    {
+                        "title": f"Lịch tự động: {job.get('job_name')}",
+                        "reason": f"Đang chờ tới lượt chạy kế tiếp ({job.get('next_due_at') or 'theo chu kỳ'}).",
+                        "wait_text": f"Mỗi {job.get('interval_seconds')}s",
+                    }
+                )
+        pending_fu = int(
+            db.query(func.count(FollowUpSchedule.id)).filter(FollowUpSchedule.status == "PENDING").scalar() or 0
+        )
+        if pending_fu > 0:
+            waiting_cards.append(
+                {
+                    "title": f"{pending_fu} lịch hỏi thăm Follow-up 24h/72h",
+                    "reason": "Đang chờ tới giờ hẹn gửi tin cho khách chưa trả lời.",
+                    "wait_text": "Tự hủy nếu khách nhắn lại",
+                }
+            )
+
+    reverse_matches = (
+        find_reverse_demand_matches(
+            db, catalog_adapter=catalog_adapter, sku_filter=sku or None, min_score=50, limit=25
+        )
+        if active_tab == "reverse"
+        else []
     )
-    conv_map = {c.id: c for c in db.query(Conversation).all()}
-    kb_examples = db.query(KBExample).order_by(KBExample.created_at.desc()).limit(40).all()
+    market_radar: dict[str, Any] = (
+        compute_market_demand_report(db, catalog_adapter=catalog_adapter, days=30)
+        if active_tab == "radar"
+        else {
+            "catalog_status": "OK",
+            "total_scanned": 0,
+            "total_buyer_leads": 0,
+            "missed_demand_count": 0,
+            "sellable_stock_count": len(sellable_items),
+            "price_segments": [],
+            "top_keywords": [],
+            "missed_demand": [],
+            "group_roi": [],
+        }
+    )
+    attribution_codes = (
+        db.query(AttributionCode).order_by(AttributionCode.created_at.desc()).all()
+        if active_tab == "radar"
+        else []
+    )
+
+    if active_tab == "followup":
+        followups = db.query(FollowUpSchedule).order_by(FollowUpSchedule.due_at.asc()).limit(50).all()
+        open_conversations = (
+            db.query(Conversation)
+            .filter((Conversation.lead_outcome.is_(None)) | (~Conversation.lead_outcome.in_(["WON", "LOST"])))
+            .order_by(Conversation.created_at.desc())
+            .limit(40)
+            .all()
+        )
+        followup_conv_ids = {f.conversation_id for f in followups if f.conversation_id}
+        conv_map = (
+            {
+                c.id: c
+                for c in db.query(Conversation).filter(Conversation.id.in_(followup_conv_ids)).all()
+            }
+            if followup_conv_ids
+            else {}
+        )
+    else:
+        followups = []
+        open_conversations = []
+        conv_map = {}
+
+    if active_tab == "retention":
+        bootstrap_retention_for_existing_won_orders(db)
+        retention_schedules = list_post_purchase_care_schedules(db, limit=60)
+        retention_total_count = int(db.query(func.count(PostPurchaseCareSchedule.id)).scalar() or 0)
+    else:
+        retention_schedules = []
+
+    if active_tab == "qa":
+        qa_dashboard = get_qa_dashboard_snapshot(db, limit=40)
+        qa_avg_score = int(qa_dashboard.get("avg_score") or 0)
+    else:
+        qa_dashboard = {
+            "audited_count": 0,
+            "avg_score": qa_avg_score,
+            "low_score_count": 0,
+            "top_missed": [],
+            "reports": [],
+        }
+
+    kb_examples = (
+        db.query(KBExample).order_by(KBExample.created_at.desc()).limit(40).all()
+        if active_tab == "memory"
+        else []
+    )
     kb_search_hits = (
-        retrieve_similar_kb_examples(db, query_text=kb_q.strip(), top_k=5) if kb_q.strip() else []
+        retrieve_similar_kb_examples(db, query_text=kb_q.strip(), top_k=5)
+        if active_tab == "memory" and kb_q.strip()
+        else []
     )
-    schedules_map = {s.account_id: s for s in db.query(AccountSchedule).all()}
-    attribution_codes = db.query(AttributionCode).order_by(AttributionCode.created_at.desc()).all()
+    schedules_map = {s.account_id: s for s in db.query(AccountSchedule).all()} if active_tab == "schedules" else {}
 
     return render_html(
         request,
@@ -130,19 +299,28 @@ def ai_hub_page(
             "personal_accounts": personal_accounts,
             "groups": groups,
             "decisions": decisions,
-            "proposed_decisions_count": sum(1 for d in decisions if d.status == "PROPOSED"),
+            "decisions_total_count": decisions_total_count,
+            "proposed_decisions_count": proposed_decisions_count,
+            "needs_you_cards": needs_you_cards,
+            "waiting_cards": waiting_cards,
             "reverse_matches": reverse_matches,
             "sku_filter": sku,
             "market_radar": market_radar,
             "followups": followups,
+            "followups_total_count": followups_total_count,
             "open_conversations": open_conversations,
             "conv_map": conv_map,
             "kb_examples": kb_examples,
+            "kb_examples_total_count": kb_examples_total_count,
             "kb_query": kb_q.strip(),
             "kb_search_hits": kb_search_hits,
             "schedules_map": schedules_map,
             "attribution_codes": attribution_codes,
-            "automation_jobs": get_automation_jobs_status(db),
+            "automation_jobs": automation_jobs,
+            "retention_schedules": retention_schedules,
+            "retention_total_count": retention_total_count,
+            "qa_dashboard": qa_dashboard,
+            "qa_avg_score": qa_avg_score,
         },
         db=db,
         active_nav="ai_hub",
@@ -176,6 +354,11 @@ def run_ai_director_endpoint(
 
     director = AISalesDirector(catalog_adapter=catalog_adapter)
     res = director.run_autonomous_cycle(db, goal=goal.strip(), autonomy_level=clean_level)
+    publish_realtime_event(
+        topic="ai_hub",
+        event_type="director_cycle",
+        data={"cycle_id": res.get("cycle_id"), "autonomy_level": clean_level},
+    )
     if "application/json" in (request.headers.get("Accept") or ""):
         return res
     audit_res = str(res.get("audit_result") or "").upper()
@@ -219,6 +402,11 @@ def approve_ai_decision_endpoint(
         res = director.approve_and_execute_decision(db, decision_id=decision_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    publish_realtime_event(
+        topic="ai_hub",
+        event_type="decision_approved",
+        data={"decision_id": decision_id, "ok": bool(res.get("ok"))},
+    )
     if "application/json" in (request.headers.get("Accept") or ""):
         return res
     if not res.get("ok"):
@@ -246,6 +434,11 @@ def reject_ai_decision_endpoint(
         res = director.reject_decision(db, decision_id=decision_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    publish_realtime_event(
+        topic="ai_hub",
+        event_type="decision_rejected",
+        data={"decision_id": decision_id, "ok": bool(res.get("ok"))},
+    )
     if "application/json" in (request.headers.get("Accept") or ""):
         return res
     if not res.get("ok"):
@@ -255,6 +448,65 @@ def reject_ai_decision_endpoint(
             kind="warn",
         )
     return _redirect_flash(redirect_to, f"Đã từ chối đề xuất AI {decision_id}.", kind="info")
+
+
+@router.post("/api/ai-director/decisions-bulk")
+def bulk_ai_decisions_endpoint(
+    request: Request,
+    action: str = Form("approve_all"),
+    redirect_to: str = Form("/ai-hub?tab=director"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    """Approve or reject all pending PROPOSED AI Director decisions in order while honoring safety guards."""
+    verify_admin_form_csrf(request, csrf_token)
+    clean_action = (action or "").strip()
+    if clean_action not in {"approve_all", "reject_all"}:
+        raise HTTPException(status_code=400, detail=f"INVALID_BULK_ACTION:{clean_action}")
+
+    proposed_rows = (
+        db.query(AIAgentDecision)
+        .filter(AIAgentDecision.status == "PROPOSED")
+        .order_by(AIAgentDecision.created_at.asc())
+        .all()
+    )
+    director = AISalesDirector(catalog_adapter=catalog_adapter)
+    succeeded = 0
+    failed = 0
+    results: list[dict[str, Any]] = []
+    for dec in proposed_rows:
+        if clean_action == "approve_all":
+            res = director.approve_and_execute_decision(db, decision_id=dec.id)
+        else:
+            res = director.reject_decision(db, decision_id=dec.id)
+        results.append(res)
+        if res.get("ok"):
+            succeeded += 1
+        else:
+            failed += 1
+
+    publish_realtime_event(
+        topic="ai_hub",
+        event_type="decisions_bulk",
+        data={"action": clean_action, "succeeded": succeeded, "failed": failed},
+    )
+    if "application/json" in (request.headers.get("Accept") or ""):
+        return {
+            "ok": failed == 0,
+            "action": clean_action,
+            "processed": len(proposed_rows),
+            "succeeded": succeeded,
+            "failed": failed,
+            "results": results,
+        }
+    verb = "duyệt & thực thi" if clean_action == "approve_all" else "từ chối"
+    if not proposed_rows:
+        return _redirect_flash(redirect_to, "Không có đề xuất AI nào đang chờ duyệt.", kind="info")
+    msg = f"Đã {verb} {succeeded}/{len(proposed_rows)} đề xuất AI" + (
+        f" ({failed} bị chặn/lỗi theo chốt an toàn)." if failed else "."
+    )
+    return _redirect_flash(redirect_to, msg, kind="warn" if failed else "ok")
 
 
 @router.get("/api/autosale/automation/status")
@@ -993,3 +1245,230 @@ def sync_pipeline_deals_endpoint(
         f"Đã đồng bộ {res['created_count']} deal mới từ Lead Group & Inbox vào phễu Kanban.",
         kind="ok",
     )
+
+
+# ==================== Phase 3 (v2.3): Post-Purchase Retention (B3) & AI QA Coach (B5) ====================
+
+
+@router.post("/api/autosale/retention/sync-and-run")
+def sync_and_run_post_purchase_retention_endpoint(
+    request: Request,
+    autonomous_send: bool = Form(False),
+    redirect_to: str = Form("/ai-hub?tab=retention"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.autosale.retention_and_qa import (
+        bootstrap_retention_for_existing_won_orders,
+        trigger_or_process_due_care_schedules,
+    )
+
+    verify_admin_form_csrf(request, csrf_token)
+    created_cnt = bootstrap_retention_for_existing_won_orders(db)
+    res = trigger_or_process_due_care_schedules(db, autonomous_send=bool(autonomous_send))
+    out = {"ok": bool(res.get("ok")), "newly_scheduled": created_cnt, **res}
+    if "application/json" in (request.headers.get("Accept") or "").lower():
+        return out
+    if not res.get("ok"):
+        return _redirect_flash(redirect_to, f"Tạm chặn chạy tự động: {res.get('error')}", kind="warn")
+    return _redirect_flash(
+        redirect_to,
+        f"Đã đồng bộ {created_cnt} mốc chăm sóc mới & xử lý {res['processed_count']} lịch đến hạn.",
+        kind="ok",
+    )
+
+
+@router.post("/api/autosale/retention/{schedule_id}/trigger")
+def trigger_single_retention_care_endpoint(
+    request: Request,
+    schedule_id: str,
+    redirect_to: str = Form("/ai-hub?tab=retention"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.autosale.retention_and_qa import trigger_or_process_due_care_schedules
+
+    verify_admin_form_csrf(request, csrf_token)
+    try:
+        res = trigger_or_process_due_care_schedules(db, autonomous_send=False, force_schedule_id=schedule_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if "application/json" in (request.headers.get("Accept") or "").lower():
+        return res
+    return _redirect_flash(redirect_to, "Đã đẩy bản nháp chăm sóc sau bán vào Hộp chat để Sale kiểm tra & gửi!", kind="ok")
+
+
+@router.post("/api/autosale/retention/{schedule_id}/cancel")
+def cancel_single_retention_care_endpoint(
+    request: Request,
+    schedule_id: str,
+    redirect_to: str = Form("/ai-hub?tab=retention"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.autosale.retention_and_qa import cancel_post_purchase_care
+
+    verify_admin_form_csrf(request, csrf_token)
+    try:
+        row = cancel_post_purchase_care(db, schedule_id=schedule_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if "application/json" in (request.headers.get("Accept") or "").lower():
+        return {"ok": True, "id": row.id, "status": row.status}
+    return _redirect_flash(redirect_to, f"Đã hủy mốc chăm sóc {row.id}.", kind="info")
+
+
+@router.post("/api/autosale/qa-coach/run")
+def run_ai_qa_coach_endpoint(
+    request: Request,
+    send_telegram: bool = Form(False),
+    limit_conversations: int = Form(40),
+    redirect_to: str = Form("/ai-hub?tab=qa"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.autosale.retention_and_qa import run_daily_qa_coach_audit
+
+    verify_admin_form_csrf(request, csrf_token)
+    res = run_daily_qa_coach_audit(
+        db,
+        limit_conversations=int(limit_conversations),
+        send_telegram=bool(send_telegram),
+    )
+    if "application/json" in (request.headers.get("Accept") or "").lower():
+        return res
+    if not res.get("ok"):
+        return _redirect_flash(redirect_to, f"Không gửi được báo cáo QA: {res.get('error')}", kind="warn")
+    tg_note = " và đã bắn tóm tắt 5 dòng về Telegram chủ shop!" if send_telegram else "!"
+    return _redirect_flash(
+        redirect_to,
+        f"Đã chấm điểm QA {res['audited_count']} hội thoại (Điểm TB: {res['avg_score']}/100){tg_note}",
+        kind="ok",
+    )
+
+
+@router.post("/api/webhooks/telegram")
+async def telegram_callback_webhook_endpoint(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """
+    Handle Telegram inline keyboard tap buttons (`director:approve:<id>` / `director:reject:<id>`)
+    from Javis OS v0.711.0 (#2229). Fail-closed against unauthorized Telegram chats.
+    """
+    from app.notify import notifier
+
+    owner_chat = (settings.telegram_chat_id or "").strip()
+    if not owner_chat:
+        raise HTTPException(status_code=503, detail="TELEGRAM_CHAT_ID_NOT_CONFIGURED")
+
+    try:
+        update_obj = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="INVALID_TELEGRAM_JSON") from exc
+
+    if not isinstance(update_obj, dict):
+        raise HTTPException(status_code=400, detail="INVALID_TELEGRAM_UPDATE")
+
+    cq = update_obj.get("callback_query")
+    if not isinstance(cq, dict):
+        return {"ok": True, "ignored": "not_callback_query"}
+
+    raw_msg = cq.get("message")
+    msg_obj: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else {}
+    raw_chat = msg_obj.get("chat")
+    chat_obj: dict[str, Any] = raw_chat if isinstance(raw_chat, dict) else {}
+    raw_from = cq.get("from")
+    from_obj: dict[str, Any] = raw_from if isinstance(raw_from, dict) else {}
+    incoming_chat_id = str(chat_obj.get("id") or from_obj.get("id") or "").strip()
+    if not incoming_chat_id or incoming_chat_id != owner_chat:
+        raise HTTPException(status_code=403, detail="TELEGRAM_CHAT_FORBIDDEN")
+
+    cq_id = str(cq.get("id") or "").strip()
+    data_str = str(cq.get("data") or "").strip()
+    parts = data_str.split(":", 2)
+    if len(parts) != 3 or parts[0] != "director" or parts[1] not in ("approve", "reject"):
+        notifier.answer_callback_query(cq_id, "Lệnh không hợp lệ.")
+        return {"ok": False, "error": "INVALID_CALLBACK_DATA"}
+
+    action, dec_id = parts[1], parts[2].strip()
+    director = AISalesDirector(catalog_adapter=catalog_adapter)
+    if action == "approve":
+        res = director.approve_and_execute_decision(db, decision_id=dec_id)
+        ack_txt = "✅ Đã duyệt & chạy xong!" if res.get("ok") else f"⚠️ {res.get('error') or 'Không duyệt được'}"
+    else:
+        res = director.reject_decision(db, decision_id=dec_id)
+        ack_txt = "❌ Đã bỏ qua đề xuất." if res.get("ok") else f"⚠️ {res.get('error') or 'Không bỏ qua được'}"
+
+    notifier.answer_callback_query(cq_id, ack_txt)
+    return {"ok": bool(res.get("ok")), "action": action, "decision_id": dec_id, "result": res}
+
+
+@router.get("/api/autosale/direct-webhooks")
+def list_direct_webhooks_endpoint(
+    _auth: str = Depends(require_admin_read),
+) -> dict[str, Any]:
+    from app.autosale.direct_webhooks import ALLOWED_DIRECT_WEBHOOK_TOOLS, list_direct_webhook_rules
+
+    return {
+        "ok": True,
+        "allowed_tools": sorted(ALLOWED_DIRECT_WEBHOOK_TOOLS),
+        "rules": list_direct_webhook_rules(),
+    }
+
+
+@router.post("/api/autosale/direct-webhooks")
+async def upsert_direct_webhook_endpoint(
+    request: Request,
+    _auth: str = Depends(require_admin_json_mutation),
+) -> dict[str, Any]:
+    from app.autosale.direct_webhooks import upsert_direct_webhook_rule
+
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="INVALID_JSON")
+    try:
+        return upsert_direct_webhook_rule(
+            name=str(body.get("name") or ""),
+            tool_name=str(body.get("tool_name") or ""),
+            rule_id=str(body.get("rule_id") or "").strip() or None,
+            secret=str(body.get("secret") or "").strip() or None,
+            enabled=bool(body.get("enabled", True)),
+            default_args=body.get("default_args") if isinstance(body.get("default_args"), dict) else None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/api/webhooks/direct/{rule_id}")
+async def execute_direct_webhook_endpoint(
+    rule_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Zero-token direct webhook tool execution (Javis OS v0.711.0 #2229)."""
+    from app.autosale.direct_webhooks import execute_direct_webhook
+
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+
+    provided_secret = request.headers.get("X-CitiLap-Webhook-Secret") or request.query_params.get("secret")
+    code, res = execute_direct_webhook(
+        db,
+        rule_id=rule_id,
+        provided_secret=provided_secret,
+        payload=payload,
+        catalog_adapter=catalog_adapter,
+    )
+    if code >= 400:
+        raise HTTPException(status_code=code, detail=str(res.get("error") or "DIRECT_WEBHOOK_ERROR"))
+    return res
+

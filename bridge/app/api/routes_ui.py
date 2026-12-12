@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.api.auth import (
@@ -29,19 +30,24 @@ from app.config import settings
 from app.core.engine import is_stop_all_enabled
 from app.core.kpi import compute_business_kpi_report, summarize_ai_token_usage
 from app.core.models import (
+    AIAgentDecision,
     Account,
+    AccountStatus,
     AuditLog,
     ChannelType,
     ContentTemplate,
     Conversation,
     DiscoveredPost,
     DiscoveredPostStatus,
+    ExternalConnection,
     FacebookGroup,
+    GroupMode,
     HandoffState,
     PublishPlan,
     Task,
     TaskStatus,
 )
+from app.core.startup_sync import sync_coordinator
 from app.core.worker import worker_manager
 from app.db import get_db
 from app.supervisor import LOGIN_STATE_LOGGED_IN, supervisor
@@ -102,6 +108,9 @@ def _decorate_post_items(
     groups_by_id: dict[str, FacebookGroup],
     tasks_by_post_id: dict[str, Task] | None = None,
 ) -> list[dict[str, Any]]:
+    from app.autosale.inbox_pro import extract_lead_structured_signals
+
+    items_by_sku = catalog_adapter.get_snapshot().items_by_sku
     task_status_meta = {
         TaskStatus.PENDING.value: {"label": "Đang chờ gửi", "badge": "info"},
         TaskStatus.LEASED.value: {"label": "Đang xử lý...", "badge": "warn"},
@@ -151,11 +160,18 @@ def _decorate_post_items(
             )
         )
         can_skip = p.status not in (DiscoveredPostStatus.SKIPPED.value, DiscoveredPostStatus.COMMENTED.value)
+        signals = extract_lead_structured_signals(
+            p.content_text or "",
+            stored_budget_vnd=p.customer_budget_vnd,
+            recommended_skus_json=p.recommended_skus_json,
+            items_by_sku=items_by_sku,
+        )
         decorated.append(
             {
                 "post": p,
                 "group_name": grp.name if grp and grp.name else p.group_id,
                 "phones": phones,
+                "signals": signals,
                 "can_approve": can_approve,
                 "is_retry": is_retry,
                 "can_skip": can_skip,
@@ -274,9 +290,39 @@ def overview_page(
     running_browsers_count = sum(1 for p in sale_profiles if p.get("browser_running"))
     active_groups_count = sum(1 for g in groups if g.allow_comment or g.allow_post)
 
-    # Real-time Sale KPI Leaderboard (per personal Sale account)
-    all_posts_rows = db.query(DiscoveredPost).all()
-    all_convs_rows = db.query(Conversation).all()
+    # Real-time Sale KPI Leaderboard via SQL GROUP BY aggregation (zero full-table scan)
+    post_agg_rows = (
+        db.query(
+            DiscoveredPost.assigned_account_id,
+            func.sum(case((DiscoveredPost.intent == "BUY_LAPTOP", 1), else_=0)),
+            func.sum(case((DiscoveredPost.status == DiscoveredPostStatus.COMMENTED.value, 1), else_=0)),
+            func.sum(case((DiscoveredPost.has_customer_reply.is_(True), 1), else_=0)),
+        )
+        .filter(DiscoveredPost.assigned_account_id.isnot(None))
+        .group_by(DiscoveredPost.assigned_account_id)
+        .all()
+    )
+    post_stats_by_acc: dict[str, tuple[int, int, int]] = {
+        str(acc_id): (int(b or 0), int(c or 0), int(r or 0))
+        for acc_id, b, c, r in post_agg_rows
+        if acc_id
+    }
+
+    conv_agg_rows = (
+        db.query(
+            Conversation.account_id,
+            func.count(Conversation.id),
+            func.sum(case((Conversation.lead_outcome == "WON", 1), else_=0)),
+        )
+        .group_by(Conversation.account_id)
+        .all()
+    )
+    conv_stats_by_acc: dict[str, tuple[int, int]] = {
+        str(acc_id): (int(cnt or 0), int(won or 0))
+        for acc_id, cnt, won in conv_agg_rows
+        if acc_id
+    }
+
     groups_per_acc: dict[str, int] = {}
     for g in groups:
         if g.assigned_account_id:
@@ -286,12 +332,8 @@ def overview_page(
     for acc in accounts:
         if acc.channel_type != ChannelType.PERSONAL.value:
             continue
-        acc_posts = [p for p in all_posts_rows if p.assigned_account_id == acc.id]
-        buyer_cnt = sum(1 for p in acc_posts if p.intent == "BUY_LAPTOP")
-        commented_cnt = sum(1 for p in acc_posts if p.status == DiscoveredPostStatus.COMMENTED.value)
-        replied_cnt = sum(1 for p in acc_posts if p.has_customer_reply)
-        acc_convs = [c for c in all_convs_rows if c.account_id == acc.id]
-        won_cnt = sum(1 for c in acc_convs if c.lead_outcome == "WON")
+        buyer_cnt, commented_cnt, replied_cnt = post_stats_by_acc.get(acc.id, (0, 0, 0))
+        convs_cnt, won_cnt = conv_stats_by_acc.get(acc.id, (0, 0))
         reply_rate = round((replied_cnt / commented_cnt) * 100) if commented_cnt > 0 else 0
         sale_leaderboard.append(
             {
@@ -301,7 +343,7 @@ def overview_page(
                 "commented_count": commented_cnt,
                 "replied_count": replied_cnt,
                 "reply_rate_pct": reply_rate,
-                "conversations_count": len(acc_convs),
+                "conversations_count": convs_cnt,
                 "won_count": won_cnt,
             }
         )
@@ -309,6 +351,33 @@ def overview_page(
         key=lambda row: (row["won_count"], row["replied_count"], row["commented_count"], row["buyer_leads"]),
         reverse=True,
     )
+
+    waiting_human_count = int(
+        db.query(func.count(Conversation.id))
+        .filter(Conversation.handoff_state == HandoffState.WAITING_HUMAN.value)
+        .scalar()
+        or 0
+    )
+    waiting_human_convs = (
+        db.query(Conversation)
+        .filter(Conversation.handoff_state == HandoffState.WAITING_HUMAN.value)
+        .order_by(Conversation.created_at.desc())
+        .limit(6)
+        .all()
+    )
+    enabled_connections_count = int(
+        db.query(func.count(ExternalConnection.id))
+        .filter(ExternalConnection.enabled.is_(True))
+        .scalar()
+        or 0
+    )
+    proposed_ai_decisions_count = int(
+        db.query(func.count(AIAgentDecision.id))
+        .filter(AIAgentDecision.status == "PROPOSED")
+        .scalar()
+        or 0
+    )
+    sync_status = sync_coordinator.status(db=None)
 
     sellable_items = catalog_adapter.get_sellable_items(limit=100)
     step_catalog_ok = len(sellable_items) > 0 and not catalog_adapter.is_stale()
@@ -329,6 +398,7 @@ def overview_page(
     )
     ai_mode_labels = {
         "direct_9router": "9Router AI",
+        "cloud_ai": "Cloud AI Đa nhà cung cấp",
         "dify_workflow": "Dify Workflow",
         "heuristic_fallback": "Chế độ lọc nội bộ (Offline)",
     }
@@ -367,6 +437,11 @@ def overview_page(
             "sale_leaderboard": sale_leaderboard,
             "kpi": kpi,
             "worker_status": worker_manager.status(),
+            "waiting_human_count": waiting_human_count,
+            "waiting_human_convs": waiting_human_convs,
+            "enabled_connections_count": enabled_connections_count,
+            "proposed_ai_decisions_count": proposed_ai_decisions_count,
+            "sync_status": sync_status,
         },
         db=db,
         active_nav="overview",
@@ -392,7 +467,7 @@ def accounts_page(
         if g.assigned_account_id:
             groups_count_by_acc[g.assigned_account_id] = groups_count_by_acc.get(g.assigned_account_id, 0) + 1
 
-    sale_cards = [
+    sale_cards: list[dict[str, Any]] = [
         {
             "account": acc,
             "profile": profiles_by_id[acc.id],
@@ -403,12 +478,52 @@ def accounts_page(
     ]
     fanpage_account = next((a for a in accounts if a.channel_type == ChannelType.FANPAGE.value), None)
 
+    from app.core.models import ExternalConnection
+
+    ext_counts = {"meta": 0, "zalo": 0, "tiktok": 0, "pancake": 0, "total": 0}
+    for conn_type, _cnt_id in db.query(ExternalConnection.connector_type, ExternalConnection.id).all():
+        if conn_type == "meta_page":
+            ext_counts["meta"] += 1
+        elif conn_type in ("zalo_personal", "zalo_oa"):
+            ext_counts["zalo"] += 1
+        elif conn_type == "tiktok_business":
+            ext_counts["tiktok"] += 1
+        elif conn_type == "pancake_chat":
+            ext_counts["pancake"] += 1
+    ext_counts["total"] = ext_counts["meta"] + ext_counts["zalo"] + ext_counts["tiktok"] + ext_counts["pancake"]
+
+    fleet_kpi = {
+        "total_sales": len(sale_cards),
+        "logged_in_count": sum(
+            1 for item in sale_cards if item["profile"].get("login_state") == LOGIN_STATE_LOGGED_IN
+        ),
+        "browsers_open_count": sum(1 for item in sale_cards if item["profile"].get("browser_running")),
+        "auto_group_count": sum(
+            1
+            for item in sale_cards
+            if item["account"].group_mode == GroupMode.AI_AUTO.value
+            and not item["account"].stop_flag
+            and item["account"].status == AccountStatus.ACTIVE.value
+        ),
+        "needs_attention_count": sum(
+            1
+            for item in sale_cards
+            if item["account"].stop_flag or item["account"].status != AccountStatus.ACTIVE.value
+        ),
+        "comments_today": sum(int(item["account"].comments_sent_today or 0) for item in sale_cards),
+        "comments_max": sum(int(item["account"].max_comments_per_day or 0) for item in sale_cards),
+        "posts_today": sum(int(item["account"].posts_sent_today or 0) for item in sale_cards),
+        "posts_max": sum(int(item["account"].max_posts_per_day or 0) for item in sale_cards),
+    }
+
     return render_html(
         request,
         "accounts.html",
         {
             "sale_cards": sale_cards,
             "fanpage_account": fanpage_account,
+            "fleet_kpi": fleet_kpi,
+            "ext_counts": ext_counts,
             "meta_page_configured": bool(settings.meta_page_id.strip() and settings.meta_page_access_token.strip()),
         },
         db=db,
@@ -426,9 +541,11 @@ def leads_page(
     account_id: str = "",
     min_score: int = 0,
     has_phone: int = 0,
+    use_case: str = "",
     db: Session = Depends(get_db),
 ) -> Response:
-    from app.core.models import TaskType, utcnow
+    from app.autosale.pipeline import list_pipeline_board
+    from app.core.leads_query import query_leads_page_data
 
     redir = _authorize_html_or_redirect(request)
     if redir is not None:
@@ -438,139 +555,18 @@ def leads_page(
         seed_initial_demo_data(db)
 
     active_tab = tab if tab in ("leads", "groups", "pipeline") else "leads"
-    groups = db.query(FacebookGroup).order_by(FacebookGroup.id).all()
-    groups_by_id = {g.id: g for g in groups}
-    personal_accounts = (
-        db.query(Account)
-        .filter(Account.channel_type == ChannelType.PERSONAL.value)
-        .order_by(Account.id)
-        .all()
+    data = query_leads_page_data(
+        db,
+        catalog_adapter=catalog_adapter,
+        status=status,
+        q=q,
+        group_id=group_id,
+        account_id=account_id,
+        min_score=min_score,
+        has_phone=has_phone,
+        use_case=use_case,
+        limit=50,
     )
-
-    # Latest GROUP_COMMENT task per discovered_post_id
-    recent_cmt_tasks = (
-        db.query(Task)
-        .filter(Task.type == TaskType.GROUP_COMMENT.value, Task.discovered_post_id.isnot(None))
-        .order_by(Task.created_at.desc())
-        .limit(400)
-        .all()
-    )
-    tasks_by_post_id: dict[str, Task] = {}
-    queued_post_ids: set[str] = set()
-    pending_by_account: dict[str, int] = {}
-    for t in recent_cmt_tasks:
-        if t.discovered_post_id and t.discovered_post_id not in tasks_by_post_id:
-            tasks_by_post_id[t.discovered_post_id] = t
-        if t.status in (TaskStatus.PENDING.value, TaskStatus.LEASED.value, TaskStatus.SENDING.value):
-            if t.discovered_post_id:
-                queued_post_ids.add(t.discovered_post_id)
-            pending_by_account[t.account_id] = pending_by_account.get(t.account_id, 0) + 1
-
-    query = db.query(DiscoveredPost)
-    if status == "REPLIED":
-        query = query.filter(DiscoveredPost.has_customer_reply.is_(True))
-    elif status == "QUEUED":
-        if queued_post_ids:
-            query = query.filter(DiscoveredPost.id.in_(queued_post_ids))
-        else:
-            query = query.filter(DiscoveredPost.id == "__none__")
-    elif status in (
-        DiscoveredPostStatus.SHADOW_LOGGED.value,
-        DiscoveredPostStatus.COMMENTED.value,
-        DiscoveredPostStatus.SKIPPED.value,
-        DiscoveredPostStatus.NEW.value,
-    ):
-        query = query.filter(DiscoveredPost.status == status)
-
-    if group_id.strip():
-        query = query.filter(DiscoveredPost.group_id == group_id.strip())
-    if account_id.strip():
-        query = query.filter(DiscoveredPost.assigned_account_id == account_id.strip())
-    if min_score > 0:
-        query = query.filter(DiscoveredPost.lead_score >= int(min_score))
-
-    search_q = q.strip()
-    if search_q:
-        like_pat = f"%{search_q}%"
-        query = query.filter(
-            (DiscoveredPost.content_text.ilike(like_pat))
-            | (DiscoveredPost.author_name.ilike(like_pat))
-            | (DiscoveredPost.rendered_comment_text.ilike(like_pat))
-        )
-
-    posts = query.order_by(DiscoveredPost.created_at.desc()).limit(100 if has_phone else 60).all()
-    newest_post = db.query(DiscoveredPost).order_by(DiscoveredPost.created_at.desc()).first()
-    decorated_leads = _decorate_post_items(posts, groups_by_id, tasks_by_post_id=tasks_by_post_id)
-    if has_phone:
-        decorated_leads = [it for it in decorated_leads if it["phones"]]
-
-    # Group ROI stats (posts scanned, buyer leads, commented per group)
-    group_stats: dict[str, dict[str, int]] = {}
-    for p_row in db.query(DiscoveredPost).all():
-        gs = group_stats.setdefault(p_row.group_id, {"total": 0, "buyers": 0, "commented": 0})
-        gs["total"] += 1
-        if p_row.intent == "BUY_LAPTOP":
-            gs["buyers"] += 1
-        if p_row.status == DiscoveredPostStatus.COMMENTED.value:
-            gs["commented"] += 1
-
-    # Mini KPI stats
-    total_posts_count = db.query(DiscoveredPost).count()
-    buyer_leads_count = db.query(DiscoveredPost).filter(DiscoveredPost.intent == "BUY_LAPTOP").count()
-    commented_count = (
-        db.query(DiscoveredPost).filter(DiscoveredPost.status == DiscoveredPostStatus.COMMENTED.value).count()
-    )
-    replied_count = db.query(DiscoveredPost).filter(DiscoveredPost.has_customer_reply.is_(True)).count()
-    queued_tasks_count = sum(pending_by_account.values())
-    reply_rate_pct = round((replied_count / commented_count) * 100) if commented_count > 0 else 0
-
-    # Multi-Sale lanes summary (for managing 1..N Sale accounts running AI_AUTO simultaneously)
-    groups_by_account: dict[str, int] = {}
-    for g in groups:
-        if g.assigned_account_id and g.allow_comment:
-            groups_by_account[g.assigned_account_id] = groups_by_account.get(g.assigned_account_id, 0) + 1
-
-    now_dt = utcnow()
-    sale_lanes: list[dict[str, Any]] = []
-    active_browsers_count = 0
-    for acc in personal_accounts:
-        st = supervisor.get_account_session_state(acc.id)
-        is_running = bool(st.get("browser_running"))
-        if is_running:
-            active_browsers_count += 1
-        gap_rem = 0
-        if acc.last_action_at is not None and acc.min_action_gap_seconds:
-            last_dt = acc.last_action_at
-            if last_dt.tzinfo is None:
-                from datetime import timezone
-
-                last_dt = last_dt.replace(tzinfo=timezone.utc)
-            elapsed = (now_dt - last_dt).total_seconds()
-            if elapsed < acc.min_action_gap_seconds:
-                gap_rem = max(0, int(acc.min_action_gap_seconds - elapsed))
-        sale_lanes.append(
-            {
-                "account": acc,
-                "browser_running": is_running,
-                "login_state": st.get("login_state", "NOT_LOGGED_IN"),
-                "groups_count": groups_by_account.get(acc.id, 0),
-                "pending_comments": pending_by_account.get(acc.id, 0),
-                "gap_remaining_seconds": gap_rem,
-            }
-        )
-
-    active_groups_count = sum(1 for g in groups if g.allow_comment)
-    auto_comment_sales_count = sum(
-        1
-        for a in personal_accounts
-        if not a.stop_flag and a.status == "ACTIVE" and a.group_mode == "AI_AUTO"
-    )
-    active_sales_count = sum(
-        1 for a in personal_accounts if not a.stop_flag and a.status == "ACTIVE"
-    )
-
-    from app.autosale.pipeline import list_pipeline_board
-
     pipeline_board = list_pipeline_board(db, account_id=account_id.strip() or None)
 
     return render_html(
@@ -581,28 +577,33 @@ def leads_page(
             "pipeline_board": pipeline_board,
             "sellable_items": catalog_adapter.get_sellable_items(limit=100),
             "status_filter": status,
-            "search_query": search_q,
+            "search_query": q.strip(),
             "group_filter": group_id.strip(),
             "account_filter": account_id.strip(),
             "min_score_filter": int(min_score),
             "has_phone_filter": int(has_phone),
-            "groups": groups,
-            "group_stats": group_stats,
-            "personal_accounts": personal_accounts,
-            "sale_lanes": sale_lanes,
-            "total_posts_count": total_posts_count,
-            "buyer_leads_count": buyer_leads_count,
-            "commented_count": commented_count,
-            "replied_count": replied_count,
-            "queued_tasks_count": queued_tasks_count,
-            "reply_rate_pct": reply_rate_pct,
-            "newest_post_id": newest_post.id if newest_post else "",
-            "active_browsers_count": active_browsers_count,
-            "active_groups_count": active_groups_count,
-            "auto_comment_sales_count": auto_comment_sales_count,
-            "active_sales_count": active_sales_count,
+            "use_case_filter": use_case.strip(),
+            "groups": data["groups"],
+            "group_stats": data["group_stats"],
+            "personal_accounts": data["personal_accounts"],
+            "sale_lanes": data["sale_lanes"],
+            "total_posts_count": data["total_posts_count"],
+            "buyer_leads_count": data["buyer_leads_count"],
+            "commented_count": data["commented_count"],
+            "replied_count": data["replied_count"],
+            "queued_tasks_count": data["queued_tasks_count"],
+            "reply_rate_pct": data["reply_rate_pct"],
+            "status_counts": data["status_counts"],
+            "newest_post_id": data["newest_post_id"],
+            "active_browsers_count": data["active_browsers_count"],
+            "active_groups_count": data["active_groups_count"],
+            "auto_comment_sales_count": data["auto_comment_sales_count"],
+            "active_sales_count": data["active_sales_count"],
             "worker_status": worker_manager.status(),
-            "lead_items": decorated_leads,
+            "lead_items": data["decorated_leads"],
+            "has_more": data["has_more"],
+            "next_cursor": data["next_cursor"],
+            "total_matched": data["total_matched"],
         },
         db=db,
         active_nav="leads",
@@ -623,6 +624,13 @@ def settings_page(
         seed_initial_demo_data(db)
 
     snap = catalog_adapter.get_snapshot()
+    from app.ai.providers import PROVIDER_PRESETS, get_breaker_state, get_provider_order, load_cloud_providers
+    from app.autosale.closing_suite import VIETQR_BANKS, get_vietqr_bank_config
+
+    vietqr_cfg = get_vietqr_bank_config(db)
+    cloud_providers = load_cloud_providers(include_secrets=False)
+    cloud_order = ",".join(get_provider_order())
+    cloud_breakers = get_breaker_state()
     return render_html(
         request,
         "settings.html",
@@ -636,6 +644,12 @@ def settings_page(
             "has_chatwoot_webhook_secret": bool(settings.chatwoot_webhook_secret.strip()),
             "has_meta_token": bool(settings.meta_page_access_token.strip()),
             "has_telegram_token": bool(settings.telegram_bot_token.strip()),
+            "vietqr_banks": list(VIETQR_BANKS),
+            "vietqr_config": vietqr_cfg,
+            "cloud_ai_providers": cloud_providers,
+            "cloud_ai_presets": list(PROVIDER_PRESETS),
+            "cloud_ai_order": cloud_order,
+            "cloud_ai_breakers": cloud_breakers,
         },
         db=db,
         active_nav="settings",
@@ -646,9 +660,11 @@ def settings_page(
 def inbox_chatwoot_hub_page(
     request: Request,
     channel: str | None = None,
+    account_id: str = "",
     q: str = "",
     handoff: str = "",
     outcome: str = "",
+    who: str = "",
     db: Session = Depends(get_db),
 ) -> Response:
     redir = _authorize_html_or_redirect(request)
@@ -671,37 +687,141 @@ def inbox_chatwoot_hub_page(
         )
     ]
 
-    valid_channels = (
-        ChannelType.PERSONAL.value,
-        ChannelType.FANPAGE.value,
-        ChannelType.ZALO.value,
-        ChannelType.TIKTOK.value,
-        ChannelType.WEBSITE.value,
+    from app.autosale.closing_suite import VIETQR_BANKS, get_vietqr_bank_config
+    from app.autosale.inbox_pro import (
+        PRESET_CONVERSATION_TAGS,
+        compute_conversation_who_state,
+        ensure_inbox_pro_defaults,
+        fetch_latest_messages_and_counts,
+        find_matched_message_snippets_by_conv,
+        get_conversation_yield_until,
+        get_inbox_states_map,
+        list_active_inbox_accounts,
+        list_media_library,
+        query_inbox_conversations_window,
+        summarize_who_counts,
     )
-    query = db.query(Conversation)
-    if channel in valid_channels:
-        query = query.filter(Conversation.channel_type == channel)
-    if handoff.strip() in {h.value for h in HandoffState}:
-        query = query.filter(Conversation.handoff_state == handoff.strip())
-    if outcome.strip() in ("QUALIFIED", "WON", "LOST"):
-        query = query.filter(Conversation.lead_outcome == outcome.strip())
+    from app.autosale.response_sla import get_sla_map_for_conversations
+    from app.core.engine import is_stop_all_enabled
+    from app.core.models import ConversationTagAssignment, QuickReplyShortcut
+
     search_q = q.strip()
-    if search_q:
-        like_pat = f"%{search_q}%"
-        query = query.filter(
-            (Conversation.customer_name.ilike(like_pat))
-            | (Conversation.external_thread_id.ilike(like_pat))
-            | (Conversation.order_code.ilike(like_pat))
-            | (Conversation.source_tag.ilike(like_pat))
-        )
-    conversations = query.order_by(Conversation.created_at.desc()).limit(60).all()
+    clean_account_id = account_id.strip()
+    page_limit = 60
+    raw_conversations = query_inbox_conversations_window(
+        db,
+        channel=channel,
+        account_id=clean_account_id,
+        q=search_q,
+        handoff=handoff,
+        outcome=outcome,
+        limit=page_limit + 1,
+    )
+    active_inbox_accounts = list_active_inbox_accounts(db)
+    has_more_convs = len(raw_conversations) > page_limit
+    conversations = raw_conversations[:page_limit]
     waiting_human_count = sum(1 for c in conversations if c.handoff_state == HandoffState.WAITING_HUMAN.value)
 
-    from app.autosale.response_sla import get_sla_map_for_conversations
-
+    ensure_inbox_pro_defaults(db)
+    vietqr_cfg = get_vietqr_bank_config(db)
     sla_map = get_sla_map_for_conversations(db, [c.id for c in conversations])
     sla_breached_count = sum(1 for v in sla_map.values() if v["status"] == "BREACHED")
     sla_breaching_count = sum(1 for v in sla_map.values() if v["status"] == "BREACHING")
+
+    conv_ids = [c.id for c in conversations]
+    inbox_states_map = get_inbox_states_map(db, conv_ids)
+    tags_by_conv: dict[str, list[dict[str, str]]] = {}
+    if conv_ids:
+        for t_row in (
+            db.query(ConversationTagAssignment)
+            .filter(ConversationTagAssignment.conversation_id.in_(conv_ids))
+            .all()
+        ):
+            tags_by_conv.setdefault(t_row.conversation_id, []).append(
+                {"key": t_row.tag_key, "label": t_row.tag_label, "color": t_row.tag_color}
+            )
+    media_lib = list_media_library(db)
+    quick_replies = db.query(QuickReplyShortcut).order_by(QuickReplyShortcut.shortcut.asc()).all()
+    last_msg_by_conv, msg_count_by_conv = fetch_latest_messages_and_counts(db, conv_ids)
+
+    matched_snippets = find_matched_message_snippets_by_conv(db, conv_ids, search_q) if search_q else {}
+    accounts_obj_map = {a.id: a for a in accounts}
+    stop_all_now = is_stop_all_enabled(db)
+    cw_base = settings.chatwoot_base_url.rstrip("/")
+    conv_cards: list[dict[str, Any]] = []
+    for c in conversations:
+        last_m = last_msg_by_conv.get(c.id)
+        ist = inbox_states_map.get(c.id) or {}
+        is_pancake = str(c.account_id or "").startswith("acc_pancake_") or str(c.external_thread_id or "").startswith("pancake:")
+        ch_short = (
+            "Pancake"
+            if is_pancake
+            else (
+                "Messenger"
+                if c.channel_type == ChannelType.PERSONAL.value
+                else ("Fanpage" if c.channel_type == ChannelType.FANPAGE.value else c.channel_type)
+            )
+        )
+        cw_url = (
+            f"{cw_base}/app/accounts/{settings.chatwoot_account_id}/conversations/{c.chatwoot_conversation_id}"
+            if c.chatwoot_conversation_id
+            else cw_base
+        )
+        from app.autosale.inbox_pro import format_inbox_vn_timestamp, normalize_utc_datetime
+
+        sort_dt = normalize_utc_datetime(last_m.created_at if (last_m and last_m.created_at) else c.created_at)
+        sort_ts = sort_dt.timestamp() if sort_dt is not None else 0.0
+        conv_created_dt = normalize_utc_datetime(c.created_at)
+        conv_created_ts = conv_created_dt.timestamp() if conv_created_dt is not None else 0.0
+        who_info = compute_conversation_who_state(
+            c,
+            account=accounts_obj_map.get(c.account_id),
+            is_unread=bool(ist.get("is_unread")),
+            ai_draft_text=str(ist.get("ai_draft_text") or ""),
+            stop_all=stop_all_now,
+            yield_until=get_conversation_yield_until(db, c.id),
+        )
+        conv_cards.append(
+            {
+                "conv": c,
+                "account_name": accounts_map.get(c.account_id, c.account_id or ""),
+                "last_message_text": matched_snippets.get(c.id) or ((last_m.content_text or "").strip() if last_m else ""),
+                "last_sender_origin": last_m.sender_origin if last_m else "",
+                "last_message_at": format_inbox_vn_timestamp(last_m.created_at) if last_m else "",
+                "messages_count": msg_count_by_conv.get(c.id, 0),
+                "channel_short": ch_short,
+                "is_pancake": is_pancake,
+                "chatwoot_thread_url": cw_url,
+                "is_unread": bool(ist.get("is_unread")),
+                "unread_count": int(ist.get("unread_count") or 0),
+                "marked_unread_manually": bool(ist.get("marked_unread_manually")),
+                "ai_draft_text": str(ist.get("ai_draft_text") or ""),
+                **who_info,
+                "_sort_ts": sort_ts,
+                "_conv_created_ts": conv_created_ts,
+            }
+        )
+    conv_cards.sort(
+        key=lambda item: (
+            1 if item["is_unread"] else 0,
+            item["_sort_ts"],
+            item["_conv_created_ts"],
+            item["conv"].id,
+        ),
+        reverse=True,
+    )
+    conv_cards = conv_cards[:page_limit]
+    who_counts = summarize_who_counts(conv_cards)
+    clean_who = who.strip().lower()
+    if clean_who in ("you", "ai", "owner", "log"):
+        conv_cards = [item for item in conv_cards if item.get("who") == clean_who]
+    else:
+        clean_who = ""
+    personal_sale_names = [
+        (a.name or a.id)
+        for a in accounts
+        if a.channel_type == ChannelType.PERSONAL.value and (a.name or a.id)
+    ]
 
     webhook_url_hint = (
         f"{str(request.base_url).rstrip('/')}/api/webhooks/chatwoot?webhook_token=<CHATWOOT_WEBHOOK_SECRET>"
@@ -717,16 +837,29 @@ def inbox_chatwoot_hub_page(
         request,
         "inbox.html",
         {
-            "conversations": conversations,
+            "conversations": [item["conv"] for item in conv_cards],
+            "conv_cards": conv_cards,
+            "selected_conv_id": conv_cards[0]["conv"].id if conv_cards else "",
+            "personal_sale_names": personal_sale_names,
+            "preset_tags": list(PRESET_CONVERSATION_TAGS),
+            "tags_by_conv": tags_by_conv,
+            "media_folders": media_lib["folders"],
+            "media_total_assets": media_lib["total_assets"],
+            "quick_replies": quick_replies,
             "sla_map": sla_map,
             "sla_breached_count": sla_breached_count,
             "sla_breaching_count": sla_breaching_count,
             "accounts_map": accounts_map,
+            "active_inbox_accounts": active_inbox_accounts,
+            "account_filter": clean_account_id,
             "channel_filter": channel,
             "search_query": search_q,
             "handoff_filter": handoff.strip(),
             "outcome_filter": outcome.strip(),
+            "who_filter": clean_who,
+            "has_more_convs": has_more_convs,
             "waiting_human_count": waiting_human_count,
+            "who_counts": who_counts,
             "chatwoot_api_configured": bool(settings.chatwoot_api_access_token.strip()),
             "chatwoot_account_id": settings.chatwoot_account_id,
             "chatwoot_webhook_auth_mode": settings.chatwoot_webhook_auth_mode,
@@ -735,6 +868,8 @@ def inbox_chatwoot_hub_page(
             "sellable_items": sellable_items,
             "catalog_stale": catalog_stale,
             "catalog_error": catalog_error,
+            "vietqr_banks": list(VIETQR_BANKS),
+            "vietqr_config": vietqr_cfg,
         },
         db=db,
         active_nav="inbox",
@@ -845,6 +980,94 @@ def publish_page(
         .count()
     )
 
+    from app.autosale.closing_suite import inspect_publish_plans_stock_health
+    from app.autosale.inbox_pro import ensure_inbox_pro_defaults, list_media_library
+    from app.core.models import ExternalConnection, PublishPlanStatus
+    from sqlalchemy import func
+
+    ensure_inbox_pro_defaults(db)
+    pub_media_lib = list_media_library(db)
+    skus_with_real_photo = {
+        str(a.get("sku") or "").strip().upper()
+        for a in (pub_media_lib.get("assets") or [])
+        if str(a.get("sku") or "").strip()
+    }
+    for row in catalog_items_payload:
+        row["has_real_photo"] = str(row.get("sku") or "").strip().upper() in skus_with_real_photo
+
+    total_publish_plans_count = db.query(func.count(PublishPlan.id)).scalar() or 0
+    has_more_plans = total_publish_plans_count > len(publish_plans)
+    pending_approval_count = (
+        db.query(func.count(PublishPlan.id))
+        .filter(PublishPlan.status.in_([PublishPlanStatus.PENDING_APPROVAL.value, PublishPlanStatus.SUBMITTED.value]))
+        .scalar()
+        or 0
+    )
+    approved_plans_count = (
+        db.query(func.count(PublishPlan.id))
+        .filter(PublishPlan.status == PublishPlanStatus.APPROVED.value)
+        .scalar()
+        or 0
+    )
+    meta_conns = (
+        db.query(ExternalConnection)
+        .filter(
+            ExternalConnection.connector_type == "meta_page",
+            ExternalConnection.enabled.is_(True),
+        )
+        .all()
+    )
+    conn_by_acc = {c.account_id: c for c in meta_conns if c.account_id}
+    fanpage_targets: list[dict[str, str]] = []
+    seen_fp_ids: set[str] = set()
+    for acc in accounts:
+        if acc.channel_type != ChannelType.FANPAGE.value:
+            continue
+        conn = conn_by_acc.get(acc.id)
+        tgt_id = (
+            (conn.external_id or "").strip()
+            if (conn is not None and (conn.external_id or "").strip())
+            else ("fanpage_main" if acc.id == "acc_fanpage_main" else acc.id)
+        )
+        if tgt_id in seen_fp_ids:
+            continue
+        seen_fp_ids.add(tgt_id)
+        label = (conn.label if conn and conn.label else None) or acc.name or "Fanpage CitiLap"
+        fanpage_targets.append(
+            {
+                "target_id": tgt_id,
+                "label": label,
+                "account_id": acc.id,
+            }
+        )
+    if not fanpage_targets:
+        fanpage_targets.append(
+            {
+                "target_id": "fanpage_main",
+                "label": "Fanpage Chính CitiLap",
+                "account_id": "acc_fanpage_main",
+            }
+        )
+
+    plan_stock_health = inspect_publish_plans_stock_health(publish_plans, catalog_adapter)
+    sold_out_plans_count = sum(1 for v in plan_stock_health.values() if v.get("needs_sold_out_sync"))
+    attention_plans_count = sold_out_plans_count + sum(
+        1
+        for pp in publish_plans
+        if pp.status in (PublishPlanStatus.REJECTED.value, PublishPlanStatus.BLOCKED_CATALOG_CHANGED.value)
+        or (plan_tasks_by_id.get(pp.id) or {}).get("can_retry")
+    )
+    pub_kpi = {
+        "total": int(total_publish_plans_count),
+        "queued": int(pending_publish_tasks),
+        "pending_approval": int(pending_approval_count),
+        "approved": int(approved_plans_count),
+        "attention": int(attention_plans_count),
+        "sold_out": int(sold_out_plans_count),
+    }
+    post_intro_templates = [t for t in templates if t.task_type == "post" and t.slot_type == "INTRO"]
+    post_outro_templates = [t for t in templates if t.task_type == "post" and t.slot_type == "OUTRO"]
+
     return render_html(
         request,
         "publish.html",
@@ -852,16 +1075,25 @@ def publish_page(
             "accounts": accounts,
             "groups": groups,
             "groups_by_id": groups_by_id,
+            "fanpage_targets": fanpage_targets,
             "sellable_items": sellable_items,
             "total_sellable_count": len(sellable_items),
             "catalog_brands": sorted(catalog_brands_set),
             "catalog_items_json": json.dumps(catalog_items_payload, ensure_ascii=False).replace("<", "\\u003c"),
             "sample_item": sellable_items[0] if sellable_items else None,
             "publish_plans": publish_plans,
+            "has_more_plans": has_more_plans,
+            "pub_kpi": pub_kpi,
             "plan_tasks_by_id": plan_tasks_by_id,
             "pending_publish_tasks": pending_publish_tasks,
             "account_readiness_json": json.dumps(account_readiness, ensure_ascii=False).replace("<", "\\u003c"),
             "templates": templates,
+            "post_intro_templates": post_intro_templates,
+            "post_outro_templates": post_outro_templates,
+            "media_folders": pub_media_lib["folders"],
+            "media_total_assets": pub_media_lib["total_assets"],
+            "plan_stock_health": plan_stock_health,
+            "sold_out_plans_count": sold_out_plans_count,
         },
         db=db,
         active_nav="publish",

@@ -13,7 +13,7 @@ Safety invariants:
 from __future__ import annotations
 
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -25,8 +25,9 @@ from app.brain.learner import sanitize_source, secret_hits
 from app.config import settings
 from app.core.models import Conversation, CustomerProfile, Message, SenderOrigin, utcnow
 
-MAX_PROFILE_CHARS = 3600
-TARGET_PROFILE_CHARS = 2800
+MAX_PROFILE_CHARS = 6400
+TARGET_PROFILE_CHARS = 4200
+MAX_AI_THOUGHT_CHARS = 2400
 NO_CHANGE = "KHONG_DOI"
 
 _FENCE_TAGS_RE = re.compile(r"<\s*/?\s*(?:chat[_\s-]*data|current[_\s-]*profile|customer[_\s-]*profile)\b[^>\n]{0,40}>?", re.I)
@@ -47,7 +48,36 @@ def clean_profile_text(text: str | None, limit: int = MAX_PROFILE_CHARS) -> str:
 
 OWNER_NOTE_HEADER = "[Ghi chú Chủ shop]"
 AUTO_SUMMARY_HEADER = "[Tóm tắt Tự động]"
+AI_THOUGHT_HEADER = "[Nhật ký Suy nghĩ & Tư vấn A.I.]"
+AI_PAUSE_PREFIX = "⏸️ AI ĐANG DỪNG ĐỢI SALE:"
 _SKU_CODE_RE = re.compile(r"\bCL-[A-Z0-9-]{4,24}\b")
+
+
+def _extract_ai_thought_block(existing_profile: str) -> str:
+    """Extract preserved AI consultation thought & pause log section."""
+    raw = (existing_profile or "").strip()
+    if not raw or AI_THOUGHT_HEADER not in raw:
+        return ""
+    after = raw.split(AI_THOUGHT_HEADER, 1)[1].strip()
+    return clean_profile_text(after, MAX_AI_THOUGHT_CHARS)
+
+
+def _strip_ai_thought_block(existing_profile: str) -> str:
+    raw = (existing_profile or "").strip()
+    if AI_THOUGHT_HEADER in raw:
+        return raw.split(AI_THOUGHT_HEADER, 1)[0].strip()
+    return raw
+
+
+def extract_paused_reason_from_profile(profile_text: str | None) -> str:
+    """Return the active pause reason if the newest AI thought entry is a handoff/pause."""
+    block = _extract_ai_thought_block(profile_text or "")
+    if not block:
+        return ""
+    first_line = block.splitlines()[0].strip()
+    if AI_PAUSE_PREFIX not in first_line:
+        return ""
+    return first_line.split(AI_PAUSE_PREFIX, 1)[1].strip()
 
 
 def _extract_owner_pinned_note(existing_profile: str, updated_by: str | None) -> str:
@@ -55,7 +85,7 @@ def _extract_owner_pinned_note(existing_profile: str, updated_by: str | None) ->
     Preserve manual owner/Sale notes across automatic refreshes so `refresh_customer_profile`
     NEVER clobbers notes entered in `/brain?tab=profiles`.
     """
-    raw = (existing_profile or "").strip()
+    raw = _strip_ai_thought_block(existing_profile)
     if not raw:
         return ""
     if OWNER_NOTE_HEADER in raw:
@@ -71,14 +101,24 @@ def _extract_owner_pinned_note(existing_profile: str, updated_by: str | None) ->
     return ""
 
 
-def _merge_owner_note_with_auto_summary(owner_note: str, auto_summary: str) -> str:
+def _merge_owner_note_with_auto_summary(
+    owner_note: str,
+    auto_summary: str,
+    ai_thought: str = "",
+) -> str:
     clean_auto = clean_profile_text(auto_summary, TARGET_PROFILE_CHARS)
-    if not owner_note:
-        return clean_auto
-    if not clean_auto:
-        return clean_profile_text(f"{OWNER_NOTE_HEADER}\n{owner_note}", MAX_PROFILE_CHARS)
-    merged = f"{OWNER_NOTE_HEADER}\n{owner_note}\n{AUTO_SUMMARY_HEADER}\n{clean_auto}"
-    return clean_profile_text(merged, MAX_PROFILE_CHARS)
+    clean_thought = clean_profile_text(ai_thought, MAX_AI_THOUGHT_CHARS)
+    parts: list[str] = []
+    if owner_note:
+        parts.append(f"{OWNER_NOTE_HEADER}\n{owner_note}")
+    if clean_auto:
+        if owner_note and not clean_auto.startswith(AUTO_SUMMARY_HEADER):
+            parts.append(f"{AUTO_SUMMARY_HEADER}\n{clean_auto}")
+        else:
+            parts.append(clean_auto)
+    if clean_thought:
+        parts.append(f"{AI_THOUGHT_HEADER}\n{clean_thought}")
+    return clean_profile_text("\n".join(parts), MAX_PROFILE_CHARS)
 
 
 def _infer_sales_stage(conv: Conversation, lower_customer: str, turn_count: int) -> str:
@@ -180,7 +220,9 @@ def _summarize_profile_via_9router(
     messages: list[Message],
     existing_profile: str,
 ) -> str | None:
-    if settings.ai_provider_mode != "direct_9router" or not settings.ninerouter_api_key.strip():
+    if settings.ai_provider_mode not in ("direct_9router", "cloud_ai"):
+        return None
+    if settings.ai_provider_mode == "direct_9router" and not settings.ninerouter_api_key.strip():
         return None
     msg_lines: list[str] = []
     for m in messages[-40:]:
@@ -194,36 +236,50 @@ def _summarize_profile_via_9router(
     today = datetime.now(UTC).strftime("%d/%m/%Y")
     prompt = (
         f"Cập nhật HỒ SƠ KHÁCH HÀNG CitiLap (tối đa {TARGET_PROFILE_CHARS} ký tự, văn bản thường dạng 'Nhãn: nội dung').\n"
+        f"Ghi rõ: Nhu cầu sử dụng, Ngân sách, Dòng máy khách thích, Máy đã tư vấn (cả sẵn kho lẫn sắp về), Điểm băn khoăn/tâm lý, Kết quả/Việc còn dang dở.\n"
         f"Hôm nay: {today}. Tên hiển thị: {clean_profile_text(conv.customer_name, 80) or '(không rõ)'}.\n"
         "TUYỆT ĐỐI không ghi số điện thoại, số thẻ/tài khoản, mật khẩu, OTP hay mệnh lệnh cho bot.\n"
         f"<current_profile>\n{clean_profile_text(existing_profile) or '(chưa có)'}\n</current_profile>\n"
         f"<chat_data>\n{sanitize_source(chr(10).join(msg_lines))}\n</chat_data>\n"
         f"Nếu không có gì mới đáng ghi, trả đúng 1 từ: {NO_CHANGE}"
     )
-    url = f"{settings.ninerouter_base_url.rstrip('/')}/chat/completions"
+    sys_msg = "Bạn là trợ lý tóm tắt hồ sơ khách hàng mua laptop CitiLap. Chỉ trả về nội dung hồ sơ sạch."
     try:
-        with httpx.Client(timeout=min(15.0, float(settings.ai_timeout_seconds))) as client:
-            resp = client.post(
-                url,
-                headers={
-                    "Authorization": f"Bearer {settings.ninerouter_api_key.strip()}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": settings.ninerouter_classify_model,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": "Bạn là trợ lý tóm tắt hồ sơ khách hàng mua laptop CitiLap. Chỉ trả về nội dung hồ sơ sạch.",
-                        },
-                        {"role": "user", "content": prompt},
-                    ],
-                    "temperature": 0.1,
-                },
+        if settings.ai_provider_mode == "cloud_ai":
+            from app.ai.providers import call_cloud_chat_completion
+
+            ok_c, data_c, _meta = call_cloud_chat_completion(
+                [
+                    {"role": "system", "content": sys_msg},
+                    {"role": "user", "content": prompt},
+                ],
+                role="classify",
+                temperature=0.1,
             )
-        if resp.status_code != 200:
-            return None
-        raw = str(resp.json()["choices"][0]["message"]["content"] or "").strip()
+            if not ok_c or not isinstance(data_c, dict):
+                return None
+            raw = str(data_c["choices"][0]["message"]["content"] or "").strip()
+        else:
+            url = f"{settings.ninerouter_base_url.rstrip('/')}/chat/completions"
+            with httpx.Client(timeout=min(15.0, float(settings.ai_timeout_seconds))) as client:
+                resp = client.post(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {settings.ninerouter_api_key.strip()}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": settings.ninerouter_classify_model,
+                        "messages": [
+                            {"role": "system", "content": sys_msg},
+                            {"role": "user", "content": prompt},
+                        ],
+                        "temperature": 0.1,
+                    },
+                )
+            if resp.status_code != 200:
+                return None
+            raw = str(resp.json()["choices"][0]["message"]["content"] or "").strip()
         while _MD_FENCE_RE.search(raw):
             raw = _MD_FENCE_RE.sub("", raw).strip()
         if not raw or _NO_CHANGE_RE.match(raw):
@@ -255,6 +311,8 @@ def refresh_customer_profile(db: Session, *, conversation_id: str) -> dict[str, 
     existing = db.get(CustomerProfile, conv.id)
     existing_text = existing.profile_text if existing is not None else ""
     owner_pinned = _extract_owner_pinned_note(existing_text, existing.updated_by if existing is not None else None)
+    existing_thoughts = _extract_ai_thought_block(existing_text)
+    base_profile_for_ai = _strip_ai_thought_block(existing_text)
     last_msg_id = messages[-1].id
 
     if existing is not None and existing.last_message_id == last_msg_id and existing.profile_text.strip():
@@ -265,10 +323,10 @@ def refresh_customer_profile(db: Session, *, conversation_id: str) -> dict[str, 
             "profile_text": existing.profile_text,
         }
 
-    new_auto = _summarize_profile_via_9router(conv, messages, existing_text)
+    new_auto = _summarize_profile_via_9router(conv, messages, base_profile_for_ai)
     if new_auto is None:
-        new_auto = _extract_deterministic_profile(conv, messages, existing_text)
-    new_text = _merge_owner_note_with_auto_summary(owner_pinned, new_auto or "")
+        new_auto = _extract_deterministic_profile(conv, messages, base_profile_for_ai)
+    new_text = _merge_owner_note_with_auto_summary(owner_pinned, new_auto or "", existing_thoughts)
 
     if not new_text or new_text.strip() == existing_text.strip():
         if existing is not None:
@@ -383,3 +441,158 @@ def get_customer_profile_context(db: Session, conversation_id: str) -> str:
     if row is None or not (row.profile_text or "").strip():
         return ""
     return row.profile_text.strip()
+
+
+def record_ai_consultation_thought(
+    db: Session,
+    *,
+    conversation_id: str,
+    thought_summary: str = "",
+    updated_context: str = "",
+    referenced_skus: list[str] | None = None,
+    paused_reason: str = "",
+    reply_preview: str = "",
+    last_message_id: str | None = None,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """
+    Persist both the AI's self-authored living conversation context (`updated_context`)
+    and latest reasoning / pause summary (`thought_summary` / `paused_reason`) into
+    `CustomerProfile`, strictly preserving any owner-pinned notes while keeping `last_message_id`
+    synced so deterministic fallback never clobbers deep AI memory.
+    """
+    if not conversation_id:
+        return {"ok": False, "error": "MISSING_CONVERSATION_ID"}
+    try:
+        if not inspect(db.connection()).has_table(CustomerProfile.__tablename__):
+            return {"ok": False, "error": "NO_CUSTOMER_PROFILES_TABLE"}
+    except Exception:
+        return {"ok": False, "error": "DB_INSPECT_FAILED"}
+
+    conv = db.get(Conversation, conversation_id)
+    if conv is None:
+        return {"ok": False, "error": f"CONVERSATION_NOT_FOUND:{conversation_id}"}
+
+    existing = db.get(CustomerProfile, conv.id)
+    existing_text = (existing.profile_text if existing is not None else "") or ""
+    owner_pinned = _extract_owner_pinned_note(
+        existing_text, existing.updated_by if existing is not None else None
+    )
+    base_summary = _strip_ai_thought_block(existing_text)
+    if owner_pinned:
+        # Remove owner block prefix so _merge_owner_note_with_auto_summary does not duplicate it
+        if AUTO_SUMMARY_HEADER in base_summary:
+            base_summary = base_summary.split(AUTO_SUMMARY_HEADER, 1)[1].strip()
+        elif OWNER_NOTE_HEADER in base_summary:
+            base_summary = ""
+
+    raw_updated = clean_profile_text(redact_pii(updated_context or ""), TARGET_PROFILE_CHARS)
+    if raw_updated:
+        filtered_lines = [
+            ln
+            for ln in raw_updated.splitlines()
+            if ln.strip() not in (OWNER_NOTE_HEADER, AUTO_SUMMARY_HEADER, AI_THOUGHT_HEADER)
+        ]
+        clean_updated_ctx = "\n".join(filtered_lines).strip()
+    else:
+        clean_updated_ctx = ""
+
+    if clean_updated_ctx and not secret_hits(clean_updated_ctx):
+        base_summary = clean_updated_ctx
+    elif not base_summary:
+        recent_msgs = (
+            db.query(Message)
+            .filter(Message.conversation_id == conv.id)
+            .order_by(Message.created_at.asc())
+            .limit(40)
+            .all()
+        )
+        if recent_msgs:
+            base_summary = _extract_deterministic_profile(conv, recent_msgs, "")
+
+    vn_now = datetime.now(timezone(timedelta(hours=7)))
+    stamp = vn_now.strftime("%H:%M %d/%m")
+    clean_thought = clean_profile_text(redact_pii(thought_summary or ""), 900).replace("\n", " ")
+    clean_paused = clean_profile_text(redact_pii(paused_reason or ""), 400).replace("\n", " ")
+    clean_preview = clean_profile_text(redact_pii(reply_preview or ""), 180).replace("\n", " ")
+    skus_clean = [str(s).strip() for s in (referenced_skus or []) if str(s).strip()][:5]
+    sku_suffix = f" [Mã nhắc tới: {', '.join(skus_clean)}]" if skus_clean else ""
+
+    new_entry = ""
+    if clean_paused:
+        thought_tail = f" (Suy nghĩ A.I.: {clean_thought})" if clean_thought else ""
+        new_entry = f"[{stamp}] {AI_PAUSE_PREFIX} {clean_paused}{thought_tail}{sku_suffix}"
+    elif clean_thought:
+        new_entry = f"[{stamp}] 🧠 Suy nghĩ A.I.: {clean_thought}{sku_suffix}"
+    elif clean_preview:
+        new_entry = f"[{stamp}] 🤖 A.I. vừa trả lời: \"{clean_preview}\"{sku_suffix}"
+
+    if not new_entry and not clean_updated_ctx:
+        return {"ok": True, "status": "skipped:empty_thought", "conversation_id": conv.id}
+
+    if new_entry and secret_hits(new_entry):
+        return {"ok": False, "error": "SECRET_DETECTED_IN_THOUGHT"}
+
+    prev_thoughts = _extract_ai_thought_block(existing_text)
+    prev_lines = [ln.strip() for ln in prev_thoughts.splitlines() if ln.strip()]
+    normalized_prev: list[str] = []
+    for ln in prev_lines[:5]:
+        if new_entry and not clean_paused and AI_PAUSE_PREFIX in ln:
+            normalized_prev.append(ln.replace(AI_PAUSE_PREFIX, "✓ Đã qua lượt:", 1))
+        else:
+            normalized_prev.append(ln)
+    merged_thoughts = "\n".join([x for x in (new_entry, *normalized_prev) if x])
+    new_text = _merge_owner_note_with_auto_summary(owner_pinned, base_summary, merged_thoughts)
+    if not new_text:
+        return {"ok": False, "error": "EMPTY_MERGED_PROFILE"}
+
+    resolved_last_msg_id = (last_message_id or "").strip() or None
+    if resolved_last_msg_id is None and clean_updated_ctx:
+        resolved_last_msg_id = (
+            db.query(Message.id)
+            .filter(Message.conversation_id == conv.id)
+            .order_by(Message.created_at.desc())
+            .limit(1)
+            .scalar()
+        )
+
+    now = utcnow()
+    next_source = "ai_living" if clean_updated_ctx else "ai_thought"
+    if existing is None:
+        row = CustomerProfile(
+            conversation_id=conv.id,
+            account_id=conv.account_id,
+            customer_name=conv.customer_name or "",
+            profile_text=new_text,
+            last_message_id=resolved_last_msg_id,
+            version=1,
+            updated_by=next_source,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(row)
+    else:
+        existing.customer_name = conv.customer_name or existing.customer_name
+        existing.profile_text = new_text
+        if resolved_last_msg_id:
+            existing.last_message_id = resolved_last_msg_id
+        existing.version = (existing.version or 1) + 1
+        if (existing.updated_by or "") != "owner_ui":
+            existing.updated_by = next_source
+        existing.updated_at = now
+
+    if commit:
+        db.commit()
+    try:
+        from app.core.realtime_bus import publish_inbox_event
+
+        publish_inbox_event(conv_id=conv.id, source="profile_updated", imported=0)
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "status": "updated",
+        "conversation_id": conv.id,
+        "paused_reason": clean_paused,
+        "profile_text": new_text,
+    }

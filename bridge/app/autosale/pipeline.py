@@ -232,6 +232,14 @@ def move_deal_stage(
             now=now,
         )
         db.commit()
+        if item.conversation_id and target == "WON":
+            from app.autosale.retention_and_qa import schedule_post_purchase_care_for_won_order
+
+            schedule_post_purchase_care_for_won_order(
+                db,
+                conversation_id=item.conversation_id,
+                sku=item.sku,
+            )
     return item
 
 

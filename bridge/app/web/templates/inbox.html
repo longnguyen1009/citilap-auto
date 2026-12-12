@@ -1,412 +1,208 @@
 {% extends "base.html" %}
-{% block title %}Hộp chat Chatwoot Omnichannel — CitiLap Auto{% endblock %}
-{% block page_title %}Hộp Chat Chung — Chatwoot Omnichannel{% endblock %}
-{% block page_subtitle %}Trung tâm quy tụ mọi kênh tin nhắn khách hàng (Facebook 5 Sale, Fanpage, và lộ trình Zalo ·
-TikTok · Website){% endblock %}
+{% block title %}Hộp chat Omnichannel — CitiLap Auto{% endblock %}
+{% block page_title %}Hộp Chat Omnichannel{% endblock %}
+{% block page_subtitle %}Messenger · Pancake · Zalo · Gõ / chèn mẫu nhanh · Kho ảnh{% endblock %}
+{% block main_class %}is-viewport-locked{% endblock %}
 
 {% block content %}
-<!-- Thẻ kết nối Chatwoot chính -->
-<section class="card" aria-labelledby="chatwoot-hub-heading">
-  <div class="card-header">
-    <div>
-      <h2 id="chatwoot-hub-heading" class="card-title">Hộp Chat Chatwoot (Mở ở tab riêng)</h2>
-      <p class="card-desc">
-        Mở Chatwoot ở tab riêng để trực chat. CitiLap Bridge giữ lịch sử đã đồng bộ, quyền Sale/AI, trả lời thủ công và Sale Copilot ngay bên dưới.
-      </p>
-    </div>
-    <div class="inline-row">
-      <form method="post" action="/api/inbox/test-chatwoot">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="redirect_to" value="/inbox">
-        <button type="submit" class="btn btn-sm">Kiểm tra kết nối Chatwoot</button>
-      </form>
-      {% if chatwoot_base_url %}
-      <a id="open-chatwoot-link" href="{{ chatwoot_base_url }}" target="_blank" rel="noopener noreferrer"
-        class="btn btn-primary btn-sm">
-        Mở Chatwoot (Tab mới) ↗
-      </a>
-      {% else %}
-      <a href="/settings" class="btn btn-primary btn-sm">Cấu hình Chatwoot tại Settings</a>
-      {% endif %}
-    </div>
-  </div>
+<h2 id="chatwoot-hub-heading" class="sr-only">Hộp Chat Chatwoot (Mở ở tab riêng)</h2>
 
-  {% if not chatwoot_api_configured %}
-  <div id="chatwoot-config-status" class="alert alert-warn" role="status" style="margin-bottom: 14px;">
-    <div>
-      <strong>Chưa cấu hình Chatwoot</strong> (thiếu <code>CHATWOOT_API_ACCESS_TOKEN</code>).
-      Mở <a href="/settings" style="font-weight: 600; text-decoration: underline;">Cài đặt (Settings)</a>
-      để nhập địa chỉ Chatwoot, API Access Token, Account ID và gắn Webhook bên dưới, sau đó bấm
-      <strong>Kiểm tra kết nối Chatwoot</strong> để xác minh thủ công.
-    </div>
-  </div>
-  {% else %}
-  <div id="chatwoot-config-status" class="alert alert-info" role="status" style="margin-bottom: 14px;">
-    <div>
-      <strong>Đã cấu hình</strong> thông số API Chatwoot (Account #{{ chatwoot_account_id }} · chưa xác minh tự động khi tải trang).
-      Bấm <strong>Kiểm tra kết nối Chatwoot</strong> để xác minh &amp; tự đồng bộ đúng Account ID, hoặc dùng
-      <strong>Mở Chatwoot (Tab mới) ↗</strong> để trực chat.
-    </div>
-  </div>
-  {% endif %}
-
-  <details style="margin-bottom: 14px; border: 1px solid var(--border); border-radius: var(--radius-md); padding: 10px 12px; background: var(--surface-subtle);">
-    <summary style="cursor: pointer; font-weight: 700; font-size: 12.5px; color: var(--text);">
-      Hướng dẫn nhanh 3 bước nối Chatwoot cho người mới
-    </summary>
-    <ol style="margin: 8px 0 0 18px; font-size: 12.5px; color: var(--muted); line-height: 1.65;">
-      <li>Mở <strong>Chatwoot</strong> ở tab mới (mặc định <code>{{ chatwoot_base_url or 'http://127.0.0.1:3000' }}</code>) và đăng nhập tài khoản quản trị.</li>
-      <li>Vào góc dưới trái → <strong>Profile Settings</strong> → copy <strong>Access Token</strong> dán vào <a href="/settings">Cài đặt (Settings)</a>.</li>
-      <li>Quay lại đây bấm <strong>Kiểm tra kết nối Chatwoot</strong> — hệ thống sẽ tự tìm đúng <code>Account ID</code> và liệt kê danh sách Inbox đang có!</li>
-    </ol>
-  </details>
-
-  <!-- Sale Copilot Quick-Drawer ngay cạnh khung Chat (Chỉ tạo nháp & sao chép, KHÔNG tự gửi) -->
-  <details style="margin-bottom: 16px; border: 1px solid var(--border); border-radius: var(--radius-md); padding: 12px; background: var(--surface);">
-    <summary style="cursor: pointer; font-weight: 700; font-size: 13px; color: var(--brand);">
-      Sale Copilot nhanh (/compare · /installment · /tradein) — Tạo nháp đúng giá kho để dán vào Chat (Không tự gửi)
-    </summary>
-    {% set copilot_has_stock = (not catalog_stale) and (sellable_items|length > 0) %}
-    {% if catalog_stale %}
-    <div id="inbox-copilot-catalog-status" class="alert alert-warn" role="alert" style="margin-top: 10px; margin-bottom: 0;">
-      <span>
-        <strong>Kho máy đang cũ hoặc tạm không tải được (<code>CATALOG_STALE</code>).</strong>
-        Hệ thống tạm khóa so sánh giá, tính trả góp và chọn máy lên đời để tránh báo sai giá/tồn kho.
-        {% if catalog_error %}<br><small>Chi tiết: <code>{{ catalog_error }}</code></small>{% endif %}
-      </span>
-    </div>
-    {% elif not sellable_items %}
-    <div id="inbox-copilot-catalog-status" class="alert alert-warn" role="status" style="margin-top: 10px; margin-bottom: 0;">
-      <span>
-        <strong>Kho hiện không có máy sẵn hàng (<code>CON_HANG = 0</code>).</strong>
-        Chưa thể so sánh hoặc tính trả góp từ kho; Sale vẫn có thể tạo phiếu tiếp nhận thu cũ (định giá thủ công).
-      </span>
-    </div>
-    {% else %}
-    <div id="inbox-copilot-catalog-status" style="margin-top: 10px; font-size: 12px; color: var(--muted);">
-      Nguồn giá/cấu hình: <strong>CatalogAdapter (kho tươi · {{ sellable_items|length }} máy <code>CON_HANG</code>)</strong> — bản nháp chỉ dùng để sao chép dán vào Chat, <strong>Không tự gửi</strong>.
-    </div>
-    {% endif %}
-    <div class="cards-grid-3" id="copilot-root" data-csrf="{{ csrf_token }}" style="margin-top: 12px;">
-      <section class="card" style="margin: 0;">
-        <h3 class="card-title" style="font-size: 14px;">So sánh 2 máy (/compare)</h3>
-        <form id="copilot-compare-form" method="post" action="/api/autosale/copilot/compare" style="display: flex; flex-direction: column; gap: 8px;">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <label for="inbox-cmp-a" style="font-size: 12px;">Máy thứ 1</label>
-          <select id="inbox-cmp-a" name="sku_a" {% if not copilot_has_stock %}disabled{% endif %}>
-            {% if copilot_has_stock %}
-              {% for it in sellable_items %}<option value="{{ it.sku }}">{{ it.model_name }} ({{ it.price_vnd|vnd }})</option>{% endfor %}
-            {% else %}
-              <option value="" selected>{{ 'Kho cũ (CATALOG_STALE)' if catalog_stale else 'Kho rỗng — chưa có máy CON_HANG' }}</option>
-            {% endif %}
-          </select>
-          <label for="inbox-cmp-b" style="font-size: 12px;">Máy thứ 2</label>
-          <select id="inbox-cmp-b" name="sku_b" {% if not copilot_has_stock %}disabled{% endif %}>
-            {% if copilot_has_stock %}
-              {% for it in sellable_items %}<option value="{{ it.sku }}" {% if loop.index == 2 %}selected{% endif %}>{{ it.model_name }} ({{ it.price_vnd|vnd }})</option>{% endfor %}
-            {% else %}
-              <option value="" selected>{{ 'Kho cũ (CATALOG_STALE)' if catalog_stale else 'Kho rỗng — chưa có máy CON_HANG' }}</option>
-            {% endif %}
-          </select>
-          <button type="submit" class="btn btn-primary btn-sm" {% if not copilot_has_stock %}disabled{% endif %}>So sánh ngay</button>
-        </form>
-        <pre id="copilot-compare-out" class="pre-box" data-draft-state="idle" role="status" aria-live="polite" style="margin-top: 8px; min-height: 70px;">{% if catalog_stale %}Kho đang cũ (CATALOG_STALE) — chưa thể tạo bảng so sánh.{% elif not sellable_items %}Kho rỗng (CON_HANG = 0) — chưa có máy để so sánh.{% else %}Chọn 2 mẫu máy để tạo bảng so sánh.{% endif %}</pre>
-        <button type="button" class="btn btn-sm" style="margin-top: 6px;" data-copy-target="#copilot-compare-out" disabled>Sao chép nháp (Không tự gửi)</button>
-      </section>
-
-      <section class="card" style="margin: 0;">
-        <h3 class="card-title" style="font-size: 14px;">Tính Trả góp (/installment)</h3>
-        <form id="copilot-installment-form" method="post" action="/api/autosale/copilot/installment" style="display: flex; flex-direction: column; gap: 8px;">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <label for="inbox-ins-sku" style="font-size: 12px;">Chọn máy</label>
-          <select id="inbox-ins-sku" name="sku" {% if not copilot_has_stock %}disabled{% endif %}>
-            {% if copilot_has_stock %}
-              {% for it in sellable_items %}<option value="{{ it.sku }}">{{ it.model_name }} ({{ it.price_vnd|vnd }})</option>{% endfor %}
-            {% else %}
-              <option value="" selected>{{ 'Kho cũ (CATALOG_STALE)' if catalog_stale else 'Kho rỗng — chưa có máy CON_HANG' }}</option>
-            {% endif %}
-          </select>
-          <label for="inbox-ins-pct" style="font-size: 12px;">Trả trước (%)</label>
-          <input type="number" id="inbox-ins-pct" name="down_payment_pct" value="20" min="0" max="80" step="10" {% if not copilot_has_stock %}disabled{% endif %}>
-          <button type="submit" class="btn btn-primary btn-sm" {% if not copilot_has_stock %}disabled{% endif %}>Tính bảng trả góp</button>
-        </form>
-        <pre id="copilot-installment-out" class="pre-box" data-draft-state="idle" role="status" aria-live="polite" style="margin-top: 8px; min-height: 70px;">{% if catalog_stale %}Kho đang cũ (CATALOG_STALE) — chưa thể tính bảng trả góp.{% elif not sellable_items %}Kho rỗng (CON_HANG = 0) — chưa có máy để tính trả góp.{% else %}Chọn máy và % trả trước.{% endif %}</pre>
-        <button type="button" class="btn btn-sm" style="margin-top: 6px;" data-copy-target="#copilot-installment-out" disabled>Sao chép nháp (Không tự gửi)</button>
-      </section>
-
-      <section class="card" style="margin: 0;">
-        <h3 class="card-title" style="font-size: 14px;">Tiếp nhận Thu cũ (/tradein)</h3>
-        <p style="font-size: 11.5px; color: var(--muted); margin: 0 0 8px;">Định giá thủ công theo tình trạng thực tế (không tự bịa giá thu).</p>
-        <form id="copilot-tradein-form" method="post" action="/api/autosale/copilot/tradein" style="display: flex; flex-direction: column; gap: 8px;">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <label for="inbox-ti-model" style="font-size: 12px;">Tên máy cũ của khách</label>
-          <input type="text" id="inbox-ti-model" name="model_name" value="Dell Inspiron 3501" required>
-          <input type="hidden" name="cpu_tier" value="i5_gen10">
-          <input type="hidden" name="ram_gb" value="8">
-          <input type="hidden" name="ssd_gb" value="256">
-          <input type="hidden" name="condition" value="GOOD">
-          <label for="inbox-ti-target" style="font-size: 12px;">Máy muốn lên đời (tùy chọn)</label>
-          <select id="inbox-ti-target" name="target_sku">
-            <option value="">Chỉ tiếp nhận định giá thủ công</option>
-            {% if copilot_has_stock %}
-              {% for it in sellable_items %}<option value="{{ it.sku }}">{{ it.model_name }} ({{ it.price_vnd|vnd }})</option>{% endfor %}
-            {% endif %}
-          </select>
-          <button type="submit" class="btn btn-primary btn-sm">Tạo mẫu tiếp nhận thu cũ</button>
-        </form>
-        <pre id="copilot-tradein-out" class="pre-box" data-draft-state="idle" role="status" aria-live="polite" style="margin-top: 8px; min-height: 70px;">Tạo mẫu tiếp nhận cho Sale định giá thủ công.</pre>
-        <button type="button" class="btn btn-sm" style="margin-top: 6px;" data-copy-target="#copilot-tradein-out" disabled>Sao chép nháp (Không tự gửi)</button>
-      </section>
-    </div>
-  </details>
-
-  <div class="alert alert-info" style="margin-bottom: 14px;">
-    <div>
-      <strong>Webhook URL cấu hình trong Chatwoot (Settings → Integrations → Webhooks):</strong><br>
-      <code>{{ webhook_url_hint }}</code>
-    </div>
-  </div>
-
-  <div class="stats-grid" style="margin-bottom: 0;">
-    <div class="stat-card">
-      <div class="stat-label">Địa chỉ Chatwoot</div>
-      <div class="stat-value" style="font-size: 16px;"><code>{{ chatwoot_base_url or 'chưa đặt' }}</code></div>
-      <div class="stat-meta">Chế độ Webhook: <code>{{ chatwoot_webhook_auth_mode }}</code></div>
-    </div>
-    <div class="stat-card">
-      <div class="stat-label">Trạng thái cấu hình Chatwoot</div>
-      <div class="stat-value" style="font-size: 16px;">
-        <span class="badge {{ 'badge-info' if chatwoot_api_configured else 'badge-warn' }}">
-          {{ 'Đã cấu hình' if chatwoot_api_configured else 'Chưa cấu hình Chatwoot' }}
-        </span>
-      </div>
-      <div class="stat-meta">
-        Account ID: <code>{{ chatwoot_account_id }}</code> ·
-        {% if chatwoot_api_configured %}
-          Chưa xác minh tự động
-        {% else %}
-          <a href="/settings">Cấu hình tại Settings</a>
-        {% endif %}
-      </div>
-    </div>
-    <div class="stat-card">
-      <div class="stat-label">Hội thoại lưu trong Bridge</div>
-      <div class="stat-value">{{ conversations|length }}</div>
-      <div class="stat-meta">{{ waiting_human_count }} chờ Sale · <span style="color: {{ 'var(--danger-text)' if sla_breached_count else 'var(--muted)' }};">{{ sla_breached_count or 0 }} quá hạn SLA</span></div>
-    </div>
-  </div>
-</section>
-
-<!-- Sơ đồ các kênh đổ về Chatwoot -->
-<section class="card" aria-labelledby="channels-heading">
-  <div class="card-header">
-    <div>
-      <h2 id="channels-heading" class="card-title">Bản đồ ánh xạ Kênh trong Bridge (Đa nền tảng)</h2>
-      <p class="card-desc">Các ID dưới đây là cấu hình ánh xạ cục bộ trong Bridge, không tự xác nhận Inbox thật đã kết nối trên Chatwoot.</p>
-    </div>
-  </div>
-
-  <div class="cards-grid-3">
-    <article class="step-card">
-      <div class="step-head">
-        <span class="step-num">ÁNH XẠ MẶC ĐỊNH BRIDGE</span>
-        <span class="badge badge-neutral">ID mẫu #101–#105 (chưa xác minh)</span>
-      </div>
-      <h3 class="step-title">Facebook Cá nhân (5 Sale)</h3>
-      <p class="step-body">
-        5 tài khoản Sale khởi tạo sẵn ánh xạ ID mẫu #101–#105 trong Bridge. Cần tạo API Channel tương ứng trên Chatwoot
-        và đối chiếu đúng Inbox ID thật trước khi vận hành.
-      </p>
-    </article>
-
-    <article class="step-card">
-      <div class="step-head">
-        <span class="step-num">ÁNH XẠ MẶC ĐỊNH BRIDGE</span>
-        <span class="badge badge-neutral">ID mẫu #100 (chưa xác minh)</span>
-      </div>
-      <h3 class="step-title">Facebook Fanpage CitiLap</h3>
-      <p class="step-body">
-        Ánh xạ ID mẫu #100 cho Fanpage trong Bridge. Cần thiết lập Facebook Channel trên Chatwoot và khớp đúng Inbox ID thật.
-      </p>
-    </article>
-
-    <article class="step-card">
-      <div class="step-head">
-        <span class="step-num">MỞ RỘNG ĐA KÊNH</span>
-        <span class="badge badge-neutral">
-          {% if omnichannel_accounts %}
-            {{ omnichannel_accounts|length }} ánh xạ đã lưu (chưa xác minh)
-          {% else %}
-            Chưa khai báo kênh
-          {% endif %}
-        </span>
-      </div>
-      <h3 class="step-title">Zalo · TikTok · Website</h3>
-      <p class="step-body">
-        Website dùng Live Chat Widget gốc của Chatwoot; Zalo và TikTok kết nối qua Chatwoot API Channel theo cùng chuẩn
-        Bridge Webhook.
-      </p>
-      {% if omnichannel_accounts %}
-      <div style="font-size: 12px; margin-bottom: 10px; display: flex; flex-direction: column; gap: 4px;">
-        {% for oa in omnichannel_accounts %}
-        <div class="inline-row" style="justify-content: space-between; gap: 6px;">
-          <span><code>{{ oa.channel_type }}</code> · {{ oa.name or oa.id }} (Inbox #{{ oa.chatwoot_inbox_id }})</span>
-          <form method="post" action="/api/inbox/channels/{{ oa.id }}/delete" onsubmit="return confirm('Gỡ kênh {{ oa.name or oa.id }}?');">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <input type="hidden" name="redirect_to" value="/inbox">
-            <button type="submit" class="btn btn-sm" style="padding: 1px 6px; font-size: 11px;">Gỡ</button>
-          </form>
+<!-- Giao diện Live Chat 3 cột khóa cứng 100dvh — không thanh nút trùng lặp -->
+<section
+  id="pancake-inbox-root"
+  class="pancake-workspace"
+  data-csrf="{{ csrf_token }}"
+  data-selected-conv="{{ selected_conv_id }}"
+  data-channel-filter="{{ channel_filter or '' }}"
+  data-account-filter="{{ account_filter or '' }}"
+  data-handoff-filter="{{ handoff_filter or '' }}"
+  data-outcome-filter="{{ outcome_filter or '' }}"
+  data-who-filter="{{ who_filter or '' }}"
+  data-search-query="{{ search_query or '' }}"
+  aria-label="Không gian trực chat đa kênh kiểu Pancake & Javis OS"
+>
+  <!-- CỘT 1: Trạm lọc kênh + Danh sách hội thoại Real-Time -->
+  <div class="pk-conv-sidebar">
+    <div class="pk-sidebar-dock">
+      <div class="pk-sidebar-header-row">
+        <span class="pk-sidebar-heading">Kênh &amp; Page đang kết nối</span>
+        <div class="pk-dock-icons">
+          <button type="button" id="pk-sync-now-btn" class="btn btn-sm pk-icon-btn" title="Đồng bộ nhanh tin nhắn mới (Zalo, Meta, Pancake, Chatwoot)">↻</button>
+          <a href="/connections" class="btn btn-sm pk-icon-btn" title="Mở trung tâm Kết nối Page / Zalo / Pancake">⇄</a>
+          <button type="button" class="btn btn-sm pk-icon-btn" data-open-dialog="inbox-tech-config-dialog" title="Cấu hình kênh, ánh xạ Chatwoot &amp; Webhook">⚙</button>
         </div>
-        {% endfor %}
       </div>
-      {% endif %}
-      <details style="margin-top: 8px;">
-        <summary style="cursor: pointer; font-weight: 600; font-size: 12.5px;">+ Gán Inbox Zalo / TikTok / Website
-        </summary>
-        <form method="post" action="/api/inbox/channels/add"
-          style="margin-top: 10px; display: flex; flex-direction: column; gap: 8px;">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <input type="hidden" name="redirect_to" value="/inbox">
-          <div>
-            <label for="omni-channel-type">Nền tảng</label>
-            <select id="omni-channel-type" name="channel_type" required>
-              <option value="ZALO">Zalo (OA / Cá nhân)</option>
-              <option value="TIKTOK">TikTok Shop / DM</option>
-              <option value="WEBSITE">Website Live Chat Widget</option>
-            </select>
-          </div>
-          <div>
-            <label for="omni-channel-name">Tên hiển thị</label>
-            <input type="text" id="omni-channel-name" name="name" placeholder="VD: Zalo OA CitiLap" required>
-          </div>
-          <div>
-            <label for="omni-inbox-id">Chatwoot Inbox ID</label>
-            <input type="number" id="omni-inbox-id" name="chatwoot_inbox_id" min="1" placeholder="VD: 201" required>
-          </div>
-          <button type="submit" class="btn btn-primary btn-sm">Lưu kênh vào Chatwoot Hub</button>
+
+      <div class="pk-dock-row">
+        <nav class="pk-channel-tabs" aria-label="Lọc theo kênh chat">
+          <a href="/inbox" data-pk-channel-tab="" class="pk-filter-chip {{ 'is-active' if not channel_filter and not who_filter else '' }}">
+            Tất cả (<span id="pk-total-conv-count">{{ conversations|length }}</span>)
+          </a>
+          <a href="/inbox?channel=FANPAGE" data-pk-channel-tab="FANPAGE" class="pk-filter-chip {{ 'is-active' if channel_filter == 'FANPAGE' else '' }}">Fanpage</a>
+          <a href="/inbox?channel=ZALO" data-pk-channel-tab="ZALO" class="pk-filter-chip {{ 'is-active' if channel_filter == 'ZALO' else '' }}">Zalo</a>
+          <a href="/inbox?channel=PANCAKE" data-pk-channel-tab="PANCAKE" class="pk-filter-chip {{ 'is-active' if channel_filter == 'PANCAKE' else '' }}">Pancake</a>
+          <a href="/inbox?channel=PERSONAL" data-pk-channel-tab="PERSONAL" class="pk-filter-chip {{ 'is-active' if channel_filter == 'PERSONAL' else '' }}">FB cá nhân</a>
+        </nav>
+      </div>
+
+      <div class="pk-account-filter-row">
+        <label for="pk-filter-account" class="visually-hidden">Lọc theo Page hoặc tài khoản</label>
+        <select id="pk-filter-account" class="pk-account-select" aria-label="Lọc theo Page hoặc tài khoản">
+          <option value="">Tất cả Page / tài khoản đang bật ({{ (active_inbox_accounts or [])|length }})</option>
+          {% for acc_opt in active_inbox_accounts or [] %}
+          <option value="{{ acc_opt.id }}" data-channel="{{ acc_opt.channel_type }}" {% if account_filter == acc_opt.id %}selected{% endif %}>
+            {{ acc_opt.channel_label }} · {{ acc_opt.name }}
+          </option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <div class="pk-who-tabs" role="navigation" aria-label="Phân vai xử lý hội thoại">
+        <a href="/inbox?who=you" data-pk-who-tab="you" class="pk-filter-chip {{ 'is-active' if who_filter == 'you' else ('is-urgent' if (who_counts or {}).get('you', waiting_human_count or 0) > 0 else '') }}" title="Khách đang đợi Sale hoặc có bản nháp A.I. chờ duyệt">
+          Cần bạn (<span id="pk-who-you-count">{{ (who_counts or {}).get('you', waiting_human_count or 0) }}</span>)
+        </a>
+        <a href="/inbox?who=ai" data-pk-who-tab="ai" class="pk-filter-chip {{ 'is-active' if who_filter == 'ai' else '' }}" title="Hội thoại đang do A.I. tự động trực">
+          A.I. trực (<span id="pk-who-ai-count">{{ (who_counts or {}).get('ai', 0) }}</span>)
+        </a>
+        <a href="/inbox?who=owner" data-pk-who-tab="owner" class="pk-filter-chip {{ 'is-active' if who_filter == 'owner' else '' }}" title="Hội thoại Sale đang trực hoặc A.I. đang tạm nhường">
+          Sale trực (<span id="pk-who-owner-count">{{ (who_counts or {}).get('owner', 0) }}</span>)
+        </a>
+      </div>
+
+      <search>
+        <form method="get" action="/inbox" id="pk-search-form" class="pk-search-row">
+          {% if channel_filter %}<input type="hidden" name="channel" value="{{ channel_filter }}">{% endif %}
+          {% if account_filter %}<input type="hidden" name="account_id" value="{{ account_filter }}">{% endif %}
+          {% if who_filter %}<input type="hidden" name="who" value="{{ who_filter }}">{% endif %}
+          <label for="pk-conv-search" class="visually-hidden">Tìm hội thoại</label>
+          <input
+            type="search"
+            id="pk-conv-search"
+            name="q"
+            value="{{ search_query or '' }}"
+            placeholder="Tìm tên khách, tin nhắn, SĐT, mã đơn..."
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+          >
+          <details class="pk-filter-popover" id="pk-adv-filter-popover">
+            <summary class="btn btn-sm pk-filter-trigger" title="Lọc trạng thái, đơn hàng & chọn tên Sale">
+              Lọc ▾
+            </summary>
+            <div class="pk-filter-popover-body">
+              <div class="pk-filter-field">
+                <label for="pk-filter-handoff">Trạng thái trực</label>
+                <select id="pk-filter-handoff" name="handoff">
+                  <option value="">Mọi trạng thái</option>
+                  <option value="WAITING_HUMAN" {% if handoff_filter == 'WAITING_HUMAN' %}selected{% endif %}>Cần Sale</option>
+                  <option value="HUMAN_ACTIVE" {% if handoff_filter == 'HUMAN_ACTIVE' %}selected{% endif %}>Sale trực</option>
+                  <option value="AI_DRAFT" {% if handoff_filter == 'AI_DRAFT' %}selected{% endif %}>AI nháp</option>
+                  <option value="AI_AUTO" {% if handoff_filter == 'AI_AUTO' %}selected{% endif %}>AI tự động</option>
+                </select>
+              </div>
+              <div class="pk-filter-field">
+                <label for="pk-filter-outcome">Kết quả đơn hàng</label>
+                <select id="pk-filter-outcome" name="outcome">
+                  <option value="">Mọi đơn</option>
+                  <option value="QUALIFIED" {% if outcome_filter == 'QUALIFIED' %}selected{% endif %}>Khách nét</option>
+                  <option value="WON" {% if outcome_filter == 'WON' %}selected{% endif %}>Đã chốt WON</option>
+                  <option value="LOST" {% if outcome_filter == 'LOST' %}selected{% endif %}>Chưa chốt</option>
+                </select>
+              </div>
+              <div class="pk-filter-field">
+                <label for="pk-operator-name">Tên Sale đang trực (ký tên tin gửi)</label>
+                <input
+                  type="text"
+                  id="pk-operator-name"
+                  list="pk-sale-names-list"
+                  placeholder="Tên Sale trực..."
+                  autocorrect="off"
+                  spellcheck="false"
+                >
+                <datalist id="pk-sale-names-list">
+                  {% for sname in personal_sale_names or [] %}
+                  <option value="{{ sname }}"></option>
+                  {% endfor %}
+                </datalist>
+              </div>
+              <div class="inline-row" style="justify-content: space-between; margin-block-start: 4px;">
+                <a href="/inbox" class="btn btn-sm">Xóa lọc</a>
+                <button type="submit" class="btn btn-primary btn-sm">Áp dụng</button>
+              </div>
+            </div>
+          </details>
         </form>
-      </details>
-    </article>
-  </div>
-</section>
-
-<!-- Danh sách hội thoại & Trạng thái quyền Sale/AI -->
-<section class="card" aria-labelledby="handoff-heading">
-  <div class="card-header">
-    <div>
-      <h2 id="handoff-heading" class="card-title">Theo dõi Hội thoại &amp; Quyền Sale / AI (Handoff)</h2>
-      <p class="card-desc">Khi Sale nhắn trực tiếp trên Chatwoot hoặc bấm "Sale tiếp quản", hệ thống tự khóa AI để không
-        bao giờ nói xen vào khách.</p>
+      </search>
     </div>
-    <div class="inline-row">
-      <a href="/inbox" class="btn btn-sm {{ 'btn-primary' if not channel_filter else '' }}">Tất cả</a>
-      <a href="/inbox?channel=PERSONAL"
-        class="btn btn-sm {{ 'btn-primary' if channel_filter == 'PERSONAL' else '' }}">Facebook Cá nhân</a>
-      <a href="/inbox?channel=FANPAGE"
-        class="btn btn-sm {{ 'btn-primary' if channel_filter == 'FANPAGE' else '' }}">Fanpage</a>
-      <a href="/inbox?channel=ZALO" class="btn btn-sm {{ 'btn-primary' if channel_filter == 'ZALO' else '' }}">Zalo</a>
-      <a href="/inbox?channel=TIKTOK"
-        class="btn btn-sm {{ 'btn-primary' if channel_filter == 'TIKTOK' else '' }}">TikTok</a>
-      <a href="/inbox?channel=WEBSITE"
-        class="btn btn-sm {{ 'btn-primary' if channel_filter == 'WEBSITE' else '' }}">Website</a>
-    </div>
-  </div>
 
-  <form method="get" action="/inbox" class="filter-bar" style="margin-bottom: 12px;">
-    {% if channel_filter %}<input type="hidden" name="channel" value="{{ channel_filter }}">{% endif %}
-    <input type="search" name="q" value="{{ search_query or '' }}" placeholder="Tìm tên khách, mã đơn, nguồn group..." aria-label="Tìm hội thoại" style="max-inline-size: 280px;">
-    <div class="inline-row" style="gap: 8px;">
-      <select name="handoff" aria-label="Lọc theo quyền trả lời" style="width: auto; padding: 6px 8px; font-size: 12.5px;">
-        <option value="">Mọi quyền trả lời</option>
-        <option value="WAITING_HUMAN" {% if handoff_filter == 'WAITING_HUMAN' %}selected{% endif %}>Cần Sale tiếp quản</option>
-        <option value="HUMAN_ACTIVE" {% if handoff_filter == 'HUMAN_ACTIVE' %}selected{% endif %}>Sale đang xử lý</option>
-        <option value="AI_DRAFT" {% if handoff_filter == 'AI_DRAFT' %}selected{% endif %}>AI đang viết nháp</option>
-        <option value="AI_AUTO" {% if handoff_filter == 'AI_AUTO' %}selected{% endif %}>AI đang tự trả lời</option>
-      </select>
-      <select name="outcome" aria-label="Lọc theo kết quả chốt đơn" style="width: auto; padding: 6px 8px; font-size: 12.5px;">
-        <option value="">Mọi kết quả</option>
-        <option value="QUALIFIED" {% if outcome_filter == 'QUALIFIED' %}selected{% endif %}>Khách nét</option>
-        <option value="WON" {% if outcome_filter == 'WON' %}selected{% endif %}>Đã chốt đơn (WON)</option>
-        <option value="LOST" {% if outcome_filter == 'LOST' %}selected{% endif %}>Chưa chốt (LOST)</option>
-      </select>
-      <button type="submit" class="btn btn-primary btn-sm">Lọc</button>
-      {% if search_query or handoff_filter or outcome_filter %}
-        <a href="/inbox{% if channel_filter %}?channel={{ channel_filter }}{% endif %}" class="btn btn-sm">Xóa lọc</a>
-      {% endif %}
-    </div>
-  </form>
-
-  {% if conversations %}
-  <div tabindex="0" role="region" aria-labelledby="handoff-heading" class="table-wrapper">
-    <table>
-      <thead>
-        <tr>
-          <th>Khách hàng</th>
-          <th>Kênh &amp; Nick phụ trách</th>
-          <th>Nguồn khách</th>
-          <th>Quyền trả lời hiện tại</th>
-          <th>SLA Phản hồi</th>
-          <th>Kết quả bán hàng</th>
-          <th>Thao tác</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for c in conversations %}
+    <div id="pk-conv-list" class="pk-conv-list" role="list">
+      {% if conv_cards %}
+        {% for item in conv_cards %}
+        {% set c = item.conv %}
         {% set hmeta = handoff_state_labels.get(c.handoff_state, {'label': c.handoff_state, 'badge': 'neutral'}) %}
-        <tr>
-          <td data-label="Khách hàng">
-            <strong>{{ c.customer_name or c.external_thread_id }}</strong><br>
-            <small style="color: var(--muted);">Chatwoot ID:
-              <code>{{ c.chatwoot_conversation_id or 'chưa gắn' }}</code></small>
-          </td>
-          <td data-label="Kênh">
-            {% set ch_label_map = {'PERSONAL': 'FB Cá nhân', 'FANPAGE': 'Fanpage', 'ZALO': 'Zalo', 'TIKTOK': 'TikTok',
-            'WEBSITE': 'Website'} %}
-            {% set ch_badge_map = {'PERSONAL': 'badge-info', 'FANPAGE': 'badge-warn', 'ZALO': 'badge-ok', 'TIKTOK':
-            'badge-neutral', 'WEBSITE': 'badge-ok'} %}
-            <span class="badge {{ ch_badge_map.get(c.channel_type, 'badge-neutral') }}">
-              {{ ch_label_map.get(c.channel_type, c.channel_type) }}
-            </span><br>
-            <small style="color: var(--muted);">{{ accounts_map.get(c.account_id, c.account_id) }}</small>
-          </td>
-          <td data-label="Nguồn"><code>{{ c.source_tag or 'trực tiếp' }}</code></td>
-          <td data-label="Quyền trả lời">
-            <span class="badge badge-{{ hmeta.badge }}">{{ hmeta.label }}</span>
-          </td>
-          <td data-label="SLA Phản hồi">
-            {% set sla = (sla_map or {}).get(c.id) %}
-            {% if sla %}
-              <span class="badge badge-{{ sla.badge }}">{{ sla.label }}</span>
-            {% else %}
-              <span style="color: var(--muted); font-size: 12px;">—</span>
-            {% endif %}
-          </td>
-          <td data-label="Kết quả">
-            <form method="post" action="/api/chat/{{ c.id }}/outcome-form" class="inline-row">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <input type="hidden" name="redirect_to" value="/inbox">
-              <select name="outcome" aria-label="Kết quả bán hàng"
-                style="width: auto; padding: 4px 7px; font-size: 12px;">
-                <option value="QUALIFIED" {% if c.lead_outcome=='QUALIFIED' %}selected{% endif %}>Khách nét</option>
-                <option value="WON" {% if c.lead_outcome=='WON' %}selected{% endif %}>Đã chốt đơn</option>
-                <option value="LOST" {% if c.lead_outcome=='LOST' %}selected{% endif %}>Chưa chốt</option>
-              </select>
-              <input type="text" name="order_code" value="{{ c.order_code or '' }}" placeholder="Mã đơn"
-                style="width: 105px; padding: 4px 7px; font-size: 12px;">
-              <button type="submit" class="btn btn-sm">Lưu</button>
-            </form>
-          </td>
-          <td data-label="Thao tác">
-            <div class="inline-row" style="gap: 6px;">
-              <button type="button" class="btn btn-sm" data-open-conv-modal="{{ c.id }}">
-                Xem tin nhắn
-              </button>
-              {% if c.chatwoot_conversation_id and chatwoot_base_url %}
-              <a href="{{ chatwoot_base_url }}/app/accounts/{{ chatwoot_account_id }}/conversations/{{ c.chatwoot_conversation_id }}"
-                target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">
-                Chatwoot ↗
-              </a>
-              {% endif %}
+        {% set sla = (sla_map or {}).get(c.id) %}
+        {% set ctags = tags_by_conv.get(c.id, []) %}
+        <div
+          role="listitem"
+          class="pk-conv-item {{ 'is-active' if c.id == selected_conv_id else '' }} {{ 'is-waiting' if c.handoff_state == 'WAITING_HUMAN' else '' }} {{ 'is-unread' if item.is_unread else '' }} is-who-{{ item.who or 'log' }}"
+          data-pk-conv-item="{{ c.id }}"
+          data-conv-name="{{ c.customer_name or c.external_thread_id }}"
+          data-conv-channel="{{ item.channel_short }}"
+          data-conv-account="{{ accounts_map.get(c.account_id, c.account_id) }}"
+          data-conv-handoff="{{ c.handoff_state }}"
+          data-conv-who="{{ item.who or 'log' }}"
+          data-conv-who-label="{{ item.who_label or '' }}"
+          data-conv-who-sentence="{{ item.who_sentence or '' }}"
+          data-conv-ext-thread="{{ c.external_thread_id or '' }}"
+          data-conv-outcome="{{ c.lead_outcome or 'QUALIFIED' }}"
+          data-conv-order="{{ c.order_code or '' }}"
+          data-conv-source="{{ c.source_tag or 'trực tiếp' }}"
+          data-conv-cw-url="{{ item.chatwoot_thread_url }}"
+          data-conv-cw-id="{{ c.chatwoot_conversation_id or '' }}"
+          data-conv-unread="{{ '1' if item.is_unread else '0' }}"
+        >
+          <button type="button" class="pk-conv-select-btn" data-select-conv="{{ c.id }}">
+            <div class="pk-avatar" aria-hidden="true">{{ (c.customer_name or c.external_thread_id or 'K')[:1]|upper }}</div>
+            <div class="pk-conv-body">
+              <div class="pk-conv-top">
+                <span class="pk-conv-name">{{ c.customer_name or c.external_thread_id }}</span>
+                <span class="inline-row" style="gap: 4px; flex: none;">
+                  <span class="pk-unread-pill" data-conv-unread-badge {% if not item.is_unread %}hidden{% endif %}>{{ item.unread_count if item.unread_count > 0 else 'Mới' }}</span>
+                  <span class="pk-conv-time" data-conv-time>{{ item.last_message_at }}</span>
+                </span>
+              </div>
+              <div class="pk-conv-snippet" data-conv-snippet>
+                {{ item.last_message_text[:70] if item.last_message_text else 'Chưa có tin nhắn...' }}
+              </div>
+              <div class="pk-conv-tags">
+                <span class="pk-tag pk-tag-{{ item.channel_short|lower }}">{{ item.channel_short }}</span>
+                {% set acc_disp = item.account_name or accounts_map.get(c.account_id, c.account_id) %}
+                {% if acc_disp %}
+                  <span class="pk-conv-acc-name" data-conv-acc-pill title="{{ acc_disp }}">{{ acc_disp }}</span>
+                {% endif %}
+                <span class="badge badge-{{ hmeta.badge }}" data-conv-handoff-badge style="font-size: 10px; padding: 1px 6px;" {% if item.who_label %}hidden{% endif %}>{{ hmeta.label }}</span>
+                <span class="pk-who-mini-pill is-who-{{ item.who or 'log' }}" data-conv-who-badge {% if not item.who_label %}hidden{% endif %}>{{ item.who_label or '' }}</span>
+                <span class="pk-conv-ai-working" data-conv-ai-working hidden>
+                  <span class="pk-ai-spinner is-mini" aria-hidden="true"></span>
+                  <span data-conv-ai-working-text>AI đang xử lý...</span>
+                </span>
+                {% if c.lead_outcome == 'WON' %}
+                  <span class="badge badge-ok" style="font-size: 10px; padding: 1px 6px;">WON</span>
+                {% elif sla and sla.status in ['BREACHED', 'BREACHING'] %}
+                  <span class="badge badge-{{ sla.badge }}" style="font-size: 10px; padding: 1px 6px;">{{ sla.label }}</span>
+                {% endif %}
+                {% for tg in ctags[:2] %}
+                  <span class="pk-color-dot-tag" style="--tag-color: {{ tg.color }};">{{ tg.label }}</span>
+                {% endfor %}
+              </div>
+            </div>
+          </button>
+
+          <details class="pk-row-more">
+            <summary aria-label="Thao tác nhanh cho {{ c.customer_name or c.external_thread_id }}">⋯</summary>
+            <div class="pk-row-more-menu">
+              <button type="button" class="btn btn-sm" data-mark-unread-conv="{{ c.id }}" title="Đánh dấu chưa đọc để đẩy lên đầu danh sách">Chưa đọc</button>
+              <button type="button" class="btn btn-sm" data-open-conv-modal="{{ c.id }}">Mở Popup</button>
               {% if c.handoff_state != 'HUMAN_ACTIVE' %}
               <form method="post" action="/api/chat/{{ c.id }}/set-handoff">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -423,21 +219,805 @@ TikTok · Website){% endblock %}
               </form>
               {% endif %}
             </div>
-          </td>
-        </tr>
+          </details>
+        </div>
         {% endfor %}
-      </tbody>
-    </table>
+      {% else %}
+        <div class="pk-empty-list">
+          Chưa có hội thoại khớp bộ lọc. Tin nhắn từ Messenger, Pancake và Zalo sẽ tự xuất hiện tại đây.
+        </div>
+      {% endif %}
+    </div>
+
+    <div id="pk-load-more-convs-wrap" class="pk-load-more-foot" {% if not has_more_convs %}hidden{% endif %}>
+      <button type="button" id="pk-load-more-convs-btn" class="btn btn-sm btn-block">
+        Tải thêm hội thoại cũ ↓
+      </button>
+    </div>
   </div>
-  {% else %}
-  <p class="card-desc">
-    Chưa có hội thoại nào phù hợp bộ lọc. Khi khách nhắn vào Facebook cá nhân hoặc Fanpage (và Chatwoot đã kết
-    nối webhook), hội thoại sẽ xuất hiện tại đây.
-  </p>
-  {% endif %}
+
+  <!-- CỘT 2: Luồng tin nhắn & ảnh, Gõ "/" gợi ý nhanh, 1 thanh chuyển chế độ duy nhất -->
+  <div class="pk-chat-main">
+    <header class="pk-chat-header">
+      <div class="pk-chat-identity">
+        <div class="inline-row" style="gap: 8px; flex-wrap: wrap;">
+          <strong id="pk-active-name" style="font-size: 15px;">
+            {% if conv_cards %}{{ conv_cards[0].conv.customer_name or conv_cards[0].conv.external_thread_id }}{% else %}Chọn hội thoại bên trái{% endif %}
+          </strong>
+          <span id="pk-active-channel" class="badge badge-info" {% if not conv_cards %}hidden{% endif %}>
+            {% if conv_cards %}{{ conv_cards[0].channel_short }}{% endif %}
+          </span>
+          <span id="pk-active-handoff" class="badge badge-neutral" {% if not conv_cards %}hidden{% endif %}>
+            {% if conv_cards %}{{ conv_cards[0].conv.handoff_state }}{% endif %}
+          </span>
+        </div>
+        <div id="pk-active-sub" class="pk-chat-subline">
+          {% if conv_cards %}
+            Phụ trách: {{ accounts_map.get(conv_cards[0].conv.account_id, conv_cards[0].conv.account_id) }} · Nguồn: {{ conv_cards[0].conv.source_tag or 'trực tiếp' }}
+          {% else %}
+            Tất cả tin nhắn đồng bộ 2 chiều với Chatwoot
+          {% endif %}
+        </div>
+      </div>
+
+      <!-- Nguồn điều khiển chế độ trực DUY NHẤT cho hội thoại đang chọn -->
+      <div class="pk-javis-mode-seg" role="group" aria-label="Chuyển nhanh chế độ trực hội thoại">
+        <button type="button" class="pk-javis-mode-btn" data-pk-set-handoff="AI_AUTO" {% if not selected_conv_id %}disabled{% endif %}>
+          ✨ A.I. trả lời
+        </button>
+        <button type="button" class="pk-javis-mode-btn" data-pk-set-handoff="AI_DRAFT" {% if not selected_conv_id %}disabled{% endif %}>
+          ✍️ A.I. soạn
+        </button>
+        <button type="button" class="pk-javis-mode-btn" data-pk-set-handoff="HUMAN_ACTIVE" {% if not selected_conv_id %}disabled{% endif %}>
+          ✋ Tôi trả lời
+        </button>
+      </div>
+
+      <div class="inline-row pk-chat-header-actions" style="gap: 6px;">
+        <span id="pk-collision-banner" class="pk-collision-pill" role="status" aria-live="polite" hidden></span>
+        <button type="button" id="pk-hide-cmt-btn" class="btn btn-danger btn-sm" hidden>
+          Ẩn SĐT bình luận
+        </button>
+        <button type="button" id="pk-mark-unread-btn" class="btn btn-sm" title="Đánh dấu hội thoại chưa đọc & đẩy lên đầu danh sách" {% if not conv_cards %}disabled{% endif %}>
+          Chưa đọc
+        </button>
+        <a
+          id="pk-open-cw-thread"
+          href="{{ conv_cards[0].chatwoot_thread_url if conv_cards else (chatwoot_base_url or '#') }}"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="btn btn-sm"
+          {% if not conv_cards or not conv_cards[0].conv.chatwoot_conversation_id %}hidden{% endif %}
+        >Chatwoot ↗</a>
+        <button type="button" id="pk-ai-suggest-btn" class="sr-only" hidden tabindex="-1">AI Gợi ý trả lời</button>
+        <button type="button" id="pk-toggle-crm-btn" class="btn btn-sm" aria-pressed="true" title="Thu gọn hoặc mở cột Hồ sơ & Copilot (Ctrl+])">
+          ◫ Hồ sơ
+        </button>
+      </div>
+    </header>
+
+    <!-- Dải diễn giải trạng thái trực hội thoại kiểu Javis OS -->
+    <div id="pk-who-status-bar" class="pk-who-status-bar is-who-{{ conv_cards[0].who if conv_cards else 'log' }}" role="status" aria-live="polite" {% if not conv_cards or not conv_cards[0].who_sentence %}hidden{% endif %}>
+      <strong id="pk-who-status-label">{{ conv_cards[0].who_label if conv_cards else '' }}</strong>
+      <span id="pk-who-status-sentence">{{ conv_cards[0].who_sentence if conv_cards else '' }}</span>
+    </div>
+
+    <div class="pk-stream-stage">
+      <div id="pk-live-messages" class="pk-messages-stream" role="log" aria-live="polite">
+        {% if conv_cards %}
+          <p style="color: var(--muted); text-align: center; margin: auto;">Đang tải tin nhắn...</p>
+        {% else %}
+          <p style="color: var(--muted); text-align: center; margin: auto;">Chưa có hội thoại nào được chọn.</p>
+        {% endif %}
+      </div>
+      <button type="button" id="pk-jump-latest-btn" class="pk-jump-latest-btn" hidden>
+        ↓ Tin nhắn mới nhất
+      </button>
+    </div>
+
+    <!-- Thanh hiển thị trạng thái A.I. real-time (đang suy nghĩ / đang soạn / đang gửi / lỗi chặn) -->
+    <div id="pk-ai-activity-bar" class="pk-ai-activity-bar" role="status" aria-live="polite" hidden>
+      <span class="pk-ai-spinner" aria-hidden="true"></span>
+      <span class="pk-ai-error-icon" aria-hidden="true">⚠️</span>
+      <span id="pk-ai-activity-text" class="pk-ai-activity-text"></span>
+      <span class="pk-ai-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+      <a id="pk-ai-activity-fix-link" href="/settings" class="btn btn-sm pk-ai-fix-link" hidden>Kiểm tra kho ↗</a>
+    </div>
+
+    <!-- Thanh hiển thị tiến trình A.I. đang soạn -->
+    <div id="pk-ai-working-bar" class="pk-ai-working-bar" role="status" aria-live="polite" hidden>
+      <span class="pk-ai-working-dot" aria-hidden="true"></span>
+      <span id="pk-ai-working-text">A.I. đang đọc hồ sơ khách &amp; kiểm giá chuẩn kho...</span>
+    </div>
+
+    <!-- Hộp Nháp A.I. chỉnh sửa trực tiếp (Không tự gửi) -->
+    <div id="pk-ai-draft-banner" class="pk-ai-draft-banner" role="region" aria-label="Bản nháp AI gợi ý" hidden>
+      <div class="pk-ai-draft-head">
+        <div class="inline-row" style="gap: 8px; flex-wrap: wrap;">
+          <strong style="font-size: 12px;">✨ Bản nháp A.I. đã kiểm giá kho (chưa gửi khách)</strong>
+          <label id="pk-ai-draft-learn-wrap" class="pk-ai-learn-toggle" title="Lưu cặp câu hỏi - trả lời đã duyệt vào Kho Tri Thức (tự che SĐT & tách giá động)" hidden>
+            <input type="checkbox" id="pk-ai-draft-learn-chk" checked>
+            <span>Cho A.I. học câu này</span>
+          </label>
+        </div>
+        <div class="inline-row" style="gap: 6px; flex-wrap: wrap;">
+          <button type="button" id="pk-ai-draft-redo-btn" class="btn btn-sm" title="Yêu cầu A.I. viết lại bản nháp">Soạn lại</button>
+          <button type="button" id="pk-ai-draft-use-btn" class="btn btn-sm">Chèn vào ô chat</button>
+          <button type="button" id="pk-ai-draft-send-btn" class="btn btn-primary btn-sm">Gửi ngay</button>
+          <button type="button" id="pk-ai-draft-dismiss-btn" class="btn btn-sm" aria-label="Ẩn nháp AI">×</button>
+        </div>
+      </div>
+      <div id="pk-ai-draft-text" class="sr-only"></div>
+      <textarea
+        id="pk-ai-draft-editor"
+        class="pk-ai-draft-editor"
+        rows="3"
+        aria-label="Chỉnh sửa bản nháp A.I. trước khi gửi"
+      ></textarea>
+    </div>
+
+    <!-- Thanh chọn kiểu phản hồi Bình luận Fanpage -->
+    <div id="pk-comment-reply-mode-bar" class="pk-comment-mode-bar" role="group" aria-label="Chế độ trả lời bình luận Fanpage" hidden>
+      <span style="font-size: 11.5px; color: var(--muted);">Phản hồi bình luận:</span>
+      <button type="button" class="pk-comment-mode-btn is-active" data-pk-reply-mode="comment">💬 Trả lời công khai</button>
+      <button type="button" class="pk-comment-mode-btn" data-pk-reply-mode="private_reply" title="Gửi tin nhắn riêng 1-1 vào Messenger khách từ bình luận (giới hạn 1 lần / 7 ngày của Meta)">🔒 Nhắn riêng Messenger (1-1)</button>
+    </div>
+
+    <!-- Khung soạn tin nhắn: 1 bộ công cụ gọn sạch, không trùng lặp -->
+    <form
+      id="pk-live-reply-form"
+      class="pk-composer"
+      method="post"
+      action="{{ '/api/chat/' ~ selected_conv_id ~ '/human-reply' if selected_conv_id else '' }}"
+    >
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" id="pk-reply-media-ids" name="media_asset_ids_csv" value="">
+      <input type="file" id="pk-inline-image-input" accept="image/png,image/jpeg,image/webp" multiple class="visually-hidden">
+
+      <div id="pk-slash-menu" class="pk-slash-popup" role="listbox" aria-label="Gợi ý trả lời nhanh bằng dấu gạch chéo" hidden></div>
+      <div id="pk-attached-media-tray" class="pk-media-tray" hidden></div>
+
+      <div class="pk-composer-tools">
+        <button type="button" class="pk-tool-btn" id="pk-trigger-slash-btn" title="Mở danh sách mẫu câu gõ tắt /">
+          <code>/</code> Mẫu nhanh
+        </button>
+        <button type="button" class="pk-tool-btn" data-open-dialog="quick-reply-dialog" title="Thêm/sửa danh sách phím tắt / ({{ quick_replies|length }} mẫu)">
+          ⚙ Mẫu ({{ quick_replies|length }})
+        </button>
+        <button type="button" class="pk-tool-btn" id="pk-quick-upload-img-btn" title="Tải nhanh ảnh từ máy hoặc dán ảnh chụp màn hình bằng Ctrl+V">
+          📎 Ảnh / Ctrl+V
+        </button>
+        <button type="button" class="pk-tool-btn" data-open-media-library="inbox" title="Chọn hoặc tải ảnh lên theo thư mục">
+          Kho ảnh ({{ media_total_assets }})
+        </button>
+        <button type="button" class="pk-tool-btn" data-open-dialog="vietqr-deposit-dialog" title="Sinh phiếu giữ máy & mã VietQR đặt cọc chuẩn giá kho">
+          VietQR Cọc
+        </button>
+      </div>
+
+      <label for="pk-live-reply-input" class="visually-hidden">Nhập tin nhắn trả lời khách hoặc ý ngắn cho A.I. soạn</label>
+      <textarea
+        id="pk-live-reply-input"
+        name="reply_text"
+        rows="2"
+        placeholder="Nhập tin nhắn gửi khách, dán ảnh Ctrl+V, gõ /kho tên-máy, hoặc gõ ý ngắn rồi bấm ✨ AI soạn..."
+        {% if not selected_conv_id %}disabled{% endif %}
+      ></textarea>
+      <div class="pk-composer-foot">
+        <span style="font-size: 11px; color: var(--muted);">Enter để gửi · Shift+Enter xuống dòng · Dán ảnh <code>Ctrl+V</code> hoặc kéo thả.</span>
+        <div class="inline-row" style="gap: 6px; flex: none;">
+          <button
+            type="button"
+            id="pk-inline-ai-draft-btn"
+            class="btn btn-sm pk-javis-draft-btn"
+            title="Dùng nội dung bạn vừa gõ làm lệnh chỉ đạo để A.I. soạn câu trả lời chuẩn giá kho"
+            {% if not selected_conv_id %}disabled{% endif %}
+          >
+            ✨ AI soạn
+          </button>
+          <button type="submit" id="pk-live-send-btn" class="btn btn-primary btn-sm" {% if not selected_conv_id %}disabled{% endif %}>
+            Gửi ngay
+          </button>
+        </div>
+      </div>
+    </form>
+  </div>
+
+  <!-- CỘT 3: CRM & Copilot gọn sạch (Có thể thu gọn để đọc tin/ảnh rộng toàn màn) -->
+  <aside class="pk-crm-panel" aria-label="Thông tin khách hàng và công cụ chốt đơn">
+    <div class="pk-crm-block">
+      <div style="display: flex; flex-direction: column; gap: 4px;">
+        <label for="pk-yield-minutes-select" style="font-size: 11.5px; font-weight: 700; color: var(--muted);">
+          Khi Sale nhắn tay thì A.I. nhường
+        </label>
+        <select id="pk-yield-minutes-select" style="padding: 5px 8px; font-size: 12px;" {% if not selected_conv_id %}disabled{% endif %}>
+          <option value="-1">Nhường hẳn (Chuyển sang Sale trực)</option>
+          <option value="0">Không nhường (A.I. vẫn tự trả lời)</option>
+          <option value="5">Tạm nhường 5 phút rồi A.I. trực lại</option>
+          <option value="10">Tạm nhường 10 phút rồi A.I. trực lại</option>
+          <option value="30">Tạm nhường 30 phút rồi A.I. trực lại</option>
+          <option value="60">Tạm nhường 60 phút rồi A.I. trực lại</option>
+        </select>
+      </div>
+    </div>
+
+    <details class="pk-crm-acc" open>
+      <summary>🧠 Hồ sơ khách &amp; Suy nghĩ A.I.</summary>
+      <div class="pk-crm-acc-body">
+        <div class="inline-row" style="justify-content: space-between; margin-block-end: 6px; gap: 6px;">
+          <button type="button" id="pk-expand-profile-btn" class="btn btn-sm" style="padding: 2px 7px; font-size: 11px;" title="Mở rộng khung theo dõi suy nghĩ A.I.">
+            ⤢ Mở rộng
+          </button>
+          <button type="button" id="pk-customer-profile-refresh-btn" class="btn btn-sm" style="padding: 2px 7px; font-size: 11px;" title="Tóm tắt lại nhu cầu khách từ lịch sử tin nhắn" {% if not selected_conv_id %}disabled{% endif %}>
+            ↻ Tóm tắt lại
+          </button>
+        </div>
+        <div id="pk-ai-pause-reason-box" class="pk-ai-pause-callout" role="status" hidden></div>
+        <label for="pk-customer-profile-input" class="visually-hidden">Hồ sơ khách hàng &amp; Nhật ký suy nghĩ A.I.</label>
+        <textarea
+          id="pk-customer-profile-input"
+          class="pk-customer-profile-textarea"
+          rows="12"
+          placeholder="A.I. tự nhớ nhu cầu, ngân sách, dòng máy quan tâm, suy nghĩ sau mỗi lượt tư vấn và lý do nếu cần dừng đợi Sale..."
+          {% if not selected_conv_id %}disabled{% endif %}
+        ></textarea>
+        <div class="inline-row" style="justify-content: space-between; margin-block-start: 6px; gap: 6px;">
+          <small id="pk-customer-profile-meta" style="color: var(--muted); font-size: 11px;">Chưa có tóm tắt hồ sơ.</small>
+          <button type="button" id="pk-customer-profile-save-btn" class="btn btn-sm" style="padding: 3px 8px; font-size: 11.5px;" {% if not selected_conv_id %}disabled{% endif %}>
+            Lưu hồ sơ
+          </button>
+        </div>
+      </div>
+    </details>
+
+    <div class="pk-crm-block">
+      <div class="pk-crm-label">Thẻ phân loại &amp; Chốt đơn</div>
+      <div id="pk-crm-tags-box" class="pk-tag-palette" style="margin-block-end: 10px;">
+        {% for pt in preset_tags %}
+        <button
+          type="button"
+          class="pk-tag-toggle"
+          data-pk-toggle-tag="{{ pt.key }}"
+          style="--tag-color: {{ pt.color }};"
+          {% if not selected_conv_id %}disabled{% endif %}
+        >{{ pt.label }}</button>
+        {% endfor %}
+      </div>
+      <form
+        id="pk-outcome-form"
+        method="post"
+        action="{{ '/api/chat/' ~ selected_conv_id ~ '/outcome-form' if selected_conv_id else '' }}"
+        style="display: flex; flex-direction: column; gap: 6px;"
+      >
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect_to" value="/inbox">
+        <div class="inline-row" style="gap: 6px;">
+          <label for="pk-outcome-select" class="visually-hidden">Kết quả bán hàng</label>
+          <select id="pk-outcome-select" name="outcome" style="flex: 1; padding: 6px 8px; font-size: 12px;" {% if not selected_conv_id %}disabled{% endif %}>
+            <option value="QUALIFIED" {% if conv_cards and conv_cards[0].conv.lead_outcome == 'QUALIFIED' %}selected{% endif %}>Khách nét</option>
+            <option value="WON" {% if conv_cards and conv_cards[0].conv.lead_outcome == 'WON' %}selected{% endif %}>Đã chốt đơn (WON)</option>
+            <option value="LOST" {% if conv_cards and conv_cards[0].conv.lead_outcome == 'LOST' %}selected{% endif %}>Chưa chốt (LOST)</option>
+          </select>
+          <label for="pk-order-code" class="visually-hidden">Mã đơn hàng</label>
+          <input
+            type="text"
+            id="pk-order-code"
+            name="order_code"
+            value="{{ conv_cards[0].conv.order_code if conv_cards and conv_cards[0].conv.order_code else '' }}"
+            placeholder="Mã đơn"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            style="inline-size: 92px; padding: 6px 8px; font-size: 12px;"
+            {% if not selected_conv_id %}disabled{% endif %}
+          >
+        </div>
+        <button type="submit" class="btn btn-ok btn-sm" {% if not selected_conv_id %}disabled{% endif %}>Lưu kết quả đơn</button>
+      </form>
+    </div>
+
+    <div class="pk-crm-block">
+      <div class="pk-crm-label">Ghi chú nội bộ Sale</div>
+      <form id="pk-note-form" method="post" action="" style="display: flex; gap: 6px; margin-block-end: 8px;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="pk-note-input" class="visually-hidden">Thêm ghi chú nội bộ</label>
+        <input
+          type="text"
+          id="pk-note-input"
+          name="note_text"
+          placeholder="VD: Hẹn 19h qua xem T14..."
+          style="flex: 1; padding: 5px 8px; font-size: 12px;"
+          {% if not selected_conv_id %}disabled{% endif %}
+          required
+        >
+        <button type="submit" class="btn btn-sm" {% if not selected_conv_id %}disabled{% endif %}>Lưu</button>
+      </form>
+      <div id="pk-notes-list" class="pk-notes-list">
+        <small style="color: var(--muted);">Chưa có ghi chú nội bộ.</small>
+      </div>
+    </div>
+
+    <details class="pk-crm-acc">
+      <summary>Hồ sơ 360 (SĐT) &amp; QA Coach</summary>
+      <div class="pk-crm-acc-body" style="display: flex; flex-direction: column; gap: 8px;">
+        <div id="pk-customer-360-box" class="pk-360-box">
+          <small style="color: var(--muted);">Tự động nhận diện SĐT 10 số khách nhắn để gộp lịch sử Group · Zalo · Pancake.</small>
+        </div>
+        <div id="pk-qa-retention-box" class="pk-360-box">
+          <small style="color: var(--muted);">Tự động gợi ý bước chốt còn thiếu &amp; nhắc lịch 3 ngày / 6 tháng khi đơn WON.</small>
+        </div>
+      </div>
+    </details>
+
+    <details class="pk-crm-acc" id="copilot-root" data-csrf="{{ csrf_token }}" open>
+      <summary>Sale Copilot chuẩn giá kho</summary>
+      <div class="pk-crm-acc-body">
+        {% set copilot_has_stock = (not catalog_stale) and (sellable_items|length > 0) %}
+        {% if catalog_stale %}
+        <div id="inbox-copilot-catalog-status" class="alert alert-warn" role="alert" style="margin: 4px 0 8px; padding: 8px 10px; font-size: 11.5px;">
+          <span>
+            <strong>Kho máy đang cũ (<code>CATALOG_STALE</code>).</strong> Tạm khóa báo giá tự động.
+            {% if catalog_error %}<br><small><code>{{ catalog_error }}</code></small>{% endif %}
+          </span>
+        </div>
+        {% elif not sellable_items %}
+        <div id="inbox-copilot-catalog-status" class="alert alert-warn" role="status" style="margin: 4px 0 8px; padding: 8px 10px; font-size: 11.5px;">
+          <span><strong>Kho rỗng (<code>CON_HANG = 0</code>).</strong> Vẫn dùng được phiếu thu cũ (định giá thủ công).</span>
+        </div>
+        {% else %}
+        <div id="inbox-copilot-catalog-status" style="font-size: 11.5px; color: var(--muted); margin-bottom: 8px;">
+          <strong>CatalogAdapter (kho tươi · {{ sellable_items|length }} máy <code>CON_HANG</code>)</strong> — Không tự gửi.
+        </div>
+        {% endif %}
+
+        <details class="pk-copilot-acc" name="pk-copilot-group">
+          <summary>So sánh 2 máy (/compare)</summary>
+          <form id="copilot-compare-form" method="post" action="/api/autosale/copilot/compare" class="pk-copilot-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <label for="inbox-cmp-a" class="sr-only">Máy thứ 1</label>
+            <select id="inbox-cmp-a" name="sku_a" {% if not copilot_has_stock %}disabled{% endif %}>
+              {% if copilot_has_stock %}
+                {% for it in sellable_items %}<option value="{{ it.sku }}">{{ it.model_name }} ({{ it.price_vnd|vnd }})</option>{% endfor %}
+              {% else %}
+                <option value="" selected>{{ 'Kho cũ (CATALOG_STALE)' if catalog_stale else 'Kho rỗng — chưa có máy CON_HANG' }}</option>
+              {% endif %}
+            </select>
+            <label for="inbox-cmp-b" class="sr-only">Máy thứ 2</label>
+            <select id="inbox-cmp-b" name="sku_b" {% if not copilot_has_stock %}disabled{% endif %}>
+              {% if copilot_has_stock %}
+                {% for it in sellable_items %}<option value="{{ it.sku }}" {% if loop.index == 2 %}selected{% endif %}>{{ it.model_name }} ({{ it.price_vnd|vnd }})</option>{% endfor %}
+              {% else %}
+                <option value="" selected>{{ 'Kho cũ (CATALOG_STALE)' if catalog_stale else 'Kho rỗng — chưa có máy CON_HANG' }}</option>
+              {% endif %}
+            </select>
+            <button type="submit" class="btn btn-primary btn-sm" {% if not copilot_has_stock %}disabled{% endif %}>So sánh</button>
+          </form>
+          <pre id="copilot-compare-out" class="pre-box pk-copilot-pre" data-draft-state="idle" role="status" aria-live="polite">{% if catalog_stale %}Kho đang cũ (CATALOG_STALE).{% elif not sellable_items %}Kho rỗng (CON_HANG = 0).{% else %}Chọn 2 máy để so sánh.{% endif %}</pre>
+          <button type="button" class="btn btn-sm btn-block" style="margin-top: 4px;" data-copy-target="#copilot-compare-out" disabled>Sao chép nháp (Không tự gửi)</button>
+        </details>
+
+        <details class="pk-copilot-acc" name="pk-copilot-group">
+          <summary>Tính trả góp (/installment)</summary>
+          <form id="copilot-installment-form" method="post" action="/api/autosale/copilot/installment" class="pk-copilot-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <label for="inbox-ins-sku" class="sr-only">Chọn máy</label>
+            <select id="inbox-ins-sku" name="sku" {% if not copilot_has_stock %}disabled{% endif %}>
+              {% if copilot_has_stock %}
+                {% for it in sellable_items %}<option value="{{ it.sku }}">{{ it.model_name }} ({{ it.price_vnd|vnd }})</option>{% endfor %}
+              {% else %}
+                <option value="" selected>{{ 'Kho cũ (CATALOG_STALE)' if catalog_stale else 'Kho rỗng — chưa có máy CON_HANG' }}</option>
+              {% endif %}
+            </select>
+            <label for="inbox-ins-pct" style="font-size: 11.5px; color: var(--muted);">Trả trước (%)</label>
+            <input type="number" id="inbox-ins-pct" name="down_payment_pct" value="20" min="0" max="80" step="10" {% if not copilot_has_stock %}disabled{% endif %}>
+            <button type="submit" class="btn btn-primary btn-sm" {% if not copilot_has_stock %}disabled{% endif %}>Tính trả góp</button>
+          </form>
+          <pre id="copilot-installment-out" class="pre-box pk-copilot-pre" data-draft-state="idle" role="status" aria-live="polite">{% if catalog_stale %}Kho đang cũ (CATALOG_STALE).{% elif not sellable_items %}Kho rỗng (CON_HANG = 0).{% else %}Chọn máy và % trả trước.{% endif %}</pre>
+          <button type="button" class="btn btn-sm btn-block" style="margin-top: 4px;" data-copy-target="#copilot-installment-out" disabled>Sao chép nháp (Không tự gửi)</button>
+        </details>
+
+        <details class="pk-copilot-acc" name="pk-copilot-group">
+          <summary>Thu cũ lên đời (/tradein)</summary>
+          <form id="copilot-tradein-form" method="post" action="/api/autosale/copilot/tradein" class="pk-copilot-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <label for="inbox-ti-model" class="sr-only">Tên máy cũ</label>
+            <input type="text" id="inbox-ti-model" name="model_name" value="Dell Inspiron 3501" required>
+            <input type="hidden" name="cpu_tier" value="i5_gen10">
+            <input type="hidden" name="ram_gb" value="8">
+            <input type="hidden" name="ssd_gb" value="256">
+            <input type="hidden" name="condition" value="GOOD">
+            <label for="inbox-ti-target" class="sr-only">Máy muốn lên đời</label>
+            <select id="inbox-ti-target" name="target_sku">
+              <option value="">Chỉ tiếp nhận định giá thủ công</option>
+              {% if copilot_has_stock %}
+                {% for it in sellable_items %}<option value="{{ it.sku }}">{{ it.model_name }} ({{ it.price_vnd|vnd }})</option>{% endfor %}
+              {% endif %}
+            </select>
+            <button type="submit" class="btn btn-primary btn-sm">Tạo phiếu thu cũ</button>
+          </form>
+          <pre id="copilot-tradein-out" class="pre-box pk-copilot-pre" data-draft-state="idle" role="status" aria-live="polite">Tạo mẫu tiếp nhận cho Sale định giá thủ công.</pre>
+          <button type="button" class="btn btn-sm btn-block" style="margin-top: 4px;" data-copy-target="#copilot-tradein-out" disabled>Sao chép nháp (Không tự gửi)</button>
+        </details>
+      </div>
+    </details>
+  </aside>
 </section>
 
-<!-- Modal Xem lịch sử tin nhắn & Trả lời nhanh trong Bridge -->
+<!-- Modal Cấu hình kỹ thuật Chatwoot, Webhook & Ánh xạ kênh (Gom từ topbar/drawer cũ để giữ khung chat 100dvh) -->
+<dialog id="inbox-tech-config-dialog" class="modal-wide" closedby="any" aria-labelledby="inbox-tech-dialog-title">
+  <div class="dialog-body">
+    <div class="inline-row" style="justify-content: space-between; margin-block-end: 10px; gap: 10px; flex-wrap: wrap;">
+      <div>
+        <h2 id="inbox-tech-dialog-title" style="margin: 0; font-size: 16px;">Cấu hình kỹ thuật Chatwoot, Webhook &amp; Ánh xạ Inbox</h2>
+        <small style="color: var(--muted);">Đồng bộ 2 chiều, kiểm tra kết nối API Chatwoot và khai báo kênh Zalo / TikTok / Website.</small>
+      </div>
+      <div class="inline-row" style="gap: 6px; flex-wrap: wrap;">
+        <form method="post" action="/api/inbox/sync-chatwoot">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/inbox">
+          <button type="submit" class="btn btn-sm">Đồng bộ Chatwoot 2 chiều</button>
+        </form>
+        <form method="post" action="/api/inbox/test-chatwoot">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/inbox">
+          <button type="submit" class="btn btn-sm">Kiểm tra Chatwoot</button>
+        </form>
+        {% if chatwoot_base_url %}
+        <a id="open-chatwoot-link" href="{{ chatwoot_base_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">
+          Mở Chatwoot (Tab mới) ↗
+        </a>
+        {% else %}
+        <a href="/settings" class="btn btn-primary btn-sm">Cấu hình Chatwoot</a>
+        {% endif %}
+        <form method="dialog"><button type="submit" class="btn btn-sm">Đóng</button></form>
+      </div>
+    </div>
+
+    {% if not chatwoot_api_configured %}
+    <div id="chatwoot-config-status" class="alert alert-warn" role="status">
+      <div>
+        <strong>Chưa cấu hình Chatwoot</strong> (thiếu <code>CHATWOOT_API_ACCESS_TOKEN</code>).
+        Mở <a href="/settings">Cài đặt (Settings)</a> để nhập API Access Token, sau đó bấm <strong>Kiểm tra Chatwoot</strong>.
+      </div>
+    </div>
+    {% else %}
+    <div id="chatwoot-config-status" class="alert alert-info" role="status">
+      <div>
+        <strong>Đã cấu hình</strong> thông số API Chatwoot (Account #{{ chatwoot_account_id }} · chưa xác minh tự động khi tải trang).
+        Webhook: <code>{{ webhook_url_hint }}</code>
+      </div>
+    </div>
+    {% endif %}
+
+    <div class="cards-grid-3" style="margin-top: 12px;">
+      <article class="step-card">
+        <div class="step-head">
+          <span class="step-num">MESSENGER</span>
+          <span class="badge badge-neutral">ID mẫu #101–#105 (chưa xác minh)</span>
+        </div>
+        <h3 class="step-title">Facebook Cá nhân (Sale)</h3>
+        <p class="step-body">Bấm "Đồng bộ Chatwoot 2 chiều" ở trên để tự tạo &amp; gắn Inbox thật trên Chatwoot.</p>
+      </article>
+
+      <article class="step-card">
+        <div class="step-head">
+          <span class="step-num">FANPAGE / PANCAKE</span>
+          <span class="badge badge-neutral">ID mẫu #100 (chưa xác minh)</span>
+        </div>
+        <h3 class="step-title">Fanpage &amp; Pancake CitiLap</h3>
+        <p class="step-body">Đồng bộ tự động các trang Pancake / Fanpage về Chatwoot để Sale và AI cùng trực.</p>
+      </article>
+
+      <article class="step-card">
+        <div class="step-head">
+          <span class="step-num">ĐA KÊNH</span>
+          <span class="badge badge-neutral">
+            {% if omnichannel_accounts %}{{ omnichannel_accounts|length }} ánh xạ đã lưu (chưa xác minh){% else %}Chưa khai báo kênh{% endif %}
+          </span>
+        </div>
+        <h3 class="step-title">Zalo · TikTok · Website</h3>
+        {% if omnichannel_accounts %}
+        <div style="font-size: 12px; margin-bottom: 8px; display: flex; flex-direction: column; gap: 4px;">
+          {% for oa in omnichannel_accounts %}
+          <div class="inline-row" style="justify-content: space-between;">
+            <span><code>{{ oa.channel_type }}</code> · {{ oa.name or oa.id }} (#{{ oa.chatwoot_inbox_id }})</span>
+            <form method="post" action="/api/inbox/channels/{{ oa.id }}/delete">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/inbox">
+              <button type="submit" class="btn btn-sm" style="padding: 1px 6px; font-size: 11px;">Gỡ</button>
+            </form>
+          </div>
+          {% endfor %}
+        </div>
+        {% endif %}
+        <details>
+          <summary style="cursor: pointer; font-weight: 600; font-size: 12px;">+ Gán Inbox Zalo / TikTok / Website</summary>
+          <form method="post" action="/api/inbox/channels/add" style="margin-top: 8px; display: flex; flex-direction: column; gap: 6px;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="redirect_to" value="/inbox">
+            <label for="omni-channel-type" class="sr-only">Nền tảng</label>
+            <select id="omni-channel-type" name="channel_type" required>
+              <option value="ZALO">Zalo</option>
+              <option value="TIKTOK">TikTok</option>
+              <option value="WEBSITE">Website</option>
+            </select>
+            <label for="omni-channel-name" class="sr-only">Tên hiển thị</label>
+            <input type="text" id="omni-channel-name" name="name" placeholder="Tên kênh (VD: Zalo CitiLap)" required>
+            <label for="omni-inbox-id" class="sr-only">Chatwoot Inbox ID</label>
+            <input type="number" id="omni-inbox-id" name="chatwoot_inbox_id" min="1" placeholder="Chatwoot Inbox ID" required>
+            <button type="submit" class="btn btn-primary btn-sm">Lưu kênh</button>
+          </form>
+        </details>
+      </article>
+    </div>
+  </div>
+</dialog>
+
+<!-- Modal Quản lý Gợi ý Trả lời nhanh bằng dấu "/" (Kiểu Pancake) -->
+<dialog id="quick-reply-dialog" class="modal-wide" closedby="any" aria-labelledby="qr-dialog-title">
+  <div class="dialog-body">
+    <div class="inline-row" style="justify-content: space-between; margin-block-end: 10px;">
+      <div>
+        <h2 id="qr-dialog-title" style="margin: 0;">Mẫu trả lời nhanh bằng phím <code>/</code></h2>
+        <small style="color: var(--muted);">Gõ <code>/phimtat</code> trong ô chat để chèn nhanh · Hỗ trợ biến <code>{ten_khach}</code> · Gõ <code>/kho tên-máy</code> để chèn giá chuẩn kho.</small>
+      </div>
+      <form method="dialog"><button type="submit" class="btn btn-sm">Đóng</button></form>
+    </div>
+
+    <form id="qr-save-form" method="post" action="/api/inbox/quick-replies" class="form-grid" style="padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-subtle); margin-block-end: 12px;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="redirect_to" value="/inbox">
+      <div class="field">
+        <label for="qr-shortcut-inp">Phím gõ tắt (không cần dấu /)</label>
+        <input
+          type="text"
+          id="qr-shortcut-inp"
+          name="shortcut"
+          placeholder="VD: diachi, baohanh, stk"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+          required
+        >
+      </div>
+      <div class="field">
+        <label for="qr-title-inp">Tiêu đề gợi nhớ</label>
+        <input type="text" id="qr-title-inp" name="title" placeholder="VD: Địa chỉ Showroom & Giờ mở cửa" required>
+      </div>
+      <div class="field">
+        <label for="qr-cat-inp">Nhóm</label>
+        <select id="qr-cat-inp" name="category">
+          <option value="CHINH_SACH">Chính sách &amp; Địa chỉ</option>
+          <option value="THANH_TOAN">Thanh toán &amp; Ship COD</option>
+          <option value="CHOT_DON">Tư vấn &amp; Chốt đơn</option>
+          <option value="CHAM_SOC">Chăm sóc khách</option>
+        </select>
+      </div>
+      <div class="field" style="grid-column: 1 / -1;">
+        <label for="qr-body-inp">Nội dung câu trả lời (dùng <code>{ten_khach}</code> để tự điền tên khách — không gõ cứng giá tiền)</label>
+        <textarea id="qr-body-inp" name="body_text" rows="2" placeholder="Dạ chào {ten_khach}, bên em..." required></textarea>
+      </div>
+      <div class="inline-row" style="grid-column: 1 / -1; justify-content: flex-end;">
+        <button type="submit" class="btn btn-primary btn-sm">Lưu mẫu gõ tắt /</button>
+      </div>
+    </form>
+
+    <div class="qr-manager-list" id="qr-manager-list">
+      {% for qr in quick_replies %}
+      <div class="qr-manager-item">
+        <div style="flex: 1; min-inline-size: 0;">
+          <div class="inline-row" style="gap: 6px;">
+            <code>/{{ qr.shortcut }}</code>
+            <strong>{{ qr.title }}</strong>
+            <span class="badge badge-neutral">{{ qr.category }}</span>
+          </div>
+          <div style="font-size: 12px; color: var(--muted); margin-block-start: 3px; white-space: pre-wrap;">{{ qr.body_text }}</div>
+        </div>
+        <div class="inline-row" style="gap: 6px;">
+          <button
+            type="button"
+            class="btn btn-sm"
+            data-insert-qr-body="{{ qr.body_text }}"
+          >Chèn vào chat</button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            data-edit-qr
+            data-qr-shortcut="{{ qr.shortcut }}"
+            data-qr-title="{{ qr.title }}"
+            data-qr-cat="{{ qr.category }}"
+            data-qr-body="{{ qr.body_text }}"
+          >Sửa</button>
+          <form method="post" action="/api/inbox/quick-replies/{{ qr.id }}/delete">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-danger btn-sm">Xóa</button>
+          </form>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+</dialog>
+
+<!-- Modal Kho Ảnh Theo Thư Mục (Kiểu Pancake — Dùng chung cho Hộp chat & Đăng bài) -->
+<dialog id="media-library-dialog" class="modal-wide" closedby="any" aria-labelledby="media-dialog-title" data-csrf="{{ csrf_token }}">
+  <div class="dialog-body">
+    <div class="inline-row" style="justify-content: space-between; margin-block-end: 10px;">
+      <div>
+        <h2 id="media-dialog-title" style="margin: 0;">Kho Ảnh Theo Thư Mục</h2>
+        <small style="color: var(--muted);">Quản lý ảnh thật laptop, showroom &amp; feedback theo thư mục · Bấm 1 chạm để đính kèm vào Chat hoặc Bài đăng.</small>
+      </div>
+      <form method="dialog"><button type="submit" class="btn btn-sm">Đóng</button></form>
+    </div>
+
+    <div class="media-lib-layout">
+      <div class="media-lib-sidebar">
+        <div class="pk-crm-label">Thư mục ảnh</div>
+        <div id="media-folder-list" class="media-folder-list">
+          <button type="button" class="media-folder-btn is-active" data-media-folder="ALL">Tất cả ảnh ({{ media_total_assets }})</button>
+          {% for fld in media_folders %}
+          <button type="button" class="media-folder-btn" data-media-folder="{{ fld.id }}">
+            <span class="brain-cat-dot" style="background: {{ fld.color }};"></span>
+            <span style="flex: 1; text-align: start;">{{ fld.name }}</span>
+            <small>{{ fld.count }}</small>
+          </button>
+          {% endfor %}
+        </div>
+
+        <form id="media-new-folder-form" style="margin-block-start: 10px; display: flex; flex-direction: column; gap: 6px;">
+          <label for="media-new-folder-name" class="visually-hidden">Tên thư mục mới</label>
+          <input type="text" id="media-new-folder-name" name="name" placeholder="+ Tên thư mục mới..." style="padding: 5px 8px; font-size: 12px;" required>
+          <button type="submit" class="btn btn-sm">Tạo thư mục</button>
+        </form>
+      </div>
+
+      <div class="media-lib-main">
+        <div class="media-upload-bar">
+          <form id="media-upload-form" enctype="multipart/form-data" class="inline-row" style="gap: 8px; flex: 1;">
+            <input type="hidden" id="media-upload-folder-id" name="folder_id" value="{{ media_folders[0].id if media_folders else '' }}">
+            <label for="media-upload-files" class="btn btn-primary btn-sm" style="cursor: pointer;">
+              + Tải ảnh lên thư mục
+            </label>
+            <input type="file" id="media-upload-files" name="files" accept="image/png,image/jpeg,image/webp" multiple class="visually-hidden">
+            <label for="media-upload-sku" class="visually-hidden">Gắn mã SKU (tùy chọn)</label>
+            <input
+              type="text"
+              id="media-upload-sku"
+              name="sku"
+              placeholder="Gắn mã SKU (tùy chọn)"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              style="inline-size: 150px; padding: 5px 8px; font-size: 12px;"
+            >
+            <span id="media-upload-status" role="status" aria-live="polite" style="font-size: 12px; color: var(--muted);"></span>
+          </form>
+
+          <search>
+            <label for="media-search-inp" class="visually-hidden">Tìm ảnh</label>
+            <input
+              type="search"
+              id="media-search-inp"
+              placeholder="Tìm tên ảnh hoặc mã SKU..."
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              style="inline-size: 190px; padding: 5px 8px; font-size: 12px;"
+            >
+          </search>
+        </div>
+
+        <div id="media-assets-grid" class="media-assets-grid">
+          <p style="color: var(--muted); font-size: 12.5px;">Chọn thư mục hoặc bấm "+ Tải ảnh lên thư mục" để thêm ảnh thật máy.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<!-- Modal Tạo Phiếu Giữ Máy & Đặt Cọc VietQR Động (Chuẩn EMVCo NAPAS 247) -->
+<dialog id="vietqr-deposit-dialog" class="modal-wide" closedby="any" aria-labelledby="vietqr-dialog-title">
+  <div class="dialog-body">
+    <div class="inline-row" style="justify-content: space-between; margin-block-end: 10px;">
+      <div>
+        <h1 id="vietqr-dialog-title" style="margin: 0; font-size: 17px;">Tạo Phiếu Giữ Máy &amp; Mã QR Đặt Cọc VietQR</h1>
+        <small style="color: var(--muted);">Kiểm giá chuẩn <code>CatalogAdapter</code> · Tự gắn nội dung chuyển khoản <code>COC SKU SDT</code> · <a href="/settings#set-vietqr-heading">Cài đặt STK mặc định ↗</a></small>
+      </div>
+      <form method="dialog"><button type="submit" class="btn btn-sm">Đóng</button></form>
+    </div>
+
+    <div class="vietqr-preview-layout">
+      <form id="vietqr-deposit-form" method="post" action="" class="form-grid" style="align-items: end;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field" style="grid-column: 1 / -1;">
+          <label for="vietqr-sku-sel">Mẫu laptop giữ cho khách (Chỉ hiện máy <code>CON_HANG</code>)</label>
+          <select id="vietqr-sku-sel" name="sku" required>
+            {% for it in sellable_items %}
+              <option value="{{ it.sku }}">{{ it.model_name }} ({{ it.sku }} — {{ it.price_vnd|vnd }})</option>
+            {% else %}
+              <option value="">Kho hiện chưa có máy CON_HANG</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label for="vietqr-amount-inp">Số tiền đặt cọc (VNĐ)</label>
+          <input
+            type="text"
+            inputmode="numeric"
+            id="vietqr-amount-inp"
+            name="deposit_amount_vnd"
+            value="500000"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            required
+          >
+        </div>
+        <div class="field">
+          <label for="vietqr-bank-sel">Ngân hàng nhận (NAPAS 247)</label>
+          <select id="vietqr-bank-sel" name="bank_bin">
+            {% for b in vietqr_banks %}
+              <option value="{{ b.bin }}" {% if vietqr_config.bank_bin == b.bin %}selected{% endif %}>{{ b.short_name }} ({{ b.bin }})</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label for="vietqr-acc-no">Số tài khoản nhận cọc (Lưu cho lần sau)</label>
+          <input
+            type="text"
+            inputmode="numeric"
+            id="vietqr-acc-no"
+            name="account_no"
+            value="{{ vietqr_config.account_no }}"
+            placeholder="Nhập số tài khoản CitiLap..."
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            required
+          >
+        </div>
+        <div class="field">
+          <label for="vietqr-acc-name">Chủ tài khoản (Không dấu)</label>
+          <input
+            type="text"
+            id="vietqr-acc-name"
+            name="account_name"
+            value="{{ vietqr_config.account_name }}"
+            autocorrect="off"
+            autocapitalize="characters"
+            spellcheck="false"
+            required
+          >
+        </div>
+        <div class="inline-row" style="grid-column: 1 / -1; gap: 6px;">
+          <button type="button" class="btn btn-sm" data-vietqr-preset="200000">Cọc 200k</button>
+          <button type="button" class="btn btn-sm" data-vietqr-preset="500000">Cọc 500k</button>
+          <button type="button" class="btn btn-sm" data-vietqr-preset="1000000">Cọc 1 triệu</button>
+          <button type="submit" class="btn btn-primary btn-sm" style="margin-inline-start: auto;">Sinh mã VietQR</button>
+        </div>
+        <div id="vietqr-status-msg" role="status" aria-live="polite" style="grid-column: 1 / -1; font-size: 12px; color: var(--muted);"></div>
+      </form>
+
+      <div style="display: flex; flex-direction: column; gap: 8px; align-items: center;">
+        <img
+          id="vietqr-result-img"
+          src=""
+          alt="Phiếu đặt cọc VietQR CitiLap"
+          width="260"
+          height="300"
+          loading="lazy"
+          style="inline-size: 100%; max-inline-size: 260px; block-size: auto; border-radius: var(--radius-sm); border: 1px solid var(--border);"
+          hidden
+        >
+        <button type="button" id="vietqr-attach-chat-btn" class="btn btn-ok btn-sm btn-block" hidden>
+          Đính kèm Phiếu QR + Lời nhắn vào Chat
+        </button>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<!-- Modal Xem nhanh & Trả lời dự phòng -->
 <dialog id="conv-messages-dialog" closedby="any" aria-labelledby="conv-modal-title" style="max-width: 640px; width: 92vw;">
   <div class="dialog-body">
     <div class="inline-row" style="justify-content: space-between; margin-bottom: 8px;">
@@ -450,12 +1030,31 @@ TikTok · Website){% endblock %}
     </div>
     <form id="conv-modal-reply-form" method="post" action="" style="display: flex; flex-direction: column; gap: 8px;">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <label for="conv-modal-reply-input" style="font-size: 12.5px; font-weight: 600;">Gửi trả lời với tư cách Sale (tự khóa AI &amp; xếp hàng gửi)</label>
-      <textarea id="conv-modal-reply-input" name="reply_text" rows="2" placeholder="Nhập câu trả lời tư vấn khách..." required></textarea>
+      <label for="conv-modal-reply-input" style="font-size: 12.5px; font-weight: 600;">Trả lời với tư cách Sale</label>
+      <textarea id="conv-modal-reply-input" name="reply_text" rows="2" placeholder="Nhập câu trả lời..." required></textarea>
       <div class="inline-row" style="justify-content: flex-end;">
         <button type="submit" id="conv-modal-submit-btn" class="btn btn-primary btn-sm" disabled>Gửi tin nhắn Sale</button>
       </div>
     </form>
+  </div>
+</dialog>
+
+<!-- Lightbox xem ảnh phóng to ngay trong khung chat (Kiểu Javis OS) -->
+<dialog id="pk-image-lightbox" class="pk-lightbox-dialog" closedby="any" aria-label="Xem ảnh phóng to">
+  <div class="pk-lightbox-body">
+    <div class="inline-row" style="justify-content: space-between; gap: 10px; inline-size: 100%;">
+      <strong id="pk-lightbox-caption" style="font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">Ảnh đính kèm</strong>
+      <div class="inline-row" style="gap: 6px; flex: none;">
+        <button type="button" id="pk-lightbox-prev" class="btn btn-sm" aria-label="Ảnh trước">← Trước</button>
+        <button type="button" id="pk-lightbox-next" class="btn btn-sm" aria-label="Ảnh tiếp theo">Tiếp →</button>
+        <button type="button" id="pk-lightbox-zoom" class="btn btn-sm" aria-pressed="false" title="Phóng to / thu nhỏ ảnh để soi chi tiết máy">🔍 Phóng to 2x</button>
+        <a id="pk-lightbox-open-raw" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-sm">Mở ảnh gốc ↗</a>
+        <form method="dialog"><button type="submit" class="btn btn-sm">Đóng</button></form>
+      </div>
+    </div>
+    <div class="pk-lightbox-stage">
+      <img id="pk-lightbox-img" src="" alt="Ảnh phóng to" loading="lazy">
+    </div>
   </div>
 </dialog>
 {% endblock %}

@@ -724,3 +724,20 @@ def test_pg_no_deadlock_between_authorize_dispatch_and_sync_account_fk(
     assert not th_auth.is_alive()
     assert not auth_errors
     assert len(auth_outcomes) == 1
+
+
+@pytest.mark.parametrize("autonomous_send", [True, False])
+def test_postgres_care_force_serializes(pg_session_factory, autonomous_send):
+    from test_ci08a_care_queue_truth import test_concurrent_care_force_creates_one_dispatch as check
+
+    _engine, factory = pg_session_factory
+    with factory() as session:
+        check(session, autonomous_send)
+
+
+def test_postgres_care_cancel_and_force_serialize(pg_session_factory):
+    from test_ci08b_care_cancel_dispatch import test_cancel_and_force_queue_serialize_without_leaving_pending_dispatch as check
+
+    _engine, factory = pg_session_factory
+    with factory() as session:
+        check(session)

@@ -1,204 +1,340 @@
 {% extends "base.html" %}
 {% block title %}Trung tâm AI Tự chủ &amp; AUTO Sale — CitiLap Auto{% endblock %}
 {% block page_title %}Trung tâm AI Tự chủ &amp; AUTO Sale v2.0{% endblock %}
-{% block page_subtitle %}AI Giám đốc điều phối tool tự chủ · Khớp ngược kho máy · Spec-Card ảnh · Follow-up 24h/72h · Market Radar · Sale Copilot · Bộ nhớ Pancake{% endblock %}
+{% block page_subtitle %}AI Giám đốc điều phối tool · Market Radar &amp; QA · Khớp ngược kho · Follow-up &amp; 3N/6T · Sale Copilot · Spec-Card · Bộ nhớ Pancake{% endblock %}
 
 {% block content %}
-  <!-- Thanh điều hướng 8 phân hệ AUTO Sale -->
-  <nav class="tabs-bar" aria-label="Phân hệ AI Tự chủ">
-    <a href="/ai-hub?tab=director" class="tab-pill {{ 'active' if active_tab == 'director' else '' }}">
-      AI Giám đốc ({{ decisions|length }})
-    </a>
-    <a href="/ai-hub?tab=reverse" class="tab-pill {{ 'active' if active_tab == 'reverse' else '' }}">
-      Khớp ngược Kho ({{ reverse_matches|length }})
-    </a>
-    <a href="/ai-hub?tab=radar" class="tab-pill {{ 'active' if active_tab == 'radar' else '' }}">
-      Market Radar &amp; ROI
-    </a>
-    <a href="/ai-hub?tab=speccard" class="tab-pill {{ 'active' if active_tab == 'speccard' else '' }}">
-      Spec-Card Ảnh
-    </a>
-    <a href="/ai-hub?tab=copilot" class="tab-pill {{ 'active' if active_tab == 'copilot' else '' }}">
-      Sale Copilot
-    </a>
-    <a href="/ai-hub?tab=followup" class="tab-pill {{ 'active' if active_tab == 'followup' else '' }}">
-      Follow-up ({{ followups|length }})
-    </a>
-    <a href="/ai-hub?tab=memory" class="tab-pill {{ 'active' if active_tab == 'memory' else '' }}">
-      Bộ nhớ Pancake ({{ kb_examples|length }})
-    </a>
-    <a href="/ai-hub?tab=schedules" class="tab-pill {{ 'active' if active_tab == 'schedules' else '' }}">
-      Lịch giờ làm Sale
-    </a>
-  </nav>
+  <!-- Command Bar với 3 nhóm chức năng gọn gàng -->
+  <section class="aihub-command-bar card" aria-label="Điều hướng phân hệ AI Tự chủ">
+    <div class="aihub-command-top">
+      <div class="inline-row" style="gap: 8px; flex-wrap: wrap;">
+        <span class="badge {{ 'badge-ok' if autonomy_level == 'FULL_AUTO' else 'badge-info' }}">
+          Quyền AI: {{ autonomy_level }}
+        </span>
+        {% if proposed_decisions_count %}
+        <span class="badge badge-warn">{{ proposed_decisions_count }} đề xuất chờ duyệt</span>
+        {% endif %}
+      </div>
+      <div class="inline-row" style="gap: 8px; flex-wrap: wrap;">
+        <a href="/inbox" class="btn btn-sm">Mở Hộp chat</a>
+        <a href="/brain" class="btn btn-sm btn-primary">Mở Bộ não Second Brain →</a>
+      </div>
+    </div>
+
+    <nav class="aihub-nav-groups" aria-label="Phân hệ AI Tự chủ">
+      <div class="aihub-nav-group">
+        <span class="aihub-group-label">Điều hành</span>
+        <a href="/ai-hub?tab=director" class="tab-pill {{ 'active' if active_tab == 'director' else '' }}">
+          AI Giám đốc ({{ decisions_total_count }})
+        </a>
+        <a href="/ai-hub?tab=radar" class="tab-pill {{ 'active' if active_tab == 'radar' else '' }}">
+          Market Radar &amp; ROI
+        </a>
+        <a href="/ai-hub?tab=qa" class="tab-pill {{ 'active' if active_tab == 'qa' else '' }}">
+          AI QA Coach ({{ qa_avg_score }}/100)
+        </a>
+      </div>
+
+      <div class="aihub-nav-group">
+        <span class="aihub-group-label">Chăm khách</span>
+        <a href="/ai-hub?tab=reverse" class="tab-pill {{ 'active' if active_tab == 'reverse' else '' }}">
+          Khớp ngược Kho
+        </a>
+        <a href="/ai-hub?tab=followup" class="tab-pill {{ 'active' if active_tab == 'followup' else '' }}">
+          Follow-up ({{ followups_total_count }})
+        </a>
+        <a href="/ai-hub?tab=retention" class="tab-pill {{ 'active' if active_tab == 'retention' else '' }}">
+          Chăm sóc 3N/6T ({{ retention_total_count }})
+        </a>
+      </div>
+
+      <div class="aihub-nav-group">
+        <span class="aihub-group-label">Công cụ Sale</span>
+        <a href="/ai-hub?tab=copilot" class="tab-pill {{ 'active' if active_tab == 'copilot' else '' }}">
+          Sale Copilot
+        </a>
+        <a href="/ai-hub?tab=speccard" class="tab-pill {{ 'active' if active_tab == 'speccard' else '' }}">
+          Spec-Card Ảnh
+        </a>
+        <a href="/ai-hub?tab=memory" class="tab-pill {{ 'active' if active_tab == 'memory' else '' }}">
+          Bộ nhớ Pancake ({{ kb_examples_total_count }})
+        </a>
+        <a href="/ai-hub?tab=schedules" class="tab-pill {{ 'active' if active_tab == 'schedules' else '' }}">
+          Lịch giờ làm Sale
+        </a>
+      </div>
+    </nav>
+  </section>
 
   {% if active_tab == 'director' %}
-  <!-- ==================== TAB 1: AI AUTONOMOUS SALES DIRECTOR ==================== -->
-  <section class="card" aria-labelledby="ai-director-heading">
-    <div class="card-header">
-      <div>
-        <h2 id="ai-director-heading" class="card-title">AI Giám đốc Kinh doanh Tự chủ (Tool-Use Brain)</h2>
-        <p class="card-desc">
-          Giao mục tiêu để AI tự phân tích kho máy, khớp khách cũ, lên lịch hỏi thăm, tạo Spec-Card, tối ưu Group ROI và báo cáo Telegram.
-          Mọi quyết định đều tuân thủ Truth Guardrail &amp; chốt an toàn <code>STOP_ALL</code>.
-        </p>
+  {% if needs_you_cards or waiting_cards %}
+  <section class="card" aria-label="Việc cần bạn và đang chờ">
+    {% if needs_you_cards %}
+    <div style="margin-bottom: {{ '14px' if waiting_cards else '0' }};">
+      <div class="card-header" style="margin-bottom: 10px;">
+        <div>
+          <h2 class="card-title">Cần bạn quyết định ({{ needs_you_cards|length }})</h2>
+          <p class="card-desc">Bấm xử lý trực tiếp ngay trên thẻ — không cần tìm trong bảng nhật ký bên dưới.</p>
+        </div>
       </div>
-      <span class="badge {{ 'badge-ok' if autonomy_level == 'FULL_AUTO' else 'badge-info' }}">
-        Quyền AI: {{ autonomy_level }}
-      </span>
-    </div>
-
-    <form method="post" action="/api/ai-director/run" class="form-grid" style="align-items: end;">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <input type="hidden" name="redirect_to" value="/ai-hub?tab=director">
-
-      <div class="field" style="grid-column: 1 / -1;">
-        <label for="director-goal">Mục tiêu / Chỉ đạo cho AI Giám đốc</label>
-        <input
-          type="text"
-          id="director-goal"
-          name="goal"
-          value="Phân tích kho máy hôm nay, tìm lại khách cũ khớp máy sẵn kho để tạo nháp hỏi thăm, lên lịch follow-up 24h/72h và báo cáo chủ shop"
-          required
-        >
-      </div>
-
-      <div class="field">
-        <label for="director-level">Mức độ trao quyền tự chủ cho AI</label>
-        <select id="director-level" name="autonomy_level">
-          <option value="ADVISORY" {% if autonomy_level == 'ADVISORY' %}selected{% endif %}>ADVISORY — AI phân tích &amp; đề xuất, chủ shop bấm duyệt từng lệnh</option>
-          <option value="SEMI_AUTO" {% if autonomy_level == 'SEMI_AUTO' %}selected{% endif %}>SEMI_AUTO — AI tự chạy phân tích, khớp kho, tạo nháp &amp; Spec-Card</option>
-          <option value="FULL_AUTO" {% if autonomy_level == 'FULL_AUTO' %}selected{% endif %}>FULL_AUTO — AI tự chủ toàn phần (tự lên hàng đợi gửi &amp; tối ưu Group)</option>
-        </select>
-      </div>
-
-      <div class="inline-row">
-        <button type="submit" class="btn btn-primary">Chạy AI Giám đốc Phân tích &amp; Điều phối ngay</button>
-      </div>
-    </form>
-  </section>
-
-  {% if automation_jobs %}
-  <section class="card" aria-labelledby="ai-automation-heading">
-    <div class="card-header">
-      <div>
-        <h2 id="ai-automation-heading" class="card-title">Lịch Tự chạy Nền (Opt-in · Mặc định Thủ công)</h2>
-        <p class="card-desc">Chỉ chạy khi chủ shop chủ động bật opt-in trong cấu hình và worker đang bật. Mọi claim lỗi/mơ hồ (<code>RUNNING</code>/<code>UNCERTAIN</code>) dừng lại chờ đối soát, không tự replay.</p>
-      </div>
-    </div>
-    <div class="table-wrapper">
-      <table>
-        <thead><tr><th>Tác vụ</th><th>Chế độ</th><th>Chu kỳ</th><th>Trạng thái</th><th>Chạy gần nhất / Kế tiếp</th><th>Lỗi &amp; Đối soát</th></tr></thead>
-        <tbody>
-          {% for job in automation_jobs %}
-          <tr>
-            <td>
-              <code>{{ job.job_name }}</code>
-              {% if job.run_token %}<br><small style="color: var(--muted);">token: <code>{{ job.run_token }}</code></small>{% endif %}
-            </td>
-            <td><span class="badge {{ 'badge-ok' if job.enabled else 'badge-neutral' }}">{{ job.mode_label }}</span></td>
-            <td>{{ job.interval_seconds }}s</td>
-            <td><span class="badge {{ 'badge-danger' if job.status in ['UNCERTAIN', 'FAILED'] else ('badge-warn' if job.status == 'RUNNING' else 'badge-info') }}">
-              {% if job.status == 'IDLE' %}Sẵn sàng (IDLE){% elif job.status == 'RUNNING' %}Đang chạy (RUNNING){% elif job.status == 'UNCERTAIN' %}Mơ hồ — Cần đối soát (UNCERTAIN){% elif job.status == 'FAILED' %}Lỗi lần trước (FAILED){% else %}{{ job.status }}{% endif %}
-            </span></td>
-            <td>
-              <small>
-                Bắt đầu: {{ job.last_started_at or '—' }}<br>
-                Hoàn tất: {{ job.last_finished_at or 'Chưa chạy' }}<br>
-                Kế tiếp: {{ job.next_due_at or '—' }}
-              </small>
-            </td>
-            <td>
-              {% if job.last_error %}<div style="color: var(--danger-text); font-size: 12px; margin-bottom: 4px;">{{ job.last_error[:120] }}</div>{% endif %}
-              {% if job.needs_reconcile or job.status == 'FAILED' %}
-              <form method="post" action="/api/autosale/automation/{{ job.job_name }}/reconcile" style="display:flex; flex-direction:column; gap:6px; max-inline-size:320px;">
+      <div class="javis-cards-grid">
+        {% for c in needs_you_cards %}
+        <article class="javis-action-card is-needs-you">
+          <div class="javis-action-head">
+            <span>{{ c.title }}</span>
+            <span class="javis-action-age">Đã chờ {{ c.wait_text }}</span>
+          </div>
+          <p class="javis-action-body">{{ c.body }}</p>
+          <div class="javis-action-foot">
+            <code>{{ c.tool_name }}</code>
+            {% if c.kind == 'decision' %}
+            <div class="inline-row" style="gap: 6px;">
+              <form method="post" action="/api/ai-director/decisions/{{ c.id }}/approve">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="redirect_to" value="/ai-hub?tab=director">
-                <input type="hidden" name="expected_run_token" value="{{ job.run_token or '' }}">
-                <label style="font-size:11px; color: var(--muted); display:flex; gap:6px; align-items:flex-start;">
-                  <input type="checkbox" name="owner_acknowledged" value="true" required>
-                  <span>Tôi đã kiểm tra tiến trình/kết quả thực tế; thao tác này chỉ mở lịch chạy mới sau đối soát, KHÔNG retry mù các tác vụ gửi <code>UNCERTAIN</code>.</span>
-                </label>
-                <small style="color: var(--warn-text, #f59e0b); font-size:11px;">Chỉ được đối soát khi đã tắt opt-in tác vụ này <strong>VÀ</strong> đã bật <code>STOP_ALL</code>.</small>
-                <button type="submit" class="btn btn-sm">Đối soát &amp; Mở lịch mới (IDLE)</button>
+                <button type="submit" class="btn btn-ok btn-sm">Duyệt &amp; Chạy</button>
               </form>
-              {% else %}—{% endif %}
-            </td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
-  </section>
-  {% endif %}
-
-  <section class="card" aria-labelledby="ai-decisions-heading">
-    <div class="card-header">
-      <div>
-        <h2 id="ai-decisions-heading" class="card-title">Nhật ký Quyết định &amp; Thực thi Tool của AI ({{ decisions|length }})</h2>
-        <p class="card-desc">
-          {% if proposed_decisions_count %}
-            Có <strong>{{ proposed_decisions_count }}</strong> đề xuất đang chờ chủ shop duyệt thực thi.
-          {% else %}
-            Minh bạch 100% lý do và kết quả từng tool AI đã gọi.
-          {% endif %}
-        </p>
+              <form method="post" action="/api/ai-director/decisions/{{ c.id }}/reject">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="redirect_to" value="/ai-hub?tab=director">
+                <button type="submit" class="btn btn-sm">Bỏ qua</button>
+              </form>
+            </div>
+            {% else %}
+            <a href="#ai-automation-heading" class="btn btn-sm">Xem đối soát ↓</a>
+            {% endif %}
+          </div>
+        </article>
+        {% endfor %}
       </div>
     </div>
+    {% endif %}
 
-    {% if decisions %}
-    <div tabindex="0" role="region" aria-labelledby="ai-decisions-heading" class="table-wrapper">
-      <table>
-        <thead>
-          <tr>
-            <th>Thời gian &amp; Chu kỳ</th>
-            <th>Tool AI gọi</th>
-            <th>Lý do phân tích</th>
-            <th>Trạng thái</th>
-            <th>Phê duyệt</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for d in decisions %}
-          <tr>
-            <td data-label="Thời gian">
-              <code>{{ d.created_at.strftime('%H:%M %d/%m') if d.created_at else '—' }}</code><br>
-              <small style="color: var(--muted);">{{ d.execution_mode }}</small>
-            </td>
-            <td data-label="Tool"><code>{{ d.tool_name }}</code></td>
-            <td data-label="Lý do"><div style="max-inline-size: 360px;">{{ d.reasoning }}</div></td>
-            <td data-label="Trạng thái">
-              <span class="badge {{ 'badge-ok' if d.status in ['EXECUTED', 'APPROVED'] else ('badge-warn' if d.status in ['PROPOSED', 'EXECUTING'] else 'badge-danger') }}">
-                {% if d.status == 'EXECUTED' %}Đã thực thi{% elif d.status == 'APPROVED' %}Đã duyệt{% elif d.status == 'PROPOSED' %}Chờ duyệt{% elif d.status == 'EXECUTING' %}Đang chạy{% elif d.status == 'REJECTED' %}Đã từ chối{% elif d.status == 'UNCERTAIN' %}Mơ hồ (UNCERTAIN){% elif d.status == 'FAILED' %}Thất bại{% else %}{{ d.status }}{% endif %}
-              </span>
-            </td>
-            <td data-label="Phê duyệt">
-              {% if d.status == 'PROPOSED' %}
-              <div class="inline-row" style="gap: 6px;">
-                <form method="post" action="/api/ai-director/decisions/{{ d.id }}/approve">
-                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                  <input type="hidden" name="redirect_to" value="/ai-hub?tab=director">
-                  <button type="submit" class="btn btn-ok btn-sm">Duyệt &amp; Chạy</button>
-                </form>
-                <form method="post" action="/api/ai-director/decisions/{{ d.id }}/reject">
-                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                  <input type="hidden" name="redirect_to" value="/ai-hub?tab=director">
-                  <button type="submit" class="btn btn-sm">Từ chối</button>
-                </form>
-              </div>
-              {% else %}
-                —
-              {% endif %}
-            </td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
+    {% if waiting_cards %}
+    <div>
+      <div class="card-header" style="margin-bottom: 8px;">
+        <div>
+          <h2 class="card-title" style="font-size: 14px;">Đang chờ tự chạy ({{ waiting_cards|length }})</h2>
+        </div>
+      </div>
+      <div class="javis-cards-grid">
+        {% for w in waiting_cards %}
+        <article class="javis-action-card is-waiting">
+          <div class="javis-action-head">
+            <span>{{ w.title }}</span>
+            <span class="javis-action-age">{{ w.wait_text }}</span>
+          </div>
+          <p class="javis-action-body" style="color: var(--muted);">{{ w.reason }}</p>
+        </article>
+        {% endfor %}
+      </div>
     </div>
-    {% else %}
-      <p class="card-desc">Chưa có chu kỳ AI Giám đốc nào. Bấm nút <strong>Chạy AI Giám đốc Phân tích &amp; Điều phối ngay</strong> ở trên để bắt đầu.</p>
     {% endif %}
   </section>
+  {% endif %}
+  <!-- ==================== TAB 1: AI AUTONOMOUS SALES DIRECTOR (2-COLUMN STUDIO) ==================== -->
+  <div class="aihub-director-grid">
+    <!-- Left Column: Runner & Opt-in Automation Jobs -->
+    <div style="display: flex; flex-direction: column; gap: 14px; min-width: 0;">
+      <section class="card" aria-labelledby="ai-director-heading">
+        <div class="card-header">
+          <div>
+            <h2 id="ai-director-heading" class="card-title">AI Giám đốc Kinh doanh Tự chủ</h2>
+            <p class="card-desc">
+              Giao mục tiêu để AI phân tích kho máy, khớp khách cũ, lên lịch hỏi thăm, tạo Spec-Card &amp; báo cáo Telegram. Tuân thủ Truth Guardrail &amp; <code>STOP_ALL</code>.
+            </p>
+          </div>
+          <span class="badge {{ 'badge-ok' if autonomy_level == 'FULL_AUTO' else 'badge-info' }}">
+            {{ autonomy_level }}
+          </span>
+        </div>
+
+        <div class="inline-row" style="gap: 6px; flex-wrap: wrap; margin-bottom: 10px;">
+          <button type="button" class="btn btn-sm" data-director-preset="Phân tích kho máy CON_HANG hôm nay, tìm khách cũ khớp ngân sách và tạo nháp hỏi thăm">Phân tích kho &amp; khách cũ</button>
+          <button type="button" class="btn btn-sm" data-director-preset="Kiểm tra toàn bộ lịch follow-up 24h/72h và đề xuất Group có tỷ lệ chốt WON cao nhất">Tối ưu Follow-up &amp; Group</button>
+          <button type="button" class="btn btn-sm" data-director-preset="Tổng hợp báo cáo nhu cầu thiếu hàng (Missed Demand) và gửi tóm tắt Telegram cho chủ shop">Báo cáo thiếu hàng</button>
+        </div>
+
+        <form method="post" action="/api/ai-director/run" class="form-grid" style="align-items: end;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/ai-hub?tab=director">
+
+          <div class="field" style="grid-column: 1 / -1;">
+            <label for="director-goal">Mục tiêu / Chỉ đạo cho AI Giám đốc</label>
+            <textarea
+              id="director-goal"
+              name="goal"
+              rows="3"
+              required
+            >Phân tích kho máy hôm nay, tìm lại khách cũ khớp máy sẵn kho để tạo nháp hỏi thăm, lên lịch follow-up 24h/72h và báo cáo chủ shop</textarea>
+          </div>
+
+          <div class="field" style="grid-column: 1 / -1;">
+            <label for="director-level">Mức độ trao quyền tự chủ cho AI</label>
+            <select id="director-level" name="autonomy_level">
+              <option value="ADVISORY" {% if autonomy_level == 'ADVISORY' %}selected{% endif %}>ADVISORY — AI phân tích &amp; đề xuất, chủ shop bấm duyệt từng lệnh</option>
+              <option value="SEMI_AUTO" {% if autonomy_level == 'SEMI_AUTO' %}selected{% endif %}>SEMI_AUTO — AI tự chạy phân tích, khớp kho, tạo nháp &amp; Spec-Card</option>
+              <option value="FULL_AUTO" {% if autonomy_level == 'FULL_AUTO' %}selected{% endif %}>FULL_AUTO — AI tự chủ toàn phần (tự lên hàng đợi gửi &amp; tối ưu Group)</option>
+            </select>
+          </div>
+
+          <div class="inline-row" style="grid-column: 1 / -1;">
+            <button type="submit" class="btn btn-primary btn-block">Chạy AI Giám đốc Phân tích &amp; Điều phối ngay</button>
+          </div>
+        </form>
+      </section>
+
+      {% if automation_jobs %}
+      <section class="card" aria-labelledby="ai-automation-heading">
+        <div class="card-header">
+          <div>
+            <h2 id="ai-automation-heading" class="card-title">Lịch Tự chạy Nền (Opt-in · Mặc định Thủ công)</h2>
+            <p class="card-desc">Chỉ chạy khi chủ shop chủ động bật opt-in và worker đang bật. Mọi claim <code>RUNNING</code>/<code>UNCERTAIN</code> dừng lại chờ đối soát, không tự replay.</p>
+          </div>
+        </div>
+        <div class="table-wrapper">
+          <table>
+            <thead><tr><th>Tác vụ &amp; Trạng thái</th><th>Chu kỳ</th><th>Mốc chạy</th><th>Đối soát</th></tr></thead>
+            <tbody>
+              {% for job in automation_jobs %}
+              <tr>
+                <td>
+                  <code>{{ job.job_name }}</code>
+                  <div>
+                    <span class="badge {{ 'badge-ok' if job.enabled else 'badge-neutral' }}">{{ job.mode_label }}</span>
+                    <span class="badge {{ 'badge-danger' if job.status in ['UNCERTAIN', 'FAILED'] else ('badge-warn' if job.status == 'RUNNING' else 'badge-info') }}">
+                      {% if job.status == 'IDLE' %}IDLE{% elif job.status == 'RUNNING' %}RUNNING{% elif job.status == 'UNCERTAIN' %}UNCERTAIN{% elif job.status == 'FAILED' %}FAILED{% else %}{{ job.status }}{% endif %}
+                    </span>
+                  </div>
+                  {% if job.run_token %}<small style="color: var(--muted);">token: <code>{{ job.run_token }}</code></small>{% endif %}
+                </td>
+                <td>{{ job.interval_seconds }}s</td>
+                <td>
+                  <small>
+                    Bắt đầu: {{ job.last_started_at or '—' }}<br>
+                    Xong: {{ job.last_finished_at or 'Chưa chạy' }}<br>
+                    Kế tiếp: {{ job.next_due_at or '—' }}
+                  </small>
+                </td>
+                <td>
+                  {% if job.last_error %}<div style="color: var(--danger-text); font-size: 12px; margin-bottom: 4px;">{{ job.last_error[:120] }}</div>{% endif %}
+                  {% if job.needs_reconcile or job.status == 'FAILED' %}
+                  <form method="post" action="/api/autosale/automation/{{ job.job_name }}/reconcile" style="display:flex; flex-direction:column; gap:6px; max-inline-size:320px;">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="redirect_to" value="/ai-hub?tab=director">
+                    <input type="hidden" name="expected_run_token" value="{{ job.run_token or '' }}">
+                    <label style="font-size:11px; color: var(--muted); display:flex; gap:6px; align-items:flex-start;">
+                      <input type="checkbox" name="owner_acknowledged" value="true" required>
+                      <span>Tôi đã kiểm tra tiến trình/kết quả thực tế; thao tác này chỉ mở lịch chạy mới sau đối soát, KHÔNG retry mù các tác vụ gửi <code>UNCERTAIN</code>.</span>
+                    </label>
+                    <small style="color: var(--warn-text, #f59e0b); font-size:11px;">Chỉ được đối soát khi đã tắt opt-in tác vụ này <strong>VÀ</strong> đã bật <code>STOP_ALL</code>.</small>
+                    <button type="submit" class="btn btn-sm">Đối soát &amp; Mở lịch mới (IDLE)</button>
+                  </form>
+                  {% else %}—{% endif %}
+                </td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+      {% endif %}
+    </div>
+
+    <!-- Right Column: Live Decisions Feed + Filter & Bulk Actions -->
+    <div id="aihub-decisions-live" data-realtime-region="ai_hub" style="min-width: 0;">
+      <section class="card" aria-labelledby="ai-decisions-heading">
+        <div class="card-header" style="flex-wrap: wrap; gap: 10px;">
+          <div>
+            <h2 id="ai-decisions-heading" class="card-title">Nhật ký Quyết định &amp; Thực thi Tool của AI ({{ decisions|length }})</h2>
+            <p class="card-desc">
+              {% if proposed_decisions_count %}
+                Có <strong>{{ proposed_decisions_count }}</strong> đề xuất đang chờ chủ shop duyệt thực thi.
+              {% else %}
+                Minh bạch 100% lý do và kết quả từng tool AI đã gọi.
+              {% endif %}
+            </p>
+          </div>
+          {% if proposed_decisions_count %}
+          <div class="inline-row" style="gap: 6px; flex-wrap: wrap;">
+            <form method="post" action="/api/ai-director/decisions-bulk">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/ai-hub?tab=director">
+              <input type="hidden" name="action" value="approve_all">
+              <button type="submit" class="btn btn-ok btn-sm">Duyệt tất cả ({{ proposed_decisions_count }})</button>
+            </form>
+            <form method="post" action="/api/ai-director/decisions-bulk">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/ai-hub?tab=director">
+              <input type="hidden" name="action" value="reject_all">
+              <button type="submit" class="btn btn-sm">Từ chối tất cả</button>
+            </form>
+          </div>
+          {% endif %}
+        </div>
+
+        <div class="inline-row" style="gap: 6px; flex-wrap: wrap; margin-bottom: 10px;" role="group" aria-label="Lọc trạng thái quyết định AI">
+          <button type="button" class="btn btn-sm btn-primary" data-ai-dec-filter="ALL">Tất cả ({{ decisions|length }})</button>
+          <button type="button" class="btn btn-sm" data-ai-dec-filter="PROPOSED">Chờ duyệt ({{ proposed_decisions_count }})</button>
+          <button type="button" class="btn btn-sm" data-ai-dec-filter="EXECUTED">Đã chạy</button>
+          <button type="button" class="btn btn-sm" data-ai-dec-filter="FAILED">Lỗi / Từ chối</button>
+        </div>
+
+        {% if decisions %}
+        <div tabindex="0" role="region" aria-labelledby="ai-decisions-heading" class="table-wrapper">
+          <table>
+            <thead>
+              <tr>
+                <th>Thời gian &amp; Chu kỳ</th>
+                <th>Tool AI gọi</th>
+                <th>Lý do phân tích</th>
+                <th>Trạng thái</th>
+                <th>Phê duyệt</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for d in decisions %}
+              <tr data-dec-status="{{ d.status }}">
+                <td data-label="Thời gian">
+                  <code>{{ d.created_at.strftime('%H:%M %d/%m') if d.created_at else '—' }}</code><br>
+                  <small style="color: var(--muted);">{{ d.execution_mode }}</small>
+                </td>
+                <td data-label="Tool"><code>{{ d.tool_name }}</code></td>
+                <td data-label="Lý do"><div style="max-inline-size: 360px;">{{ d.reasoning }}</div></td>
+                <td data-label="Trạng thái">
+                  <span class="badge {{ 'badge-ok' if d.status in ['EXECUTED', 'APPROVED'] else ('badge-warn' if d.status in ['PROPOSED', 'EXECUTING'] else 'badge-danger') }}">
+                    {% if d.status == 'EXECUTED' %}Đã thực thi{% elif d.status == 'APPROVED' %}Đã duyệt{% elif d.status == 'PROPOSED' %}Chờ duyệt{% elif d.status == 'EXECUTING' %}Đang chạy{% elif d.status == 'REJECTED' %}Đã từ chối{% elif d.status == 'UNCERTAIN' %}Mơ hồ (UNCERTAIN){% elif d.status == 'FAILED' %}Thất bại{% else %}{{ d.status }}{% endif %}
+                  </span>
+                </td>
+                <td data-label="Phê duyệt">
+                  {% if d.status == 'PROPOSED' %}
+                  <div class="inline-row" style="gap: 6px;">
+                    <form method="post" action="/api/ai-director/decisions/{{ d.id }}/approve">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                      <input type="hidden" name="redirect_to" value="/ai-hub?tab=director">
+                      <button type="submit" class="btn btn-ok btn-sm">Duyệt &amp; Chạy</button>
+                    </form>
+                    <form method="post" action="/api/ai-director/decisions/{{ d.id }}/reject">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                      <input type="hidden" name="redirect_to" value="/ai-hub?tab=director">
+                      <button type="submit" class="btn btn-sm">Từ chối</button>
+                    </form>
+                  </div>
+                  {% else %}
+                    —
+                  {% endif %}
+                </td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% else %}
+          <p class="card-desc">Chưa có chu kỳ AI Giám đốc nào. Bấm nút <strong>Chạy AI Giám đốc Phân tích &amp; Điều phối ngay</strong> ở cột bên trái để bắt đầu.</p>
+        {% endif %}
+      </section>
+    </div>
+  </div>
 
   {% elif active_tab == 'reverse' %}
   <!-- ==================== TAB 2: REVERSE DEMAND MATCHING ==================== -->
@@ -374,7 +510,6 @@
     </div>
   </section>
 
-  <!-- Attribution Codes -->
   <section class="card" aria-labelledby="attr-codes-heading">
     <div class="card-header">
       <div>
@@ -435,59 +570,62 @@
   </section>
 
   {% elif active_tab == 'speccard' %}
-  <!-- ==================== TAB 4: AUTO SPEC-CARD IMAGE STUDIO ==================== -->
-  <section class="card" id="spec-card-studio" aria-labelledby="speccard-heading">
-    <div class="card-header">
-      <div>
-        <h2 id="speccard-heading" class="card-title">Auto Spec-Card Image Generator (PNG chuẩn thương hiệu CitiLap)</h2>
-        <p class="card-desc">Tự động sinh ảnh báo giá sắc nét 1080×720 từ kho máy thật, mỗi nick Sale có màu nhấn &amp; mã hash ảnh riêng chống trùng lặp Facebook.</p>
+  <!-- ==================== TAB 4: AUTO SPEC-CARD IMAGE STUDIO (2-COLUMN) ==================== -->
+  <div id="spec-card-studio" class="aihub-speccard-grid">
+    <section class="card" aria-labelledby="speccard-heading">
+      <div class="card-header">
+        <div>
+          <h2 id="speccard-heading" class="card-title">Auto Spec-Card Image Generator</h2>
+          <p class="card-desc">Sinh ảnh báo giá PNG 1080×720 chuẩn CitiLap từ kho thật, mỗi nick Sale có màu nhấn &amp; hash riêng chống trùng lặp.</p>
+        </div>
       </div>
-    </div>
 
-    <div class="form-grid" style="align-items: end; margin-bottom: 16px;">
-      <div class="field">
-        <label for="sc-sku">Chọn mẫu Laptop (CON_HANG)</label>
-        <select id="sc-sku">
-          {% for it in sellable_items %}
-            <option value="{{ it.sku }}">{{ it.model_name }} — {{ it.price_vnd|vnd }} ({{ it.sku }})</option>
-          {% endfor %}
-        </select>
+      <div style="display: flex; flex-direction: column; gap: 12px;">
+        <div class="field">
+          <label for="sc-sku">Chọn mẫu Laptop (CON_HANG)</label>
+          <select id="sc-sku">
+            {% for it in sellable_items %}
+              <option value="{{ it.sku }}">{{ it.model_name }} — {{ it.price_vnd|vnd }} ({{ it.sku }})</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label for="sc-persona">Phong cách &amp; Màu nhấn nick Sale</label>
+          <select id="sc-persona">
+            <option value="sale_1">Sale 1 — Vàng Hổ Phách (CitiLap Gold)</option>
+            <option value="sale_2">Sale 2 — Xanh Kỹ Thuật (Tech Blue)</option>
+            <option value="sale_3">Sale 3 — Xanh Ngọc Doanh Nhân (Emerald)</option>
+            <option value="sale_4">Sale 4 — Đỏ San Hô Gaming (Coral)</option>
+            <option value="sale_5">Sale 5 — Tím Chăm Sóc (Violet)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="sc-promo">Mã ưu đãi (tùy chọn)</label>
+          <input type="text" id="sc-promo" placeholder="VD: SV-T11">
+        </div>
+        <div class="inline-row" style="gap: 8px; flex-wrap: wrap;">
+          <button type="button" id="sc-preview-btn" class="btn btn-primary btn-sm">Tạo &amp; Xem trước ảnh</button>
+          <a id="sc-download-link" href="#" class="btn btn-ok btn-sm">Tải ảnh PNG</a>
+        </div>
+        <div id="sc-status" role="status" aria-live="polite" style="font-size: 12.5px; color: var(--muted);"></div>
       </div>
-      <div class="field">
-        <label for="sc-persona">Phong cách &amp; Màu nhấn nick Sale</label>
-        <select id="sc-persona">
-          <option value="sale_1">Sale 1 — Vàng Hổ Phách (CitiLap Gold)</option>
-          <option value="sale_2">Sale 2 — Xanh Kỹ Thuật (Tech Blue)</option>
-          <option value="sale_3">Sale 3 — Xanh Ngọc Doanh Nhân (Emerald)</option>
-          <option value="sale_4">Sale 4 — Đỏ San Hô Gaming (Coral)</option>
-          <option value="sale_5">Sale 5 — Tím Chăm Sóc (Violet)</option>
-        </select>
-      </div>
-      <div class="field">
-        <label for="sc-promo">Mã ưu đãi (tùy chọn)</label>
-        <input type="text" id="sc-promo" placeholder="VD: SV-T11">
-      </div>
-      <div class="inline-row">
-        <button type="button" id="sc-preview-btn" class="btn btn-primary btn-sm">Tạo &amp; Xem trước ảnh</button>
-        <a id="sc-download-link" href="#" class="btn btn-ok btn-sm">Tải ảnh PNG</a>
-      </div>
-    </div>
+    </section>
 
-    <div id="sc-status" role="status" aria-live="polite" style="margin-bottom: 10px; font-size: 12.5px; color: var(--muted);"></div>
-    <div style="text-align: center; background: #09090c; padding: 16px; border-radius: var(--radius-md); border: 1px solid var(--border);">
-      <img
-        id="sc-preview-img"
-        src="{% if sellable_items %}/api/autosale/spec-card/{{ sellable_items[0].sku }}?persona_id=sale_1{% endif %}"
-        alt="Xem trước ảnh Spec-Card CitiLap"
-        style="max-width: 100%; height: auto; border-radius: 10px; box-shadow: var(--shadow-md);"
-      >
-    </div>
-  </section>
+    <section class="card" aria-label="Xem trước ảnh Spec-Card">
+      <div style="text-align: center; background: #09090c; padding: 18px; border-radius: var(--radius-md); border: 1px solid var(--border);">
+        <img
+          id="sc-preview-img"
+          src="{% if sellable_items %}/api/autosale/spec-card/{{ sellable_items[0].sku }}?persona_id=sale_1{% endif %}"
+          alt="Xem trước ảnh Spec-Card CitiLap"
+          style="max-width: 100%; height: auto; border-radius: 10px; box-shadow: var(--shadow-md);"
+        >
+      </div>
+    </section>
+  </div>
 
   {% elif active_tab == 'copilot' %}
   <!-- ==================== TAB 5: SALE COPILOT TOOLS ==================== -->
   <div class="cards-grid-3" id="copilot-root" data-csrf="{{ csrf_token }}">
-    <!-- 1. So sánh 2 máy -->
     <section class="card">
       <h2 class="card-title">1. So sánh 2 máy (/compare)</h2>
       <p class="card-desc">Sinh bảng so sánh chuẩn xác từ kho Google Sheets để gửi ngay cho khách.</p>
@@ -510,7 +648,6 @@
       <button type="button" class="btn btn-sm" style="margin-top: 6px;" data-copy-target="#copilot-compare-out" disabled>Sao chép nháp vào Inbox (Không tự gửi)</button>
     </section>
 
-    <!-- 2. Tính trả góp -->
     <section class="card">
       <h2 class="card-title">2. Tính Trả góp 0% (/installment)</h2>
       <p class="card-desc">Tính bằng công thức Python xác định từ giá kho thật.</p>
@@ -531,7 +668,6 @@
       <button type="button" class="btn btn-sm" style="margin-top: 6px;" data-copy-target="#copilot-installment-out" disabled>Sao chép nháp vào Inbox (Không tự gửi)</button>
     </section>
 
-    <!-- 3. Tiếp nhận Thu cũ Đổi mới -->
     <section class="card">
       <h2 class="card-title">3. Thu cũ Đổi mới (/tradein)</h2>
       <p class="card-desc">Tạo mẫu tiếp nhận thông tin máy cũ để Sale kiểm tra &amp; định giá thủ công (không tự bịa giá thu).</p>
@@ -651,93 +787,289 @@
     {% endif %}
   </section>
 
-  {% elif active_tab == 'memory' %}
-  <!-- ==================== TAB 7: SEMANTIC VECTOR MEMORY (PANCAKE KB) ==================== -->
-  <section class="card" aria-labelledby="kb-mem-heading">
+  {% elif active_tab == 'retention' %}
+  <!-- ==================== TAB: POST-PURCHASE RETENTION (3 DAYS & 6 MONTHS) ==================== -->
+  <section class="card" aria-labelledby="retention-heading">
     <div class="card-header">
       <div>
-        <h2 id="kb-mem-heading" class="card-title">Bộ nhớ Tri thức KB (Sparse Token Cosine) — Học cách tư vấn từ Pancake ({{ kb_examples|length }} mẫu)</h2>
-        <p class="card-desc">Tự động ẩn danh PII (SĐT, ngân hàng, địa chỉ) và xóa giá cũ; lập chỉ mục <strong>sparse token cosine</strong> để AI tham khảo phong cách tư vấn (không dùng làm nguồn giá/tồn kho).</p>
+        <h2 id="retention-heading" class="card-title">Chăm sóc Sau bán &amp; Nhắc Bảo dưỡng Định kỳ (3 Ngày · 6 Tháng)</h2>
+        <p class="card-desc">
+          Mỗi khi đơn hàng được đánh dấu <code>WON</code>, hệ thống tự động đặt 2 mốc: <strong>Sau 3 ngày</strong> hỏi thăm trải nghiệm &amp; xin ảnh Feedback thật, và <strong>Sau 6 tháng</strong> mời qua Showroom vệ sinh tra keo tản nhiệt miễn phí.
+        </p>
       </div>
-    </div>
-
-    <form method="post" action="/api/autosale/kb/ingest" style="display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px;">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <input type="hidden" name="redirect_to" value="/ai-hub?tab=memory">
-      <div class="field">
-        <label for="kb-pancake-json">Nạp Export hội thoại Pancake (JSON)</label>
-        <textarea id="kb-pancake-json" name="pancake_json" rows="4" required>[{"conversation_id": "pk_1", "messages": [{"sender": "customer", "text": "Sao bên kia bán ThinkPad rẻ hơn 500k vậy shop?"}, {"sender": "sale", "text": "Dạ bên CitiLap tuyển máy pin còn tốt, bao test 7 ngày lỗi 1 đổi 1 và bảo hành 6 tháng phần cứng nên anh yên tâm dùng lâu dài ạ!"}]}, {"conversation_id": "pk_2", "messages": [{"sender": "customer", "text": "Ở tỉnh ship COD có được kiểm tra máy không?"}, {"sender": "sale", "text": "Dạ có ạ, bên em gửi video test full máy trước khi đóng gói và anh được mở hộp kiểm tra đúng cấu hình mới thanh toán ạ!"}]}]</textarea>
-      </div>
-      <div class="inline-row">
-        <button type="submit" class="btn btn-primary btn-sm">Ẩn danh PII &amp; Nạp vào Bộ nhớ Semantic KB</button>
-      </div>
-    </form>
-
-    <form method="get" action="/ai-hub" class="filter-bar" style="margin-bottom: 12px;">
-      <input type="hidden" name="tab" value="memory">
-      <input type="search" name="kb_q" value="{{ kb_query }}" placeholder="Thử tìm tình huống (VD: bên kia bán rẻ hơn, ship tỉnh kiểm hàng, pin chai...)" style="max-inline-size: 420px;">
-      <button type="submit" class="btn btn-primary btn-sm">Truy xuất Semantic</button>
-    </form>
-
-    <!-- KB Retrieval Diagnostics (ChatbotX-inspired) -->
-    <details style="margin-bottom: 14px; border: 1px solid var(--border); border-radius: var(--radius-md); padding: 12px; background: var(--surface);">
-      <summary style="cursor: pointer; font-weight: 700; font-size: 13px; color: var(--brand);">
-        Kiểm thử &amp; Chẩn đoán chất lượng truy xuất KB (KB Diagnostics)
-      </summary>
-      <form id="kb-diagnose-form" data-csrf="{{ csrf_token }}" class="form-grid" style="margin-top: 10px; align-items: end;">
-        <div class="field">
-          <label for="kb-diag-query">Câu hỏi giả lập của khách</label>
-          <input type="text" id="kb-diag-query" name="query" placeholder="VD: pin chai không shop, ship tỉnh kiểm hàng không?" required>
-        </div>
-        <div class="field">
-          <label for="kb-diag-expected">Từ khóa kỳ vọng xuất hiện (tùy chọn)</label>
-          <input type="text" id="kb-diag-expected" name="expected_text" placeholder="VD: bao test 7 ngày, đồng kiểm">
-        </div>
-        <div class="field" style="max-width: 130px;">
-          <label for="kb-diag-thresh">Ngưỡng Cosine</label>
-          <input type="number" id="kb-diag-thresh" name="min_similarity" value="0.05" min="0" max="1" step="0.05">
-        </div>
-        <div><button type="submit" class="btn btn-primary btn-sm">Chạy chẩn đoán</button></div>
+      <form method="post" action="/api/autosale/retention/sync-and-run">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect_to" value="/ai-hub?tab=retention">
+        <input type="hidden" name="autonomous_send" value="{{ 'true' if autonomy_level == 'FULL_AUTO' else 'false' }}">
+        <button type="submit" class="btn btn-primary btn-sm">Đồng bộ đơn WON &amp; Xử lý lịch đến hạn</button>
       </form>
-      <pre id="kb-diagnose-out" class="pre-box" role="status" aria-live="polite" style="margin-top: 10px; min-height: 70px;">Nhập câu hỏi mẫu để kiểm tra điểm cosine, lý do khớp/hụt và thời gian truy xuất (ms).</pre>
-    </details>
-
-    {% if kb_search_hits %}
-    <div class="alert alert-ok" style="flex-direction: column; align-items: stretch; gap: 6px; margin-bottom: 14px;">
-      <strong>Kết quả truy xuất tương đồng nhất cho "{{ kb_query }}":</strong>
-      {% for h in kb_search_hits %}
-        <div style="font-size: 12.5px;">
-          <span class="badge badge-info">{{ h.category }} · {{ (h.similarity * 100)|round(0)|int }}%</span>
-          <strong>Khách:</strong> {{ h.customer_question }} → <strong>CitiLap:</strong> {{ h.sale_answer }}
-        </div>
-      {% endfor %}
     </div>
-    {% endif %}
 
-    {% if kb_examples %}
-    <div class="table-wrapper">
-      <table>
-        <thead><tr><th>Phân loại</th><th>Câu hỏi khách (đã ẩn danh)</th><th>Cách xử lý chuẩn CitiLap</th><th>Xóa</th></tr></thead>
-        <tbody>
-          {% for kb in kb_examples %}
+    {% if retention_schedules %}
+    <div tabindex="0" role="region" aria-labelledby="retention-table-caption" class="table-wrapper">
+      <table class="responsive-sticky-table">
+        <caption id="retention-table-caption" class="visually-hidden">Danh sách lịch chăm sóc sau bán 3 ngày và 6 tháng</caption>
+        <thead>
           <tr>
-            <td><span class="badge badge-neutral">{{ kb.category }}</span></td>
-            <td>{{ kb.customer_question }}</td>
-            <td>{{ kb.sale_answer }}</td>
+            <th>Khách hàng &amp; Đơn</th>
+            <th>Mốc chăm sóc</th>
+            <th>Đến hạn</th>
+            <th>Trạng thái</th>
+            <th>Nội dung chuẩn chính sách CitiLap</th>
+            <th>Thao tác</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for r in retention_schedules %}
+          <tr>
+            <th scope="row">
+              <strong>{{ r.customer_name }}</strong><br>
+              <small style="color: var(--muted);">
+                <code>{{ r.account_id }}</code>{% if r.sku %} · <code>{{ r.sku }}</code>{% endif %}{% if r.order_code %} · Đơn {{ r.order_code }}{% endif %}
+              </small>
+            </th>
+            <td><span class="badge {{ 'badge-info' if r.milestone_type == 'DAY_3_CHECKIN' else 'badge-warn' }}">{{ r.milestone_label }}</span></td>
+            <td><code>{{ r.due_at }}</code></td>
             <td>
-              <form method="post" action="/api/autosale/kb/{{ kb.id }}/delete">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <input type="hidden" name="redirect_to" value="/ai-hub?tab=memory">
-                <button type="submit" class="btn btn-sm">Xóa</button>
-              </form>
+              <span class="badge {{ 'badge-ok' if r.status == 'SENT' else ('badge-danger' if r.status in ['UNCERTAIN', 'FAILED'] else ('badge-warn' if r.status in ['QUEUED', 'SENDING', 'UNCONFIRMED'] else ('badge-info' if r.status in ['SCHEDULED', 'DRAFT_CREATED'] else 'badge-neutral'))) }}">
+                {% if r.status == 'SCHEDULED' %}Đã hẹn lịch{% elif r.status == 'DRAFT_CREATED' %}Đã tạo nháp trong Inbox{% elif r.status == 'QUEUED' %}Đang chờ gửi (Queued){% elif r.status == 'SENDING' %}Đang gửi (Sending){% elif r.status == 'UNCERTAIN' %}Chưa rõ kết quả gửi (Uncertain){% elif r.status == 'FAILED' %}Gửi thất bại (Failed){% elif r.status == 'UNCONFIRMED' %}Chưa đủ bằng chứng gửi (Unconfirmed){% elif r.status == 'SENT' %}Đã gửi (Sent){% elif r.status == 'CANCELLED' %}Đã hủy{% else %}{{ r.status }}{% endif %}
+              </span>
+            </td>
+            <td><div class="pre-box" style="max-inline-size: 360px;">{{ r.draft_text }}</div></td>
+            <td>
+              <div style="display: flex; flex-direction: column; gap: 6px;">
+                {% if r.status == 'SCHEDULED' %}
+                <form method="post" action="/api/autosale/retention/{{ r.id }}/trigger">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="redirect_to" value="/ai-hub?tab=retention">
+                  <button type="submit" class="btn btn-ok btn-sm btn-block">Đẩy nháp vào Chat ngay</button>
+                </form>
+                {% endif %}
+                {% if r.status in ['SCHEDULED', 'DRAFT_CREATED', 'QUEUED'] %}
+                <form method="post" action="/api/autosale/retention/{{ r.id }}/cancel">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="redirect_to" value="/ai-hub?tab=retention">
+                  <button type="submit" class="btn btn-sm btn-block">Hủy lịch</button>
+                </form>
+                {% endif %}
+                {% if r.status != 'SCHEDULED' %}
+                <a href="/inbox?q={{ r.customer_name|urlencode }}" class="btn btn-sm btn-block">Mở Hộp chat →</a>
+                {% endif %}
+              </div>
             </td>
           </tr>
           {% endfor %}
         </tbody>
       </table>
     </div>
+    {% else %}
+      <p class="card-desc">Chưa có đơn hàng <code>WON</code> nào để lên lịch chăm sóc sau bán. Khi Sale chốt đơn <code>WON</code> trên Hộp chat hoặc Kanban, 2 mốc 3 ngày &amp; 6 tháng sẽ tự động xuất hiện tại đây.</p>
     {% endif %}
   </section>
+
+  {% elif active_tab == 'qa' %}
+  <!-- ==================== TAB: AI SALES QA COACH ==================== -->
+  <section class="card" aria-labelledby="qa-coach-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="qa-coach-heading" class="card-title">AI QA Coach — Chấm điểm Chất lượng Tư vấn của Sale (Thang 100đ)</h2>
+        <p class="card-desc">
+          Đánh giá tự động 5 tiêu chuẩn vàng ngành Laptop CitiLap: <strong>① Tốc độ phản hồi SLA</strong> · <strong>② Gửi ảnh thật / Cấu hình</strong> · <strong>③ Mời test Showroom / Ship COD đồng kiểm</strong> · <strong>④ Gỡ vướng Trả góp / Thu cũ</strong> · <strong>⑤ Cam kết Bảo hành 1 đổi 1</strong>.
+        </p>
+      </div>
+      <div class="inline-row" style="gap: 8px;">
+        <form method="post" action="/api/autosale/qa-coach/run">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/ai-hub?tab=qa">
+          <input type="hidden" name="send_telegram" value="false">
+          <button type="submit" class="btn btn-sm">Chấm điểm lại toàn bộ</button>
+        </form>
+        <form method="post" action="/api/autosale/qa-coach/run">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/ai-hub?tab=qa">
+          <input type="hidden" name="send_telegram" value="true">
+          <button type="submit" class="btn btn-primary btn-sm">Chấm điểm &amp; Gửi tóm tắt 5 dòng về Telegram</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="stats-grid" style="margin-block-end: 14px;">
+      <div class="stat-card" style="padding: 11px 14px;">
+        <div class="stat-label">Hội thoại đã kiểm định</div>
+        <div class="stat-value" style="font-size: 20px;">{{ qa_dashboard.audited_count }}</div>
+      </div>
+      <div class="stat-card" style="padding: 11px 14px;">
+        <div class="stat-label">Điểm QA trung bình đội Sale</div>
+        <div class="stat-value" style="font-size: 20px; color: var(--brand);">{{ qa_dashboard.avg_score }}/100</div>
+      </div>
+      <div class="stat-card" style="padding: 11px 14px;">
+        <div class="stat-label">Ca tư vấn dưới chuẩn (&lt;65đ)</div>
+        <div class="stat-value" style="font-size: 20px; color: {{ 'var(--danger-text)' if qa_dashboard.low_score_count else 'var(--ok-text)' }};">{{ qa_dashboard.low_score_count }}</div>
+      </div>
+      <div class="stat-card" style="padding: 11px 14px;">
+        <div class="stat-label">Lỗi hụt đơn phổ biến nhất</div>
+        <div style="font-size: 12px; font-weight: 600; margin-block-start: 4px;">
+          {% if qa_dashboard.top_missed %}{{ qa_dashboard.top_missed[0].issue }} ({{ qa_dashboard.top_missed[0].count }} ca){% else %}Đạt chuẩn tốt!{% endif %}
+        </div>
+      </div>
+    </div>
+
+    {% if qa_dashboard.reports %}
+    <div tabindex="0" role="region" aria-labelledby="qa-table-caption" class="table-wrapper">
+      <table class="responsive-sticky-table">
+        <caption id="qa-table-caption" class="visually-hidden">Bảng chấm điểm chất lượng tư vấn từng hội thoại</caption>
+        <thead>
+          <tr>
+            <th>Khách hàng &amp; Sale</th>
+            <th>Điểm QA</th>
+            <th>Tốc độ đầu tiên</th>
+            <th>Thiếu sót phát hiện</th>
+            <th>Gợi ý huấn luyện (Coaching Tip)</th>
+            <th>Mở Chat</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for rp in qa_dashboard.reports %}
+          <tr>
+            <th scope="row">
+              <strong>{{ rp.customer_name }}</strong><br>
+              <small style="color: var(--muted);"><code>{{ rp.account_id }}</code> · {{ rp.channel_type }} · <strong>{{ rp.lead_outcome }}</strong></small>
+            </th>
+            <td>
+              <span class="badge {{ 'badge-ok' if rp.overall_score >= 80 else ('badge-warn' if rp.overall_score >= 65 else 'badge-danger') }}">
+                {{ rp.overall_score }}/100
+              </span>
+            </td>
+            <td>
+              {% if rp.first_response_seconds is not none %}
+                <code>{{ (rp.first_response_seconds // 60) }}p{{ (rp.first_response_seconds % 60) }}s</code>
+              {% else %}
+                <span style="color: var(--muted);">Chưa trả lời</span>
+              {% endif %}
+            </td>
+            <td>
+              {% if rp.missed_opportunities %}
+                <ul style="margin: 0; padding-inline-start: 16px; font-size: 12px;">
+                  {% for mo in rp.missed_opportunities %}<li>{{ mo }}</li>{% endfor %}
+                </ul>
+              {% else %}
+                <span class="badge badge-ok">Đủ 5 chuẩn vàng</span>
+              {% endif %}
+            </td>
+            <td style="font-size: 12.5px; max-inline-size: 280px;">{{ rp.coaching_tip }}</td>
+            <td><a href="/inbox?q={{ rp.customer_name|urlencode }}" class="btn btn-sm">Xem Chat →</a></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+      <p class="card-desc">Chưa có hội thoại khách hàng nào để chấm điểm QA.</p>
+    {% endif %}
+  </section>
+
+  {% elif active_tab == 'memory' %}
+  <!-- ==================== TAB 7: SEMANTIC VECTOR MEMORY (2-COLUMN STUDIO) ==================== -->
+  <div class="aihub-memory-grid">
+    <!-- Left Column: Ingest & KB Diagnostics + Second Brain Cross-Link -->
+    <div style="display: flex; flex-direction: column; gap: 14px; min-width: 0;">
+      <section class="card" aria-labelledby="kb-ingest-heading">
+        <div class="card-header">
+          <div>
+            <h2 id="kb-ingest-heading" class="card-title">Nạp hội thoại Pancake vào Bộ nhớ KB</h2>
+            <p class="card-desc">Tự động ẩn danh PII (SĐT, ngân hàng, địa chỉ) và xóa giá cũ theo Truth Guardrail.</p>
+          </div>
+          <a href="/brain?tab=learn" class="btn btn-sm">Mở Second Brain →</a>
+        </div>
+
+        <form method="post" action="/api/autosale/kb/ingest" style="display: flex; flex-direction: column; gap: 10px;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/ai-hub?tab=memory">
+          <div class="field">
+            <label for="kb-pancake-json">Nạp Export hội thoại Pancake (JSON)</label>
+            <textarea id="kb-pancake-json" name="pancake_json" rows="6" required>[{"conversation_id": "pk_1", "messages": [{"sender": "customer", "text": "Sao bên kia bán ThinkPad rẻ hơn 500k vậy shop?"}, {"sender": "sale", "text": "Dạ bên CitiLap tuyển máy pin còn tốt, bao test 7 ngày lỗi 1 đổi 1 và bảo hành 6 tháng phần cứng nên anh yên tâm dùng lâu dài ạ!"}]}, {"conversation_id": "pk_2", "messages": [{"sender": "customer", "text": "Ở tỉnh ship COD có được kiểm tra máy không?"}, {"sender": "sale", "text": "Dạ có ạ, bên em gửi video test full máy trước khi đóng gói và anh được mở hộp kiểm tra đúng cấu hình mới thanh toán ạ!"}]}]</textarea>
+          </div>
+          <div class="inline-row">
+            <button type="submit" class="btn btn-primary btn-sm">Ẩn danh PII &amp; Nạp vào Bộ nhớ Semantic KB</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card" aria-labelledby="kb-diag-heading">
+        <h2 id="kb-diag-heading" class="card-title">Kiểm thử &amp; Chẩn đoán chất lượng truy xuất KB</h2>
+        <form id="kb-diagnose-form" data-csrf="{{ csrf_token }}" class="form-grid" style="margin-top: 10px; align-items: end;">
+          <div class="field" style="grid-column: 1 / -1;">
+            <label for="kb-diag-query">Câu hỏi giả lập của khách</label>
+            <input type="text" id="kb-diag-query" name="query" placeholder="VD: pin chai không shop, ship tỉnh kiểm hàng không?" required>
+          </div>
+          <div class="field">
+            <label for="kb-diag-expected">Từ khóa kỳ vọng (tùy chọn)</label>
+            <input type="text" id="kb-diag-expected" name="expected_text" placeholder="VD: bao test 7 ngày">
+          </div>
+          <div class="field">
+            <label for="kb-diag-thresh">Ngưỡng Cosine</label>
+            <input type="number" id="kb-diag-thresh" name="min_similarity" value="0.05" min="0" max="1" step="0.05">
+          </div>
+          <div style="grid-column: 1 / -1;"><button type="submit" class="btn btn-primary btn-sm">Chạy chẩn đoán</button></div>
+        </form>
+        <pre id="kb-diagnose-out" class="pre-box" role="status" aria-live="polite" style="margin-top: 10px; min-height: 70px;">Nhập câu hỏi mẫu để kiểm tra điểm cosine, lý do khớp/hụt và thời gian truy xuất (ms).</pre>
+      </section>
+    </div>
+
+    <!-- Right Column: Search & Examples -->
+    <section class="card" aria-labelledby="kb-mem-heading" style="min-width: 0;">
+      <div class="card-header">
+        <div>
+          <h2 id="kb-mem-heading" class="card-title">Bộ nhớ Tri thức KB (Sparse Token Cosine) — Học cách tư vấn từ Pancake ({{ kb_examples|length }} mẫu)</h2>
+          <p class="card-desc">Lập chỉ mục <strong>Sparse Token Cosine</strong> để AI tham khảo phong cách tư vấn (không dùng làm nguồn giá/tồn kho).</p>
+        </div>
+      </div>
+
+      <form method="get" action="/ai-hub" class="filter-bar" style="margin-bottom: 12px;">
+        <input type="hidden" name="tab" value="memory">
+        <input type="search" name="kb_q" value="{{ kb_query }}" placeholder="Thử tìm tình huống (VD: bên kia bán rẻ hơn, ship tỉnh kiểm hàng, pin chai...)" style="flex: 1; min-width: 220px;">
+        <button type="submit" class="btn btn-primary btn-sm">Truy xuất Semantic</button>
+      </form>
+
+      {% if kb_search_hits %}
+      <div class="alert alert-ok" style="flex-direction: column; align-items: stretch; gap: 6px; margin-bottom: 14px;">
+        <strong>Kết quả truy xuất tương đồng nhất cho "{{ kb_query }}":</strong>
+        {% for h in kb_search_hits %}
+          <div style="font-size: 12.5px;">
+            <span class="badge badge-info">{{ h.category }} · {{ (h.similarity * 100)|round(0)|int }}%</span>
+            <strong>Khách:</strong> {{ h.customer_question }} → <strong>CitiLap:</strong> {{ h.sale_answer }}
+          </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+
+      {% if kb_examples %}
+      <div class="table-wrapper">
+        <table>
+          <thead><tr><th>Phân loại</th><th>Câu hỏi khách (đã ẩn danh)</th><th>Cách xử lý chuẩn CitiLap</th><th>Xóa</th></tr></thead>
+          <tbody>
+            {% for kb in kb_examples %}
+            <tr>
+              <td><span class="badge badge-neutral">{{ kb.category }}</span></td>
+              <td>{{ kb.customer_question }}</td>
+              <td>{{ kb.sale_answer }}</td>
+              <td>
+                <form method="post" action="/api/autosale/kb/{{ kb.id }}/delete">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="redirect_to" value="/ai-hub?tab=memory">
+                  <button type="submit" class="btn btn-sm">Xóa</button>
+                </form>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+        <p class="card-desc">Chưa có mẫu tư vấn nào trong Bộ nhớ KB. Dán JSON hội thoại Pancake ở cột bên trái để nạp ngay.</p>
+      {% endif %}
+    </section>
+  </div>
 
   {% elif active_tab == 'schedules' %}
   <!-- ==================== TAB 8: ACTIVE HOURS SCHEDULE ==================== -->

@@ -60,7 +60,7 @@ def test_alembic_0003_idempotent_on_preexisting_create_all_tables_and_roundtrip(
         command.upgrade(cfg, "head")
         with eng.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0006_connector_tables"
+            assert ver == "0012_sync_checkpoints"
 
         # Downgrade head -> 0002 drops auxiliary tables cleanly, then re-upgrade recreates them
         command.downgrade(cfg, "0002_ai_usage_nullable")
@@ -138,7 +138,7 @@ def test_r9_alembic_0004_full_metadata_parity_fks_indexes_unique_and_downgrade_0
 
         with eng.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0006_connector_tables"
+            assert ver == "0012_sync_checkpoints"
             assert len(ver) <= 32
 
         # 2. Check FKs, indexes, and unique constraints on the 5 tables

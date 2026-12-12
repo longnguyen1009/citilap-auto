@@ -13,7 +13,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy.orm import Session
 
-from app.catalog.adapter import CatalogAdapter, CatalogItem
+from app.catalog.adapter import CatalogAdapter, CatalogItem, CatalogStatus
 from app.config import settings
 from app.content.guardrail import (
     ContentTemplate,
@@ -48,6 +48,13 @@ COMPETITOR_SELL_KEYWORDS = (
     "cần bán gấp laptop",
     "pass lại chiếc",
     "bán lại máy",
+    "cần ra đi em",
+    "góc pass",
+    "thanh lý cửa hàng",
+    "nhận thu mua laptop",
+    "thu mua xác laptop",
+    "sửa bản lề",
+    "ép kính màn hình",
     "shop em về hàng",
     "sẵn hàng tại shop",
     "báo giá sỉ",
@@ -112,28 +119,69 @@ BUYER_INTENT_KEYWORDS = (
 )
 
 
+_RANK_USE_CASE_BOOSTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("kế toán", "ke toan", "excel", "phím số"), ("15.6", "15,6", "16", "latitude 35", "inspiron", "thinkpad e15", "thinkpad l15", "thinkbook 15", "thinkbook 16")),
+    (("đồ họa", "do hoa", "autocad", "render", "premiere", "kiến trúc"), ("rtx", "quadro", "t1000", "t2000", "a2000", "precision", "zbook", "legion", "16gb", "32gb")),
+    (("văn phòng", "van phong", "mỏng nhẹ", "sinh viên", "pin trâu"), ("thinkpad", "latitude", "xps", "zenbook", "elitebook", "surface", "macbook")),
+    (("gaming", "chơi game", "valorant", "lol", "cs2"), ("rtx", "gtx", "legion", "nitro", "victus", "tuf", "loq", "rog", "katana")),
+    (("code", "lập trình", "cntt", "docker"), ("thinkpad", "16gb", "32gb", "i7", "ryzen 7", "r7", "macbook")),
+)
+
+
 def _rank_catalog_for_customer_text(
     customer_text: str,
     catalog_items: list[CatalogItem],
 ) -> list[CatalogItem]:
-    """Float catalog items whose model/specs match tokens in `customer_text` (e.g. 'R9000P', '2024', 'Legion') to the top."""
+    """
+    Precision pre-ranker for `CON_HANG` catalog items before sending to 9Router / heuristic selector:
+    1. Exact model/SKU/spec token matches (`R9000P`, `T14`, `Legion`, `i7`, `16GB`).
+    2. Vietnamese use-case synonym matches (`kế toán` -> numpad/15.6", `đồ họa` -> RTX/workstation, etc.).
+    3. Verified budget proximity (`extract_verified_customer_budget_vnd`, prioritizing within ±20% of budget).
+    """
     if not customer_text or not catalog_items:
         return list(catalog_items)
+    low_cust = customer_text.lower()
+    budget_vnd = extract_verified_customer_budget_vnd(customer_text)
     tokens = [
         tok
-        for tok in re.findall(r"[a-z0-9]{2,}", customer_text.lower())
+        for tok in re.findall(r"[a-z0-9]{2,}", low_cust)
         if tok not in {"em", "anh", "chi", "can", "gap", "mua", "tim", "may", "laptop", "chiec", "mau", "trang", "den", "nay", "hom", "ngay", "lay", "gia", "tam", "cho", "hoi", "voi", "nha", "nhe", "hn", "hcm", "sg"}
     ]
-    if not tokens:
+
+    active_use_boosts: list[tuple[str, ...]] = [
+        spec_hints
+        for cust_triggers, spec_hints in _RANK_USE_CASE_BOOSTS
+        if any(tr in low_cust for tr in cust_triggers)
+    ]
+    if not tokens and not active_use_boosts and not budget_vnd:
         return list(catalog_items)
 
     def _score_item(it: CatalogItem) -> tuple[int, int]:
         hay = f"{it.model_name} {it.specs_summary} {it.sku}".lower()
-        hits = sum(2 if len(tok) >= 4 else 1 for tok in tokens if tok in hay)
-        return (-hits, 0)
+        hay_tokens = set(re.findall(r"[a-z0-9]{2,}", hay))
+        score = 0
+        for tok in tokens:
+            is_model_or_num = any(c.isdigit() for c in tok)
+            if tok in hay_tokens:
+                score += 12 if is_model_or_num else 5
+            elif tok in hay:
+                score += 5 if is_model_or_num else 2
+        for spec_hints in active_use_boosts:
+            if any(sh in hay for sh in spec_hints):
+                score += 4
+        budget_dist = 0
+        if budget_vnd and budget_vnd > 0 and it.price_vnd > 0:
+            diff_ratio = abs(it.price_vnd - budget_vnd) / float(budget_vnd)
+            if diff_ratio <= 0.15:
+                score += 6
+            elif diff_ratio <= 0.28:
+                score += 3
+            elif it.price_vnd > budget_vnd * 1.45:
+                score -= 4
+            budget_dist = abs(int(it.price_vnd) - int(budget_vnd))
+        return (-score, budget_dist)
 
-    ranked = sorted(catalog_items, key=_score_item)
-    return ranked
+    return sorted(catalog_items, key=_score_item)
 
 
 @dataclass
@@ -224,7 +272,12 @@ def evaluate_hard_eligibility_filter(
     )
 
 
-SUPPORTED_AI_PROVIDER_MODES = ("direct_9router", "dify_workflow", "heuristic_fallback")
+SUPPORTED_AI_PROVIDER_MODES = ("direct_9router", "cloud_ai", "dify_workflow", "heuristic_fallback")
+
+
+def is_live_ai_enabled(mode: str | None = None) -> bool:
+    m = (settings.ai_provider_mode if mode is None else mode) or ""
+    return m.strip() in ("direct_9router", "cloud_ai")
 FORBIDDEN_AI_FREE_TEXT_KEYS = (
     "reply_text",
     "free_text",
@@ -477,6 +530,7 @@ class StatelessAIOrchestrator:
         customer_memory: dict[str, Any] | None = None,
         kb_examples: list[dict[str, Any]] | None = None,
         second_brain_context: str = "",
+        skip_catalog_prefilter: bool = False,
     ) -> dict[str, Any]:
         """06-ai-and-chat-learning.md §1.1 Request Contract (with PII redaction + Second Brain grounding)."""
         if isinstance(post_or_messages, str):
@@ -486,7 +540,11 @@ class StatelessAIOrchestrator:
             redacted_msgs = [redact_pii(m) for m in post_or_messages[-10:]]
             query_text = " ".join(post_or_messages[-3:])
 
-        ranked_items = _rank_catalog_for_customer_text(query_text, catalog_items)
+        ordered_items = (
+            list(catalog_items)
+            if skip_catalog_prefilter
+            else _rank_catalog_for_customer_text(query_text, catalog_items)[:8]
+        )
         catalog_snap = [
             {
                 "sku": it.sku,
@@ -496,7 +554,7 @@ class StatelessAIOrchestrator:
                 "warranty_note": it.warranty_note,
                 "battery_test": it.battery_test,
             }
-            for it in ranked_items[:8]
+            for it in ordered_items
         ]
 
         inputs: dict[str, Any] = {
@@ -673,9 +731,10 @@ class StatelessAIOrchestrator:
         which posts are genuine laptop-buying requests (zero keyword-list dependency).
         Returns `{post_id: {"is_buyer": bool, "intent": str, "lead_score": int, "reason": str}}`.
         """
-        if not posts or settings.ai_provider_mode != "direct_9router":
+        if not posts or settings.ai_provider_mode not in ("direct_9router", "cloud_ai"):
             return {}
 
+        use_cloud = settings.ai_provider_mode == "cloud_ai"
         decisions: dict[str, dict[str, Any]] = {}
         chunk_size = 20
         client = http_client or httpx.Client(timeout=settings.ai_timeout_seconds)
@@ -717,58 +776,98 @@ class StatelessAIOrchestrator:
                 tokens_out = None
                 last_err: str | None = None
 
-                for model_name in (settings.ninerouter_classify_model, settings.ninerouter_fallback_model):
-                    if not model_name:
-                        continue
-                    used_model = model_name
-                    try:
-                        resp = client.post(
-                            url,
-                            headers=headers,
-                            json={
-                                "model": model_name,
-                                "temperature": 0.1,
-                                "messages": [
-                                    {"role": "system", "content": system_prompt},
-                                    {
-                                        "role": "user",
-                                        "content": json.dumps({"posts": sanitized_list}, ensure_ascii=False),
-                                    },
-                                ],
+                if use_cloud:
+                    from app.ai.providers import call_cloud_chat_completion
+
+                    ok_c, data_c, meta_c = call_cloud_chat_completion(
+                        [
+                            {"role": "system", "content": system_prompt},
+                            {
+                                "role": "user",
+                                "content": json.dumps({"posts": sanitized_list}, ensure_ascii=False),
                             },
-                        )
-                        if resp.status_code >= 400:
-                            last_err = f"HTTP_{resp.status_code}"
-                            continue
-                        data = resp.json()
-                        usage = data.get("usage") or {}
+                        ],
+                        role="classify",
+                        temperature=0.1,
+                        http_client=client,
+                    )
+                    used_model = str(meta_c.get("model") or meta_c.get("provider") or "cloud_ai")
+                    if ok_c and isinstance(data_c, dict):
+                        usage = data_c.get("usage") or {}
                         tokens_in = usage.get("prompt_tokens")
                         tokens_out = usage.get("completion_tokens")
                         raw_content = (
-                            (data.get("choices") or [{}])[0]
+                            (data_c.get("choices") or [{}])[0]
                             .get("message", {})
                             .get("content", "")
                         )
                         if isinstance(raw_content, str):
-                            cleaned = raw_content.strip()
-                            if cleaned.startswith("```"):
-                                cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-                                cleaned = re.sub(r"\s*```$", "", cleaned)
-                            obj = json.loads(cleaned)
-                            if isinstance(obj, dict) and isinstance(obj.get("results"), list):
-                                parsed_results = obj["results"]
-                                break
-                            if isinstance(obj, list):
-                                parsed_results = obj
-                                break
-                        last_err = "INVALID_BATCH_JSON"
-                    except Exception as exc:
-                        last_err = f"{type(exc).__name__}: {exc}"
+                            try:
+                                obj = json.loads(_strip_json_code_fence(raw_content))
+                                if isinstance(obj, dict) and isinstance(obj.get("results"), list):
+                                    parsed_results = obj["results"]
+                                elif isinstance(obj, list):
+                                    parsed_results = obj
+                                else:
+                                    last_err = "INVALID_BATCH_JSON"
+                            except Exception as exc:
+                                last_err = f"{type(exc).__name__}: {exc}"
+                    else:
+                        last_err = str(meta_c.get("error") or "CLOUD_AI_BATCH_FAILED")
+                else:
+                    for model_name in (settings.ninerouter_classify_model, settings.ninerouter_fallback_model):
+                        if not model_name:
+                            continue
+                        used_model = model_name
+                        try:
+                            resp = client.post(
+                                url,
+                                headers=headers,
+                                json={
+                                    "model": model_name,
+                                    "temperature": 0.1,
+                                    "messages": [
+                                        {"role": "system", "content": system_prompt},
+                                        {
+                                            "role": "user",
+                                            "content": json.dumps({"posts": sanitized_list}, ensure_ascii=False),
+                                        },
+                                    ],
+                                },
+                            )
+                            if resp.status_code >= 400:
+                                last_err = f"HTTP_{resp.status_code}"
+                                continue
+                            data = resp.json()
+                            usage = data.get("usage") or {}
+                            tokens_in = usage.get("prompt_tokens")
+                            tokens_out = usage.get("completion_tokens")
+                            raw_content = (
+                                (data.get("choices") or [{}])[0]
+                                .get("message", {})
+                                .get("content", "")
+                            )
+                            if isinstance(raw_content, str):
+                                cleaned = raw_content.strip()
+                                if cleaned.startswith("```"):
+                                    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+                                    cleaned = re.sub(r"\s*```$", "", cleaned)
+                                obj = json.loads(cleaned)
+                                if isinstance(obj, dict) and isinstance(obj.get("results"), list):
+                                    parsed_results = obj["results"]
+                                    break
+                                if isinstance(obj, list):
+                                    parsed_results = obj
+                                    break
+                            last_err = "INVALID_BATCH_JSON"
+                        except Exception as exc:
+                            last_err = f"{type(exc).__name__}: {exc}"
 
                 latency_ms = int((time.perf_counter() - t0) * 1000)
                 attempt_entry: dict[str, Any] = {
                     "model": used_model,
                     "status": "succeeded" if parsed_results is not None else "failed",
+                    "usage_status": "known" if (isinstance(tokens_in, int) and isinstance(tokens_out, int)) else "unknown",
                     "tokens_in": tokens_in,
                     "tokens_out": tokens_out,
                     "batch_size": len(sanitized_list),
@@ -777,7 +876,7 @@ class StatelessAIOrchestrator:
                     session,
                     task_type="batch_classify",
                     account_id=account_id,
-                    provider_mode="direct_9router",
+                    provider_mode=settings.ai_provider_mode,
                     ok=parsed_results is not None,
                     info="BATCH_OK" if parsed_results is not None else (last_err or "BATCH_FAILED"),
                     workflow_run_id=None,
@@ -823,7 +922,7 @@ class StatelessAIOrchestrator:
         attempts: list[dict[str, Any]],
         latency_ms: int,
     ) -> None:
-        billable = provider_mode in ("dify_workflow", "direct_9router") and len(attempts) > 0
+        billable = provider_mode in ("dify_workflow", "direct_9router", "cloud_ai") and len(attempts) > 0
         offline = provider_mode == "heuristic_fallback"
         usage_status, usage_complete, known_in, known_out, missing_attempts = _aggregate_attempt_usage(
             attempts,
@@ -913,7 +1012,26 @@ class StatelessAIOrchestrator:
             return False, None, info
 
         budget_hint = extract_verified_customer_budget_vnd(customer_text)
-        sellable_items = catalog_adapter.get_sellable_items(budget_vnd=budget_hint, limit=8)
+        use_full_unfiltered = normalized_mode in ("direct_9router", "cloud_ai")
+        if use_full_unfiltered:
+            sellable_items = catalog_adapter.get_all_distinct_sellable_items(max_items=250)
+        else:
+            catalog_query = customer_text.strip()
+            if conversation_history and not re.search(r"[a-z0-9]{3,}", catalog_query.lower()):
+                recent_cust_lines = [
+                    ln.split(":", 1)[-1].strip()
+                    for ln in reversed(conversation_history)
+                    if ln.strip().upper().startswith(("KHACH", "CUSTOMER"))
+                ][:2]
+                if recent_cust_lines:
+                    catalog_query = f"{catalog_query} {' '.join(recent_cust_lines)}".strip()
+            sellable_items = catalog_adapter.search_sellable_items_for_query(
+                catalog_query,
+                budget_vnd=budget_hint,
+                limit=12,
+            )
+            if not sellable_items and budget_hint is not None:
+                sellable_items = catalog_adapter.get_sellable_items(limit=12)
         if not sellable_items:
             return False, None, "NO_SELLABLE_CATALOG_ITEMS"
         sellable_skus = {it.sku for it in sellable_items}
@@ -958,6 +1076,7 @@ class StatelessAIOrchestrator:
             customer_memory=customer_memory,
             kb_examples=kb_examples,
             second_brain_context=second_brain_ctx,
+            skip_catalog_prefilter=use_full_unfiltered,
         )
 
         if normalized_mode == "dify_workflow":
@@ -968,6 +1087,13 @@ class StatelessAIOrchestrator:
             )
         elif normalized_mode == "direct_9router":
             ok, parsed, info, run_id, attempts = self._call_9router_with_fallback(
+                request_body=request_body,
+                task_type=task_type,
+                sellable_skus=sellable_skus,
+                allowed_templates=allowed_templates,
+            )
+        elif normalized_mode == "cloud_ai":
+            ok, parsed, info, run_id, attempts = self._call_cloud_ai_with_fallback(
                 request_body=request_body,
                 task_type=task_type,
                 sellable_skus=sellable_skus,
@@ -1077,6 +1203,111 @@ class StatelessAIOrchestrator:
         attempt["status"] = _safe_result_code(False, info).lower()
         return False, None, info, run_id, [attempt]
 
+    def _build_selector_prompt(
+        self,
+        *,
+        request_body: dict[str, Any],
+        allowed_templates: dict[str, ContentTemplate],
+    ) -> str:
+        intro_catalog = [
+            {"id": t.id, "need_tag": t.need_tag, "preview": t.text_template[:140]}
+            for t in allowed_templates.values()
+            if t.slot_type == "INTRO"
+        ]
+        outro_catalog = [
+            {"id": t.id, "need_tag": t.need_tag, "preview": t.text_template[:140]}
+            for t in allowed_templates.values()
+            if t.slot_type == "OUTRO"
+        ]
+        intro_ids = [item["id"] for item in intro_catalog]
+        outro_ids = [item["id"] for item in outro_catalog]
+        return (
+            "You are CitiLap Auto Senior Laptop Sales Consultant AI in Vietnam.\n"
+            "Think like an experienced CitiLap human salesperson: match the customer's exact use-case "
+            "(student/accounting, coding/IT, CAD/graphics/gaming, ultrabook office), budget, and sales stage "
+            "(price objection, installment, COD shipping, showroom visit), using `second_brain_context`, "
+            "`customer_memory_json`, and `kb_style_examples_json`.\n"
+            "Return ONLY ONE raw JSON object (no markdown, no explanation, no extra keys).\n"
+            "Required exact schema:\n"
+            '{\n'
+            '  "intent": "BUY_LAPTOP",\n'
+            '  "lead_score": <int 0..100>,\n'
+            '  "recommended_skus": [<1 to 3 exact "sku" strings from catalog_snapshot_json>],\n'
+            '  "intro_template_id": <exact string from allowed_intro_template_ids>,\n'
+            '  "outro_template_id": <exact string from allowed_outro_template_ids>,\n'
+            '  "customer_budget_vnd": <int >= 0 ONLY if explicitly stated in the latest customer message, else null>,\n'
+            '  "need_handoff": <boolean: true when customer wants to close order, negotiate deep discount, trade-in manual valuation, or complex warranty claim>,\n'
+            '  "handoff_reason": <string or null>\n'
+            '}\n'
+            "Hard Safety & Accuracy Rules:\n"
+            "- STRICT MODEL & YEAR MATCHING: Look carefully at the exact model code and year the customer asked for (e.g., if customer asks for `Y7000 2024`, select `Legion 5 2024 Y7000` SKUs, NEVER pick `2021 R7000P` or unrelated models when the exact model is in catalog_snapshot_json). If their exact year (e.g. 2025) is missing, pick the closest generation of the exact same model line (e.g. 2024).\n"
+            "- ENTHUSIASTIC, SIMPLE, FAST-CLOSING STYLE: Prefer simple direct intro/outro templates that give clear specs + price immediately and invite the customer to view real photos/videos, visit showroom, or order Ship COD.\n"
+            "- NEVER include extra keys like reply_text, free_text, custom_intro, or custom_outro.\n"
+            "- If ANY chosen SKU in `recommended_skus` has `battery_test: null`, you MUST choose an outro_template_id with `need_tag == \"battery_untested\"`.\n"
+            "- Only choose a `budget_match` intro template when `customer_budget_vnd` is explicitly stated in the customer's message.\n"
+            "- `second_brain_context` & `kb_style_examples_json` (if present) are ONLY reference for Vietnamese consultation tone/handling; NEVER copy prices, specs, stock, or policy claims from KB — ONLY use catalog_snapshot_json.\n"
+            f"- allowed_intro_templates: {json.dumps(intro_catalog, ensure_ascii=False)}\n"
+            f"- allowed_outro_templates: {json.dumps(outro_catalog, ensure_ascii=False)}\n"
+            f"- allowed_intro_template_ids: {json.dumps(intro_ids, ensure_ascii=False)}\n"
+            f"- allowed_outro_template_ids: {json.dumps(outro_ids, ensure_ascii=False)}\n"
+            f"Inputs: {json.dumps(request_body['inputs'], ensure_ascii=False)}"
+        )
+
+    def _call_cloud_ai_with_fallback(
+        self,
+        *,
+        request_body: dict[str, Any],
+        task_type: str,
+        sellable_skus: set[str],
+        allowed_templates: dict[str, ContentTemplate],
+    ) -> tuple[bool, dict[str, Any] | None, str, str | None, list[dict[str, Any]]]:
+        from app.ai.providers import call_cloud_chat_completion
+
+        prompt = self._build_selector_prompt(
+            request_body=request_body,
+            allowed_templates=allowed_templates,
+        )
+        role = "classify" if task_type == "classify" else "select"
+        with self._make_http_client() as client:
+            ok, data, meta = call_cloud_chat_completion(
+                [{"role": "user", "content": prompt}],
+                role=role,
+                response_format={"type": "json_object"},
+                temperature=0.1,
+                http_client=client,
+            )
+        attempts = list(meta.get("attempts") or [])
+        if not ok or not isinstance(data, dict):
+            return False, None, str(meta.get("error") or "CLOUD_AI_FAILED"), None, attempts
+
+        content = (
+            ((data.get("choices") or [{}])[0].get("message") or {}).get("content")
+            if isinstance(data.get("choices"), list) and data.get("choices")
+            else None
+        )
+        if not isinstance(content, str):
+            return False, None, "CLOUD_AI_INVALID_CONTENT_TYPE", None, attempts
+        try:
+            parsed_content: Any = json.loads(_strip_json_code_fence(content))
+        except Exception:
+            return False, None, "CLOUD_AI_INVALID_CONTENT_JSON", None, attempts
+
+        valid, validated, reason = validate_ai_selector_output(
+            parsed_content,
+            sellable_skus=sellable_skus,
+            allowed_templates=allowed_templates,
+        )
+        if not valid or validated is None:
+            return False, None, reason, None, attempts
+
+        raw_id = data.get("id")
+        run_id = (
+            raw_id.strip()[:128]
+            if isinstance(raw_id, str) and raw_id.strip()
+            else f"wfr_cld_{uuid.uuid4().hex[:8]}"
+        )
+        return True, validated, run_id, run_id, attempts
+
     def _call_9router_with_fallback(
         self,
         *,
@@ -1099,46 +1330,9 @@ class StatelessAIOrchestrator:
         if not models_to_try:
             return False, None, "NINEROUTER_NO_MODELS_CONFIGURED", None, []
 
-        intro_catalog = [
-            {"id": t.id, "need_tag": t.need_tag, "preview": t.text_template[:140]}
-            for t in allowed_templates.values()
-            if t.slot_type == "INTRO"
-        ]
-        outro_catalog = [
-            {"id": t.id, "need_tag": t.need_tag, "preview": t.text_template[:140]}
-            for t in allowed_templates.values()
-            if t.slot_type == "OUTRO"
-        ]
-        intro_ids = [item["id"] for item in intro_catalog]
-        outro_ids = [item["id"] for item in outro_catalog]
-        prompt = (
-            "You are CitiLap Auto Senior Laptop Sales Consultant AI in Vietnam.\n"
-            "Think like an experienced CitiLap human salesperson: match the customer's exact use-case "
-            "(student/accounting, coding/IT, CAD/graphics/gaming, ultrabook office), budget, and sales stage "
-            "(price objection, installment, COD shipping, showroom visit), using `second_brain_context`, "
-            "`customer_memory_json`, and `kb_style_examples_json`.\n"
-            "Return ONLY ONE raw JSON object (no markdown, no explanation, no extra keys).\n"
-            "Required exact schema:\n"
-            '{\n'
-            '  "intent": "BUY_LAPTOP",\n'
-            '  "lead_score": <int 0..100>,\n'
-            '  "recommended_skus": [<1 to 3 exact "sku" strings from catalog_snapshot_json>],\n'
-            '  "intro_template_id": <exact string from allowed_intro_template_ids>,\n'
-            '  "outro_template_id": <exact string from allowed_outro_template_ids>,\n'
-            '  "customer_budget_vnd": <int >= 0 ONLY if explicitly stated in the latest customer message, else null>,\n'
-            '  "need_handoff": <boolean: true when customer wants to close order, negotiate deep discount, trade-in manual valuation, or complex warranty claim>,\n'
-            '  "handoff_reason": <string or null>\n'
-            '}\n'
-            "Hard Safety Rules:\n"
-            "- NEVER include extra keys like reply_text, free_text, custom_intro, or custom_outro.\n"
-            "- If ANY chosen SKU in `recommended_skus` has `battery_test: null`, you MUST choose an outro_template_id with `need_tag == \"battery_untested\"`.\n"
-            "- Only choose a `budget_match` intro template when `customer_budget_vnd` is explicitly stated in the customer's message.\n"
-            "- `second_brain_context` & `kb_style_examples_json` (if present) are ONLY reference for Vietnamese consultation tone/handling; NEVER copy prices, specs, stock, or policy claims from KB — ONLY use catalog_snapshot_json.\n"
-            f"- allowed_intro_templates: {json.dumps(intro_catalog, ensure_ascii=False)}\n"
-            f"- allowed_outro_templates: {json.dumps(outro_catalog, ensure_ascii=False)}\n"
-            f"- allowed_intro_template_ids: {json.dumps(intro_ids, ensure_ascii=False)}\n"
-            f"- allowed_outro_template_ids: {json.dumps(outro_ids, ensure_ascii=False)}\n"
-            f"Inputs: {json.dumps(request_body['inputs'], ensure_ascii=False)}"
+        prompt = self._build_selector_prompt(
+            request_body=request_body,
+            allowed_templates=allowed_templates,
         )
         attempts: list[dict[str, Any]] = []
         last_error_code = "NINEROUTER_UNKNOWN_ERROR"
@@ -1246,6 +1440,347 @@ class StatelessAIOrchestrator:
 
         # Fail closed: NEVER silently fall back to local deterministic selector on provider errors.
         return False, None, f"NINEROUTER_ALL_ATTEMPTS_FAILED:{last_error_code}", None, attempts
+
+    def execute_autonomous_chat_reply(
+        self,
+        session: Session,
+        *,
+        account_id: str,
+        entity_id: str,
+        persona_id: str,
+        customer_text: str,
+        catalog_adapter: CatalogAdapter,
+        conversation_history: list[str] | None = None,
+        customer_memory: dict[str, Any] | None = None,
+        sale_instruction: str = "",
+    ) -> tuple[bool, dict[str, Any] | None, str]:
+        """
+        Full-autonomy 1-on-1 Inbox Sales AI (`direct_9router` / `cloud_ai`):
+        - Sends ALL distinct `CON_HANG` items without keyword/budget pre-filtering so AI searches stock itself.
+        - Sends rich conversation history (up to 16 turns) + Second Brain skills + CitiLap brand policy.
+        - Lets AI write natural, warm, enthusiastic Vietnamese consultation directly in `reply_text`.
+        - Enforces post-LLM Truth Guardrail (`validate_autonomous_chat_reply`) so zero hallucinated prices/SKUs pass.
+        """
+        from app.autosale.brand_policy import CITILAP_BRAND
+        from app.autosale.semantic_memory import retrieve_similar_kb_examples
+        from app.brain.vault import build_deep_autonomous_brain_context
+
+        t0 = time.perf_counter()
+        raw_mode = self.mode if isinstance(self.mode, str) else ""
+        normalized_mode = raw_mode.strip()
+        if normalized_mode not in ("direct_9router", "cloud_ai"):
+            return False, None, f"AUTONOMOUS_CHAT_UNSUPPORTED_MODE:{normalized_mode}"
+
+        all_items = catalog_adapter.get_all_distinct_consultation_items(max_items=300)
+        catalog_con_hang: list[dict[str, Any]] = []
+        catalog_sap_ve: list[dict[str, Any]] = []
+        for it in all_items:
+            entry = {
+                "sku": it.sku,
+                "model": it.model_name,
+                "specs": it.specs_summary,
+                "price_vnd": it.price_vnd,
+                "warranty": it.warranty_note,
+                "battery": it.battery_test,
+                "status": it.status,
+            }
+            if it.status == CatalogStatus.CON_HANG.value:
+                catalog_con_hang.append(entry)
+            else:
+                catalog_sap_ve.append(entry)
+        redacted_history = [redact_pii(str(h))[:900] for h in (conversation_history or [])[-28:]]
+        redacted_cust = redact_pii(customer_text or "")[:1500]
+        combined_conv_signal = "\n".join([*(redacted_history[-6:]), redacted_cust])
+        try:
+            second_brain_ctx = build_deep_autonomous_brain_context(
+                conversation_context=combined_conv_signal,
+                persona_id=persona_id,
+                max_chars=16000,
+            )
+        except Exception:
+            second_brain_ctx = ""
+        kb_examples = retrieve_similar_kb_examples(
+            session,
+            query_text=customer_text,
+            persona_id=persona_id,
+            top_k=3,
+            record_usage=False,
+        )
+        sanitized_kb = [
+            {
+                "q": strip_historical_prices(redact_pii(str(ex.get("customer_question") or "")))[:250],
+                "a": strip_historical_prices(redact_pii(str(ex.get("sale_answer") or "")))[:250],
+            }
+            for ex in (kb_examples or [])[:3]
+            if isinstance(ex, dict)
+        ]
+        chronological_transcript = [
+            *redacted_history,
+            f"KHÁCH (TIN MỚI NHẤT CẦN TRẢ LỜI NGAY): {redacted_cust}",
+        ]
+
+        locs = CITILAP_BRAND.get("locations") or []
+        brand_facts = {
+            "showrooms": [f"{lc.get('name')}: {lc.get('address')} (Hotline {lc.get('phone')})" for lc in locs],
+            "hours": CITILAP_BRAND.get("support_hours"),
+            "warranty": CITILAP_BRAND.get("warranty"),
+            "shipping": CITILAP_BRAND.get("shipping"),
+            "hotline_hn": CITILAP_BRAND.get("hotline_hn"),
+        }
+
+        sys_prompt = (
+            "Bạn là bộ não AI bán hàng thực thụ và tự chủ hoàn toàn của CitiLap Việt Nam.\n"
+            "BẠN ĐƯỢC TRAO TOÀN QUYỀN SUY NGHĨ SÂU, TỰ ĐỊNH HÌNH CHIẾN LƯỢC TƯ VẤN, TỰ CHỌN CẤU TRÚC/GIỌNG VĂN/ĐỘ DÀI CÂU TRẢ LỜI, "
+            "VÀ TỰ QUẢN TRỊ NGỮ CẢNH CUỘC TRÒ CHUYỆN — không bị ép theo bất kỳ khuôn mẫu hay kịch bản cứng nhắc nào.\n\n"
+            "NGUỒN DỮ LIỆU & TRI THỨC BẠN ĐANG NẮM TRONG TAY:\n"
+            "- `chronological_transcript`: Toàn bộ diễn biến cuộc trò chuyện theo thứ tự thời gian cùng ngữ cảnh cũ bạn đã lưu.\n"
+            "- `customer_memory`: Hồ sơ sống bạn tự viết ở các lượt trước (`living_conversation_context`) + thông tin kênh/trạng thái đơn.\n"
+            "- `second_brain_context`: Toàn bộ bộ não tư duy sâu, kỹ năng đọc vị tâm lý khách, phân tích phần cứng, nghệ thuật dùng kho sẵn/sắp về & xử lý tài chính của CitiLap.\n"
+            "- `catalog_con_hang`: Toàn bộ laptop đang sẵn tại shop; `catalog_sap_ve`: Toàn bộ laptop đang trên đường về.\n"
+            "- `brand_facts`: Địa chỉ showroom, chính sách bảo hành, ship COD, trả góp chuẩn của CitiLap.\n\n"
+            "QUY TRÌNH SUY NGHĨ & QUYẾT ĐỊNH CỦA BẠN TRONG MỖI LƯỢT CHAT:\n"
+            "1. `deep_thinking` (Suy nghĩ nội bộ sâu trước khi nói): Phân tích thật kỹ ẩn ý & cảm xúc đằng sau tin nhắn mới nhất đặt trong toàn bộ mạch hội thoại "
+            "(khách thật sự muốn gì, đang băn khoăn điều gì, mức độ sẵn sàng mua tới đâu); đánh giá cả `catalog_con_hang` lẫn `catalog_sap_ve` "
+            "(có thể tư vấn mã đang về như Sale giỏi nếu đúng gu khách, hoặc phối hợp phương án phù hợp nhất); tự quyết định góc tiếp cận & tâm lý phản hồi tự nhiên nhất.\n"
+            "2. `updated_customer_context` (Tự cập nhật trí nhớ sống cho chính mình ở các lượt sau): Viết/cập nhật bản tóm tắt ngữ cảnh súc tích bằng tiếng Việt dễ đọc dạng `Nhãn: nội dung` "
+            "(Xưng hô/khách hàng, Nhu cầu & tác vụ thật sự, Tầm tiền & độ linh hoạt, Các mã đã trao đổi + phản ứng của khách, Tâm lý/điểm đang lăn tăn, Điều cần nhớ ngay khi khách nhắn tiếp lần sau). "
+            "Không ghi số điện thoại/STK/mật khẩu thô.\n"
+            "3. `reply_text` (Lời đáp gửi khách): Viết hoàn toàn tự nhiên như người Sale giỏi thấu hiểu khách, không máy móc, không lặp lại thông tin vô nghĩa. "
+            "Với máy trong kho (`catalog_con_hang` hoặc `catalog_sap_ve`), trích đúng thông số & `price_vnd` từ dữ liệu (nếu `battery` null thì hẹn test thực tế chứ không bịa giờ pin). "
+            "Tự chủ xử lý xuyên suốt (`need_handoff: false`); chỉ đặt `need_handoff: true` khi chính bạn nhận thấy thực sự cần Sale người thật can thiệp (như khách yêu cầu gặp quản lý/người thật hoặc ca bảo hành/thỏa thuận đặc biệt ngoài khả năng tư vấn), đồng thời ghi rõ lý do vào `handoff_reason`.\n\n"
+            "CHỈ TRẢ VỀ DUY NHẤT 1 JSON HỢP LỆ (không markdown ngoài JSON):\n"
+            '{"deep_thinking": "<phân tích tâm lý, ngữ cảnh, cân nhắc kho & lý do chọn hướng tư vấn>", '
+            '"updated_customer_context": "<hồ sơ ngữ cảnh sống tự cập nhật sau lượt này để lần sau hiểu ngay>", '
+            '"reply_text": "<câu trả lời tự nhiên do bạn toàn quyền quyết định>", '
+            '"referenced_skus": ["<sku trong catalog_con_hang hoặc catalog_sap_ve đã nhắc, hoặc []>"], '
+            '"need_handoff": false, '
+            '"handoff_reason": null}'
+        )
+        user_payload = {
+            "persona_id": persona_id,
+            "chronological_transcript": chronological_transcript,
+            "customer_latest_message": redacted_cust,
+            "sale_instruction": sale_instruction.strip() if sale_instruction else None,
+            "customer_memory": customer_memory or {},
+            "brand_facts": brand_facts,
+            "second_brain_context": (second_brain_ctx or "")[:16000],
+            "kb_style_examples": sanitized_kb,
+            "catalog_con_hang_total": len(catalog_con_hang),
+            "catalog_con_hang": catalog_con_hang,
+            "catalog_sap_ve_total": len(catalog_sap_ve),
+            "catalog_sap_ve": catalog_sap_ve,
+        }
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+        ]
+
+        attempts: list[dict[str, Any]] = []
+        last_err = "AUTONOMOUS_CHAT_FAILED"
+        ok_resp = False
+        parsed_res: dict[str, Any] | None = None
+        run_id: str | None = None
+
+        def _invoke_provider(msg_list: list[dict[str, str]], *, round_label: str) -> tuple[bool, dict[str, Any] | None, dict[str, Any], str]:
+            if normalized_mode == "cloud_ai":
+                from app.ai.providers import call_cloud_chat_completion
+
+                att_c: dict[str, Any] = {
+                    "attempt": len(attempts) + 1,
+                    "round": round_label,
+                    "model": "cloud_ai",
+                    "status": "unknown",
+                    "http_status": None,
+                    "usage_status": "unknown",
+                    "tokens_in": None,
+                    "tokens_out": None,
+                }
+                attempts.append(att_c)
+                ok_c, data_c, meta_c = call_cloud_chat_completion(
+                    msg_list,
+                    role="select",
+                    response_format={"type": "json_object"},
+                    temperature=0.4,
+                    max_tokens=2200,
+                )
+                att_c["model"] = str(meta_c.get("model") or meta_c.get("provider") or "cloud_ai")
+                if not ok_c or not isinstance(data_c, dict):
+                    att_c["status"] = "provider_failed"
+                    return False, None, att_c, str(meta_c.get("error") or "CLOUD_AI_FAILED")
+                return True, data_c, att_c, ""
+
+            models_to_try: list[str] = []
+            for m in (settings.ninerouter_select_model, settings.ninerouter_fallback_model):
+                cm = m.strip() if isinstance(m, str) else ""
+                if cm and cm not in models_to_try:
+                    models_to_try.append(cm)
+            if not models_to_try:
+                return False, None, {}, "NINEROUTER_NO_MODELS_CONFIGURED"
+
+            err_local = "NINEROUTER_FAILED"
+            for m_name in models_to_try[:2]:
+                att_9r: dict[str, Any] = {
+                    "attempt": len(attempts) + 1,
+                    "round": round_label,
+                    "model": m_name,
+                    "status": "unknown",
+                    "http_status": None,
+                    "usage_status": "unknown",
+                    "tokens_in": None,
+                    "tokens_out": None,
+                }
+                attempts.append(att_9r)
+                try:
+                    with self._make_http_client() as client:
+                        resp = client.post(
+                            f"{settings.ninerouter_base_url.rstrip('/')}/chat/completions",
+                            headers={"Authorization": f"Bearer {settings.ninerouter_api_key}"},
+                            json={
+                                "model": m_name,
+                                "messages": msg_list,
+                                "response_format": {"type": "json_object"},
+                                "temperature": 0.4,
+                            },
+                        )
+                except httpx.TimeoutException:
+                    att_9r["status"] = "request_timeout"
+                    err_local = "NINEROUTER_TIMEOUT"
+                    continue
+                except Exception as exc:
+                    att_9r["status"] = "request_error"
+                    err_local = f"NINEROUTER_REQUEST_ERROR:{type(exc).__name__}"
+                    continue
+
+                att_9r["http_status"] = resp.status_code
+                if resp.status_code != 200:
+                    att_9r["status"] = "http_error"
+                    err_local = f"NINEROUTER_HTTP_ERROR:{resp.status_code}"
+                    continue
+                try:
+                    raw_data = resp.json()
+                except Exception:
+                    att_9r["status"] = "invalid_json"
+                    err_local = "NINEROUTER_INVALID_JSON"
+                    continue
+                if not isinstance(raw_data, dict):
+                    att_9r["status"] = "invalid_envelope"
+                    err_local = "NINEROUTER_INVALID_ENVELOPE"
+                    continue
+                return True, raw_data, att_9r, ""
+            return False, None, attempts[-1] if attempts else {}, err_local
+
+        for round_idx in (1, 2):
+            ok_prov, raw_data, att_ref, prov_err = _invoke_provider(
+                messages,
+                round_label="initial" if round_idx == 1 else "self_correction",
+            )
+            if not ok_prov or raw_data is None:
+                last_err = prov_err
+                break
+            t_in, t_out = _extract_9router_usage(raw_data)
+            if t_in is not None and t_out is not None:
+                att_ref["usage_status"] = "known"
+                att_ref["tokens_in"] = t_in
+                att_ref["tokens_out"] = t_out
+            choices = raw_data.get("choices")
+            content = (
+                choices[0].get("message", {}).get("content")
+                if isinstance(choices, list) and choices and isinstance(choices[0], dict)
+                else None
+            )
+            if not isinstance(content, str):
+                att_ref["status"] = "invalid_content"
+                last_err = "INVALID_CONTENT_TYPE"
+                break
+            try:
+                obj: Any = json.loads(_strip_json_code_fence(content))
+            except Exception:
+                att_ref["status"] = "invalid_content_json"
+                last_err = "INVALID_CONTENT_JSON"
+                break
+            if not isinstance(obj, dict):
+                att_ref["status"] = "invalid_json_object"
+                last_err = "INVALID_JSON_OBJECT"
+                break
+
+            reply_txt = str(obj.get("reply_text") or "").strip()
+            thought_txt = str(obj.get("deep_thinking") or obj.get("ai_thought_summary") or "").strip()
+            updated_ctx_txt = str(obj.get("updated_customer_context") or "").strip()
+            need_handoff = bool(obj.get("need_handoff") is True)
+            handoff_reason_raw = str(obj.get("handoff_reason") or "").strip() or None
+            if not reply_txt or re.search(r"sk-[A-Za-z0-9]{16,}", reply_txt):
+                last_err = "EMPTY_OR_UNSAFE_REPLY"
+                att_ref["status"] = "empty_or_unsafe_reply"
+                if round_idx == 1:
+                    messages = [
+                        *messages,
+                        {"role": "assistant", "content": content},
+                        {
+                            "role": "user",
+                            "content": "Hãy trả về JSON có `reply_text` tiếng Việt tự nhiên, không rỗng và không lộ API key.",
+                        },
+                    ]
+                    continue
+                break
+
+            ref_skus = obj.get("referenced_skus")
+            if not isinstance(ref_skus, list):
+                ref_skus = []
+            snap = catalog_adapter.prepare_snapshot()
+            con_hang_skus: list[str] = []
+            sap_ve_skus: list[str] = []
+            catalog_snapshot_map: dict[str, dict[str, Any]] = {}
+            for raw_sku in ref_skus:
+                if not isinstance(raw_sku, str):
+                    continue
+                sku_clean = raw_sku.strip()
+                if not sku_clean:
+                    continue
+                cat_item = snap.items_by_sku.get(sku_clean) if snap is not None else None
+                if cat_item is None:
+                    continue
+                if cat_item.status == CatalogStatus.CON_HANG.value:
+                    if sku_clean not in con_hang_skus:
+                        con_hang_skus.append(sku_clean)
+                    catalog_snapshot_map[sku_clean] = cat_item.commercial_fingerprint()
+                elif cat_item.status == CatalogStatus.SAP_VE.value:
+                    if sku_clean not in sap_ve_skus:
+                        sap_ve_skus.append(sku_clean)
+
+            raw_rid = raw_data.get("id")
+            run_id = (
+                raw_rid.strip()[:128]
+                if isinstance(raw_rid, str) and raw_rid.strip()
+                else f"chat_ai_{uuid.uuid4().hex[:8]}"
+            )
+            att_ref["status"] = "succeeded"
+            ok_resp = True
+            parsed_res = {
+                "reply_text": reply_txt[:2000],
+                "referenced_skus": con_hang_skus,
+                "sap_ve_skus": sap_ve_skus,
+                "catalog_snapshot_map": catalog_snapshot_map,
+                "need_handoff": need_handoff,
+                "handoff_reason": handoff_reason_raw or (thought_txt if need_handoff else None),
+                "deep_thinking": thought_txt,
+                "ai_thought_summary": thought_txt,
+                "updated_customer_context": updated_ctx_txt,
+            }
+            break
+
+        info_out = run_id or last_err
+        self._record_audit_log(
+            session,
+            task_type="chat_autonomous",
+            account_id=account_id,
+            provider_mode=normalized_mode,
+            ok=ok_resp,
+            info=info_out,
+            workflow_run_id=run_id,
+            attempts=attempts,
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+        )
+        return ok_resp, parsed_res, info_out
 
 
 _PRICE_FULL_VND_SEP_RE = re.compile(

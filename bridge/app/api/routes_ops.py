@@ -1,17 +1,19 @@
 """Operational, Browser Login Control, Group Management, Publish & KPI API Routes."""
 from __future__ import annotations
 
+import base64
 import csv
 import io
 import json
 import re
 import uuid
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, Depends, Form, HTTPException, Request
-from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -67,7 +69,7 @@ from app.core.models import (
 )
 from app.core.poc_runner import run_offline_poc_suite
 from app.core.sync import handle_chatwoot_message_webhook, observe_personal_messenger_event
-from app.core.worker import worker_manager
+from app.core.worker import is_connector_outbound_target, worker_manager
 from app.db import SessionLocal, get_db
 from app.supervisor import supervisor
 from app.transport import FacebookGroupPipeline, MetaPagesPublisher
@@ -102,15 +104,28 @@ def _redirect_with_flash(target: str, msg: str, kind: str = "ok") -> RedirectRes
 
 @router.get("/health")
 def health_check(db: Session = Depends(get_db)) -> dict[str, Any]:
-    snap = catalog_adapter.get_snapshot()
-    return {
+    catalog_version = "unavailable"
+    catalog_stale = True
+    sellable_count = 0
+    catalog_error: str | None = None
+    try:
+        snap = catalog_adapter.get_snapshot()
+        catalog_version = snap.snapshot_version
+        catalog_stale = catalog_adapter.is_stale()
+        sellable_count = len(catalog_adapter.get_sellable_items(limit=100))
+    except Exception as exc:
+        catalog_error = str(exc)[:200]
+    res: dict[str, Any] = {
         "status": "ok",
         "stop_all": is_stop_all_enabled(db),
-        "catalog_version": snap.snapshot_version,
-        "catalog_stale": catalog_adapter.is_stale(),
-        "sellable_skus_count": len(catalog_adapter.get_sellable_items(limit=100)),
+        "catalog_version": catalog_version,
+        "catalog_stale": catalog_stale,
+        "sellable_skus_count": sellable_count,
         "policy_version": catalog_adapter.policy_version,
     }
+    if catalog_error:
+        res["catalog_error"] = catalog_error
+    return res
 
 
 # ==================== Playwright Browser Login Control ====================
@@ -280,7 +295,142 @@ def update_account_mode_endpoint(
     acc.group_mode = group_mode
     acc.messenger_mode = messenger_mode
     db.commit()
+    from app.core.realtime_bus import publish_realtime_event
+
+    publish_realtime_event(
+        topic="accounts",
+        event_type="account_mode_updated",
+        data={"account_id": acc.id, "group_mode": acc.group_mode, "messenger_mode": acc.messenger_mode},
+    )
+    if "application/json" in (request.headers.get("Accept") or ""):
+        return {
+            "ok": True,
+            "account_id": acc.id,
+            "name": acc.name or acc.id,
+            "group_mode": acc.group_mode,
+            "messenger_mode": acc.messenger_mode,
+        }
     return _redirect_with_flash(redirect_to, f"Đã cập nhật chế độ hoạt động cho {acc.name or acc.id}.", kind="ok")
+
+
+@router.post("/api/accounts/bulk-action")
+def bulk_accounts_action_endpoint(
+    request: Request,
+    action: str = Form(...),
+    group_mode: str = Form(""),
+    messenger_mode: str = Form(""),
+    account_ids_csv: str = Form(""),
+    redirect_to: str = Form("/accounts"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    """Fleet bulk action for multi-Sale orchestration with strict busy-task & NEEDS_HUMAN_AUTH guards."""
+    from app.core.realtime_bus import publish_realtime_event
+
+    verify_admin_form_csrf(request, csrf_token)
+    clean_action = (action or "").strip()
+    allowed_actions = {
+        "close_idle_browsers",
+        "set_modes",
+        "reset_all_quotas",
+        "pause_all_sales",
+        "resume_stopped_sales",
+    }
+    if clean_action not in allowed_actions:
+        raise HTTPException(status_code=400, detail=f"Hành động hàng loạt không hợp lệ: {clean_action}")
+
+    q = db.query(Account).filter(Account.channel_type == ChannelType.PERSONAL.value)
+    target_ids = [s.strip() for s in account_ids_csv.split(",") if s.strip()]
+    if target_ids:
+        q = q.filter(Account.id.in_(target_ids))
+    accounts = q.order_by(Account.id).all()
+
+    affected = 0
+    skipped_busy = 0
+    skipped_auth = 0
+    msg = ""
+
+    if clean_action == "close_idle_browsers":
+        busy_ids = {
+            row[0]
+            for row in db.query(Task.account_id)
+            .filter(Task.status.in_([TaskStatus.LEASED.value, TaskStatus.SENDING.value]))
+            .distinct()
+            .all()
+        }
+        for acc in accounts:
+            st = supervisor.get_account_session_state(acc.id)
+            if not st.get("browser_running"):
+                continue
+            if acc.id in busy_ids:
+                skipped_busy += 1
+                continue
+            ok, _detail = supervisor.close_account_browser(acc.id)
+            if ok:
+                affected += 1
+        msg = f"Đã đóng {affected} cửa sổ Chrome rảnh để giải phóng RAM" + (
+            f" (giữ lại {skipped_busy} Chrome đang chạy tác vụ)." if skipped_busy else "."
+        )
+    elif clean_action == "set_modes":
+        valid_gm = {m.value for m in GroupMode}
+        valid_mm = {m.value for m in MessengerMode}
+        clean_gm = group_mode.strip()
+        clean_mm = messenger_mode.strip()
+        if clean_gm and clean_gm not in valid_gm:
+            raise HTTPException(status_code=400, detail=f"Invalid group_mode: {clean_gm}")
+        if clean_mm and clean_mm not in valid_mm:
+            raise HTTPException(status_code=400, detail=f"Invalid messenger_mode: {clean_mm}")
+        for acc in accounts:
+            if clean_gm:
+                acc.group_mode = clean_gm
+            if clean_mm:
+                acc.messenger_mode = clean_mm
+            affected += 1
+        db.commit()
+        msg = f"Đã áp dụng chế độ mới cho {affected} nick Sale."
+    elif clean_action == "reset_all_quotas":
+        for acc in accounts:
+            acc.comments_sent_today = 0
+            acc.posts_sent_today = 0
+            affected += 1
+        db.commit()
+        msg = f"Đã đặt lại hạn mức bình luận & đăng bài hôm nay cho {affected} nick Sale."
+    elif clean_action == "pause_all_sales":
+        for acc in accounts:
+            if not acc.stop_flag:
+                acc.stop_flag = True
+                affected += 1
+        db.commit()
+        msg = f"Đã tạm dừng an toàn {affected} nick Sale."
+    elif clean_action == "resume_stopped_sales":
+        for acc in accounts:
+            if acc.status == AccountStatus.NEEDS_HUMAN_AUTH.value:
+                skipped_auth += 1
+                continue
+            if acc.stop_flag and acc.status == AccountStatus.ACTIVE.value:
+                acc.stop_flag = False
+                affected += 1
+        db.commit()
+        msg = f"Đã bật chạy lại {affected} nick Sale đang tạm dừng" + (
+            f" (giữ nguyên {skipped_auth} nick đang cần xác minh Checkpoint/2FA tay)." if skipped_auth else "."
+        )
+
+    publish_realtime_event(
+        topic="accounts",
+        event_type="bulk_action",
+        data={"action": clean_action, "affected": affected},
+    )
+    if "application/json" in (request.headers.get("Accept") or ""):
+        return {
+            "ok": True,
+            "action": clean_action,
+            "affected": affected,
+            "skipped_busy": skipped_busy,
+            "skipped_auth": skipped_auth,
+            "message": msg,
+        }
+    return _redirect_with_flash(redirect_to, msg, kind="ok")
 
 
 @router.post("/api/accounts/{account_id}/settings")
@@ -647,6 +797,15 @@ def search_catalog_items_endpoint(
     }
 
 
+def _reload_all_catalog_adapters() -> None:
+    from app.core.worker import worker_manager
+
+    catalog_adapter.reload_from_settings()
+    worker_adapter = worker_manager.orchestrator.catalog_adapter
+    if worker_adapter is not catalog_adapter:
+        worker_adapter.reload_from_settings()
+
+
 @router.post("/api/catalog/refresh")
 def refresh_catalog_endpoint(
     request: Request,
@@ -655,6 +814,7 @@ def refresh_catalog_endpoint(
     _auth: str = Depends(require_admin_read),
 ):
     verify_admin_form_csrf(request, csrf_token)
+    _reload_all_catalog_adapters()
     snap = catalog_adapter.prepare_snapshot(force_refresh=True)
     if snap is None or catalog_adapter.is_stale():
         return _redirect_with_flash(
@@ -1137,6 +1297,10 @@ def approve_shadow_comment_endpoint(
         db.refresh(task)
         db.refresh(post)
 
+    from app.core.realtime_bus import publish_realtime_event
+
+    publish_realtime_event(topic="leads", event_type="lead_changed", data={"post_id": post.id, "status": post.status})
+
     if "application/json" in (request.headers.get("Accept") or ""):
         out_json: dict[str, Any] = {
             "ok": True,
@@ -1193,6 +1357,9 @@ def skip_discovered_post_endpoint(
     ):
         t.status = TaskStatus.CANCELLED_STALE.value
     db.commit()
+    from app.core.realtime_bus import publish_realtime_event
+
+    publish_realtime_event(topic="leads", event_type="lead_changed", data={"post_id": post.id, "status": post.status})
     if "application/json" in (request.headers.get("Accept") or ""):
         return {"ok": True, "discovered_post_id": post.id, "status": post.status}
     return _redirect_with_flash(redirect_to, "Đã đánh dấu bỏ qua bài viết.", kind="info")
@@ -1359,12 +1526,19 @@ def create_publish_plan_endpoint(
     target_type: str = Form("GROUP"),
     target_id: str = Form("grp_sv"),
     skus_csv: str = Form("CL-DL-3520-01,CL-TP-T14G2-01"),
+    intro_template_id: str = Form("post_intro_featured"),
+    outro_template_id: str = Form("post_outro_standard"),
+    attach_spec_card: bool = Form(False),
+    media_asset_ids_csv: str = Form(""),
+    batch_targets_csv: str = Form(""),
     dispatch_now: bool = Form(False),
     redirect_to: str = Form("/publish"),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
     db: Session = Depends(get_db),
 ):
+    from app.core.realtime_bus import publish_realtime_event
+
     verify_admin_form_csrf(request, csrf_token)
     skus = [s.strip() for s in skus_csv.split(",") if s.strip()]
     if not skus:
@@ -1372,7 +1546,102 @@ def create_publish_plan_endpoint(
             raise HTTPException(status_code=400, detail="At least 1 SKU is required")
         return _redirect_with_flash(redirect_to, "Hãy tìm và chọn ít nhất 1 mẫu máy còn hàng trước khi tạo bài.", kind="warn")
 
+    media_ids = [m.strip() for m in media_asset_ids_csv.split(",") if m.strip()]
     publisher = MetaPagesPublisher()
+    intro_clean = intro_template_id.strip() or "post_intro_featured"
+    outro_clean = outro_template_id.strip() or "post_outro_standard"
+
+    batch_specs: list[tuple[str, str, str]] = []
+    if batch_targets_csv.strip():
+        seen_targets: set[tuple[str, str]] = set()
+        for raw_entry in batch_targets_csv.split(","):
+            parts = [p.strip() for p in raw_entry.split(":")]
+            if len(parts) < 2 or not parts[1]:
+                continue
+            b_type = "PAGE" if parts[0].upper() == "PAGE" else "GROUP"
+            b_tid = parts[1]
+            b_acc = (parts[2] if len(parts) >= 3 and parts[2] else account_id).strip()
+            if (b_type, b_tid) in seen_targets:
+                continue
+            seen_targets.add((b_type, b_tid))
+            batch_specs.append((b_type, b_tid, b_acc))
+            if len(batch_specs) >= 25:
+                break
+
+    if batch_specs:
+        created_plans: list[Any] = []
+        created_tasks: list[Any] = []
+        batch_errors: list[str] = []
+        for b_type, b_tid, b_acc in batch_specs:
+            try:
+                p_obj, t_obj = publisher.create_publish_plan(
+                    db,
+                    account_id=b_acc,
+                    target_type=b_type,
+                    target_id=b_tid,
+                    skus=skus,
+                    catalog_adapter=catalog_adapter,
+                    intro_template_id=intro_clean,
+                    outro_template_id=outro_clean,
+                    attach_spec_card=bool(attach_spec_card),
+                    extra_media_asset_ids=media_ids,
+                )
+                created_plans.append(p_obj)
+                created_tasks.append(t_obj)
+            except ValueError as exc:
+                batch_errors.append(f"{b_tid}: {_humanize_publish_create_error(str(exc))}")
+
+        if not created_plans:
+            err_msg = " | ".join(batch_errors[:4]) or "Không tạo được chiến dịch đăng hàng loạt."
+            if "application/json" in (request.headers.get("Accept") or ""):
+                raise HTTPException(status_code=400, detail=err_msg)
+            return _redirect_with_flash(redirect_to, f"Không tạo được bài đăng: {err_msg}", kind="danger")
+
+        batch_dispatch_summary: dict[str, Any] | None = None
+        if dispatch_now and not is_stop_all_enabled(db):
+            batch_dispatch_summary = worker_manager.run_single_cycle()
+            for p_obj in created_plans:
+                db.refresh(p_obj)
+            for t_obj in created_tasks:
+                db.refresh(t_obj)
+
+        publish_realtime_event(
+            topic="publish",
+            event_type="batch_plans_created",
+            data={"count": len(created_plans), "plan_ids": [p.id for p in created_plans]},
+        )
+
+        if "application/json" in (request.headers.get("Accept") or ""):
+            out_batch: dict[str, Any] = {
+                "ok": True,
+                "plan_id": created_plans[0].id,
+                "task_id": created_tasks[0].id,
+                "status": created_plans[0].status,
+                "task_status": created_tasks[0].status,
+                "rendered_text": created_plans[0].rendered_text,
+                "created_count": len(created_plans),
+                "plan_ids": [p.id for p in created_plans],
+                "task_ids": [t.id for t in created_tasks],
+                "errors": batch_errors,
+            }
+            if batch_dispatch_summary is not None:
+                out_batch["dispatch_summary"] = batch_dispatch_summary
+            return out_batch
+
+        ok_cnt = len(created_plans)
+        warn_suffix = f" (Bỏ qua {len(batch_errors)} đích: {batch_errors[0]})" if batch_errors else ""
+        if batch_dispatch_summary is not None:
+            return _redirect_with_flash(
+                redirect_to,
+                f"Đã tạo {ok_cnt} bài đăng hàng loạt & chạy chu kỳ gửi Facebook.{warn_suffix}",
+                kind="warn" if batch_errors else "ok",
+            )
+        return _redirect_with_flash(
+            redirect_to,
+            f"Đã tạo {ok_cnt} kế hoạch đăng hàng loạt vào hàng đợi.{warn_suffix}",
+            kind="warn" if batch_errors else "ok",
+        )
+
     try:
         plan, task = publisher.create_publish_plan(
             db,
@@ -1381,6 +1650,10 @@ def create_publish_plan_endpoint(
             target_id=target_id,
             skus=skus,
             catalog_adapter=catalog_adapter,
+            intro_template_id=intro_clean,
+            outro_template_id=outro_clean,
+            attach_spec_card=bool(attach_spec_card),
+            extra_media_asset_ids=media_ids,
         )
     except ValueError as exc:
         if "application/json" in (request.headers.get("Accept") or ""):
@@ -1396,6 +1669,12 @@ def create_publish_plan_endpoint(
         dispatch_summary = worker_manager.run_single_cycle()
         db.refresh(task)
         db.refresh(plan)
+
+    publish_realtime_event(
+        topic="publish",
+        event_type="plan_created",
+        data={"plan_id": plan.id, "status": plan.status},
+    )
 
     if "application/json" in (request.headers.get("Accept") or ""):
         out_res: dict[str, Any] = {
@@ -1531,6 +1810,10 @@ def retry_publish_plan_endpoint(
     plan.status = PublishPlanStatus.PLANNED.value
     plan.updated_at = utcnow()
     db.commit()
+
+    from app.core.realtime_bus import publish_realtime_event
+
+    publish_realtime_event(topic="publish", event_type="plan_retried", data={"plan_id": plan.id})
 
     if dispatch_now:
         worker_manager.run_single_cycle()
@@ -1687,20 +1970,135 @@ def set_conversation_handoff_state_endpoint(
     db: Session = Depends(get_db),
 ):
     verify_admin_form_csrf(request, csrf_token)
-    conv = db.get(Conversation, conversation_id)
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    if handoff_state == HandoffState.HUMAN_ACTIVE.value:
-        commit_takeover(db, conversation_id=conv.id, actor="chat_ui_operator")
-    elif handoff_state in (
+    allowed_handoff_states = {
+        HandoffState.HUMAN_ACTIVE.value,
         HandoffState.AI_DRAFT.value,
         HandoffState.AI_AUTO.value,
         HandoffState.WAITING_HUMAN.value,
-    ):
+    }
+    if handoff_state not in allowed_handoff_states:
+        raise HTTPException(status_code=400, detail=f"Invalid handoff_state: {handoff_state}")
+    conv = (
+        db.execute(
+            select(Conversation)
+            .where(Conversation.id == conversation_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        .scalar_one_or_none()
+    )
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    ai_res: dict[str, Any] = {}
+    if handoff_state == HandoffState.HUMAN_ACTIVE.value:
+        commit_takeover(db, conversation_id=conv.id, actor="chat_ui_operator")
+    else:
         conv.handoff_state = handoff_state
         conv.handoff_version = (conv.handoff_version or 0) + 1
         db.commit()
+        if handoff_state in (HandoffState.AI_DRAFT.value, HandoffState.AI_AUTO.value):
+            last_msg = (
+                db.query(Message)
+                .filter(Message.conversation_id == conv.id)
+                .order_by(Message.created_at.desc())
+                .first()
+            )
+            if last_msg is not None and last_msg.sender_origin == SenderOrigin.CUSTOMER.value:
+                from app.autosale.inbox_pro import trigger_ai_for_inbound_conversation
+
+                try:
+                    ai_res = trigger_ai_for_inbound_conversation(
+                        db,
+                        conversation_id=conv.id,
+                        customer_text=last_msg.content_text or "",
+                        catalog_adapter=catalog_adapter,
+                        commit=True,
+                    )
+                    if (
+                        ai_res.get("action") == "AI_AUTO_TASK_QUEUED"
+                        and settings.ai_provider_mode != "heuristic_fallback"
+                        and is_connector_outbound_target(
+                            channel_type=conv.channel_type,
+                            account_id=conv.account_id,
+                            external_thread_id=conv.external_thread_id,
+                        )
+                    ):
+                        import threading
+                        import app.db as db_mod
+
+                        def _bg_tick(aid: str) -> None:
+                            try:
+                                with db_mod.SessionLocal() as s_bg:
+                                    worker_manager.orchestrator.run_account_tick(s_bg, account_id=aid)
+                            except Exception:
+                                pass
+
+                        threading.Thread(target=_bg_tick, args=(conv.account_id,), daemon=True).start()
+                except Exception as exc:
+                    ai_res = {
+                        "ok": False,
+                        "action": f"AI_TRIGGER_ERROR:{type(exc).__name__}",
+                        "error": f"AI chưa thể tạo gợi ý ({type(exc).__name__}).",
+                    }
+    db.refresh(conv)
+    if "application/json" in (request.headers.get("Accept") or "").lower():
+        ai_error = str(ai_res.get("error") or "")
+        if not ai_error and ai_res.get("ok") is False and ai_res.get("action"):
+            ai_error = str(ai_res.get("action"))
+        return {
+            "ok": True,
+            "conversation_id": conv.id,
+            "handoff_state": conv.handoff_state,
+            "handoff_version": conv.handoff_version,
+            "ai_action": ai_res.get("action"),
+            "ai_draft_text": ai_res.get("draft_text") or "",
+            "ai_error": ai_error,
+        }
     return _redirect_with_flash(redirect_to, f"Đã chuyển quyền hội thoại sang {handoff_state}.", kind="ok")
+
+
+@router.post("/api/chat/{conversation_id}/mark-read")
+def mark_conversation_read_endpoint(
+    request: Request,
+    conversation_id: str,
+    expected_context_version: int | None = Form(None),
+    last_seen_message_id: str | None = Form(None),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.inbox_pro import mark_conversation_read
+
+    verify_admin_form_csrf(request, csrf_token)
+    conv = db.get(Conversation, conversation_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    st = mark_conversation_read(
+        db,
+        conv.id,
+        expected_context_version=expected_context_version,
+        last_seen_message_id=last_seen_message_id,
+        commit=True,
+    )
+    return {"ok": True, "conversation_id": conv.id, **st}
+
+
+@router.post("/api/chat/{conversation_id}/mark-unread")
+def mark_conversation_unread_endpoint(
+    request: Request,
+    conversation_id: str,
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.inbox_pro import mark_conversation_unread
+
+    verify_admin_form_csrf(request, csrf_token)
+    conv = db.get(Conversation, conversation_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    st = mark_conversation_unread(db, conv.id, increment=False, manual=True, commit=True)
+    return {"ok": True, "conversation_id": conv.id, **st}
 
 
 @router.post("/api/chat/{conversation_id}/outcome-form")
@@ -1715,12 +2113,19 @@ def set_conversation_outcome_form_endpoint(
     db: Session = Depends(get_db),
 ):
     verify_admin_form_csrf(request, csrf_token)
-    tag_conversation_sales_outcome(
+    conv = tag_conversation_sales_outcome(
         db,
         conversation_id=conversation_id,
         outcome=outcome,
         order_code=order_code,
     )
+    if "application/json" in (request.headers.get("Accept") or "").lower():
+        return {
+            "ok": True,
+            "conversation_id": conv.id,
+            "lead_outcome": conv.lead_outcome,
+            "order_code": conv.order_code,
+        }
     return _redirect_with_flash(redirect_to, "Đã lưu kết quả chốt đơn.", kind="ok")
 
 
@@ -1800,26 +2205,232 @@ def simulate_chat_inbound_endpoint(
     return RedirectResponse(url="/inbox", status_code=303)
 
 
+def _resolve_account_inactive_reason(acc: Account | None) -> str | None:
+    if acc is None:
+        return "ACCOUNT_NOT_FOUND"
+    if acc.stop_flag:
+        return "ACCOUNT_STOPPED"
+    if acc.status != AccountStatus.ACTIVE.value:
+        return f"ACCOUNT_{acc.status}"
+    return None
+
+
+def _map_task_status_to_delivery(
+    task_status: str | None,
+    *,
+    dispatch_action: str | None = None,
+    dispatch_detail: str | None = None,
+    tick_ok: bool | None = None,
+    tick_same_task: bool = False,
+    stop_all_enabled: bool = False,
+    account_inactive_reason: str | None = None,
+    tick_error: str | None = None,
+) -> tuple[str, str | None]:
+    """Map authoritative Task / dispatcher outcome to honest delivery_status without guessing."""
+    if task_status == TaskStatus.SUCCEEDED.value:
+        return "sent", None
+    if task_status == TaskStatus.UNCERTAIN.value:
+        return "uncertain", dispatch_detail or "UNCERTAIN"
+    if task_status == TaskStatus.FAILED.value:
+        return "failed", dispatch_detail or "DISPATCH_FAILED"
+    if task_status in (
+        TaskStatus.BLOCKED_CATALOG_CHANGED.value,
+        TaskStatus.CANCELLED_STALE.value,
+        TaskStatus.EXPIRED.value,
+        TaskStatus.QUARANTINED_RESTORE.value,
+    ):
+        return "blocked", dispatch_detail or task_status
+    if tick_same_task and tick_ok is False:
+        return "blocked", dispatch_detail or dispatch_action or "DISPATCH_REJECTED"
+    if dispatch_action in ("SKIPPED_STOP_ALL", "SKIPPED_ACCOUNT_INACTIVE", "SKIPPED_OUTSIDE_SCHEDULE"):
+        return "blocked", dispatch_detail or dispatch_action
+    if stop_all_enabled:
+        return "blocked", dispatch_detail or "STOP_ALL"
+    if account_inactive_reason:
+        return "blocked", dispatch_detail or account_inactive_reason
+    if tick_error:
+        return "failed", tick_error
+    return "queued", dispatch_detail
+
+
+def _resolve_conversation_inbox_type(conv: Conversation) -> str:
+    acc_id = str(conv.account_id or "")
+    ext_tid = str(conv.external_thread_id or "")
+    if acc_id.startswith("acc_pancake_") or ext_tid.startswith("pancake:"):
+        return "PANCAKE_API_CHANNEL"
+    if acc_id.startswith("acc_meta_") or ext_tid.startswith(("meta_msg:", "meta_cmt:")):
+        return "META_API_CHANNEL"
+    if conv.channel_type == ChannelType.ZALO.value:
+        return "ZALO_API_CHANNEL"
+    if conv.channel_type == ChannelType.TIKTOK.value:
+        return "TIKTOK_API_CHANNEL"
+    if conv.channel_type == ChannelType.WEBSITE.value:
+        return "WEBSITE_INBOX"
+    if conv.channel_type == ChannelType.PERSONAL.value:
+        return "PERSONAL_API_CHANNEL"
+    return "FANPAGE_NATIVE"
+
+
 @router.post("/api/chat/{conversation_id}/human-reply")
 def send_human_reply_from_chat_ui_endpoint(
     request: Request,
     conversation_id: str,
-    reply_text: str = Form(...),
+    reply_text: str = Form(""),
+    media_asset_ids_csv: str = Form(""),
+    sender_name: str = Form(""),
+    reply_mode: str = Form("default"),
+    learn_reply: bool = Form(False),
+    draft_instruction: str = Form(""),
+    original_draft_text: str = Form(""),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
     db: Session = Depends(get_db),
 ):
+    from app.autosale.inbox_pro import (
+        learn_confirmed_reply_from_inbox,
+        resolve_media_asset_path,
+    )
+
     verify_admin_form_csrf(request, csrf_token)
     conv = db.get(Conversation, conversation_id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
-    inbox_type = (
-        "PERSONAL_API_CHANNEL"
-        if conv.channel_type == ChannelType.PERSONAL.value
-        else "FANPAGE_NATIVE"
+    max_reply_media = 4
+    raw_media_ids = [m.strip() for m in (media_asset_ids_csv or "").split(",") if m.strip()]
+    media_ids = list(dict.fromkeys(raw_media_ids))
+    if len(media_ids) > max_reply_media:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Tối đa {max_reply_media} ảnh đính kèm mỗi lần gửi (đang chọn {len(media_ids)} ảnh).",
+        )
+
+    attached_titles: list[str] = []
+    missing_media_ids: list[str] = []
+    for mid in media_ids:
+        try:
+            asset, _fpath = resolve_media_asset_path(db, mid)
+        except FileNotFoundError:
+            missing_media_ids.append(mid)
+            continue
+        attached_titles.append(f"[Ảnh đính kèm: {asset.title}](/api/media/files/{asset.id})")
+    if missing_media_ids:
+        missing_list = ", ".join(missing_media_ids)
+        raise HTTPException(
+            status_code=422,
+            detail=f"Ảnh đính kèm không khả dụng hoặc đã bị xóa: {missing_list}. Vui lòng gỡ ảnh lỗi rồi thử gửi lại.",
+        )
+
+    effective_text = (reply_text or "").strip()
+    if attached_titles:
+        effective_text = (effective_text + "\n" + "\n".join(attached_titles)).strip()
+    if not effective_text:
+        raise HTTPException(status_code=400, detail="Reply text or media attachment required")
+
+    # Javis OS `private_reply` mode: send 1-on-1 Messenger DM to the author of a Fanpage comment (`meta_cmt:`)
+    ext_tid = conv.external_thread_id or ""
+    if (reply_mode or "").strip().lower() == "private_reply" and ext_tid.startswith("meta_cmt:"):
+        from app.connectors.meta_graph import fb_page_private_reply_comment
+
+        if media_ids:
+            raise HTTPException(
+                status_code=400,
+                detail="Nhắn riêng từ bình luận Fanpage (Private Reply) của Meta chỉ hỗ trợ tin nhắn chữ lần đầu.",
+            )
+        cmt_parts = ext_tid.split(":", 2)
+        page_ref_priv = cmt_parts[1] if len(cmt_parts) >= 2 else conv.account_id.removeprefix("acc_meta_")
+        target_cmt_id = cmt_parts[2] if len(cmt_parts) == 3 else ""
+        last_cust = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conv.id,
+                Message.sender_origin == SenderOrigin.CUSTOMER.value,
+            )
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .first()
+        )
+        if last_cust and last_cust.external_msg_id:
+            target_cmt_id = last_cust.external_msg_id
+        priv_res = fb_page_private_reply_comment(
+            db,
+            comment_id=target_cmt_id,
+            message=(reply_text or "").strip(),
+            page_ref=page_ref_priv,
+        )
+        if not priv_res.get("ok"):
+            priv_status = (
+                "blocked"
+                if priv_res.get("blocked_by_stop_all")
+                else ("uncertain" if priv_res.get("uncertain") else "failed")
+            )
+            return {
+                "ok": True,
+                "action": "PRIVATE_REPLY",
+                "conversation_id": conv.id,
+                "delivery_status": priv_status,
+                "dispatch_detail": str(priv_res.get("error") or ""),
+            }
+        from app.autosale.inbox_pro import (
+            clear_conversation_ai_draft,
+            get_account_yield_minutes,
+            record_human_yield_window,
+        )
+
+        note_msg = Message(
+            id=f"msg_privnote_{uuid.uuid4().hex[:10]}",
+            conversation_id=conv.id,
+            channel_type=conv.channel_type,
+            account_id=conv.account_id,
+            external_msg_id=f"priv_note_{priv_res.get('message_id') or uuid.uuid4().hex[:8]}"[:128],
+            sender_origin=SenderOrigin.HUMAN_CHATWOOT.value,
+            source_id=f"cw:human_ui:{(sender_name or 'Sale').strip()[:24]}:{uuid.uuid4().hex[:6]}",
+            content_text=f"[Đã nhắn riêng Messenger] {(reply_text or '').strip()}",
+            created_at=utcnow(),
+        )
+        db.add(note_msg)
+        conv.context_version = (conv.context_version or 1) + 1
+        yield_min_priv = get_account_yield_minutes(db, conv.account_id)
+        if yield_min_priv < 0:
+            conv.handoff_state = HandoffState.HUMAN_ACTIVE.value
+            conv.handoff_version = (conv.handoff_version or 1) + 1
+        elif yield_min_priv > 0:
+            if conv.handoff_state == HandoffState.WAITING_HUMAN.value:
+                conv.handoff_state = HandoffState.AI_DRAFT.value
+            record_human_yield_window(db, conv.id, minutes=yield_min_priv, commit=False)
+        clear_conversation_ai_draft(db, conv.id, commit=False)
+        db.commit()
+        from app.core.realtime_bus import publish_inbox_event
+
+        publish_inbox_event(conv_id=conv.id, source="human_private_reply", imported=1)
+        learned_priv: dict[str, Any] | None = None
+        if learn_reply:
+            learned_priv = learn_confirmed_reply_from_inbox(
+                db,
+                conversation_id=conv.id,
+                sent_text=(reply_text or "").strip(),
+                instruction=draft_instruction,
+                original_draft=original_draft_text,
+            )
+        return {
+            "ok": True,
+            "action": "PRIVATE_REPLY_SENT",
+            "reply_mode": "private_reply",
+            "conversation_id": conv.id,
+            "message_id": note_msg.id,
+            "delivery_status": "sent",
+            "dispatch_detail": None,
+            "learned": learned_priv,
+        }
+
+    clean_sender = re.sub(r"[:|\r\n]+", " ", (sender_name or "").strip())[:48]
+    src_id = (
+        f"cw:human_ui:{clean_sender}:{uuid.uuid4().hex[:8]}"
+        if clean_sender
+        else f"cw:human_ui:{uuid.uuid4().hex[:8]}"
     )
-    handle_chatwoot_message_webhook(
+
+    inbox_type = _resolve_conversation_inbox_type(conv)
+    outcome = handle_chatwoot_message_webhook(
         db,
         inbox_type=inbox_type,
         account_id=conv.account_id,
@@ -1827,12 +2438,785 @@ def send_human_reply_from_chat_ui_endpoint(
         external_msg_id=f"m_hum_ui_{uuid.uuid4().hex[:8]}",
         message_type="outgoing",
         private=False,
-        source_id=f"cw:human_ui:{uuid.uuid4().hex[:8]}",
-        content_text=reply_text,
+        source_id=src_id,
+        content_text=effective_text,
         chatwoot_conversation_id=conv.chatwoot_conversation_id,
         customer_name=conv.customer_name,
     )
+
+    chatwoot_synced: bool | None = None
+    tick_res: dict[str, Any] | None = None
+    tick_error: str | None = None
+    if settings.ai_provider_mode != "heuristic_fallback":
+        if settings.chatwoot_api_access_token.strip():
+            try:
+                from app.transport.chatwoot import sync_single_conversation_to_chatwoot
+
+                db.refresh(conv)
+                sync_single_conversation_to_chatwoot(db, conv)
+                chatwoot_synced = True
+            except Exception:
+                chatwoot_synced = False
+        if is_connector_outbound_target(
+            channel_type=conv.channel_type,
+            account_id=conv.account_id,
+            external_thread_id=conv.external_thread_id,
+        ):
+            try:
+                tick_res = worker_manager.orchestrator.run_account_tick(db, account_id=conv.account_id)
+            except Exception as exc:
+                tick_error = str(exc)[:240]
+
+    task_obj = db.get(Task, outcome.created_task_id) if outcome.created_task_id else None
+    if task_obj is not None:
+        db.refresh(task_obj)
+    task_status = task_obj.status if task_obj is not None else None
+    dispatch_action = str(tick_res.get("action")) if isinstance(tick_res, dict) and tick_res.get("action") else None
+    tick_same_task = bool(
+        isinstance(tick_res, dict)
+        and outcome.created_task_id
+        and tick_res.get("task_id") == outcome.created_task_id
+    )
+    raw_tick_detail = (
+        str(tick_res.get("detail"))
+        if isinstance(tick_res, dict) and tick_res.get("detail")
+        else None
+    )
+    raw_detail = (
+        (task_obj.error_message if task_obj and task_obj.error_message else None)
+        or (raw_tick_detail if (tick_same_task or dispatch_action in ("SKIPPED_OUTSIDE_SCHEDULE", "SKIPPED_STOP_ALL", "SKIPPED_ACCOUNT_INACTIVE")) else None)
+        or tick_error
+    )
+
+    if outcome.created_task_id is None:
+        if outcome.action == "HUMAN_TAKEOVER":
+            delivery_status = "recorded_only"
+            dispatch_detail: str | None = None
+        else:
+            delivery_status = "ignored"
+            dispatch_detail = outcome.action
+    else:
+        acc_chk = db.get(Account, conv.account_id)
+        delivery_status, dispatch_detail = _map_task_status_to_delivery(
+            task_status,
+            dispatch_action=dispatch_action,
+            dispatch_detail=raw_detail,
+            tick_ok=bool(tick_res.get("ok")) if isinstance(tick_res, dict) and "ok" in tick_res else None,
+            tick_same_task=tick_same_task,
+            stop_all_enabled=is_stop_all_enabled(db),
+            account_inactive_reason=_resolve_account_inactive_reason(acc_chk),
+            tick_error=tick_error,
+        )
+
+    learned_flag = False
+    if bool(learn_reply) and delivery_status not in ("failed", "blocked", "ignored") and (reply_text or "").strip():
+        learn_res = learn_confirmed_reply_from_inbox(
+            db,
+            conversation_id=conv.id,
+            sent_text=(reply_text or "").strip(),
+            instruction=draft_instruction,
+            original_draft=original_draft_text,
+        )
+        learned_flag = bool(learn_res.get("learned"))
+
+    from app.core.realtime_bus import publish_inbox_event, wake_connector_outbound
+
+    publish_inbox_event(conv_id=conv.id, source="human_reply", imported=1)
+    if outcome.created_task_id:
+        wake_connector_outbound()
+
+    if "application/json" in (request.headers.get("Accept") or "").lower():
+        return {
+            "ok": True,
+            "action": outcome.action,
+            "conversation_id": conv.id,
+            "message_id": outcome.message_id,
+            "created_task_id": outcome.created_task_id,
+            "handoff_state": outcome.handoff_state,
+            "delivery_status": delivery_status,
+            "task_status": task_status,
+            "dispatch_action": dispatch_action,
+            "dispatch_detail": dispatch_detail,
+            "chatwoot_synced": chatwoot_synced,
+            "learned": learned_flag,
+        }
     return RedirectResponse(url="/inbox", status_code=303)
+
+
+@router.post("/api/chat/{conversation_id}/ai-suggest")
+def suggest_ai_reply_for_conversation_endpoint(
+    request: Request,
+    conversation_id: str,
+    instruction: str = Form(""),
+    persist_draft: bool = Form(True),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """
+    Generate a Truth-Guardrail-validated AI reply suggestion for the Sale without auto-sending.
+    Supports Javis OS `instruction` ('lệnh cho AI' typed directly in the composer) + `CustomerProfile` context!
+    """
+    from app.ai.client import StatelessAIOrchestrator
+    from app.autosale.inbox_pro import (
+        build_conversation_history_with_profile,
+        build_living_customer_memory,
+        save_conversation_ai_draft,
+    )
+    from app.content.guardrail import get_allowed_template_ids, render_and_validate_ai_output
+
+    verify_admin_form_csrf(request, csrf_token)
+    conv = db.get(Conversation, conversation_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    clean_inst = " ".join((instruction or "").split())[:500]
+    last_inbound = (
+        db.query(Message)
+        .filter(
+            Message.conversation_id == conv.id,
+            Message.sender_origin == SenderOrigin.CUSTOMER.value,
+        )
+        .order_by(Message.created_at.desc())
+        .first()
+    )
+    if last_inbound is None:
+        last_inbound = (
+            db.query(Message)
+            .filter(Message.conversation_id == conv.id)
+            .order_by(Message.created_at.desc())
+            .first()
+        )
+    base_customer_text = (last_inbound.content_text if last_inbound else "").strip()
+    if clean_inst and base_customer_text:
+        customer_text = f"{base_customer_text}\n[Chỉ dẫn của Sale cho câu trả lời này: {clean_inst}]"
+    elif clean_inst:
+        customer_text = clean_inst
+    else:
+        customer_text = base_customer_text or "Khách cần tư vấn laptop văn phòng / sinh viên còn hàng."
+
+    acc = db.get(Account, conv.account_id)
+    persona_id = (acc.persona_id if acc and acc.persona_id else None) or "sale_1"
+    allowed_tpls = get_allowed_template_ids(db, persona_id=persona_id, task_type="chat")
+    effective_task_type = "chat"
+    if not allowed_tpls:
+        allowed_tpls = get_allowed_template_ids(db, persona_id="sale_1", task_type="chat")
+    if not allowed_tpls:
+        effective_task_type = "comment"
+        allowed_tpls = get_allowed_template_ids(db, persona_id=persona_id, task_type="comment") or get_allowed_template_ids(
+            db, persona_id="sale_1", task_type="comment"
+        )
+
+    recent_msgs = (
+        db.query(Message)
+        .filter(Message.conversation_id == conv.id)
+        .order_by(Message.created_at.desc())
+        .limit(24)
+        .all()
+    )
+    history_turns = build_conversation_history_with_profile(db, conv.id, recent_msgs)
+    if clean_inst:
+        history_turns.append(f"SALE_INSTRUCTION: {clean_inst}")
+
+    ai = StatelessAIOrchestrator()
+    if settings.ai_provider_mode in ("direct_9router", "cloud_ai"):
+        from app.brain.customer_profiles import record_ai_consultation_thought
+
+        ok_auto, auto_out, auto_info = ai.execute_autonomous_chat_reply(
+            db,
+            account_id=conv.account_id,
+            entity_id=conv.id,
+            persona_id=persona_id,
+            customer_text=base_customer_text or customer_text,
+            catalog_adapter=catalog_adapter,
+            conversation_history=history_turns,
+            customer_memory=build_living_customer_memory(db, conv),
+            sale_instruction=clean_inst,
+        )
+        if not ok_auto or not auto_out:
+            err_hint = f"AI chưa thể gợi ý câu trả lời ({auto_info})."
+            try:
+                record_ai_consultation_thought(
+                    db,
+                    conversation_id=conv.id,
+                    paused_reason=err_hint,
+                    commit=True,
+                )
+            except Exception:
+                pass
+            return {"ok": False, "error": err_hint}
+        auto_reply_txt = str(auto_out["reply_text"])
+        deep_thought_txt = str(auto_out.get("deep_thinking") or auto_out.get("ai_thought_summary") or "").strip()
+        updated_ctx_txt = str(auto_out.get("updated_customer_context") or "").strip()
+        if persist_draft:
+            save_conversation_ai_draft(
+                db,
+                conv.id,
+                draft_text=auto_reply_txt,
+                context_version=conv.context_version,
+                commit=True,
+            )
+        all_skus_suggest = list(
+            dict.fromkeys([*(auto_out.get("referenced_skus") or []), *(auto_out.get("sap_ve_skus") or [])])
+        )
+        try:
+            record_ai_consultation_thought(
+                db,
+                conversation_id=conv.id,
+                thought_summary=deep_thought_txt,
+                updated_context=updated_ctx_txt,
+                referenced_skus=all_skus_suggest,
+                paused_reason=(
+                    str(auto_out.get("handoff_reason") or "").strip()
+                    if auto_out.get("need_handoff") is True
+                    else ""
+                ),
+                reply_preview=auto_reply_txt[:160],
+                commit=True,
+            )
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "conversation_id": conv.id,
+            "draft_text": auto_reply_txt,
+            "instruction": clean_inst,
+            "referenced_skus": all_skus_suggest,
+            "deep_thinking": deep_thought_txt,
+            "ai_thought_summary": deep_thought_txt,
+            "updated_customer_context": updated_ctx_txt,
+            "autonomous_ai": True,
+        }
+
+    ok, ai_output, info = ai.execute_stateless_workflow(
+        db,
+        account_id=conv.account_id,
+        entity_id=conv.id,
+        task_type=effective_task_type,
+        persona_id=persona_id,
+        customer_text=customer_text,
+        catalog_adapter=catalog_adapter,
+        conversation_history=history_turns,
+    )
+    if (not ok or not ai_output) and info == "NO_SELLABLE_CATALOG_ITEMS":
+        from app.content.guardrail import generate_conversational_out_of_stock_reply
+
+        oos_draft = generate_conversational_out_of_stock_reply(
+            customer_text=customer_text,
+            conversation_history=history_turns,
+        )
+        if persist_draft:
+            save_conversation_ai_draft(
+                db,
+                conv.id,
+                draft_text=oos_draft,
+                context_version=conv.context_version,
+                commit=True,
+            )
+        return {
+            "ok": True,
+            "conversation_id": conv.id,
+            "draft_text": oos_draft,
+            "instruction": clean_inst,
+            "referenced_skus": [],
+            "out_of_stock_fallback": True,
+        }
+    if not ok or not ai_output:
+        return {"ok": False, "error": f"AI chưa thể gợi ý câu trả lời ({info})."}
+
+    render_res = render_and_validate_ai_output(
+        ai_output=ai_output,
+        allowed_templates=allowed_tpls,
+        catalog_adapter=catalog_adapter,
+        customer_source_text=customer_text,
+    )
+    if not render_res.passed or not render_res.rendered_text:
+        return {"ok": False, "error": f"Chốt kiểm giá chặn gợi ý ({render_res.failure_reason})."}
+
+    if persist_draft:
+        save_conversation_ai_draft(
+            db,
+            conv.id,
+            draft_text=render_res.rendered_text,
+            context_version=conv.context_version,
+            commit=True,
+        )
+
+    return {
+        "ok": True,
+        "conversation_id": conv.id,
+        "draft_text": render_res.rendered_text,
+        "instruction": clean_inst,
+        "referenced_skus": render_res.referenced_skus,
+    }
+
+
+@router.post("/api/inbox/sync-chatwoot")
+def sync_omnichannel_to_chatwoot_endpoint(
+    request: Request,
+    redirect_to: str = Form("/inbox"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.config import REPO_ROOT
+    from app.transport.chatwoot import provision_and_sync_all_to_chatwoot
+
+    verify_admin_form_csrf(request, csrf_token)
+    if not settings.chatwoot_api_access_token.strip():
+        msg = "Chưa có CHATWOOT_API_ACCESS_TOKEN. Hãy nhập token trong mục Cài đặt trước."
+        if "application/json" in (request.headers.get("Accept") or "").lower():
+            return {"ok": False, "error": msg}
+        return _redirect_with_flash(redirect_to, msg, kind="warn")
+
+    cw_low = settings.chatwoot_base_url.lower()
+    if ("127.0.0.1" in cw_low or "localhost" in cw_low) and settings.chatwoot_webhook_auth_mode == "hmac":
+        settings.chatwoot_webhook_auth_mode = "v3_14_shared_token"
+        try:
+            env_path = REPO_ROOT / ".env"
+            if env_path.exists():
+                _upsert_env_file(env_path, {"CHATWOOT_WEBHOOK_AUTH_MODE": "v3_14_shared_token"})
+        except Exception:
+            pass
+
+    is_local_cw = "127.0.0.1" in cw_low or "localhost" in cw_low
+    res = provision_and_sync_all_to_chatwoot(
+        db,
+        bridge_webhook_url=None if is_local_cw else str(request.base_url).rstrip("/"),
+    )
+    if "application/json" in (request.headers.get("Accept") or "").lower():
+        return res
+    if not res.get("ok"):
+        return _redirect_with_flash(
+            redirect_to,
+            str(res.get("error") or "Đồng bộ sang Chatwoot thất bại."),
+            kind="danger",
+        )
+    msg = (
+        f"Đã đồng bộ 2 chiều Chatwoot thành công: gắn {res.get('inboxes_ready', 0)} Inbox kênh "
+        f"(Messenger / Pancake / Zalo), đẩy {res.get('conversations_synced', 0)} hội thoại và "
+        f"{res.get('messages_pushed', 0)} tin nhắn lên Chatwoot!"
+    )
+    return _redirect_with_flash(redirect_to, msg, kind="ok")
+
+
+@router.get("/api/inbox/live")
+def list_inbox_conversations_live_endpoint(
+    channel: str = "",
+    account_id: str = "",
+    q: str = "",
+    handoff: str = "",
+    outcome: str = "",
+    who: str = "",
+    limit: int = Query(default=60, ge=1, le=300),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.api.templating import HANDOFF_STATE_LABELS
+    from app.autosale.inbox_pro import (
+        compute_conversation_who_state,
+        fetch_latest_messages_and_counts,
+        find_matched_message_snippets_by_conv,
+        format_inbox_vn_timestamp,
+        get_conversation_yield_until,
+        get_effective_ai_activities_map,
+        get_inbox_states_map,
+        normalize_utc_datetime,
+        query_inbox_conversations_window,
+        summarize_who_counts,
+    )
+    from app.autosale.response_sla import get_sla_map_for_conversations
+    from app.core.models import ConversationTagAssignment
+
+    accounts = db.query(Account).all()
+    accounts_map = {a.id: (a.name or a.id) for a in accounts}
+    accounts_obj_map = {a.id: a for a in accounts}
+    stop_all_now = is_stop_all_enabled(db)
+    safe_limit = min(300, max(1, int(limit)))
+    raw_convs = query_inbox_conversations_window(
+        db,
+        channel=channel,
+        account_id=account_id,
+        q=q,
+        handoff=handoff,
+        outcome=outcome,
+        limit=safe_limit + 1,
+    )
+    has_more = len(raw_convs) > safe_limit
+    convs = raw_convs[:safe_limit]
+    conv_ids = [c.id for c in convs]
+    sla_map = get_sla_map_for_conversations(db, conv_ids)
+    inbox_states_map = get_inbox_states_map(db, conv_ids)
+    tags_by_conv: dict[str, list[dict[str, str]]] = {}
+    if conv_ids:
+        for t_row in (
+            db.query(ConversationTagAssignment)
+            .filter(ConversationTagAssignment.conversation_id.in_(conv_ids))
+            .all()
+        ):
+            tags_by_conv.setdefault(t_row.conversation_id, []).append(
+                {"key": t_row.tag_key, "label": t_row.tag_label, "color": t_row.tag_color}
+            )
+    last_msg_by_conv, msg_count_by_conv = fetch_latest_messages_and_counts(db, conv_ids)
+    ai_activity_map = get_effective_ai_activities_map(db, conv_ids, last_msg_by_conv)
+
+    clean_search_q = q.strip()
+    matched_snippets = find_matched_message_snippets_by_conv(db, conv_ids, clean_search_q) if clean_search_q else {}
+    cw_base = settings.chatwoot_base_url.rstrip("/")
+    items: list[dict[str, Any]] = []
+    for c in convs:
+        last_m = last_msg_by_conv.get(c.id)
+        ist = inbox_states_map.get(c.id) or {}
+        is_pancake = str(c.account_id or "").startswith("acc_pancake_") or str(c.external_thread_id or "").startswith("pancake:")
+        ch_short = (
+            "Pancake"
+            if is_pancake
+            else (
+                "Messenger"
+                if c.channel_type == ChannelType.PERSONAL.value
+                else ("Fanpage" if c.channel_type == ChannelType.FANPAGE.value else c.channel_type)
+            )
+        )
+        cw_url = (
+            f"{cw_base}/app/accounts/{settings.chatwoot_account_id}/conversations/{c.chatwoot_conversation_id}"
+            if c.chatwoot_conversation_id
+            else cw_base
+        )
+        hmeta = HANDOFF_STATE_LABELS.get(c.handoff_state, {"label": c.handoff_state, "badge": "neutral"})
+        sort_dt = normalize_utc_datetime(last_m.created_at if (last_m and last_m.created_at) else c.created_at)
+        sort_ts = sort_dt.timestamp() if sort_dt is not None else 0.0
+        conv_created_dt = normalize_utc_datetime(c.created_at)
+        conv_created_ts = conv_created_dt.timestamp() if conv_created_dt is not None else 0.0
+        who_info = compute_conversation_who_state(
+            c,
+            account=accounts_obj_map.get(c.account_id),
+            is_unread=bool(ist.get("is_unread")),
+            ai_draft_text=str(ist.get("ai_draft_text") or ""),
+            stop_all=stop_all_now,
+            yield_until=get_conversation_yield_until(db, c.id),
+        )
+        items.append(
+            {
+                "id": c.id,
+                "customer_name": c.customer_name or c.external_thread_id,
+                "external_thread_id": c.external_thread_id,
+                "channel_type": c.channel_type,
+                "channel_short": ch_short,
+                "is_pancake": is_pancake,
+                "account_id": c.account_id,
+                "account_name": accounts_map.get(c.account_id, c.account_id),
+                "handoff_state": c.handoff_state,
+                "handoff_label": hmeta["label"],
+                "handoff_badge": hmeta["badge"],
+                "lead_outcome": c.lead_outcome or "",
+                "order_code": c.order_code or "",
+                "source_tag": c.source_tag or "",
+                "chatwoot_conversation_id": c.chatwoot_conversation_id,
+                "chatwoot_thread_url": cw_url,
+                "last_message_text": matched_snippets.get(c.id) or ((last_m.content_text or "").strip() if last_m else ""),
+                "last_sender_origin": last_m.sender_origin if last_m else "",
+                "last_message_at": format_inbox_vn_timestamp(last_m.created_at) if last_m else "",
+                "messages_count": msg_count_by_conv.get(c.id, 0),
+                "sla": sla_map.get(c.id),
+                "tags": tags_by_conv.get(c.id, [])[:2],
+                "is_unread": bool(ist.get("is_unread")),
+                "unread_count": int(ist.get("unread_count") or 0),
+                "marked_unread_manually": bool(ist.get("marked_unread_manually")),
+                "ai_draft_text": str(ist.get("ai_draft_text") or ""),
+                "ai_activity": ai_activity_map.get(c.id),
+                **who_info,
+                "_sort_ts": sort_ts,
+                "_conv_created_ts": conv_created_ts,
+            }
+        )
+    items.sort(
+        key=lambda row: (
+            1 if row["is_unread"] else 0,
+            row["_sort_ts"],
+            row["_conv_created_ts"],
+            row["id"],
+        ),
+        reverse=True,
+    )
+    for row in items:
+        row.pop("_sort_ts", None)
+        row.pop("_conv_created_ts", None)
+    who_counts = summarize_who_counts(items)
+    clean_who = (who or "").strip().lower()
+    if clean_who in ("you", "ai", "owner", "log"):
+        items = [row for row in items if row.get("who") == clean_who]
+    items = items[:safe_limit]
+    return {
+        "ok": True,
+        "has_more": has_more,
+        "limit": safe_limit,
+        "waiting_human_count": sum(1 for row in items if row["handoff_state"] == HandoffState.WAITING_HUMAN.value),
+        "unread_total_count": sum(1 for row in items if row["is_unread"]),
+        "who_counts": who_counts,
+        "conversations": items,
+    }
+
+
+@router.get("/api/inbox/stream")
+def inbox_sse_stream_endpoint(
+    once: bool = Query(False),
+    _auth: str = Depends(require_admin_read),
+) -> StreamingResponse:
+    """Server-Sent Events (SSE) stream notifying `/inbox` immediately on new messages/webhooks."""
+    import asyncio
+    import queue as queue_mod
+    from app.core.realtime_bus import (
+        get_latest_inbox_seq,
+        subscribe_inbox_events,
+        unsubscribe_inbox_events,
+    )
+
+    async def _event_gen():
+        sub_id, q = subscribe_inbox_events()
+        try:
+            init_evt = {
+                "type": "connected",
+                "seq": get_latest_inbox_seq(),
+                "conv_id": "",
+                "source": "sse_init",
+                "imported": 0,
+            }
+            yield f"data: {json.dumps(init_evt, ensure_ascii=False)}\n\n"
+            if once:
+                return
+            while True:
+                try:
+                    evt = await asyncio.to_thread(q.get, True, 15.0)
+                    yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+                except queue_mod.Empty:
+                    yield ": keepalive\n\n"
+        finally:
+            unsubscribe_inbox_events(sub_id)
+
+    return StreamingResponse(
+        _event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get("/api/realtime/stream")
+def unified_realtime_sse_stream_endpoint(
+    once: bool = Query(False),
+    _auth: str = Depends(require_admin_read),
+) -> StreamingResponse:
+    """Unified SSE stream across sync, leads, publish, inbox, worker, and accounts."""
+    import asyncio
+    import queue as queue_mod
+    from app.core.realtime_bus import (
+        get_latest_inbox_seq,
+        subscribe_realtime_events,
+        unsubscribe_realtime_events,
+    )
+    from app.core.startup_sync import sync_coordinator
+
+    async def _event_gen():
+        sub_id, q = subscribe_realtime_events()
+        try:
+            init_evt = {
+                "topic": "system",
+                "type": "connected",
+                "seq": get_latest_inbox_seq(),
+                "data": {
+                    "sync": sync_coordinator.status(db=None),
+                    "worker": worker_manager.status(),
+                },
+            }
+            yield f"data: {json.dumps(init_evt, ensure_ascii=False)}\n\n"
+            if once:
+                return
+            while True:
+                try:
+                    evt = await asyncio.to_thread(q.get, True, 15.0)
+                    yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+                except queue_mod.Empty:
+                    yield ": keepalive\n\n"
+        finally:
+            unsubscribe_realtime_events(sub_id)
+
+    return StreamingResponse(
+        _event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get("/api/sync/status")
+def get_startup_sync_status_endpoint(
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.core.startup_sync import sync_coordinator
+
+    return {"ok": True, "sync": sync_coordinator.status(db=db)}
+
+
+@router.post("/api/sync/trigger")
+def trigger_7d_sync_endpoint(
+    request: Request,
+    lookback_days: int = Form(7),
+    sync_now: bool = Form(False),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.core.startup_sync import sync_coordinator
+
+    verify_admin_form_csrf(request, csrf_token)
+    if sync_now and not settings.offline_test_mode:
+        res = sync_coordinator.run_7d_sync_once(lookback_days=lookback_days)
+        return {"ok": bool(res.get("ok")), "sync": sync_coordinator.status(db=db), "result": res}
+    started = sync_coordinator.start_background_7d_sync(force=True)
+    return {"ok": True, "started": started, "sync": sync_coordinator.status(db=db)}
+
+
+@router.get("/api/realtime/state")
+def global_realtime_state_endpoint(
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Fast real-time state & per-screen change signatures so every UI screen auto-updates live."""
+    import hashlib
+    from sqlalchemy import func
+    from app.core.models import AIAgentDecision, ExternalConnection, KBExample, PublishPlan
+
+    stop_all = is_stop_all_enabled(db)
+    w_status = worker_manager.status()
+
+    accounts = db.query(Account).order_by(Account.id).all()
+    personal_cnt = sum(1 for a in accounts if a.channel_type == ChannelType.PERSONAL.value)
+    acc_digest_parts = [
+        f"{a.id}:{a.status}:{int(bool(a.stop_flag))}:{a.group_mode}:{a.messenger_mode}:{a.comments_sent_today}:{a.posts_sent_today}:{a.chatwoot_inbox_id or 0}"
+        for a in accounts
+    ]
+    for a in accounts:
+        if a.channel_type == ChannelType.PERSONAL.value:
+            st = supervisor.get_account_session_state(a.id)
+            acc_digest_parts.append(f"{a.id}:pw:{st.get('login_state')}:{int(bool(st.get('browser_running')))}")
+
+    pending_leads = (
+        db.query(func.count(DiscoveredPost.id))
+        .filter(DiscoveredPost.status == DiscoveredPostStatus.SHADOW_LOGGED.value)
+        .scalar()
+        or 0
+    )
+    total_leads = db.query(func.count(DiscoveredPost.id)).scalar() or 0
+    commented_leads = (
+        db.query(func.count(DiscoveredPost.id))
+        .filter(DiscoveredPost.status == DiscoveredPostStatus.COMMENTED.value)
+        .scalar()
+        or 0
+    )
+    replied_leads = (
+        db.query(func.count(DiscoveredPost.id))
+        .filter(DiscoveredPost.has_customer_reply.is_(True))
+        .scalar()
+        or 0
+    )
+    newest_lead_row = db.query(DiscoveredPost.id, DiscoveredPost.status).order_by(DiscoveredPost.created_at.desc()).first()
+
+    uncertain_cnt = (
+        db.query(func.count(Task.id))
+        .filter(Task.status.in_([TaskStatus.UNCERTAIN.value, TaskStatus.QUARANTINED_RESTORE.value]))
+        .scalar()
+        or 0
+    )
+    tasks_total = db.query(func.count(Task.id)).scalar() or 0
+    tasks_pending = (
+        db.query(func.count(Task.id))
+        .filter(Task.status.in_([TaskStatus.PENDING.value, TaskStatus.LEASED.value, TaskStatus.SENDING.value]))
+        .scalar()
+        or 0
+    )
+    latest_task_row = db.query(Task.id, Task.status).order_by(Task.created_at.desc()).first()
+
+    plans = db.query(PublishPlan.id, PublishPlan.status, PublishPlan.external_post_id, PublishPlan.updated_at).order_by(PublishPlan.created_at.desc()).limit(30).all()
+    plans_digest = "|".join(f"{pid}:{pst}:{ext or ''}:{upd.isoformat() if upd else ''}" for pid, pst, ext, upd in plans)
+
+    convs_cnt = db.query(func.count(Conversation.id)).scalar() or 0
+    waiting_human_cnt = (
+        db.query(func.count(Conversation.id))
+        .filter(Conversation.handoff_state == HandoffState.WAITING_HUMAN.value)
+        .scalar()
+        or 0
+    )
+    msgs_cnt = db.query(func.count(Message.id)).scalar() or 0
+    latest_msg_row = db.query(Message.id).order_by(Message.created_at.desc()).first()
+    latest_msg_id = latest_msg_row[0] if latest_msg_row else ""
+    convs_state_rows = db.query(Conversation.id, Conversation.handoff_state, Conversation.lead_outcome, Conversation.chatwoot_conversation_id).order_by(Conversation.created_at.desc()).limit(30).all()
+    convs_digest = "|".join(f"{cid}:{hs}:{lo or ''}:{cwid or 0}" for cid, hs, lo, cwid in convs_state_rows)
+
+    conns_rows = db.query(ExternalConnection.id, ExternalConnection.status, ExternalConnection.enabled, ExternalConnection.perm_level, ExternalConnection.last_synced_at).all()
+    conns_digest = "|".join(f"{cid}:{cst}:{int(bool(en))}:{pl}:{ls.isoformat() if ls else ''}" for cid, cst, en, pl, ls in conns_rows)
+    kb_cnt = db.query(func.count(KBExample.id)).scalar() or 0
+    groups_cnt = db.query(func.count(FacebookGroup.id)).scalar() or 0
+
+    ai_decisions_cnt = db.query(func.count(AIAgentDecision.id)).scalar() or 0
+    latest_ai_dec = (
+        db.query(AIAgentDecision.id, AIAgentDecision.status)
+        .order_by(AIAgentDecision.created_at.desc())
+        .first()
+    )
+
+    def _sig(raw: str) -> str:
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+
+    acc_sig = _sig("|".join(acc_digest_parts) + f"|g:{groups_cnt}|stop:{int(stop_all)}")
+    leads_sig = _sig(
+        f"{total_leads}:{pending_leads}:{commented_leads}:{replied_leads}:{tasks_pending}:{groups_cnt}:"
+        f"{newest_lead_row[0] if newest_lead_row else ''}:{newest_lead_row[1] if newest_lead_row else ''}:"
+        f"{latest_task_row[0] if latest_task_row else ''}:{latest_task_row[1] if latest_task_row else ''}:{acc_sig}"
+    )
+    publish_sig = _sig(f"{plans_digest}|{tasks_pending}|{latest_task_row[1] if latest_task_row else ''}|{acc_sig}")
+    inbox_sig = _sig(f"{convs_cnt}:{waiting_human_cnt}:{msgs_cnt}:{latest_msg_id}:{convs_digest}")
+    connections_sig = _sig(f"{conns_digest}|kb:{kb_cnt}")
+    ai_hub_sig = _sig(
+        f"{ai_decisions_cnt}:{latest_ai_dec[0] if latest_ai_dec else ''}:"
+        f"{latest_ai_dec[1] if latest_ai_dec else ''}:{kb_cnt}:{int(stop_all)}"
+    )
+    system_sig = _sig(f"{tasks_total}:{tasks_pending}:{uncertain_cnt}:{latest_task_row[0] if latest_task_row else ''}:{latest_task_row[1] if latest_task_row else ''}:{int(bool(w_status.get('running')))}:{w_status.get('ticks_completed', 0)}")
+    overview_sig = _sig(f"{acc_sig}|{leads_sig}|{inbox_sig}|{uncertain_cnt}|{ai_hub_sig}")
+
+    return {
+        "ok": True,
+        "stop_all": stop_all,
+        "worker": {
+            "running": bool(w_status.get("running")),
+            "interval_seconds": w_status.get("interval_seconds", 30),
+            "ticks_completed": w_status.get("ticks_completed", 0),
+            "next_tick_in_seconds": w_status.get("next_tick_in_seconds"),
+            "last_summary": w_status.get("last_summary"),
+        },
+        "badges": {
+            "nav_pending_leads": int(pending_leads),
+            "nav_uncertain_count": int(uncertain_cnt),
+            "nav_accounts_count": int(personal_cnt),
+            "waiting_human_count": int(waiting_human_cnt),
+        },
+        "signatures": {
+            "overview": overview_sig,
+            "accounts": acc_sig,
+            "leads": leads_sig,
+            "publish": publish_sig,
+            "inbox": inbox_sig,
+            "connections": connections_sig,
+            "ai_hub": ai_hub_sig,
+            "system": system_sig,
+        },
+    }
 
 
 @router.post("/api/kb/pancake-process")
@@ -1991,6 +3375,77 @@ def worker_live_feed_endpoint(
     }
 
 
+@router.get("/api/leads/items")
+def list_leads_items_paginated_endpoint(
+    status: str = "ALL",
+    q: str = "",
+    group_id: str = "",
+    account_id: str = "",
+    min_score: int = 0,
+    has_phone: int = 0,
+    use_case: str = "",
+    cursor: str = "",
+    limit: int = 50,
+    post_ids_csv: str = "",
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Cursor-paginated, accurate-filter JSON API for 100% Lead loading & SSE delta row patching."""
+    from app.core.leads_query import query_leads_page_data, serialize_decorated_lead
+
+    data = query_leads_page_data(
+        db,
+        catalog_adapter=catalog_adapter,
+        status=status,
+        q=q,
+        group_id=group_id,
+        account_id=account_id,
+        min_score=min_score,
+        has_phone=has_phone,
+        use_case=use_case,
+        cursor=cursor,
+        limit=limit,
+        post_ids_csv=post_ids_csv,
+    )
+    items = [serialize_decorated_lead(it) for it in data["decorated_leads"]]
+    lanes_json = [
+        {
+            "account_id": ln["account_id"],
+            "account_name": ln["account_name"],
+            "group_mode": ln["group_mode"],
+            "stop_flag": ln["stop_flag"],
+            "status": ln["status"],
+            "comments_sent_today": ln["comments_sent_today"],
+            "max_comments_per_day": ln["max_comments_per_day"],
+            "browser_running": ln["browser_running"],
+            "groups_count": ln["groups_count"],
+            "pending_comments": ln["pending_comments"],
+            "gap_remaining_seconds": ln["gap_remaining_seconds"],
+        }
+        for ln in data["sale_lanes"]
+    ]
+    return {
+        "ok": True,
+        "items": items,
+        "has_more": data["has_more"],
+        "next_cursor": data["next_cursor"],
+        "total_matched": data["total_matched"],
+        "status_counts": data["status_counts"],
+        "kpis": {
+            "total_posts_count": data["total_posts_count"],
+            "buyer_leads_count": data["buyer_leads_count"],
+            "commented_count": data["commented_count"],
+            "replied_count": data["replied_count"],
+            "queued_tasks_count": data["queued_tasks_count"],
+            "reply_rate_pct": data["reply_rate_pct"],
+            "active_browsers_count": data["active_browsers_count"],
+            "active_groups_count": data["active_groups_count"],
+            "newest_post_id": data["newest_post_id"],
+        },
+        "sale_lanes": lanes_json,
+    }
+
+
 @router.post("/api/system/worker/toggle")
 def toggle_background_worker_endpoint(
     request: Request,
@@ -2000,7 +3455,10 @@ def toggle_background_worker_endpoint(
     redirect_to: str = Form("/system"),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
 ):
+    from app.core.realtime_bus import publish_realtime_event
+
     verify_admin_form_csrf(request, csrf_token)
     act = action.strip().lower()
     effective_age = max_post_age_hours if max_post_age_hours > 0 else None
@@ -2009,10 +3467,17 @@ def toggle_background_worker_endpoint(
             interval_seconds=interval_seconds,
             max_post_age_hours=effective_age,
         )
+        worker_manager.persist_worker_flags(
+            db,
+            enabled=True,
+            interval_seconds=interval_seconds,
+            max_post_age_hours=max_post_age_hours,
+        )
         age_txt = f"bài trong {max_post_age_hours:g}h gần đây" if effective_age else "tất cả bài mới"
         msg = f"Đã bật Quét nền Real-Time mỗi {int(max(3, interval_seconds))} giây ({age_txt})."
     elif act == "stop":
         ok, detail = worker_manager.stop()
+        worker_manager.persist_worker_flags(db, enabled=False)
         msg = "Đã dừng Quét nền Real-Time." if ok else "Worker hiện đang tắt."
     elif act == "tick":
         res = worker_manager.run_single_cycle(max_post_age_hours=effective_age)
@@ -2021,6 +3486,7 @@ def toggle_background_worker_endpoint(
     else:
         raise HTTPException(status_code=400, detail=f"Invalid worker action: {action}")
 
+    publish_realtime_event(topic="worker", event_type="worker_toggled", data={"running": worker_manager.status()["running"]})
     if "application/json" in (request.headers.get("Accept") or ""):
         return {"ok": ok, "detail": detail, "worker": worker_manager.status()}
     return _redirect_with_flash(redirect_to, msg, kind="ok" if ok else "info")
@@ -2107,6 +3573,9 @@ def dispatch_publish_plans_now_endpoint(
             kind="warn",
         )
     res = worker_manager.run_single_cycle()
+    from app.core.realtime_bus import publish_realtime_event
+
+    publish_realtime_event(topic="publish", event_type="publish_dispatched", data={"action": res.get("action")})
     acc_results = res.get("results") or []
     executed = [
         r for r in acc_results
@@ -2382,6 +3851,9 @@ def save_app_settings_endpoint(
     multi_sale_comment_mode: bool = Form(False),
     multi_sale_max_sales_per_post: int = Form(3),
     multi_sale_stagger_seconds: int = Form(90),
+    vietqr_bank_bin: str = Form(""),
+    vietqr_account_no: str = Form(""),
+    vietqr_account_name: str = Form(""),
     redirect_to: str = Form("/settings"),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
@@ -2395,7 +3867,7 @@ def save_app_settings_endpoint(
     clean_cat_mode = catalog_source_mode.strip() if catalog_source_mode.strip() in ("csv", "google_sheets") else settings.catalog_source_mode
     clean_ai_mode = (
         ai_provider_mode.strip()
-        if ai_provider_mode.strip() in ("direct_9router", "dify_workflow", "heuristic_fallback")
+        if ai_provider_mode.strip() in ("direct_9router", "cloud_ai", "dify_workflow", "heuristic_fallback")
         else settings.ai_provider_mode
     )
     clean_cw_auth_mode = (
@@ -2406,7 +3878,7 @@ def save_app_settings_endpoint(
 
     env_updates: dict[str, str] = {
         "CATALOG_SOURCE_MODE": clean_cat_mode,
-        "GOOGLE_SHEETS_SPREADSHEET_ID": google_sheets_spreadsheet_id.strip(),
+        "GOOGLE_SHEETS_SPREADSHEET_ID": google_sheets_spreadsheet_id.strip() or settings.google_sheets_spreadsheet_id,
         "GOOGLE_SHEETS_RANGE": google_sheets_range.strip() or settings.google_sheets_range,
         "CATALOG_IMPORT_PRICE_MARKUP_VND": str(max(0, int(catalog_import_price_markup_vnd))),
         "AI_PROVIDER_MODE": clean_ai_mode,
@@ -2471,6 +3943,25 @@ def save_app_settings_endpoint(
     settings.multi_sale_stagger_seconds = int(env_updates["MULTI_SALE_STAGGER_SECONDS"])
 
     _upsert_env_file(REPO_ROOT / ".env", env_updates)
+    _reload_all_catalog_adapters()
+    if not settings.offline_test_mode:
+        try:
+            catalog_adapter.prepare_snapshot(force_refresh=True)
+        except Exception:
+            pass
+
+    if vietqr_account_no.strip():
+        from app.autosale.closing_suite import save_vietqr_bank_config
+
+        try:
+            save_vietqr_bank_config(
+                db,
+                bank_bin=vietqr_bank_bin.strip() or "970422",
+                account_no=vietqr_account_no.strip(),
+                account_name=vietqr_account_name.strip() or "CITI LAP",
+            )
+        except ValueError as exc:
+            return _redirect_with_flash(redirect_to, f"Cài đặt STK VietQR chưa hợp lệ: {exc}", kind="warn")
 
     db.add(
         AuditLog(
@@ -2605,6 +4096,9 @@ def reassign_discovered_post_account_endpoint(
     ):
         t.account_id = acc.id
     db.commit()
+    from app.core.realtime_bus import publish_realtime_event
+
+    publish_realtime_event(topic="leads", event_type="lead_changed", data={"post_id": post.id, "status": post.status})
     if "application/json" in (request.headers.get("Accept") or ""):
         return {"ok": True, "post_id": post.id, "assigned_account_id": acc.id}
     return _redirect_with_flash(redirect_to, f"Đã chuyển bài viết sang nick {acc.name or acc.id}.", kind="ok")
@@ -2735,6 +4229,9 @@ def bulk_discovered_posts_action_endpoint(
             affected += 1
 
     db.commit()
+    from app.core.realtime_bus import publish_realtime_event
+
+    publish_realtime_event(topic="leads", event_type="leads_bulk_changed", data={"action": act, "affected": affected})
     if act == "approve":
         label = "duyệt & đưa vào hàng đợi gửi"
     elif act == "reassign" and target_acc is not None:
@@ -2908,43 +4405,252 @@ def delete_omnichannel_account_endpoint(
     return _redirect_with_flash(redirect_to, f"Đã gỡ kênh '{acc_name}' khỏi Chatwoot Hub.", kind="ok")
 
 
+def _encode_message_cursor(conversation_id: str, created_at: datetime | None, message_id: str) -> str | None:
+    from app.autosale.inbox_pro import format_utc_iso_timestamp
+
+    ts_iso = format_utc_iso_timestamp(created_at)
+    if not ts_iso or not message_id:
+        return None
+    raw = json.dumps({"c": conversation_id, "t": ts_iso, "id": message_id}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_message_cursor(cursor: str, expected_conversation_id: str) -> tuple[datetime, str]:
+    from app.autosale.inbox_pro import normalize_utc_datetime
+
+    clean = (cursor or "").strip()
+    if not clean or len(clean) > 512:
+        raise HTTPException(status_code=400, detail="Invalid message cursor")
+    try:
+        padded = clean + "=" * (-len(clean) % 4)
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+        obj = json.loads(decoded.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid message cursor") from exc
+    if not isinstance(obj, dict):
+        raise HTTPException(status_code=400, detail="Invalid message cursor")
+    cur_conv = obj.get("c")
+    cur_ts = obj.get("t")
+    cur_id = obj.get("id")
+    if (
+        not isinstance(cur_conv, str)
+        or not isinstance(cur_ts, str)
+        or not isinstance(cur_id, str)
+        or not cur_conv.strip()
+        or not cur_ts.strip()
+        or not cur_id.strip()
+        or len(cur_id) > 128
+    ):
+        raise HTTPException(status_code=400, detail="Invalid message cursor")
+    if cur_conv != expected_conversation_id:
+        raise HTTPException(status_code=400, detail="Cursor does not belong to this conversation")
+    try:
+        parsed_dt = datetime.fromisoformat(cur_ts.replace("Z", "+00:00"))
+        norm_dt = normalize_utc_datetime(parsed_dt)
+    except (ValueError, OverflowError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid cursor timestamp") from exc
+    if norm_dt is None:
+        raise HTTPException(status_code=400, detail="Invalid cursor timestamp")
+    return norm_dt, cur_id
+
+
 @router.get("/api/chat/{conversation_id}/messages")
 def get_conversation_messages_endpoint(
     conversation_id: str,
+    limit: int = Query(default=100, ge=1, le=200),
+    before: str | None = Query(default=None),
+    after: str | None = Query(default=None),
     _auth: str = Depends(require_admin_read),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    from sqlalchemy import and_, or_
+
+    from app.autosale.inbox_pro import (
+        compute_conversation_who_state,
+        format_utc_iso_timestamp,
+        get_account_yield_minutes,
+        get_conversation_yield_until,
+        get_effective_conversation_ai_activity,
+        get_inbox_states_map,
+        normalize_utc_datetime,
+    )
+
     conv = db.get(Conversation, conversation_id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    msgs = (
-        db.query(Message)
-        .filter(Message.conversation_id == conv.id)
-        .order_by(Message.created_at.asc())
-        .limit(100)
+
+    if before is not None and after is not None:
+        raise HTTPException(status_code=400, detail="Cannot combine 'before' and 'after' cursors")
+
+    is_delta = False
+    msg_query = db.query(Message).filter(Message.conversation_id == conv.id)
+    if after is not None:
+        is_delta = True
+        clean_after = after.strip()
+        if not clean_after:
+            raise HTTPException(status_code=400, detail="Invalid after cursor")
+        ref_msg = db.get(Message, clean_after)
+        if ref_msg is not None and ref_msg.conversation_id == conv.id:
+            after_dt = normalize_utc_datetime(ref_msg.created_at) or ref_msg.created_at
+            after_id = ref_msg.id
+        else:
+            after_dt, after_id = _decode_message_cursor(clean_after, conv.id)
+        msg_query = msg_query.filter(
+            or_(
+                Message.created_at > after_dt,
+                and_(Message.created_at == after_dt, Message.id > after_id),
+            )
+        )
+        msgs = (
+            msg_query
+            .order_by(Message.created_at.asc(), Message.id.asc())
+            .limit(limit)
+            .all()
+        )
+        has_more = False
+        next_cursor = None
+    else:
+        if before is not None:
+            cursor_dt, cursor_id = _decode_message_cursor(before, conv.id)
+            msg_query = msg_query.filter(
+                or_(
+                    Message.created_at < cursor_dt,
+                    and_(Message.created_at == cursor_dt, Message.id < cursor_id),
+                )
+            )
+        rows_desc = (
+            msg_query
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(limit + 1)
+            .all()
+        )
+        has_more = len(rows_desc) > limit
+        msgs = list(reversed(rows_desc[:limit]))
+        next_cursor = (
+            _encode_message_cursor(conv.id, msgs[0].created_at, msgs[0].id)
+            if (has_more and msgs)
+            else None
+        )
+
+    acc_ids = {conv.account_id} | {m.account_id for m in msgs if m.account_id}
+    accounts_map = {
+        a.id: (a.name or a.id)
+        for a in db.query(Account).filter(Account.id.in_(list(acc_ids))).all()
+    }
+    cust_display = conv.customer_name or conv.external_thread_id or "Khách hàng"
+    conv_acc_name = accounts_map.get(conv.account_id, conv.account_id)
+    ist = get_inbox_states_map(db, [conv.id]).get(conv.id) or {}
+    stop_all_now = is_stop_all_enabled(db)
+    conv_acc_obj = db.get(Account, conv.account_id)
+    conv_acc_inactive_reason = _resolve_account_inactive_reason(conv_acc_obj)
+
+    msg_delivery_map: dict[str, tuple[str, str | None]] = {}
+    conv_tasks = (
+        db.query(Task)
+        .filter(Task.conversation_id == conv.id)
+        .order_by(Task.created_at.desc())
+        .limit(150)
         .all()
     )
+    for t in conv_tasks:
+        try:
+            tp = json.loads(t.payload_json or "{}")
+        except Exception:
+            tp = {}
+        local_mid = tp.get("local_message_id") if isinstance(tp, dict) else None
+        if isinstance(local_mid, str) and local_mid and local_mid not in msg_delivery_map:
+            msg_delivery_map[local_mid] = _map_task_status_to_delivery(
+                t.status,
+                dispatch_detail=t.error_message,
+                stop_all_enabled=stop_all_now,
+                account_inactive_reason=conv_acc_inactive_reason,
+            )
+
+    who_info = compute_conversation_who_state(
+        conv,
+        account=conv_acc_obj,
+        is_unread=bool(ist.get("is_unread")),
+        ai_draft_text=str(ist.get("ai_draft_text") or ""),
+        stop_all=stop_all_now,
+        yield_until=get_conversation_yield_until(db, conv.id),
+    )
+    latest_msg_row = (
+        db.query(Message.sender_origin, Message.created_at)
+        .filter(Message.conversation_id == conv.id)
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .first()
+    )
+    ai_activity = get_effective_conversation_ai_activity(
+        db,
+        conv.id,
+        latest_msg_origin=str(latest_msg_row[0] or "") if latest_msg_row else "",
+        latest_msg_created_at=latest_msg_row[1] if latest_msg_row else None,
+    )
+
+    def _resolve_msg_sender_name(m: Message) -> str:
+        if m.sender_origin == SenderOrigin.CUSTOMER.value:
+            return cust_display
+        if m.sender_origin == SenderOrigin.AI.value:
+            return "Trợ lý AI"
+        src = str(m.source_id or "")
+        # Embedded Sale name format: "cw:human_ui:<Sale Name>:<8hex>"
+        if src.startswith("cw:human_ui:"):
+            parts = src.split(":")
+            if len(parts) >= 4 and parts[2].strip():
+                return parts[2].strip()
+        acc_label = accounts_map.get(m.account_id) or conv_acc_name
+        return acc_label or "Sale CitiLap"
+
+    delivery_updates = {
+        mid: {"delivery_status": st[0], "delivery_error": st[1]}
+        for mid, st in list(msg_delivery_map.items())[:30]
+    }
+    latest_cursor = (
+        _encode_message_cursor(conv.id, msgs[-1].created_at, msgs[-1].id)
+        if msgs
+        else None
+    )
+
     return {
         "ok": True,
+        "delta": is_delta,
         "conversation": {
             "id": conv.id,
-            "customer_name": conv.customer_name or conv.external_thread_id,
+            "customer_name": cust_display,
             "channel_type": conv.channel_type,
             "account_id": conv.account_id,
+            "account_name": conv_acc_name,
             "handoff_state": conv.handoff_state,
+            "context_version": int(conv.context_version or 0),
             "source_tag": conv.source_tag,
             "lead_outcome": conv.lead_outcome,
             "order_code": conv.order_code,
+            "is_unread": bool(ist.get("is_unread")),
+            "unread_count": int(ist.get("unread_count") or 0),
+            "marked_unread_manually": bool(ist.get("marked_unread_manually")),
+            "ai_draft_text": str(ist.get("ai_draft_text") or ""),
+            "ai_draft_updated_at": str(ist.get("ai_draft_updated_at") or ""),
+            "is_fanpage_comment": bool((conv.external_thread_id or "").startswith("meta_cmt:")),
+            "yield_minutes": get_account_yield_minutes(db, conv.account_id),
+            "ai_activity": ai_activity,
+            **who_info,
         },
         "messages": [
             {
                 "id": m.id,
                 "sender_origin": m.sender_origin,
+                "sender_name": _resolve_msg_sender_name(m),
                 "content_text": m.content_text,
-                "created_at": m.created_at.isoformat() if m.created_at else None,
+                "created_at": format_utc_iso_timestamp(m.created_at),
+                "delivery_status": msg_delivery_map[m.id][0] if m.id in msg_delivery_map else None,
+                "delivery_error": msg_delivery_map[m.id][1] if m.id in msg_delivery_map else None,
             }
             for m in msgs
         ],
+        "delivery_updates": delivery_updates,
+        "latest_cursor": latest_cursor,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
     }
 
 
@@ -3099,6 +4805,9 @@ def regenerate_discovered_post_comment_endpoint(
     if post.status == DiscoveredPostStatus.SKIPPED.value:
         post.status = DiscoveredPostStatus.SHADOW_LOGGED.value
     db.commit()
+    from app.core.realtime_bus import publish_realtime_event
+
+    publish_realtime_event(topic="leads", event_type="lead_changed", data={"post_id": post.id, "status": post.status})
 
     if "application/json" in (request.headers.get("Accept") or ""):
         return {
@@ -3147,6 +4856,9 @@ def edit_publish_plan_text_endpoint(
         pobj["text"] = edit_res
         t.payload_json = json.dumps(pobj, ensure_ascii=False)
     db.commit()
+    from app.core.realtime_bus import publish_realtime_event
+
+    publish_realtime_event(topic="publish", event_type="plan_edited", data={"plan_id": plan.id})
     if "application/json" in (request.headers.get("Accept") or ""):
         return {"ok": True, "plan_id": plan.id, "rendered_text": plan.rendered_text}
     return _redirect_with_flash(redirect_to, f"Đã cập nhật nội dung kế hoạch đăng bài {plan.id}.", kind="ok")
@@ -3190,6 +4902,9 @@ def delete_publish_plan_endpoint(
         t.status = TaskStatus.CANCELLED_STALE.value
     db.delete(plan)
     db.commit()
+    from app.core.realtime_bus import publish_realtime_event
+
+    publish_realtime_event(topic="publish", event_type="plan_deleted", data={"plan_id": plan_id})
     if "application/json" in (request.headers.get("Accept") or ""):
         return {"ok": True, "deleted_plan_id": plan_id}
     return _redirect_with_flash(redirect_to, f"Đã xóa kế hoạch đăng bài {plan_id}.", kind="ok")
@@ -3257,6 +4972,21 @@ def test_ai_connection_endpoint(
             return {"ok": True, "mode": mode, "detail": msg}
         return _redirect_with_flash(redirect_to, msg, kind="ok")
 
+    if mode == "cloud_ai":
+        from app.ai.providers import load_cloud_providers, test_cloud_provider
+
+        configured = [p for p in load_cloud_providers(include_secrets=True) if p["enabled"] and p["api_key"]]
+        if not configured:
+            msg = "Chưa bật hoặc chưa nhập API Key cho Cloud AI provider nào (Gemini / ChatGPT / Claude...)."
+            if "application/json" in (request.headers.get("Accept") or ""):
+                return {"ok": False, "mode": mode, "error": msg}
+            return _redirect_with_flash(redirect_to, msg, kind="warn")
+        res = test_cloud_provider(configured[0]["id"])
+        msg = str(res.get("detail") or res.get("error") or "Kiểm tra Cloud AI hoàn tất.")
+        if "application/json" in (request.headers.get("Accept") or ""):
+            return {"mode": mode, **res}
+        return _redirect_with_flash(redirect_to, msg, kind="ok" if res.get("ok") else "danger")
+
     base_url = settings.ninerouter_base_url.rstrip("/")
     api_key = settings.ninerouter_api_key.strip()
     if not api_key:
@@ -3288,6 +5018,104 @@ def test_ai_connection_endpoint(
         if "application/json" in (request.headers.get("Accept") or ""):
             return {"ok": False, "error": msg}
         return _redirect_with_flash(redirect_to, msg, kind="danger")
+
+
+@router.post("/api/settings/cloud-ai/save")
+async def save_cloud_ai_settings_endpoint(
+    request: Request,
+    redirect_to: str = Form("/settings"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    """Save Cloud AI providers (Gemini, ChatGPT/OpenAI, Claude, OpenRouter, DeepSeek, Grok, Presets) & fallback order."""
+    from app.ai.providers import PROVIDER_CATALOG, save_cloud_providers_config
+
+    verify_admin_form_csrf(request, csrf_token)
+    form = await request.form()
+
+    raw_order = str(form.get("ai_provider_order") or "").strip()
+    order_list = [x.strip() for x in raw_order.split(",") if x.strip()] if raw_order else None
+
+    updates: dict[str, dict[str, Any]] = {}
+    for spec in PROVIDER_CATALOG:
+        pid = spec.id
+        updates[pid] = {
+            "enabled": str(form.get(f"enabled_{pid}") or "").lower() in ("on", "true", "1", "yes"),
+            "api_key": str(form.get(f"api_key_{pid}") or "").strip(),
+            "base_url": str(form.get(f"base_url_{pid}") or spec.default_base_url).strip(),
+            "classify_model": str(form.get(f"classify_model_{pid}") or spec.default_classify_model).strip(),
+            "select_model": str(form.get(f"select_model_{pid}") or spec.default_select_model).strip(),
+            "clear_key": str(form.get(f"clear_key_{pid}") or "").lower() in ("on", "true", "1", "yes"),
+        }
+
+    saved = save_cloud_providers_config(providers_updates=updates, order=order_list)
+    if order_list:
+        settings.ai_provider_order = ",".join(order_list)
+
+    db.add(
+        AuditLog(
+            actor="owner_ui",
+            action="CLOUD_AI_PROVIDERS_UPDATED",
+            result="SUCCEEDED",
+            details_json=json.dumps(
+                {
+                    "enabled_providers": [p["id"] for p in saved if p["enabled"]],
+                    "order": [p["id"] for p in saved],
+                },
+                ensure_ascii=False,
+            ),
+            created_at=utcnow(),
+        )
+    )
+    db.commit()
+
+    if "application/json" in (request.headers.get("Accept") or ""):
+        return {"ok": True, "providers": saved}
+    return _redirect_with_flash(
+        redirect_to,
+        "Đã lưu cấu hình Cloud AI Đa nhà cung cấp (mã hoá API key an toàn).",
+        kind="ok",
+    )
+
+
+@router.post("/api/settings/cloud-ai/test")
+def test_cloud_ai_provider_endpoint(
+    request: Request,
+    provider_id: str = Form(...),
+    redirect_to: str = Form("/settings"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+):
+    from app.ai.providers import test_cloud_provider
+
+    verify_admin_form_csrf(request, csrf_token)
+    res = test_cloud_provider(provider_id.strip())
+    if "application/json" in (request.headers.get("Accept") or ""):
+        return res
+    msg = str(res.get("detail") or res.get("error") or "Kiểm tra xong.")
+    return _redirect_with_flash(redirect_to, msg, kind="ok" if res.get("ok") else "danger")
+
+
+@router.post("/api/settings/cloud-ai/reset-breaker")
+def reset_cloud_ai_breaker_endpoint(
+    request: Request,
+    provider_id: str = Form(...),
+    redirect_to: str = Form("/settings"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+):
+    from app.ai.providers import reset_provider_breaker
+
+    verify_admin_form_csrf(request, csrf_token)
+    reset_provider_breaker(provider_id.strip())
+    if "application/json" in (request.headers.get("Accept") or ""):
+        return {"ok": True, "provider_id": provider_id.strip()}
+    return _redirect_with_flash(
+        redirect_to,
+        f"Đã mở lại thẻ AI provider `{provider_id.strip()}`.",
+        kind="ok",
+    )
 
 
 @router.post("/api/settings/test-telegram")
@@ -3336,3 +5164,864 @@ def run_selector_canary_endpoint(
         f"Selector Canary: {detail}",
         kind="warn",
     )
+
+
+# ==================== Pancake-Pro Inbox, Media Folders, Slash '/' & Publish Preview APIs ====================
+
+
+@router.post("/api/publish-plans/preview")
+def preview_publish_plan_endpoint(
+    request: Request,
+    account_id: str = Form("acc_sale_1"),
+    skus_csv: str = Form(""),
+    intro_template_id: str = Form("post_intro_featured"),
+    outro_template_id: str = Form("post_outro_standard"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.content.guardrail import get_allowed_template_ids, render_and_validate_ai_output
+
+    verify_admin_form_csrf(request, csrf_token)
+    skus = [s.strip() for s in skus_csv.split(",") if s.strip()][:3]
+    if not skus:
+        return {"ok": False, "error": "Chưa chọn mẫu laptop nào."}
+
+    acc = db.get(Account, account_id)
+    persona_id = (acc.persona_id if acc and acc.persona_id else None) or "sale_1"
+    allowed_tpls = get_allowed_template_ids(db, persona_id="ALL", task_type="post")
+    ai_out = {
+        "intent": "PUBLISH_LISTING",
+        "lead_score": 100,
+        "recommended_skus": skus,
+        "intro_template_id": intro_template_id.strip() or "post_intro_featured",
+        "outro_template_id": outro_template_id.strip() or "post_outro_standard",
+        "customer_budget_vnd": None,
+        "need_handoff": False,
+        "handoff_reason": None,
+    }
+    render_res = render_and_validate_ai_output(
+        ai_output=ai_out,
+        allowed_templates=allowed_tpls,
+        catalog_adapter=catalog_adapter,
+        customer_source_text="",
+        max_length=2000,
+    )
+    if not render_res.passed or not render_res.rendered_text:
+        return {"ok": False, "error": f"Chốt kiểm giá: {render_res.failure_reason}"}
+
+    return {
+        "ok": True,
+        "rendered_text": render_res.rendered_text,
+        "referenced_skus": render_res.referenced_skus,
+        "spec_card_url": f"/api/autosale/spec-card/{skus[0]}?persona_id={persona_id}",
+    }
+
+
+@router.post("/api/discovered-posts/{post_id}/mark-noise")
+def mark_discovered_post_seller_noise_endpoint(
+    request: Request,
+    post_id: str,
+    redirect_to: str = Form("/leads"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    verify_admin_form_csrf(request, csrf_token)
+    post = db.get(DiscoveredPost, post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="DiscoveredPost not found")
+
+    post.status = DiscoveredPostStatus.SKIPPED.value
+    post.intent = "SKIP:SELLER_REPORTED"
+    for t in (
+        db.query(Task)
+        .filter(
+            Task.discovered_post_id == post.id,
+            Task.status.in_([TaskStatus.PENDING.value, TaskStatus.LEASED.value]),
+        )
+        .all()
+    ):
+        t.status = TaskStatus.CANCELLED_STALE.value
+    db.add(
+        AuditLog(
+            actor="owner_ui",
+            account_id=post.assigned_account_id,
+            action="LEAD_MARKED_SELLER_NOISE",
+            result="SKIPPED",
+            details_json=json.dumps(
+                {"post_id": post.id, "author_id": post.author_id, "author_name": post.author_name},
+                ensure_ascii=False,
+            ),
+            created_at=utcnow(),
+        )
+    )
+    db.commit()
+    from app.core.realtime_bus import publish_realtime_event
+
+    publish_realtime_event(topic="leads", event_type="lead_changed", data={"post_id": post.id, "status": post.status})
+    if "application/json" in (request.headers.get("Accept") or "").lower():
+        return {"ok": True, "post_id": post.id, "status": post.status}
+    return _redirect_with_flash(redirect_to, "Đã đánh dấu bài Thợ/Sai tệp và bỏ qua khỏi danh sách.", kind="info")
+
+
+@router.get("/api/inbox/quick-replies")
+def get_inbox_quick_replies_endpoint(
+    q: str = "",
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.inbox_pro import list_quick_replies_and_catalog_slash
+
+    return list_quick_replies_and_catalog_slash(db, q=q, catalog_adapter=catalog_adapter)
+
+
+@router.post("/api/inbox/quick-replies")
+def save_inbox_quick_reply_endpoint(
+    request: Request,
+    shortcut: str = Form(...),
+    title: str = Form(...),
+    body_text: str = Form(...),
+    category: str = Form("CHINH_SACH"),
+    media_asset_ids_csv: str = Form(""),
+    redirect_to: str = Form("/inbox"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.autosale.inbox_pro import upsert_quick_reply_shortcut
+
+    verify_admin_form_csrf(request, csrf_token)
+    mids = [m.strip() for m in media_asset_ids_csv.split(",") if m.strip()]
+    try:
+        row = upsert_quick_reply_shortcut(
+            db,
+            shortcut=shortcut,
+            title=title,
+            body_text=body_text,
+            category=category,
+            media_asset_ids=mids,
+        )
+    except ValueError as exc:
+        if "application/json" in (request.headers.get("Accept") or "").lower():
+            return {"ok": False, "error": str(exc)}
+        return _redirect_with_flash(redirect_to, str(exc), kind="danger")
+
+    if "application/json" in (request.headers.get("Accept") or "").lower():
+        return {"ok": True, "id": row.id, "shortcut": row.shortcut, "title": row.title, "body_text": row.body_text}
+    return _redirect_with_flash(redirect_to, f"Đã lưu gợi ý nhanh '/{row.shortcut}' thành công!", kind="ok")
+
+
+@router.post("/api/inbox/quick-replies/{qr_id}/delete")
+def delete_inbox_quick_reply_endpoint(
+    request: Request,
+    qr_id: str,
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.core.models import QuickReplyShortcut
+
+    verify_admin_form_csrf(request, csrf_token)
+    row = db.get(QuickReplyShortcut, qr_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="QuickReply not found")
+    sc = row.shortcut
+    db.delete(row)
+    db.commit()
+    if "application/json" in (request.headers.get("Accept") or "").lower():
+        return {"ok": True, "deleted_id": qr_id}
+    return _redirect_with_flash("/inbox", f"Đã xóa gợi ý '/{sc}'.", kind="ok")
+
+
+@router.get("/api/media/library")
+def get_media_library_endpoint(
+    folder_id: str = "",
+    q: str = "",
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.inbox_pro import list_media_library
+
+    return list_media_library(db, folder_id=folder_id, q=q)
+
+
+@router.post("/api/media/folders")
+def create_media_folder_endpoint(
+    request: Request,
+    name: str = Form(...),
+    color: str = Form("#f59e0b"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.inbox_pro import create_media_folder
+
+    verify_admin_form_csrf(request, csrf_token)
+    try:
+        folder = create_media_folder(db, name=name, color=color)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "folder": {"id": folder.id, "name": folder.name, "color": folder.color}}
+
+
+@router.post("/api/media/folders/{folder_id}/delete")
+def delete_media_folder_endpoint(
+    request: Request,
+    folder_id: str,
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.inbox_pro import resolve_media_asset_path
+    from app.core.models import MediaAsset, MediaFolder
+
+    verify_admin_form_csrf(request, csrf_token)
+    folder = db.get(MediaFolder, folder_id)
+    if not folder:
+        raise HTTPException(status_code=404, detail="Folder not found")
+    for asset in db.query(MediaAsset).filter(MediaAsset.folder_id == folder.id).all():
+        try:
+            _a, fp = resolve_media_asset_path(db, asset.id)
+            fp.unlink(missing_ok=True)
+        except Exception:
+            pass
+    db.delete(folder)
+    db.commit()
+    return {"ok": True, "deleted_folder_id": folder_id}
+
+
+@router.post("/api/media/upload")
+async def upload_media_assets_endpoint(
+    request: Request,
+    folder_id: str = Form(...),
+    title: str = Form(""),
+    sku: str = Form(""),
+    files: list[UploadFile] = File(...),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.inbox_pro import save_uploaded_media_asset
+
+    verify_admin_form_csrf(request, csrf_token)
+    uploaded: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for f in files[:10]:
+        raw = await f.read()
+        orig_bytes_len = len(raw)
+        try:
+            asset = save_uploaded_media_asset(
+                db,
+                folder_id=folder_id,
+                raw_bytes=raw,
+                original_filename=f.filename or "image.png",
+                title=title,
+                sku=sku,
+            )
+            saved_pct = (
+                max(0, round((1.0 - (asset.size_bytes / orig_bytes_len)) * 100))
+                if orig_bytes_len > 0
+                else 0
+            )
+            uploaded.append(
+                {
+                    "id": asset.id,
+                    "folder_id": asset.folder_id,
+                    "title": asset.title,
+                    "sku": asset.sku or "",
+                    "url": f"/api/media/files/{asset.id}",
+                    "width": asset.width,
+                    "height": asset.height,
+                    "size_bytes": asset.size_bytes,
+                    "original_size_bytes": orig_bytes_len,
+                    "saved_pct": saved_pct,
+                }
+            )
+        except ValueError as exc:
+            errors.append(f"{f.filename}: {exc}")
+
+    return {"ok": len(uploaded) > 0, "uploaded": uploaded, "errors": errors}
+
+
+@router.post("/api/media/assets/{asset_id}/delete")
+def delete_media_asset_endpoint(
+    request: Request,
+    asset_id: str,
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.inbox_pro import resolve_media_asset_path
+    from app.core.models import MediaAsset
+
+    verify_admin_form_csrf(request, csrf_token)
+    asset = db.get(MediaAsset, asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="Media asset not found")
+    try:
+        _a, fp = resolve_media_asset_path(db, asset.id)
+        fp.unlink(missing_ok=True)
+    except Exception:
+        pass
+    db.delete(asset)
+    db.commit()
+    return {"ok": True, "deleted_asset_id": asset_id}
+
+
+@router.get("/api/media/files/{asset_id}")
+def serve_media_asset_file_endpoint(
+    asset_id: str,
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    from app.autosale.inbox_pro import resolve_media_asset_path
+
+    try:
+        asset, full_path = resolve_media_asset_path(db, asset_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Media asset not found") from exc
+    return FileResponse(path=str(full_path), media_type=asset.mime_type)
+
+
+@router.get("/api/media/inbound/{file_name}")
+def serve_cached_inbound_media_file_endpoint(
+    file_name: str,
+    _auth: str = Depends(require_admin_read),
+) -> FileResponse:
+    from app.autosale.inbox_pro import resolve_cached_inbound_image_path
+
+    try:
+        full_path, mime_type = resolve_cached_inbound_image_path(file_name)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Cached inbound media not found") from exc
+    return FileResponse(path=str(full_path), media_type=mime_type)
+
+
+@router.post("/api/chat/{conversation_id}/draft-dismiss")
+def dismiss_conversation_ai_draft_endpoint(
+    request: Request,
+    conversation_id: str,
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.inbox_pro import clear_conversation_ai_draft
+
+    verify_admin_form_csrf(request, csrf_token)
+    conv = db.get(Conversation, conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    clear_conversation_ai_draft(db, conv.id, commit=True)
+    return {"ok": True, "conversation_id": conv.id}
+
+
+@router.post("/api/chat/{conversation_id}/yield-policy")
+def set_conversation_yield_policy_endpoint(
+    request: Request,
+    conversation_id: str,
+    yield_minutes: int = Form(...),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.inbox_pro import (
+        clear_conversation_yield_window,
+        set_account_yield_minutes,
+    )
+
+    verify_admin_form_csrf(request, csrf_token)
+    conv = db.get(Conversation, conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    try:
+        saved = set_account_yield_minutes(db, conv.account_id, int(yield_minutes), commit=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if saved <= 0:
+        clear_conversation_yield_window(db, conv.id, commit=False)
+    db.commit()
+    return {
+        "ok": True,
+        "conversation_id": conv.id,
+        "account_id": conv.account_id,
+        "yield_minutes": saved,
+    }
+
+
+@router.post("/api/chat/{conversation_id}/customer-profile")
+def update_or_refresh_customer_profile_endpoint(
+    request: Request,
+    conversation_id: str,
+    action: str = Form("save"),
+    profile_text: str = Form(""),
+    summary_text: str = Form(""),
+    expected_version: int | None = Form(None),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.inbox_pro import get_customer_profile_for_inbox
+    from app.brain.customer_profiles import refresh_customer_profile, save_manual_customer_profile
+
+    verify_admin_form_csrf(request, csrf_token)
+    conv = db.get(Conversation, conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    clean_act = (action or "save").strip().lower()
+    if clean_act == "refresh":
+        res = refresh_customer_profile(db, conversation_id=conv.id)
+        if not res.get("ok"):
+            return {"ok": False, "error": str(res.get("error") or "Không thể làm mới hồ sơ khách hàng.")}
+        return {"ok": True, "conversation_id": conv.id, "customer_profile": get_customer_profile_for_inbox(db, conv.id)}
+
+    effective_text = profile_text if profile_text.strip() or not summary_text else summary_text
+    try:
+        res_save = save_manual_customer_profile(
+            db,
+            conversation_id=conv.id,
+            profile_text=effective_text,
+            expected_version=expected_version,
+        )
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    if not res_save.get("ok"):
+        return {
+            "ok": True,
+            "conflict": True,
+            "error": str(res_save.get("error") or "Xung đột phiên bản hồ sơ khách."),
+            "customer_profile": get_customer_profile_for_inbox(db, conv.id),
+        }
+    return {
+        "ok": True,
+        "conflict": False,
+        "conversation_id": conv.id,
+        "customer_profile": get_customer_profile_for_inbox(db, conv.id),
+    }
+
+
+@router.post("/api/inbox/sync-now")
+def sync_all_inbox_channels_now_endpoint(
+    request: Request,
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """
+    1-click multi-channel pull right from `/inbox`:
+    - Flushes due Smart-Delay inbound batches (`flush_due_inbound_batches`).
+    - When not in strict offline `heuristic_fallback` mode, pulls fresh messages from enabled
+      Meta Pages, Pancake, and Zalo connections immediately.
+    """
+    from app.autosale.smart_delay import flush_due_inbound_batches
+    from app.core.models import ExternalConnection
+
+    verify_admin_form_csrf(request, csrf_token)
+    batch_res = flush_due_inbound_batches(db)
+    db.commit()
+
+    meta_imported = 0
+    pancake_imported = 0
+    zalo_imported = 0
+    errors: list[str] = []
+
+    if not settings.offline_test_mode:
+        conns = db.query(ExternalConnection).filter(ExternalConnection.enabled.is_(True)).all()
+        for c_row in conns:
+            try:
+                if c_row.connector_type == "meta_page":
+                    from app.connectors.meta_graph import sync_meta_page_conversations_to_inbox
+
+                    r_m = sync_meta_page_conversations_to_inbox(
+                        db,
+                        connection_id=c_row.id,
+                        limit_conversations=15,
+                        limit_messages_per_conv=15,
+                    )
+                    if r_m.get("ok"):
+                        meta_imported += int(r_m.get("imported_messages") or 0)
+                    elif r_m.get("error"):
+                        errors.append(f"Meta ({c_row.label}): {r_m['error']}")
+                elif c_row.connector_type == "pancake_chat":
+                    from app.connectors.pancake_chat import sync_pancake_to_inbox_and_kb
+
+                    r_p = sync_pancake_to_inbox_and_kb(
+                        db,
+                        connection_id=c_row.id,
+                        limit_conversations=15,
+                        limit_messages_per_conv=25,
+                        also_ingest_kb=True,
+                        also_learn_brain=False,
+                    )
+                    if r_p.get("ok"):
+                        pancake_imported += int(r_p.get("messages_imported") or 0)
+                    elif r_p.get("error"):
+                        errors.append(f"Pancake ({c_row.label}): {r_p['error']}")
+                elif c_row.connector_type == "zalo_personal":
+                    from app.connectors.zalo_mcp import sync_zalo_messages_to_inbox
+
+                    r_z = sync_zalo_messages_to_inbox(db, connection_id=c_row.id)
+                    if r_z.get("ok"):
+                        zalo_imported += int(r_z.get("imported_messages") or 0)
+                    elif r_z.get("error"):
+                        errors.append(f"Zalo ({c_row.label}): {r_z['error']}")
+            except Exception as exc:
+                errors.append(f"{c_row.connector_type}: {type(exc).__name__}")
+
+    total_new = meta_imported + pancake_imported + zalo_imported
+    return {
+        "ok": True,
+        "total_imported": total_new,
+        "meta_imported": meta_imported,
+        "pancake_imported": pancake_imported,
+        "zalo_imported": zalo_imported,
+        "batches_flushed": int(batch_res.get("flushed_count") or 0),
+        "errors": errors[:5],
+    }
+
+
+@router.get("/api/chat/{conversation_id}/crm-extras")
+def get_conversation_crm_extras_endpoint(
+    conversation_id: str,
+    tab_id: str = "",
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.inbox_pro import get_conversation_crm_extras
+
+    return {"ok": True, **get_conversation_crm_extras(db, conversation_id, viewer_tab_id=tab_id)}
+
+
+@router.post("/api/chat/{conversation_id}/heartbeat")
+def post_conversation_presence_heartbeat_endpoint(
+    request: Request,
+    conversation_id: str,
+    tab_id: str = Form(...),
+    viewer_label: str = Form("Sale"),
+    is_typing: bool = Form(False),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+) -> dict[str, Any]:
+    from app.autosale.closing_suite import record_sale_presence
+
+    verify_admin_form_csrf(request, csrf_token)
+    others = record_sale_presence(
+        conversation_id=conversation_id,
+        tab_id=tab_id,
+        viewer_label=viewer_label,
+        is_typing=bool(is_typing),
+    )
+    return {"ok": True, "conversation_id": conversation_id, "other_viewers": others}
+
+
+@router.post("/api/chat/{conversation_id}/vietqr-deposit")
+def create_vietqr_deposit_card_endpoint(
+    request: Request,
+    conversation_id: str,
+    sku: str = Form(...),
+    deposit_amount_vnd: int = Form(500000),
+    bank_bin: str = Form(""),
+    account_no: str = Form(""),
+    account_name: str = Form(""),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.closing_suite import generate_vietqr_deposit_card
+
+    verify_admin_form_csrf(request, csrf_token)
+    try:
+        res = generate_vietqr_deposit_card(
+            db,
+            sku=sku,
+            deposit_amount_vnd=int(deposit_amount_vnd),
+            catalog_adapter=catalog_adapter,
+            conversation_id=conversation_id,
+            bank_bin_override=bank_bin,
+            account_no_override=account_no,
+            account_name_override=account_name,
+        )
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    return res
+
+
+@router.post("/api/chat/{conversation_id}/hide-comment")
+def hide_fanpage_comment_from_inbox_endpoint(
+    request: Request,
+    conversation_id: str,
+    comment_id: str = Form(""),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.connectors.meta_graph import fb_page_hide_comment
+
+    verify_admin_form_csrf(request, csrf_token)
+    conv = db.get(Conversation, conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    target_cmt_id = (comment_id or "").strip()
+    page_ref: str | None = None
+    ext_tid = conv.external_thread_id or ""
+    if ext_tid.startswith("meta_cmt:"):
+        parts = ext_tid.split(":", 2)
+        if len(parts) >= 2:
+            page_ref = parts[1]
+    if not target_cmt_id:
+        last_cust = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conv.id,
+                Message.sender_origin == SenderOrigin.CUSTOMER.value,
+            )
+            .order_by(Message.created_at.desc())
+            .first()
+        )
+        if last_cust and last_cust.external_msg_id:
+            target_cmt_id = last_cust.external_msg_id
+    if not target_cmt_id:
+        return {"ok": False, "error": "Không tìm thấy ID bình luận Fanpage để ẩn."}
+    return fb_page_hide_comment(db, comment_id=target_cmt_id, is_hidden=True, page_ref=page_ref)
+
+
+@router.post("/api/discovered-posts/{post_id}/zalo-reachout")
+def reachout_lead_via_zalo_endpoint(
+    request: Request,
+    post_id: str,
+    send_now: bool = Form(False),
+    redirect_to: str = Form("/leads"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.autosale.closing_suite import reachout_lead_via_zalo
+
+    verify_admin_form_csrf(request, csrf_token)
+    post = db.get(DiscoveredPost, post_id)
+    if post is None:
+        raise HTTPException(status_code=404, detail="DiscoveredPost not found")
+    res = reachout_lead_via_zalo(db, post=post, catalog_adapter=catalog_adapter, send_now=bool(send_now))
+    if "application/json" in (request.headers.get("Accept") or "").lower():
+        return res
+    if not res.get("ok"):
+        return _redirect_with_flash(redirect_to, f"Chưa tạo được cầu nối Zalo: {res.get('error')}", kind="warn")
+    msg_flash = (
+        f"Đã tìm & gửi lời chào Zalo trực tiếp tới SĐT {res['phone']}!"
+        if res.get("sent_live")
+        else f"Đã tạo hội thoại Zalo & soạn sẵn lời chào chuẩn giá kho cho SĐT {res['phone']} trong Hộp chat!"
+    )
+    return _redirect_with_flash("/inbox?channel=ZALO", msg_flash, kind="ok")
+
+
+@router.get("/api/publish-plans/items")
+def list_publish_plans_paginated_endpoint(
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=40, ge=1, le=100),
+    status_group: str = Query(default="ALL"),
+    q: str = Query(default=""),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Paginated & filtered PublishPlan feed for /publish Studio (supports loading beyond initial 40 items)."""
+    from sqlalchemy import func, or_
+    from app.api.templating import PUBLISH_STATUS_LABELS, humanize_task_error
+    from app.autosale.closing_suite import inspect_publish_plans_stock_health
+    from app.autosale.inbox_pro import format_inbox_vn_timestamp
+    from app.core.models import ExternalConnection, PublishPlan, PublishPlanStatus
+
+    query = db.query(PublishPlan)
+    clean_group = (status_group or "ALL").strip().upper()
+    if clean_group == "QUEUED":
+        query = query.filter(PublishPlan.status == PublishPlanStatus.PLANNED.value)
+    elif clean_group == "PENDING_APPROVAL":
+        query = query.filter(
+            PublishPlan.status.in_([PublishPlanStatus.SUBMITTED.value, PublishPlanStatus.PENDING_APPROVAL.value])
+        )
+    elif clean_group == "APPROVED":
+        query = query.filter(PublishPlan.status == PublishPlanStatus.APPROVED.value)
+    elif clean_group == "ATTENTION":
+        query = query.filter(
+            PublishPlan.status.in_(
+                [
+                    PublishPlanStatus.REJECTED.value,
+                    PublishPlanStatus.UNKNOWN.value,
+                    PublishPlanStatus.BLOCKED_CATALOG_CHANGED.value,
+                ]
+            )
+        )
+
+    clean_q = (q or "").strip()
+    if clean_q:
+        like_pat = f"%{clean_q}%"
+        query = query.filter(
+            or_(
+                PublishPlan.id.ilike(like_pat),
+                PublishPlan.account_id.ilike(like_pat),
+                PublishPlan.target_id.ilike(like_pat),
+                PublishPlan.rendered_text.ilike(like_pat),
+                PublishPlan.referenced_skus_json.ilike(like_pat),
+            )
+        )
+
+    total_matching = int(query.with_entities(func.count(PublishPlan.id)).scalar() or 0)
+    rows = query.order_by(PublishPlan.created_at.desc(), PublishPlan.id.desc()).offset(offset).limit(limit + 1).all()
+    has_more = len(rows) > limit
+    plans = rows[:limit]
+
+    plan_ids = [pp.id for pp in plans]
+    plan_tasks_by_id: dict[str, dict[str, Any]] = {}
+    task_meta_map = {
+        TaskStatus.PENDING.value: {"label": "Đang chờ đăng", "badge": "info"},
+        TaskStatus.LEASED.value: {"label": "Đang mở Group...", "badge": "warn"},
+        TaskStatus.SENDING.value: {"label": "Đang đăng bài...", "badge": "warn"},
+        TaskStatus.SUCCEEDED.value: {"label": "Đã đăng lên Facebook", "badge": "ok"},
+        TaskStatus.UNCERTAIN.value: {"label": "Cần kiểm tra trên Group", "badge": "danger"},
+        TaskStatus.FAILED.value: {"label": "Đăng lỗi", "badge": "danger"},
+        TaskStatus.CANCELLED_STALE.value: {"label": "Đã hủy", "badge": "danger"},
+        TaskStatus.BLOCKED_CATALOG_CHANGED.value: {"label": "Chặn do kho đổi", "badge": "danger"},
+    }
+    if plan_ids:
+        for t in (
+            db.query(Task)
+            .filter(Task.publish_plan_id.in_(plan_ids))
+            .order_by(Task.created_at.desc())
+            .all()
+        ):
+            if t.publish_plan_id and t.publish_plan_id not in plan_tasks_by_id:
+                plan_tasks_by_id[t.publish_plan_id] = {
+                    "meta": task_meta_map.get(t.status, {"label": t.status, "badge": "neutral"}),
+                    "error_human": humanize_task_error(t.error_message) if t.error_message else "",
+                    "can_retry": t.status
+                    in (
+                        TaskStatus.FAILED.value,
+                        TaskStatus.UNCERTAIN.value,
+                        TaskStatus.CANCELLED_STALE.value,
+                        TaskStatus.BLOCKED_CATALOG_CHANGED.value,
+                    ),
+                }
+
+    groups_by_id = {g.id: g.name for g in db.query(FacebookGroup).all()}
+    meta_conns = {
+        (c.external_id or "").strip(): c.label
+        for c in db.query(ExternalConnection).filter(ExternalConnection.connector_type == "meta_page").all()
+        if (c.external_id or "").strip()
+    }
+    stock_health = inspect_publish_plans_stock_health(plans, catalog_adapter)
+
+    items: list[dict[str, Any]] = []
+    for pp in plans:
+        pst = PUBLISH_STATUS_LABELS.get(pp.status, {"label": pp.status, "badge": "neutral"})
+        pt = plan_tasks_by_id.get(pp.id)
+        sh = stock_health.get(pp.id) or {}
+        tgt_name = (
+            groups_by_id.get(pp.target_id)
+            if pp.target_type == "GROUP"
+            else meta_conns.get(pp.target_id, "Fanpage Chính CitiLap" if pp.target_id == "fanpage_main" else pp.target_id)
+        )
+        items.append(
+            {
+                "id": pp.id,
+                "account_id": pp.account_id,
+                "target_type": pp.target_type,
+                "target_id": pp.target_id,
+                "target_name": tgt_name or pp.target_id,
+                "status": pp.status,
+                "status_label": pst["label"],
+                "status_badge": pst["badge"],
+                "external_post_url": pp.external_post_id if (pp.external_post_id or "").startswith("http") else "",
+                "rendered_text": pp.rendered_text or "",
+                "task_label": pt["meta"]["label"] if pt else "",
+                "task_badge": pt["meta"]["badge"] if pt else "neutral",
+                "error_human": pt["error_human"] if pt else "",
+                "can_retry": bool(pt and pt["can_retry"]),
+                "can_edit": pp.status in (PublishPlanStatus.PLANNED.value, PublishPlanStatus.BLOCKED_CATALOG_CHANGED.value),
+                "needs_sold_out_sync": bool(sh.get("needs_sold_out_sync")),
+                "sold_out_skus": list(sh.get("sold_out_skus") or []),
+                "created_at_vn": format_inbox_vn_timestamp(pp.created_at),
+            }
+        )
+
+    return {
+        "ok": True,
+        "items": items,
+        "has_more": has_more,
+        "next_offset": offset + len(items),
+        "total_matching": total_matching,
+    }
+
+
+@router.get("/api/publish-plans/recommend-skus")
+def recommend_golden_hour_skus_endpoint(
+    limit: int = 3,
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.closing_suite import recommend_golden_hour_skus
+
+    return recommend_golden_hour_skus(db, catalog_adapter=catalog_adapter, limit=limit)
+
+
+@router.post("/api/publish-plans/{plan_id}/sold-out-sync")
+def generate_publish_sold_out_sync_endpoint(
+    request: Request,
+    plan_id: str,
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.closing_suite import generate_sold_out_update_draft
+    from app.core.models import PublishPlan
+
+    verify_admin_form_csrf(request, csrf_token)
+    plan = db.get(PublishPlan, plan_id)
+    if plan is None:
+        raise HTTPException(status_code=404, detail="PublishPlan not found")
+    try:
+        return generate_sold_out_update_draft(db, plan=plan, catalog_adapter=catalog_adapter)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@router.post("/api/chat/{conversation_id}/tags/toggle")
+def toggle_conversation_tag_endpoint(
+    request: Request,
+    conversation_id: str,
+    tag_key: str = Form(...),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.inbox_pro import toggle_conversation_tag
+
+    verify_admin_form_csrf(request, csrf_token)
+    try:
+        tags = toggle_conversation_tag(db, conversation_id=conversation_id, tag_key=tag_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "conversation_id": conversation_id, "tags": tags}
+
+
+@router.post("/api/chat/{conversation_id}/notes")
+def add_conversation_note_endpoint(
+    request: Request,
+    conversation_id: str,
+    note_text: str = Form(...),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.inbox_pro import add_conversation_internal_note
+
+    verify_admin_form_csrf(request, csrf_token)
+    try:
+        extras = add_conversation_internal_note(
+            db,
+            conversation_id=conversation_id,
+            note_text=note_text,
+            author="Sale",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "conversation_id": conversation_id, **extras}

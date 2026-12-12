@@ -310,6 +310,15 @@ def tag_conversation_sales_outcome(
 
         cancel_followups_for_conversation(session, conversation_id=conv.id, reason=outcome)
 
+    if outcome == "WON":
+        from app.autosale.retention_and_qa import schedule_post_purchase_care_for_won_order
+
+        schedule_post_purchase_care_for_won_order(
+            session,
+            conversation_id=conv.id,
+            order_code=conv.order_code,
+        )
+
     if chatwoot_client and conv.chatwoot_conversation_id:
         labels = [f"outcome:{outcome.lower()}"]
         if order_code:
@@ -374,100 +383,180 @@ class MessengerAIConsultant:
         if conv.handoff_state in (HandoffState.HUMAN_ACTIVE.value, HandoffState.WAITING_HUMAN.value):
             return {"action": f"SKIPPED_HANDOFF_{conv.handoff_state}", "task_id": None}
 
-        # 2. Gather multi-turn conversation history + CustomerProfile memory (Second Brain)
-        from app.brain.customer_profiles import get_customer_profile_context
+        # 2. Gather multi-turn conversation history + CustomerProfile living memory (Second Brain)
+        from app.autosale.inbox_pro import (
+            build_conversation_history_with_profile,
+            build_living_customer_memory,
+        )
+        from app.brain.customer_profiles import record_ai_consultation_thought
 
         recent_msgs = (
             session.query(Message)
             .filter(Message.conversation_id == conv.id)
             .order_by(Message.created_at.desc())
-            .limit(8)
+            .limit(24)
             .all()
         )
-        history_turns = [
-            f"{m.sender_origin}: {(m.content_text or '').strip()[:300]}"
-            for m in reversed(recent_msgs)
+        filtered_recent = [
+            m
+            for m in recent_msgs
             if (m.content_text or "").strip() and not (m.content_text or "").startswith("[NHÁP ")
         ]
-        profile_ctx = get_customer_profile_context(session, conv.id)
-        customer_mem: dict[str, Any] = {
-            "channel_type": conv.channel_type,
-            "customer_name": conv.customer_name or "",
-            "source_tag": conv.source_tag or "",
-            "lead_outcome": conv.lead_outcome or "OPEN",
-        }
-        if profile_ctx:
-            customer_mem["distilled_profile"] = profile_ctx[:1500]
+        history_turns = build_conversation_history_with_profile(session, conv.id, filtered_recent)
+        customer_mem = build_living_customer_memory(session, conv)
+        if customer_mem.get("living_conversation_context"):
+            customer_mem["distilled_profile"] = str(customer_mem["living_conversation_context"])[:3600]
 
-        # Prefer Messenger-native `chat` templates (never tells an Inbox customer to "nhắn inbox"!),
-        # gracefully falling back to `comment` if a custom test DB only seeded `comment` templates.
         chat_tpls = get_allowed_template_ids(session, persona_id=acc.persona_id, task_type="chat")
         effective_task_type = "chat" if chat_tpls else "comment"
 
-        # 3. Run stateless AI workflow + Template Truth Guardrail
-        ok, ai_output, info = self.ai.execute_stateless_workflow(
-            session,
-            account_id=acc.id,
-            entity_id=conv.id,
-            task_type=effective_task_type,
-            persona_id=acc.persona_id,
-            customer_text=customer_text,
-            catalog_adapter=self.catalog_adapter,
-            customer_memory=customer_mem,
-            conversation_history=history_turns,
-        )
-        if not ok or not ai_output:
-            conv.handoff_state = HandoffState.WAITING_HUMAN.value
-            conv.handoff_version = (conv.handoff_version or 0) + 1
-            session.commit()
-            return {"action": f"FAIL_CLOSED_TO_WAITING_HUMAN:{info}", "task_id": None}
+        ai_mode = str(getattr(self.ai, "mode", "") or "").strip()
+        rendered_text = ""
+        ref_skus: list[str] = []
+        snap_map: dict[str, dict[str, Any]] = {}
 
-        # Check if customer is closing order / negotiating price / asking warranty exception -> WAITING_HUMAN
-        if ai_output.get("need_handoff") is True:
-            conv.handoff_state = HandoffState.WAITING_HUMAN.value
-            conv.handoff_version = (conv.handoff_version or 0) + 1
-            session.commit()
-            notifier.send_alert(
-                title=f"Cần Sale Tiếp Quản Hội Thoại ({acc.id})",
-                body=(
-                    f"Hội thoại `{conv.id}` chuyển sang `WAITING_HUMAN` "
-                    f"(lý do: `{ai_output.get('handoff_reason')}`).\nKhách nhắn: \"{customer_text}\""
-                ),
+        if ai_mode in ("direct_9router", "cloud_ai") and hasattr(self.ai, "execute_autonomous_chat_reply"):
+            ok_auto, auto_out, auto_info = self.ai.execute_autonomous_chat_reply(
+                session,
+                account_id=acc.id,
+                entity_id=conv.id,
+                persona_id=acc.persona_id or "sale_1",
+                customer_text=customer_text,
+                catalog_adapter=self.catalog_adapter,
+                conversation_history=history_turns,
+                customer_memory=customer_mem,
             )
-            return {
-                "action": "HANDOFF_TO_WAITING_HUMAN",
-                "reason": ai_output.get("handoff_reason"),
-                "task_id": None,
-            }
+            if not ok_auto or not auto_out:
+                try:
+                    record_ai_consultation_thought(
+                        session,
+                        conversation_id=conv.id,
+                        paused_reason=f"AI tạm dừng ({auto_info})",
+                        commit=False,
+                    )
+                except Exception:
+                    pass
+                conv.handoff_state = HandoffState.WAITING_HUMAN.value
+                conv.handoff_version = (conv.handoff_version or 0) + 1
+                session.commit()
+                return {"action": f"FAIL_CLOSED_TO_WAITING_HUMAN:{auto_info}", "task_id": None}
 
-        allowed_tpls = (
-            chat_tpls
-            if effective_task_type == "chat"
-            else get_allowed_template_ids(session, persona_id=acc.persona_id, task_type="comment")
-        )
-        render_res = render_and_validate_ai_output(
-            ai_output=ai_output,
-            allowed_templates=allowed_tpls,
-            catalog_adapter=self.catalog_adapter,
-            customer_source_text=customer_text,
-            max_length=1200,
-        )
-        if not render_res.passed or not render_res.rendered_text:
-            conv.handoff_state = HandoffState.WAITING_HUMAN.value
-            conv.handoff_version = (conv.handoff_version or 0) + 1
-            session.commit()
-            return {
-                "action": f"GUARDRAIL_BLOCKED_TO_WAITING_HUMAN:{render_res.failure_reason}",
-                "task_id": None,
-            }
+            deep_thought = str(auto_out.get("deep_thinking") or auto_out.get("ai_thought_summary") or "").strip()
+            updated_ctx = str(auto_out.get("updated_customer_context") or "").strip()
+            all_thought_skus = list(
+                dict.fromkeys([*(auto_out.get("referenced_skus") or []), *(auto_out.get("sap_ve_skus") or [])])
+            )
+
+            if auto_out.get("need_handoff") is True:
+                h_reason = str(auto_out.get("handoff_reason") or "").strip() or "AI đề xuất Sale trực tiếp hỗ trợ khách"
+                try:
+                    record_ai_consultation_thought(
+                        session,
+                        conversation_id=conv.id,
+                        thought_summary=deep_thought,
+                        updated_context=updated_ctx,
+                        referenced_skus=all_thought_skus,
+                        paused_reason=h_reason,
+                        commit=False,
+                    )
+                except Exception:
+                    pass
+                conv.handoff_state = HandoffState.WAITING_HUMAN.value
+                conv.handoff_version = (conv.handoff_version or 0) + 1
+                session.commit()
+                notifier.send_alert(
+                    title=f"Cần Sale Tiếp Quản Hội Thoại ({acc.id})",
+                    body=(
+                        f"Hội thoại `{conv.id}` chuyển sang `WAITING_HUMAN` "
+                        f"(lý do: `{h_reason}`).\nKhách nhắn: \"{customer_text}\""
+                    ),
+                )
+                return {
+                    "action": "HANDOFF_TO_WAITING_HUMAN",
+                    "reason": auto_out.get("handoff_reason"),
+                    "task_id": None,
+                }
+
+            rendered_text = str(auto_out["reply_text"])
+            ref_skus = list(auto_out.get("referenced_skus") or [])
+            snap_map = dict(auto_out.get("catalog_snapshot_map") or {})
+            try:
+                record_ai_consultation_thought(
+                    session,
+                    conversation_id=conv.id,
+                    thought_summary=deep_thought,
+                    updated_context=updated_ctx,
+                    referenced_skus=all_thought_skus,
+                    reply_preview=rendered_text[:160],
+                    commit=False,
+                )
+            except Exception:
+                pass
+        else:
+            # Fallback for heuristic_fallback / non-autonomous test orchestrators
+            ok, ai_output, info = self.ai.execute_stateless_workflow(
+                session,
+                account_id=acc.id,
+                entity_id=conv.id,
+                task_type=effective_task_type,
+                persona_id=acc.persona_id,
+                customer_text=customer_text,
+                catalog_adapter=self.catalog_adapter,
+                customer_memory=customer_mem,
+                conversation_history=history_turns,
+            )
+            if not ok or not ai_output:
+                conv.handoff_state = HandoffState.WAITING_HUMAN.value
+                conv.handoff_version = (conv.handoff_version or 0) + 1
+                session.commit()
+                return {"action": f"FAIL_CLOSED_TO_WAITING_HUMAN:{info}", "task_id": None}
+
+            if ai_output.get("need_handoff") is True:
+                conv.handoff_state = HandoffState.WAITING_HUMAN.value
+                conv.handoff_version = (conv.handoff_version or 0) + 1
+                session.commit()
+                notifier.send_alert(
+                    title=f"Cần Sale Tiếp Quản Hội Thoại ({acc.id})",
+                    body=(
+                        f"Hội thoại `{conv.id}` chuyển sang `WAITING_HUMAN` "
+                        f"(lý do: `{ai_output.get('handoff_reason')}`).\nKhách nhắn: \"{customer_text}\""
+                    ),
+                )
+                return {
+                    "action": "HANDOFF_TO_WAITING_HUMAN",
+                    "reason": ai_output.get("handoff_reason"),
+                    "task_id": None,
+                }
+
+            allowed_tpls = (
+                chat_tpls
+                if effective_task_type == "chat"
+                else get_allowed_template_ids(session, persona_id=acc.persona_id, task_type="comment")
+            )
+            render_res = render_and_validate_ai_output(
+                ai_output=ai_output,
+                allowed_templates=allowed_tpls,
+                catalog_adapter=self.catalog_adapter,
+                customer_source_text=customer_text,
+                max_length=1200,
+            )
+            if not render_res.passed or not render_res.rendered_text:
+                conv.handoff_state = HandoffState.WAITING_HUMAN.value
+                conv.handoff_version = (conv.handoff_version or 0) + 1
+                session.commit()
+                return {
+                    "action": f"GUARDRAIL_BLOCKED_TO_WAITING_HUMAN:{render_res.failure_reason}",
+                    "task_id": None,
+                }
+            rendered_text = render_res.rendered_text
+            ref_skus = list(render_res.referenced_skus)
+            snap_map = dict(render_res.catalog_snapshot_map)
 
         # 3. Branch A: AI_DRAFT mode -> Write Private Note into Chatwoot, NEVER send to Facebook (02-workflows.md §2)
         if (
             acc.messenger_mode == MessengerMode.AI_DRAFT.value
             or conv.handoff_state == HandoffState.AI_DRAFT.value
         ):
-            # IMP-06: Never fall back to hardcoded Chatwoot conversation ID 1001.
-            # Missing mapping must fail closed to manual handling so notes are never written to another customer's thread.
             cw_id = conv.chatwoot_conversation_id
             if cw_id is None or cw_id <= 0:
                 conv.handoff_state = HandoffState.WAITING_HUMAN.value
@@ -476,17 +565,18 @@ class MessengerAIConsultant:
                 return {
                     "action": "FAILED_MISSING_CHATWOOT_CONVERSATION_ID_MANUAL_HANDLING",
                     "reason": "MISSING_CHATWOOT_CONVERSATION_ID",
-                    "draft_text": render_res.rendered_text,
+                    "draft_text": rendered_text,
                     "task_id": None,
                 }
             self.chatwoot.create_ai_draft_private_note(
                 chatwoot_conversation_id=cw_id,
-                draft_text=render_res.rendered_text,
-                referenced_skus=render_res.referenced_skus,
+                draft_text=rendered_text,
+                referenced_skus=ref_skus,
             )
+            session.commit()
             return {
                 "action": "AI_DRAFT_PRIVATE_NOTE_CREATED",
-                "draft_text": render_res.rendered_text,
+                "draft_text": rendered_text,
                 "task_id": None,
             }
 
@@ -506,14 +596,14 @@ class MessengerAIConsultant:
             status=TaskStatus.PENDING.value,
             payload_json=json.dumps(
                 {
-                    "text": render_res.rendered_text,
+                    "text": rendered_text,
                     "external_thread_id": conv.external_thread_id,
                     "dispatch_id": disp_id,
                 },
                 ensure_ascii=False,
             ),
-            referenced_skus_json=json.dumps(render_res.referenced_skus),
-            catalog_snapshot_json=json.dumps(render_res.catalog_snapshot_map),
+            referenced_skus_json=json.dumps(ref_skus),
+            catalog_snapshot_json=json.dumps(snap_map) if ref_skus else None,
             expected_handoff_v=conv.handoff_version,
             expected_context_v=conv.context_version,
             expected_policy_v=self.catalog_adapter.policy_version,
@@ -539,5 +629,5 @@ class MessengerAIConsultant:
             "action": "AI_AUTO_TASK_QUEUED",
             "task_id": task_id,
             "dispatch_id": disp_id,
-            "rendered_text": render_res.rendered_text,
+            "rendered_text": rendered_text,
         }

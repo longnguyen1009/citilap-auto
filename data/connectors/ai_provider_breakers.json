@@ -1,0 +1,9 @@
+{
+  "openai": {
+    "tripped": true,
+    "kind": "account_locked_or_auth",
+    "http_status": 401,
+    "reason": "{\n  \"error\": {\n    \"message\": \"Incorrect API key provided: sk-da1e6*******************************************************c2c0. You can find your API key at https://platform.openai.com/account/api-keys.\",\n    \"type\": \"invalid_request_error\"",
+    "tripped_at": 1796976931
+  }
+}

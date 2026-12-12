@@ -62,3 +62,25 @@ Kế thừa kiến trúc Connector Hub + phân quyền cứng từ Javis OS (MIT
 2. **Meta Ads — Chỉ đọc**: Đọc chi tiêu, CTR, CPC, CPM & chiến dịch (chỉ GET, không tiêu tiền).
 3. **Zalo Agent MCP (`app/connectors/zalo_mcp.py`)**: Quét QR đa tài khoản Sale với `HOME` cô lập, chống quét trùng `ownId`, đồng bộ tin về Hộp chat và gửi tin tuân thủ `STOP_ALL`.
 4. **Pancake Hội thoại (`app/connectors/pancake_chat.py`)**: Kết nối `pages.fm` Public API v1/v2 (dán `Page Access Token` hoặc quét danh sách Trang từ `User Access Token`), lưu mã hóa Fernet, mặc định mức **Chỉ đọc**, đồng bộ 1 chạm về **Hộp chat CitiLap** + **Hồ sơ khách Second Brain** + tự động nạp **Pancake KB** (lọc PII & giá lịch sử), nhận Webhook `/api/webhooks/pancake` (fail-closed) và cấp 4 tool cho **AI Giám đốc** (`pancake_list_conversations`, `pancake_read_messages`, `pancake_sync_inbox_and_kb`, `pancake_reply_safe`).
+
+---
+
+## 6. Nâng cấp Javis OS 0.684–0.712 (Zalo & Pancake) & Bộ não Tự Suy Luận Đọc Chat
+
+### 6.1. Cập nhật Zalo Personal & Pancake từ Javis OS 0.684–0.712
+- **Pin `javis-zalo` v1.16.0** (`app/config.py`): sửa lỗi đọc ảnh trong nhóm Zalo (`0.708.1`) và khớp tên an toàn (`0.689.6`).
+- **Zalo Sent Ledger (`app/connectors/zalo_sent_ledger.py`)**: kế thừa cơ chế `note` → `confirm`/`forget` → `take` (issue `#1775`), giúp echo tin AI hoặc ảnh AI vừa gửi (kể cả khi bị cắt/gắn `@Tên` hoặc webhook về trước khi worker đối soát) được ghi nhận đúng `SenderOrigin.AI`, không gây hiểu nhầm thành Sale bấm điện thoại làm khóa `HUMAN_ACTIVE`.
+- **Zalo Content Helpers (`app/connectors/zalo_content.py`)**:
+  - Nhận diện tin mã hóa đầu cuối Signal (`zalo_e2ee`) → hiển thị placeholder an toàn và không đưa chuỗi base64 vào AI.
+  - Chuẩn hóa tin chia sẻ vị trí (`chat.location.new`, issue `#2216`) kèm tọa độ & link Google Maps (chặn nhận nhầm giá tiền dạng `12.500, 30.000d` làm tọa độ).
+  - Làm sạch raw data `[chat.sticker: {...}]` và giữ nguyên tên khách hàng (`threadName`) khi `isSelf=True` (`#1971`).
+- **Đổi tên/Alias Zalo (`zalo_rename_thread` & `POST /api/connections/zalo/{conn_id}/rename`)**: đổi tên nhóm (`group rename`) hoặc đặt tên gợi nhớ khách (`friend alias`) qua `javis-zalo` kèm chốt `STOP_ALL` và đồng bộ lên Inbox.
+- **Nâng cấp Pancake (`app/connectors/pancake_chat.py`)**:
+  - **Kiểm tra sức khỏe Page Pancake (`check_pancake_connection_health`, `#2037`)** qua `/api/connections/pancake/check` và `/api/connections/pancake/{conn_id}/check`.
+  - **Đồng bộ nhãn CRM (`ConversationTagAssignment`), ngữ cảnh quảng cáo (`_extract_pancake_ad_context`), timestamp chuẩn UTC (`_parse_pancake_timestamp`)** và **chống AI echo tự chiếm quyền `HUMAN_ACTIVE`** khi đồng bộ Pancake.
+
+### 6.2. Bộ não Tự Suy Luận & Agent Đọc Chat (`app/brain/reasoning_agent.py`)
+- **Đọc chat tăng tiến (`collect_unread_chat_episodes`)**: dùng con trỏ `memory/_reasoning_state.json`, ưu tiên các hội thoại `WON` / `LOST` / `QUALIFIED`, bỏ qua hội thoại chỉ có AI (chống tự đầu độc `#2161`), và lọc sạch PII + giá cũ + secret + prompt injection trước khi suy luận.
+- **Tự suy luận đa chiều (`reason_over_chat_episodes`)**: chạy qua `9Router` khi online hoặc bộ phân tích tất định offline (phân cụm phản đối/nhu cầu, đối chiếu `WON` vs `LOST`, rút bài học khi Sale thật tiếp quản AI, phát hiện lỗ hổng tri thức trong Vault).
+- **Ghi Vault nguyên tử dưới `BrainLock` & Git Undo (`run_chat_reasoning_cycle`)**: cập nhật `wiki/Suy-luan-Tu-dong-YYYY-MM-DD.md`, `wiki/Ban-do-Phan-doi-Khach-hang.md`, `memory/facts/*.md`, `memory/MEMORY.md`, `wiki/_open-questions.md` và bảng `brain_reasoning_episodes` (`BrainReasoningEpisode`), commit `learn: brain-reason (...)` để hoàn tác 1 chạm qua `revert_last_learn`.
+- **Hỏi đáp có căn cứ & AI Giám đốc**: `ask_brain_with_reasoning` đối chiếu Vault + các chu kỳ suy luận + Semantic KB; `AISalesDirector` được cấp 2 tool mới (`run_brain_chat_reasoning`, `ask_brain_reasoning`) và giao diện Web UI tại `/brain?tab=reason`.

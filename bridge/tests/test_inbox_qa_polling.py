@@ -1,0 +1,302 @@
+"""Meta polling must preserve messages when webhook delivery is missed."""
+from datetime import UTC, datetime
+
+import httpx
+
+from test_inbox_qa_attachments import _seed_meta_page_env
+
+from app.connectors.meta_graph import sync_meta_page_conversations_to_inbox
+from app.core.models import (
+    Conversation, HandoffState, Message, Task, TaskOrigin, TaskStatus, TaskType, utcnow,
+)
+
+
+def _pull(db, connection, message):
+    def respond(request):
+        return httpx.Response(200, json={"data": [{
+            "id": "qa_graph_thread", "senders": {"data": [{"id": "qa_customer", "name": "QA"}]},
+            "messages": {"data": [message]},
+        }]})
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        return sync_meta_page_conversations_to_inbox(db, connection_id=connection.id, client=client)
+
+
+def test_polling_keeps_captionless_image(db_session):
+    _, connection = _seed_meta_page_env(db_session, page_id="qa_poll_image")
+    result = _pull(db_session, connection, {
+        "id": "qa_poll_image_mid", "from": {"id": "qa_customer"},
+        "created_time": "2026-11-28T10:15:00+0000",
+        "attachments": {"data": [{"id": "att1", "mime_type": "image/jpeg",
+                                    "image_data": {"url": "https://example.com/qa.jpg"}}]},
+    })
+    assert result["imported_messages"] == 1
+    message = db_session.query(Message).filter_by(external_msg_id="qa_poll_image_mid").one()
+    assert "https://example.com/qa.jpg" in message.content_text
+
+
+def test_polling_preserves_meta_message_timestamp(db_session):
+    _, connection = _seed_meta_page_env(db_session, page_id="qa_poll_time")
+    _pull(db_session, connection, {
+        "id": "qa_poll_time_mid", "message": "QA", "from": {"id": "qa_customer"},
+        "created_time": "2026-11-28T10:15:00+0000",
+    })
+    message = db_session.query(Message).filter_by(external_msg_id="qa_poll_time_mid").one()
+    assert message.created_at.replace(tzinfo=UTC) == datetime(2026, 11, 28, 10, 15, tzinfo=UTC)
+
+
+def test_polling_external_sale_reply_takes_over_and_cancels_ai(db_session):
+    account, connection = _seed_meta_page_env(db_session, page_id="qa_poll_takeover")
+    conv = Conversation(
+        id="qa_poll_takeover_conv", account_id=account.id, channel_type="FANPAGE",
+        external_thread_id="meta_msg:qa_poll_takeover:qa_customer",
+        handoff_state=HandoffState.AI_AUTO.value, handoff_version=1, context_version=1,
+        created_at=utcnow(),
+    )
+    db_session.add(conv)
+    db_session.flush()
+    task = Task(
+        id="qa_poll_pending_ai", account_id=account.id, conversation_id=conv.id,
+        type=TaskType.MESSENGER_SEND.value, origin=TaskOrigin.AI.value,
+        status=TaskStatus.PENDING.value, idempotency_key="qa_poll_pending_ai",
+    )
+    db_session.add(task)
+    db_session.commit()
+    _pull(db_session, connection, {
+        "id": "qa_poll_sale_mid", "message": "Sale dang tu van", "from": {"id": "qa_poll_takeover"},
+        "created_time": datetime.now(UTC).isoformat(),
+    })
+    db_session.refresh(conv)
+    db_session.refresh(task)
+    assert conv.handoff_state == HandoffState.HUMAN_ACTIVE.value
+    assert task.status == TaskStatus.CANCELLED_STALE.value
+
+
+def _pull_batch(db, connection, messages, *, capture_requests: list | None = None):
+    def respond(request):
+        if capture_requests is not None:
+            capture_requests.append(request)
+        return httpx.Response(200, json={"data": [{
+            "id": "qa_graph_thread",
+            "senders": {"data": [{"id": "qa_customer", "name": "QA"}]},
+            "messages": {"data": messages},
+        }]})
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        return sync_meta_page_conversations_to_inbox(db, connection_id=connection.id, client=client)
+
+
+def test_polling_requests_attachment_fields_handles_caption_unsafe_urls_and_timestamps(db_session):
+    _, connection = _seed_meta_page_env(db_session, page_id="qa_poll_att_ts")
+    captured: list[httpx.Request] = []
+    # Graph returns newest-first
+    res = _pull_batch(
+        db_session,
+        connection,
+        [
+            {
+                "id": "mid_bad_ts",
+                "message": "Tin loi gio",
+                "from": {"id": "qa_customer"},
+                "created_time": "not-a-valid-date",
+            },
+            {
+                "id": "mid_overflow_ts",
+                "message": "Tin overflow gio",
+                "from": {"id": "qa_customer"},
+                "created_time": "0001-01-01T00:00:00+07:00",
+            },
+            {
+                "id": "mid_cap_plus07",
+                "message": "May nay bao nhieu shop?",
+                "from": {"id": "qa_customer"},
+                "created_time": "2026-11-28T17:15:00+07:00",
+                "attachments": {"data": [
+                    {"id": "a1", "mime_type": "image/png", "image_data": {"url": "https://cdn.example.com/ok.png"}},
+                    {"id": "a2", "mime_type": "image/png", "image_data": {"url": "javascript:alert(1)"}},
+                    {"id": "a3", "mime_type": "image/png", "image_data": {"url": "https://127.0.0.1/priv.png"}},
+                    {"id": "a4", "mime_type": "audio/mpeg", "file_url": "file:///etc/passwd"},
+                    {"id": "a5", "mime_type": "video/mp4", "video_data": {"url": "https://cdn.example.com/clip.mp4"}},
+                ]},
+            },
+        ],
+        capture_requests=captured,
+    )
+    assert res["imported_messages"] == 3
+    assert captured and "attachments{" in (captured[0].url.params.get("fields") or "")
+
+    m_cap = db_session.query(Message).filter_by(external_msg_id="mid_cap_plus07").one()
+    assert "May nay bao nhieu shop?" in m_cap.content_text
+    assert "https://cdn.example.com/ok.png" in m_cap.content_text
+    assert "https://cdn.example.com/clip.mp4" in m_cap.content_text
+    assert "javascript:" not in m_cap.content_text
+    assert "127.0.0.1" not in m_cap.content_text
+    assert "file://" not in m_cap.content_text
+    assert "Âm thanh đính kèm" in m_cap.content_text
+    assert m_cap.created_at.replace(tzinfo=UTC) == datetime(2026, 11, 28, 10, 15, tzinfo=UTC)
+
+    # Invalid and overflow timestamps must not crash or drop messages
+    assert db_session.query(Message).filter_by(external_msg_id="mid_bad_ts").one().content_text == "Tin loi gio"
+    assert db_session.query(Message).filter_by(external_msg_id="mid_overflow_ts").one().content_text == "Tin overflow gio"
+
+    # Batch had unparseable timestamps + attachment -> AI must NOT auto-trigger
+    assert db_session.query(Task).filter(Task.origin == TaskOrigin.AI.value).count() == 0
+
+
+def test_polling_dedup_is_idempotent_and_own_secondary_image_echo_does_not_takeover(db_session):
+    import json
+
+    from app.autosale.inbox_pro import get_inbox_states_map
+
+    account, connection = _seed_meta_page_env(db_session, page_id="qa_poll_dedup", messenger_mode="AI_AUTO")
+    conv = Conversation(
+        id="conv_poll_dedup",
+        account_id=account.id,
+        channel_type="FANPAGE",
+        external_thread_id="meta_msg:qa_poll_dedup:qa_customer",
+        handoff_state=HandoffState.AI_AUTO.value,
+        handoff_version=1,
+        context_version=1,
+        created_at=utcnow(),
+    )
+    db_session.add(conv)
+    db_session.flush()
+    local_out = Message(
+        id="msg_local_own_1",
+        conversation_id=conv.id,
+        channel_type="FANPAGE",
+        account_id=account.id,
+        external_msg_id="mid_own_text_1",
+        sender_origin="HUMAN_CHATWOOT",
+        content_text="Em gui anh may",
+        created_at=utcnow(),
+    )
+    own_task = Task(
+        id="tsk_own_multi_1",
+        account_id=account.id,
+        conversation_id=conv.id,
+        type=TaskType.MESSENGER_SEND.value,
+        origin=TaskOrigin.HUMAN.value,
+        status=TaskStatus.SUCCEEDED.value,
+        idempotency_key="tsk_own_multi_1",
+        payload_json=json.dumps({
+            "local_message_id": local_out.id,
+            "sent_meta_message_ids": ["mid_own_text_1", "mid_own_secondary_img_2"],
+        }),
+    )
+    uncertain_task = Task(
+        id="tsk_uncertain_keep",
+        account_id=account.id,
+        conversation_id=conv.id,
+        type=TaskType.MESSENGER_SEND.value,
+        origin=TaskOrigin.AI.value,
+        status=TaskStatus.UNCERTAIN.value,
+        idempotency_key="tsk_uncertain_keep",
+    )
+    db_session.add_all([local_out, own_task, uncertain_task])
+    db_session.commit()
+
+    # 1. Own secondary image echo must NOT duplicate and must NOT takeover AI_AUTO
+    res_own = _pull(db_session, connection, {
+        "id": "mid_own_secondary_img_2",
+        "from": {"id": "qa_poll_dedup"},
+        "created_time": "2026-11-28T10:20:00+0000",
+        "attachments": {"data": [{"id": "att_own", "mime_type": "image/jpeg", "image_data": {"url": "https://cdn.example.com/own.jpg"}}]},
+    })
+    assert res_own["imported_messages"] == 0
+    db_session.refresh(conv)
+    assert conv.handoff_state == HandoffState.AI_AUTO.value
+    assert conv.handoff_version == 1
+
+    # 2. Repeated poll of external Sale reply & customer message does NOT increment unread/handoff_version twice
+    batch = [
+        {
+            "id": "mid_ext_sale_once",
+            "message": "Sale tu van",
+            "from": {"id": "qa_poll_dedup"},
+            "created_time": "2026-11-28T10:22:00+0000",
+        },
+        {
+            "id": "mid_cust_once",
+            "message": "Chao shop",
+            "from": {"id": "qa_customer"},
+            "created_time": "2026-11-28T10:21:00+0000",
+        },
+    ]
+    r1 = _pull_batch(db_session, connection, batch)
+    assert r1["imported_messages"] == 2
+    db_session.refresh(conv)
+    db_session.refresh(uncertain_task)
+    assert conv.handoff_state == HandoffState.HUMAN_ACTIVE.value
+    hv_after_first = conv.handoff_version
+    assert uncertain_task.status == TaskStatus.UNCERTAIN.value  # Never touch UNCERTAIN tasks
+
+    # Second identical poll must be a complete no-op
+    r2 = _pull_batch(db_session, connection, batch)
+    assert r2["imported_messages"] == 0
+    db_session.refresh(conv)
+    assert conv.handoff_version == hv_after_first
+    ist = get_inbox_states_map(db_session, [conv.id]).get(conv.id) or {}
+    assert ist.get("unread_count", 0) == 0
+
+
+def test_polling_newer_attachment_suppresses_old_text_ai_while_plain_text_still_triggers_ai(db_session):
+    from app.core.engine import set_stop_all
+
+    set_stop_all(db_session, enabled=False, actor="test")
+
+    # 1. Batch with older customer text + newer customer image -> AI must NOT queue on the older text
+    acc1, conn1 = _seed_meta_page_env(db_session, page_id="qa_poll_batch_att", messenger_mode="AI_AUTO")
+    conv1 = Conversation(
+        id="conv_poll_batch_att",
+        account_id=acc1.id,
+        channel_type="FANPAGE",
+        external_thread_id="meta_msg:qa_poll_batch_att:qa_customer",
+        handoff_state=HandoffState.AI_AUTO.value,
+        handoff_version=1,
+        context_version=1,
+        created_at=utcnow(),
+    )
+    db_session.add(conv1)
+    db_session.commit()
+
+    res_att = _pull_batch(db_session, conn1, [
+        {
+            "id": "mid_b_img_newer",
+            "from": {"id": "qa_customer"},
+            "created_time": "2026-11-28T11:02:00+0000",
+            "attachments": {"data": [{"id": "att2", "mime_type": "image/jpeg", "image_data": {"url": "https://cdn.example.com/newer.jpg"}}]},
+        },
+        {
+            "id": "mid_b_txt_older",
+            "message": "Em can laptop van phong",
+            "from": {"id": "qa_customer"},
+            "created_time": "2026-11-28T11:01:00+0000",
+        },
+    ])
+    assert res_att["imported_messages"] == 2
+    assert db_session.query(Task).filter(Task.conversation_id == conv1.id, Task.origin == TaskOrigin.AI.value).count() == 0
+
+    # 2. Normal plain-text inbound on AI_AUTO conversation still queues an AI task
+    acc2, conn2 = _seed_meta_page_env(db_session, page_id="qa_poll_plain_ai", messenger_mode="AI_AUTO")
+    conv2 = Conversation(
+        id="conv_poll_plain_ai",
+        account_id=acc2.id,
+        channel_type="FANPAGE",
+        external_thread_id="meta_msg:qa_poll_plain_ai:qa_customer",
+        handoff_state=HandoffState.AI_AUTO.value,
+        handoff_version=1,
+        context_version=1,
+        created_at=utcnow(),
+    )
+    db_session.add(conv2)
+    db_session.commit()
+
+    res_txt = _pull(db_session, conn2, {
+        "id": "mid_plain_text_1",
+        "message": "Tu van giup em Dell Latitude 5420",
+        "from": {"id": "qa_customer"},
+        "created_time": "2026-11-28T11:05:00+0000",
+    })
+    assert res_txt["imported_messages"] == 1
+    ai_tasks = db_session.query(Task).filter(Task.conversation_id == conv2.id, Task.origin == TaskOrigin.AI.value).all()
+    assert len(ai_tasks) == 1
+    assert ai_tasks[0].status == TaskStatus.PENDING.value

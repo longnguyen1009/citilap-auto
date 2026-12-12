@@ -32,7 +32,6 @@
     var appIdEl = document.getElementById("meta-oauth-app-id");
     var appSecretEl = document.getElementById("meta-oauth-app-secret");
     var insightsEl = document.getElementById("meta-oauth-insights");
-    var adsEl = document.getElementById("meta-oauth-ads");
     var statusEl = document.getElementById("meta-oauth-status");
     var pickerBox = document.getElementById("meta-oauth-pages-box");
     var pagesList = document.getElementById("meta-oauth-pages-list");
@@ -88,7 +87,7 @@
           app_id: appIdEl ? appIdEl.value.trim() : "",
           app_secret: appSecretEl ? appSecretEl.value.trim() : "",
           include_insights: !!(insightsEl && insightsEl.checked),
-          include_ads: !!(adsEl && adsEl.checked)
+          include_ads: false
         })
       })
         .then(function (r) { return r.json(); })
@@ -489,6 +488,46 @@
     });
   }
 
+  /* ==================== Zalo OA & TikTok 1-Click OAuth ==================== */
+  function setupSimpleOAuthButton(opts) {
+    var btn = document.getElementById(opts.buttonId);
+    if (!btn) return;
+    var statusEl = document.getElementById(opts.statusId);
+    btn.addEventListener("click", function () {
+      var payload = {};
+      opts.fields.forEach(function (f) {
+        var el = document.getElementById(f.inputId);
+        payload[f.param] = el ? el.value.trim() : "";
+      });
+      if (statusEl) statusEl.textContent = "Đang khởi tạo OAuth 1-chạm...";
+      btn.disabled = true;
+      fetch(opts.startUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "X-CSRF-Token": getCsrfToken()
+        },
+        body: JSON.stringify(payload)
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (!data.ok || !data.url) {
+            if (statusEl) statusEl.textContent = "Lỗi: " + (data.error || "Không mở được OAuth");
+            return;
+          }
+          if (statusEl) statusEl.textContent = "Đã mở cửa sổ cấp quyền — hãy xác nhận để hoàn tất...";
+          window.open(data.url, opts.windowName, "width=620,height=720");
+        })
+        .catch(function (err) {
+          if (statusEl) statusEl.textContent = "Lỗi kết nối: " + err.message;
+        })
+        .finally(function () {
+          btn.disabled = false;
+        });
+    });
+  }
+
   function initAll() {
     setupCopyButtons();
     setupSecretToggles();
@@ -497,6 +536,26 @@
     setupMetaAdsLoader();
     setupZaloQrModal();
     setupPancakeTools();
+    setupSimpleOAuthButton({
+      buttonId: "zalo-oa-oauth-start-btn",
+      statusId: "zalo-oa-oauth-status",
+      startUrl: "/api/connections/zalo-oa/oauth/start",
+      windowName: "citilap_zalo_oa_oauth",
+      fields: [
+        { inputId: "zalo-oa-app-id", param: "app_id" },
+        { inputId: "zalo-oa-app-secret", param: "app_secret" }
+      ]
+    });
+    setupSimpleOAuthButton({
+      buttonId: "tiktok-oauth-start-btn",
+      statusId: "tiktok-oauth-status",
+      startUrl: "/api/connections/tiktok/oauth/start",
+      windowName: "citilap_tiktok_oauth",
+      fields: [
+        { inputId: "tiktok-client-key", param: "client_key" },
+        { inputId: "tiktok-client-secret", param: "client_secret" }
+      ]
+    });
   }
 
   if (document.readyState === "loading") {

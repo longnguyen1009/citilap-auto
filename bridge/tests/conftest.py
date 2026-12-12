@@ -1,14 +1,39 @@
 """Pytest fixtures for CitiLap Auto Bridge verification suites (T-01..T-05 & PoC-5..8)."""
 from __future__ import annotations
 
-import httpx
-import pytest
-from sqlalchemy.orm import Session, sessionmaker
+import atexit
+import os
+import shutil
+import tempfile
+from pathlib import Path
 
-from app.catalog.adapter import CatalogAdapter
-from app.config import settings
-from app.content.guardrail import seed_default_templates
-from app.core.models import (
+_CONFTEST_DEFAULT_RUNTIME_DIR = Path(tempfile.mkdtemp(prefix="citilap_pytest_default_runtime_"))
+_CONFTEST_DEFAULT_DB_FILE = _CONFTEST_DEFAULT_RUNTIME_DIR / "default_test_runtime.sqlite"
+_CONFTEST_DEFAULT_DB_URL = f"sqlite:///{_CONFTEST_DEFAULT_DB_FILE.as_posix()}"
+_CONFTEST_DEFAULT_DIRS = {
+    "PROFILES_BASE_DIR": _CONFTEST_DEFAULT_RUNTIME_DIR / "profiles",
+    "MEDIA_CACHE_DIR": _CONFTEST_DEFAULT_RUNTIME_DIR / "media_cache",
+    "SPEC_CARDS_DIR": _CONFTEST_DEFAULT_RUNTIME_DIR / "spec_cards",
+    "BRAINS_DIR": _CONFTEST_DEFAULT_RUNTIME_DIR / "brains",
+    "CONNECTORS_STATE_DIR": _CONFTEST_DEFAULT_RUNTIME_DIR / "connectors",
+}
+_CONFTEST_DEFAULT_MEDIA_LIBRARY_DIR = (_CONFTEST_DEFAULT_RUNTIME_DIR / "media_library").resolve()
+_CONFTEST_DEFAULT_INBOUND_CACHE_DIR = (_CONFTEST_DEFAULT_MEDIA_LIBRARY_DIR / "inbound_cache").resolve()
+
+os.environ["DATABASE_URL"] = _CONFTEST_DEFAULT_DB_URL
+for _env_key, _dir_path in _CONFTEST_DEFAULT_DIRS.items():
+    os.environ[_env_key] = str(_dir_path)
+
+import httpx  # noqa: E402
+import pytest  # noqa: E402
+from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
+
+import app.autosale.inbox_pro as _inbox_pro_mod  # noqa: E402
+import app.db as _app_db_mod  # noqa: E402
+from app.catalog.adapter import CatalogAdapter  # noqa: E402
+from app.config import settings  # noqa: E402
+from app.content.guardrail import seed_default_templates  # noqa: E402
+from app.core.models import (  # noqa: E402
     Account,
     AccountStatus,
     Base,
@@ -18,8 +43,50 @@ from app.core.models import (
     MessengerMode,
     SystemFlag,
 )
-from app.db import make_engine
-from app.notify import notifier
+from app.db import make_engine  # noqa: E402
+from app.notify import notifier  # noqa: E402
+from app.supervisor import supervisor as _supervisor  # noqa: E402
+
+if (
+    settings.database_url != _CONFTEST_DEFAULT_DB_URL
+    or str(getattr(_app_db_mod.engine, "url", "")) != _CONFTEST_DEFAULT_DB_URL
+):
+    settings.database_url = _CONFTEST_DEFAULT_DB_URL
+    _app_db_mod.engine = make_engine(_CONFTEST_DEFAULT_DB_URL)
+    _app_db_mod.SessionLocal.configure(bind=_app_db_mod.engine)
+
+_CONFTEST_DEFAULT_ENGINE = (
+    _app_db_mod.engine
+    if str(getattr(_app_db_mod.engine, "url", "")).endswith(_CONFTEST_DEFAULT_DB_FILE.name)
+    else None
+)
+
+for _attr_name, _env_key in (
+    ("profiles_base_dir", "PROFILES_BASE_DIR"),
+    ("media_cache_dir", "MEDIA_CACHE_DIR"),
+    ("spec_cards_dir", "SPEC_CARDS_DIR"),
+    ("brains_dir", "BRAINS_DIR"),
+    ("connectors_state_dir", "CONNECTORS_STATE_DIR"),
+):
+    setattr(settings, _attr_name, str(_CONFTEST_DEFAULT_DIRS[_env_key]))
+
+_supervisor.profiles_base_dir = _CONFTEST_DEFAULT_DIRS["PROFILES_BASE_DIR"]
+_inbox_pro_mod.MEDIA_LIBRARY_DIR = _CONFTEST_DEFAULT_MEDIA_LIBRARY_DIR
+_inbox_pro_mod.INBOUND_MEDIA_CACHE_DIR = _CONFTEST_DEFAULT_INBOUND_CACHE_DIR
+
+
+def _cleanup_conftest_default_runtime() -> None:
+    try:
+        if _CONFTEST_DEFAULT_ENGINE is not None and str(
+            getattr(_CONFTEST_DEFAULT_ENGINE, "url", "")
+        ).endswith(_CONFTEST_DEFAULT_DB_FILE.name):
+            _CONFTEST_DEFAULT_ENGINE.dispose()
+    except Exception:
+        pass
+    shutil.rmtree(_CONFTEST_DEFAULT_RUNTIME_DIR, ignore_errors=True)
+
+
+atexit.register(_cleanup_conftest_default_runtime)
 
 SAMPLE_CATALOG_FIXTURE_ROWS = [
     {
@@ -69,8 +136,17 @@ def _isolate_offline_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
       keeping FastAPI TestClient in-process ASGI transport working.
     """
     monkeypatch.setattr(settings, "ai_provider_mode", "heuristic_fallback")
+    monkeypatch.setattr(settings, "offline_test_mode", True)
+    monkeypatch.setattr(settings, "redis_url", "")
+    monkeypatch.setattr(settings, "profiles_base_dir", str(tmp_path / "profiles"))
+    monkeypatch.setattr(_supervisor, "profiles_base_dir", tmp_path / "profiles")
+    monkeypatch.setattr(settings, "media_cache_dir", str(tmp_path / "media_cache"))
+    monkeypatch.setattr(settings, "spec_cards_dir", str(tmp_path / "spec_cards"))
     monkeypatch.setattr(settings, "brains_dir", str(tmp_path / "brains"))
     monkeypatch.setattr(settings, "connectors_state_dir", str(tmp_path / "connectors"))
+    test_media_lib = (tmp_path / "media_library").resolve()
+    monkeypatch.setattr(_inbox_pro_mod, "MEDIA_LIBRARY_DIR", test_media_lib)
+    monkeypatch.setattr(_inbox_pro_mod, "INBOUND_MEDIA_CACHE_DIR", (test_media_lib / "inbound_cache").resolve())
     monkeypatch.setattr(settings, "telegram_bot_token", "")
     monkeypatch.setattr(settings, "telegram_chat_id", "")
     monkeypatch.setattr(settings, "chatwoot_api_access_token", "")
@@ -80,6 +156,20 @@ def _isolate_offline_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.setattr(settings, "google_sheets_spreadsheet_id", "")
     monkeypatch.setattr(settings, "dify_workflow_api_key", "")
     monkeypatch.setattr(settings, "ninerouter_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "anthropic_api_key", "")
+    monkeypatch.setattr(settings, "openrouter_api_key", "")
+    monkeypatch.setattr(settings, "deepseek_api_key", "")
+    monkeypatch.setattr(settings, "xai_api_key", "")
+    monkeypatch.setattr(settings, "zalo_oa_app_id", "")
+    monkeypatch.setattr(settings, "zalo_oa_app_secret", "")
+
+    from app.ai.providers import reset_all_breakers
+    from app.connectors.meta_graph import META_CLOCK
+
+    reset_all_breakers()
+    META_CLOCK.reset()
 
     import app.api.state as api_state
 
@@ -92,6 +182,7 @@ def _isolate_offline_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.setattr(notifier, "bot_token", "")
     monkeypatch.setattr(notifier, "chat_id", "")
     monkeypatch.setattr(notifier, "sent_messages", [])
+    monkeypatch.setattr(notifier, "sent_payloads", [])
 
     def _block_real_http(self, request):
         raise RuntimeError(f"REAL_NETWORK_BLOCKED_IN_TESTS:{request.method}:{request.url}")

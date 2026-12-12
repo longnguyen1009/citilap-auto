@@ -21,8 +21,10 @@ from app.api.state import seed_initial_demo_data
 from app.api.templating import render_html
 from app.config import settings
 from app.connectors import (
+    audit_meta_page_missed_messages,
     cancel_zalo_qr_login,
     check_meta_page_health,
+    check_oa_tiktok_secret,
     connect_meta_ads,
     connect_meta_page,
     connect_pancake_chat,
@@ -33,24 +35,36 @@ from app.connectors import (
     get_oauth_result,
     get_zalo_qr_status,
     handle_facebook_oauth_callback,
+    handle_tiktok_oauth_callback,
+    handle_zalo_oa_oauth_callback,
     ingest_meta_webhook_payload,
     ingest_pancake_webhook_payload,
+    ingest_tiktok_webhook_payload,
+    ingest_zalo_oa_webhook_payload,
     meta_ads_read_insights,
     pancake_get_messages,
     pancake_list_conversations,
     pancake_reply_conversation,
     privacy_policy_html,
     repair_meta_page_webhook,
+    set_pancake_chat_ai_enabled,
     start_facebook_oauth,
+    start_tiktok_oauth,
+    start_zalo_oa_oauth,
     start_zalo_qr_login,
+    sync_meta_page_conversations_to_inbox,
     sync_pancake_to_inbox_and_kb,
     sync_zalo_messages_to_inbox,
     take_oauth_session,
     verify_meta_webhook_signature,
     verify_pancake_webhook_secret,
+    verify_zalo_oa_webhook_signature,
+    verify_zalo_push_token,
+    zalo_live_pool,
+    zalo_oa_send_message,
     zalo_send_message,
 )
-from app.core.models import Account, ExternalConnection, utcnow
+from app.core.models import Account, AccountStatus, ChannelType, ExternalConnection, utcnow
 from app.db import get_db
 
 router = APIRouter()
@@ -89,13 +103,14 @@ def connections_page(
     if db.query(Account).count() == 0:
         seed_initial_demo_data(db)
 
-    valid_tabs = ("meta", "ads", "zalo", "pancake")
+    valid_tabs = ("meta", "zalo", "tiktok", "pancake")
     active_tab = tab if tab in valid_tabs else "meta"
 
     all_conns = db.query(ExternalConnection).order_by(ExternalConnection.created_at.desc()).all()
     meta_pages: list[dict[str, Any]] = []
-    meta_ads: list[dict[str, Any]] = []
     zalo_conns: list[dict[str, Any]] = []
+    zalo_oa_conns: list[dict[str, Any]] = []
+    tiktok_conns: list[dict[str, Any]] = []
     pancake_conns: list[dict[str, Any]] = []
 
     for c in all_conns:
@@ -107,7 +122,7 @@ def connections_page(
             health_obj = json.loads(c.health_json) if c.health_json else None
         except Exception:
             health_obj = None
-        row = {
+        row: dict[str, Any] = {
             "id": c.id,
             "connector_type": c.connector_type,
             "label": c.label,
@@ -124,12 +139,20 @@ def connections_page(
         }
         if c.connector_type == "meta_page":
             meta_pages.append(row)
-        elif c.connector_type == "meta_ads":
-            meta_ads.append(row)
         elif c.connector_type == "zalo_personal":
+            row["live_status"] = zalo_live_pool.get_status(c.id)
             zalo_conns.append(row)
+        elif c.connector_type == "zalo_oa":
+            zalo_oa_conns.append(row)
+        elif c.connector_type == "tiktok_business":
+            tiktok_conns.append(row)
         elif c.connector_type == "pancake_chat":
             pancake_conns.append(row)
+
+    personal_sales_count = (
+        db.query(Account).filter(Account.channel_type == ChannelType.PERSONAL.value).count()
+    )
+    total_enabled_conns = sum(1 for c in all_conns if c.enabled)
 
     base_url = _public_base_url(request)
     return render_html(
@@ -138,19 +161,54 @@ def connections_page(
         {
             "active_tab": active_tab,
             "meta_pages": meta_pages,
-            "meta_ads": meta_ads,
             "zalo_conns": zalo_conns,
+            "zalo_oa_conns": zalo_oa_conns,
+            "tiktok_conns": tiktok_conns,
             "pancake_conns": pancake_conns,
+            "personal_sales_count": personal_sales_count,
+            "total_enabled_conns": total_enabled_conns,
             "webhook_url": f"{base_url}/api/webhooks/meta",
             "pancake_webhook_url": f"{base_url}/api/webhooks/pancake",
             "oauth_callback_url": f"{base_url}/api/connections/meta/oauth/callback",
             "privacy_url": f"{base_url}/api/connections/meta/privacy",
+            "zalo_oa_callback_url": f"{base_url}/api/connections/zalo-oa/oauth/callback",
+            "zalo_oa_webhook_url": f"{base_url}/api/webhooks/zalo-oa",
+            "tiktok_callback_url": f"{base_url}/api/connections/tiktok/oauth/callback",
+            "tiktok_webhook_url": f"{base_url}/api/webhooks/tiktok",
+            "meta_oauth_preconfigured": bool(settings.meta_app_id.strip() and settings.meta_app_secret.strip()),
+            "zalo_oa_preconfigured": bool(settings.zalo_oa_app_id.strip() and settings.zalo_oa_app_secret.strip()),
+            "tiktok_preconfigured": bool(settings.tiktok_client_key.strip() and settings.tiktok_client_secret.strip()),
             "verify_token": settings.meta_webhook_verify_token,
             "has_npx": shutil.which("npx") is not None,
             "zalo_cli_package": settings.zalo_cli_package,
         },
         db=db,
         active_nav="connections",
+    )
+
+
+@router.post("/api/connections/sync-all")
+def sync_all_connections_endpoint(
+    request: Request,
+    redirect_to: str = Form("/connections"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+) -> Response:
+    """Trigger unified 7-day background sync across Meta, Pancake, Zalo & Chatwoot from /connections."""
+    from app.core.startup_sync import sync_coordinator
+
+    verify_admin_form_csrf(request, csrf_token)
+    started = sync_coordinator.start_background_7d_sync(force=True)
+    sync_state = {"started": started, **sync_coordinator.status()}
+    if _wants_json(request):
+        return Response(
+            content=json.dumps({"ok": True, "sync": sync_state}, ensure_ascii=False),
+            media_type="application/json",
+        )
+    return _redirect_flash(
+        redirect_to,
+        f"Đã kích hoạt đồng bộ lịch sử {settings.sync_history_lookback_days} ngày cho toàn bộ kênh!",
+        kind="ok",
     )
 
 
@@ -227,12 +285,14 @@ async def meta_oauth_start_endpoint(
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="INVALID_JSON")
     redirect_uri = f"{_public_base_url(request)}/api/connections/meta/oauth/callback"
+    app_id = str(body.get("app_id") or settings.meta_app_id or "").strip()
+    app_secret = str(body.get("app_secret") or settings.meta_app_secret or "").strip()
     return start_facebook_oauth(
-        app_id=str(body.get("app_id") or ""),
-        app_secret=str(body.get("app_secret") or ""),
+        app_id=app_id,
+        app_secret=app_secret,
         redirect_uri=redirect_uri,
         include_insights=bool(body.get("include_insights")),
-        include_ads=bool(body.get("include_ads")),
+        include_ads=bool(body.get("include_ads", False)),
     )
 
 
@@ -342,6 +402,35 @@ def meta_connect_token_endpoint(
     return _redirect_flash(
         "/connections?tab=meta",
         f"Đã kết nối Fanpage '{res['page_name']}' ({res['page_id']}) và chuyển token sang dạng không hết hạn.",
+        kind="ok",
+    )
+
+
+@router.post("/api/connections/meta/{conn_id}/sync")
+def meta_sync_inbox_endpoint(
+    request: Request,
+    conn_id: str,
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    verify_admin_form_csrf(request, csrf_token)
+    res = sync_meta_page_conversations_to_inbox(
+        db,
+        connection_id=conn_id,
+    )
+    if _wants_json(request):
+        return res
+    if not res.get("ok"):
+        return _redirect_flash(
+            "/connections?tab=meta",
+            str(res.get("error") or "Đồng bộ tin nhắn Fanpage thất bại."),
+            kind="danger",
+        )
+    return _redirect_flash(
+        "/connections?tab=meta",
+        f"Đã đồng bộ {res.get('conversations_synced', 0)} hội thoại, "
+        f"{res.get('messages_inserted', 0)} tin nhắn mới từ Fanpage vào Hộp chat & Chatwoot.",
         kind="ok",
     )
 
@@ -546,12 +635,41 @@ def zalo_send_endpoint(
         message=message,
         thread_type=thread_type,
         connection_id=conn_id,
+        sender_origin="HUMAN",
     )
     if _wants_json(request):
         return res
     if not res.get("ok"):
         return _redirect_flash("/connections?tab=zalo", str(res.get("error") or "Gửi tin Zalo thất bại."), kind="danger")
     return _redirect_flash("/connections?tab=zalo", f"Đã gửi tin Zalo tới thread {thread_id}.", kind="ok")
+
+
+@router.post("/api/connections/zalo/{conn_id}/rename")
+def zalo_rename_endpoint(
+    request: Request,
+    conn_id: str,
+    thread_id: str = Form(...),
+    name: str = Form(...),
+    is_group: bool = Form(False),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.connectors.zalo_mcp import zalo_rename_thread
+
+    verify_admin_form_csrf(request, csrf_token)
+    res = zalo_rename_thread(
+        db,
+        thread_id=thread_id,
+        name=name,
+        is_group=is_group,
+        connection_id=conn_id,
+    )
+    if _wants_json(request):
+        return res
+    if not res.get("ok"):
+        return _redirect_flash("/connections?tab=zalo", str(res.get("error") or "Đổi tên Zalo thất bại."), kind="danger")
+    return _redirect_flash("/connections?tab=zalo", f"Đã đổi tên thread {thread_id} thành {res['name']}.", kind="ok")
 
 
 # ==================== Pancake Hội thoại (Pages.fm Public API v1/v2) ====================
@@ -666,9 +784,9 @@ def pancake_messages_endpoint(
 def pancake_sync_endpoint(
     request: Request,
     conn_id: str,
-    limit_conversations: int = Form(15),
+    limit_conversations: int = Form(100),
     also_ingest_kb: str = Form("1"),
-    also_learn_brain: str = Form("0"),
+    also_learn_brain: str = Form("1"),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
     db: Session = Depends(get_db),
@@ -677,7 +795,7 @@ def pancake_sync_endpoint(
     res = sync_pancake_to_inbox_and_kb(
         db,
         connection_id=conn_id,
-        limit_conversations=max(1, min(30, int(limit_conversations))),
+        limit_conversations=max(1, min(200, int(limit_conversations))),
         also_ingest_kb=str(also_ingest_kb).lower() in ("1", "true", "on", "yes"),
         also_learn_brain=str(also_learn_brain).lower() in ("1", "true", "on", "yes"),
     )
@@ -685,9 +803,17 @@ def pancake_sync_endpoint(
         return res
     if not res.get("ok"):
         return _redirect_flash("/connections?tab=pancake", str(res.get("error") or "Đồng bộ Pancake thất bại."), kind="danger")
+    brain_info = res.get("brain_learned") or {}
+    brain_note = ""
+    if isinstance(brain_info, dict) and brain_info:
+        mined = int(brain_info.get("exemplars_mined") or 0)
+        brain_note = f", rút {mined} mẫu chốt đơn cho Bộ não AI"
     return _redirect_flash(
         "/connections?tab=pancake",
-        f"Đã đồng bộ {res['conversations_synced']} hội thoại ({res['messages_imported']} tin nhắn mới) và nạp {res['kb_examples_added']} mẫu vào Pancake KB.",
+        (
+            f"Đã đồng bộ {res['conversations_synced']} hội thoại ({res['messages_imported']} tin nhắn mới), "
+            f"nạp {res['kb_examples_added']} mẫu vào Pancake KB{brain_note} và đồng bộ sang Chatwoot."
+        ),
         kind="ok",
     )
 
@@ -746,6 +872,280 @@ def pancake_update_settings_endpoint(
     return _redirect_flash("/connections?tab=pancake", f"Đã cập nhật quyền cho Pancake '{conn.label}' ({conn.perm_level}).", kind="ok")
 
 
+@router.post("/api/connections/pancake/check")
+def pancake_check_raw_endpoint(
+    request: Request,
+    page_id: str = Form(""),
+    page_access_token: str = Form(""),
+    api_base_url: str = Form(""),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.connectors.pancake_chat import check_pancake_connection_health
+
+    verify_admin_form_csrf(request, csrf_token)
+    res = check_pancake_connection_health(
+        db,
+        page_id=page_id,
+        page_access_token=page_access_token,
+        api_base_url=api_base_url,
+    )
+    if _wants_json(request):
+        return res
+    if not res.get("ok"):
+        return _redirect_flash("/connections?tab=pancake", str(res.get("error") or "Kiểm tra Pancake thất bại."), kind="danger")
+    return _redirect_flash(
+        "/connections?tab=pancake",
+        f"Trang Pancake {res['page_id']} kết nối tốt ({res.get('tags_count', 0)} nhãn).",
+        kind="ok",
+    )
+
+
+@router.post("/api/connections/pancake/{conn_id}/check")
+def pancake_check_conn_endpoint(
+    request: Request,
+    conn_id: str,
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.connectors.pancake_chat import check_pancake_connection_health
+
+    verify_admin_form_csrf(request, csrf_token)
+    res = check_pancake_connection_health(db, connection_id=conn_id)
+    if _wants_json(request):
+        return res
+    if not res.get("ok"):
+        return _redirect_flash("/connections?tab=pancake", str(res.get("error") or "Kiểm tra Pancake thất bại."), kind="danger")
+    return _redirect_flash(
+        "/connections?tab=pancake",
+        f"Pancake '{res['page_id']}' đang hoạt động ({res.get('tags_count', 0)} nhãn).",
+        kind="ok",
+    )
+
+
+# ==================== Zalo Personal Live Push & Zalo OA / TikTok 1-Click OAuth ====================
+
+
+@router.post("/api/webhooks/zalo-push")
+async def zalo_live_push_webhook_endpoint(
+    request: Request,
+    conn: str = Query(""),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Realtime wake-up webhook called locally by `javis-zalo mcp start` when WebSocket receives messages."""
+    if not verify_zalo_push_token(request.headers.get("Authorization")):
+        raise HTTPException(status_code=401, detail="ZALO_PUSH_TOKEN_INVALID")
+    body: dict[str, Any] = {}
+    try:
+        parsed = await request.json()
+        if isinstance(parsed, dict):
+            body = parsed
+    except Exception:
+        body = {}
+
+    conn_id = (conn or str(body.get("conn") or body.get("connection_id") or "")).strip()
+    if not conn_id:
+        return {"ok": True, "synced": 0}
+    zalo_live_pool.mark_push_received(conn_id, body)
+    if settings.ai_provider_mode == "heuristic_fallback":
+        return {"ok": True, "connection_id": conn_id, "push_acknowledged": True}
+    res = sync_zalo_messages_to_inbox(db, connection_id=conn_id)
+    return {"ok": bool(res.get("ok", True)), "connection_id": conn_id, "sync": res}
+
+
+@router.post("/api/connections/zalo-oa/oauth/start")
+async def zalo_oa_oauth_start_endpoint(
+    request: Request,
+    _auth: str = Depends(require_admin_json_mutation),
+) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    try:
+        parsed = await request.json()
+        if isinstance(parsed, dict):
+            body = parsed
+    except Exception:
+        body = {}
+    redirect_uri = f"{_public_base_url(request)}/api/connections/zalo-oa/oauth/callback"
+    return start_zalo_oa_oauth(
+        app_id=str(body.get("app_id") or ""),
+        app_secret=str(body.get("app_secret") or ""),
+        redirect_uri=redirect_uri,
+    )
+
+
+@router.get("/api/connections/zalo-oa/oauth/callback", response_class=HTMLResponse)
+def zalo_oa_oauth_callback_endpoint(
+    state: str = Query(""),
+    code: str = Query(""),
+    oa_id: str = Query(""),
+    error: str = Query(""),
+    db: Session = Depends(get_db),
+) -> HTMLResponse:
+    res = handle_zalo_oa_oauth_callback(db, state=state, code=code, oa_id=oa_id, error=error)
+    if res.get("ok"):
+        return HTMLResponse(
+            "<!doctype html><meta charset='utf-8'><title>Kết nối Zalo OA thành công</title>"
+            "<body style='font-family:system-ui;padding:32px;background:#0d1117;color:#e6edf3;'>"
+            "<h2>Đã kết nối Zalo OA thành công!</h2>"
+            "<p>Bạn có thể đóng cửa sổ này và tải lại tab <strong>Kết nối Kênh → Zalo</strong>.</p>"
+            "<script>try{if(window.opener){window.opener.location.href='/connections?tab=zalo';}window.close();}catch(e){}</script></body>"
+        )
+    return HTMLResponse(
+        f"<!doctype html><meta charset='utf-8'><title>Lỗi kết nối Zalo OA</title>"
+        f"<body style='font-family:system-ui;padding:32px;background:#0d1117;color:#f87171;'>"
+        f"<h2>Không thể kết nối Zalo OA</h2><p>{res.get('error') or 'Lỗi không xác định'}</p></body>",
+        status_code=400,
+    )
+
+
+@router.post("/api/webhooks/zalo-oa")
+async def zalo_oa_webhook_endpoint(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    raw_body = await request.body()
+    secret = (settings.zalo_oa_app_secret or "").strip()
+    if secret:
+        sig = request.headers.get("X-ZEvent-Signature")
+        if sig and not verify_zalo_oa_webhook_signature(raw_body, sig, secret):
+            raise HTTPException(status_code=401, detail="ZALO_OA_WEBHOOK_SIGNATURE_INVALID")
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="INVALID_ZALO_OA_JSON") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="INVALID_ZALO_OA_PAYLOAD")
+    return ingest_zalo_oa_webhook_payload(db, payload)
+
+
+@router.post("/api/connections/zalo-oa/send")
+async def zalo_oa_send_endpoint(
+    request: Request,
+    _auth: str = Depends(require_admin_json_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="INVALID_JSON")
+    uid = str(body.get("user_id") or body.get("recipient_user_id") or "").strip()
+    message = str(body.get("message") or "").strip()
+    oa_id = str(body.get("oa_id") or "").strip() or None
+    conn_id = str(body.get("connection_id") or "").strip() or None
+    return zalo_oa_send_message(
+        db,
+        recipient_user_id=uid,
+        message=message,
+        oa_id=oa_id,
+        connection_id=conn_id,
+    )
+
+
+@router.post("/api/connections/meta/{connection_id}/reconcile")
+def meta_reconcile_missed_endpoint(
+    connection_id: str,
+    backfill: bool = Query(False),
+    limit: int = Query(15, ge=1, le=30),
+    _auth: str = Depends(require_admin_json_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return audit_meta_page_missed_messages(
+        db,
+        connection_id=connection_id,
+        backfill=backfill,
+        limit=limit,
+    )
+
+
+@router.post("/api/connections/pancake/chat-ai-toggle")
+async def pancake_chat_ai_toggle_endpoint(
+    request: Request,
+    _auth: str = Depends(require_admin_json_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Toggle per-chat AI ('A.I. ở đây') for a Pancake conversation (Javis OS #2256)."""
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="INVALID_JSON")
+    conv_id = str(body.get("conversation_id") or "").strip()
+    thread_key = str(body.get("thread_key") or body.get("external_thread_id") or "").strip()
+    if not thread_key and conv_id:
+        from app.core.models import Conversation
+
+        conv = db.get(Conversation, conv_id)
+        if conv is None:
+            raise HTTPException(status_code=404, detail="CONVERSATION_NOT_FOUND")
+        thread_key = str(conv.external_thread_id or "").strip()
+    if not thread_key:
+        raise HTTPException(status_code=400, detail="MISSING_THREAD_KEY")
+    enabled = bool(body.get("enabled", True))
+    return set_pancake_chat_ai_enabled(thread_key, enabled)
+
+
+@router.post("/api/connections/tiktok/oauth/start")
+async def tiktok_oauth_start_endpoint(
+    request: Request,
+    _auth: str = Depends(require_admin_json_mutation),
+) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    try:
+        parsed = await request.json()
+        if isinstance(parsed, dict):
+            body = parsed
+    except Exception:
+        body = {}
+    redirect_uri = f"{_public_base_url(request)}/api/connections/tiktok/oauth/callback"
+    return start_tiktok_oauth(
+        client_key=str(body.get("client_key") or ""),
+        client_secret=str(body.get("client_secret") or ""),
+        redirect_uri=redirect_uri,
+    )
+
+
+@router.get("/api/connections/tiktok/oauth/callback", response_class=HTMLResponse)
+def tiktok_oauth_callback_endpoint(
+    state: str = Query(""),
+    code: str = Query(""),
+    error: str = Query(""),
+    db: Session = Depends(get_db),
+) -> HTMLResponse:
+    res = handle_tiktok_oauth_callback(db, state=state, code=code, error=error)
+    if res.get("ok"):
+        return HTMLResponse(
+            "<!doctype html><meta charset='utf-8'><title>Kết nối TikTok thành công</title>"
+            "<body style='font-family:system-ui;padding:32px;background:#0d1117;color:#e6edf3;'>"
+            "<h2>Đã kết nối TikTok Business Messaging thành công!</h2>"
+            "<p>Bạn có thể đóng cửa sổ này và tải lại tab <strong>Kết nối Kênh → TikTok</strong>.</p>"
+            "<script>try{if(window.opener){window.opener.location.href='/connections?tab=tiktok';}window.close();}catch(e){}</script></body>"
+        )
+    return HTMLResponse(
+        f"<!doctype html><meta charset='utf-8'><title>Lỗi kết nối TikTok</title>"
+        f"<body style='font-family:system-ui;padding:32px;background:#0d1117;color:#f87171;'>"
+        f"<h2>Không thể kết nối TikTok</h2><p>{res.get('error') or 'Lỗi không xác định'}</p></body>",
+        status_code=400,
+    )
+
+
+@router.post("/api/webhooks/tiktok")
+async def tiktok_webhook_endpoint(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    raw_body = await request.body()
+    secret = (settings.tiktok_client_secret or "").strip()
+    if secret and request.headers.get("TikTok-Signature"):
+        if not check_oa_tiktok_secret(raw_body, request.headers.get("TikTok-Signature"), secret):
+            raise HTTPException(status_code=401, detail="TIKTOK_WEBHOOK_SIGNATURE_INVALID")
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="INVALID_TIKTOK_JSON") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="INVALID_TIKTOK_PAYLOAD")
+    return ingest_tiktok_webhook_payload(db, payload)
+
+
 # ==================== Shared Connection Toggle & Delete ====================
 
 
@@ -758,13 +1158,22 @@ def connection_toggle_endpoint(
     _auth: str = Depends(require_admin_read),
     db: Session = Depends(get_db),
 ):
+    from app.core.realtime_bus import publish_inbox_event
+
     verify_admin_form_csrf(request, csrf_token)
     conn = db.get(ExternalConnection, conn_id)
     if conn is None:
         raise HTTPException(status_code=404, detail="CONNECTION_NOT_FOUND")
     conn.enabled = not conn.enabled
     conn.updated_at = utcnow()
+    if conn.account_id:
+        acc = db.get(Account, conn.account_id)
+        if acc is not None:
+            acc.status = AccountStatus.ACTIVE.value if conn.enabled else AccountStatus.PAUSED.value
     db.commit()
+    publish_inbox_event(source="connection_changed", imported=0)
+    if conn.connector_type == "zalo_personal" and not conn.enabled:
+        zalo_live_pool.stop_connection(conn_id)
     if _wants_json(request):
         return {"ok": True, "id": conn.id, "enabled": conn.enabled}
     return _redirect_flash(redirect_to, f"Đã {'bật' if conn.enabled else 'tắt'} kết nối '{conn.label}'.", kind="ok")
@@ -779,13 +1188,23 @@ def connection_delete_endpoint(
     _auth: str = Depends(require_admin_read),
     db: Session = Depends(get_db),
 ):
+    from app.core.realtime_bus import publish_inbox_event
+
     verify_admin_form_csrf(request, csrf_token)
     conn = db.get(ExternalConnection, conn_id)
     if conn is None:
         raise HTTPException(status_code=404, detail="CONNECTION_NOT_FOUND")
     label = conn.label
+    ctype = conn.connector_type
+    if conn.account_id:
+        acc = db.get(Account, conn.account_id)
+        if acc is not None:
+            acc.status = AccountStatus.PAUSED.value
     db.delete(conn)
     db.commit()
+    publish_inbox_event(source="connection_changed", imported=0)
+    if ctype == "zalo_personal":
+        zalo_live_pool.stop_connection(conn_id)
     if _wants_json(request):
         return {"ok": True, "deleted": conn_id}
     return _redirect_flash(redirect_to, f"Đã gỡ kết nối '{label}'.", kind="ok")

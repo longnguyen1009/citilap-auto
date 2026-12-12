@@ -1,0 +1,165 @@
+"""Run: uv run python tests/check_inbox_list_polling.py (local Chrome, no network)."""
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+APP_JS = Path(__file__).resolve().parents[1] / "app/web/static/app.js"
+HTML = """<!doctype html><html><body>
+<section id="pancake-inbox-root" data-selected-conv="A"
+ data-handoff-filter="WAITING_HUMAN" data-csrf="qa">
+ <div id="pk-conv-list">
+  <div data-pk-conv-item="A" data-conv-name="A"><button data-select-conv="A">A</button></div>
+  <div data-pk-conv-item="B" data-conv-name="B"><button data-select-conv="B">B</button></div>
+ </div>
+ <span id="pk-total-conv-count">2</span>
+ <div id="pk-live-messages"></div>
+ <form id="pk-live-reply-form">
+  <input type="hidden" id="pk-reply-media-ids" value="">
+  <div id="pk-attached-media-tray" hidden></div>
+  <textarea id="pk-live-reply-input"></textarea>
+  <button id="pk-live-send-btn">Send</button>
+ </form>
+</section></body></html>"""
+MOCKS = """() => {
+  window.qaIntervals = [];
+  window.qaItems = [{id: 'B', customer_name: 'B', handoff_state: 'WAITING_HUMAN'}];
+  window.qaLiveHandler = null;
+  window.setInterval = (fn, ms) => {qaIntervals.push({fn, ms}); return qaIntervals.length;};
+  window.fetch = async (url) => {
+    const u = String(url);
+    if (u.startsWith('/api/inbox/live?')) {
+      if (typeof window.qaLiveHandler === 'function') {
+        return await window.qaLiveHandler(u);
+      }
+      return new Response(JSON.stringify({ok: true, conversations: qaItems}), {
+        headers: {'Content-Type': 'application/json'},
+      });
+    }
+    let data = {ok: true};
+    if (u.endsWith('/messages')) {
+      const id = u.split('/')[3];
+      data = {ok: true, conversation: {id, handoff_state: 'HUMAN_ACTIVE'}, messages: []};
+    } else if (u.endsWith('/crm-extras')) data = {ok: true, notes: [], tags: []};
+    return new Response(JSON.stringify(data), {headers: {'Content-Type': 'application/json'}});
+  };
+}"""
+
+
+POLL_FN_JS = (
+    "(() => {"
+    " const item = qaIntervals.find(i => i.fn && i.fn.name === 'pollInboxRealtime');"
+    " if (!item) throw new Error('pollInboxRealtime interval not registered');"
+    " return item.fn;"
+    " })()"
+)
+
+
+def main():
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel="chrome", headless=True)
+        page = browser.new_page()
+        page.route("**/*", lambda route: route.abort())
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.set_content(HTML)
+        page.evaluate(MOCKS)
+        page.add_script_tag(path=str(APP_JS))
+        page.wait_for_function("document.querySelector('#pk-live-reply-input').disabled === false")
+
+        # Attach draft + media for A before filtered polling removes A from sidebar
+        page.locator("#pk-live-reply-input").fill("draft A must survive")
+        page.evaluate("window.__attachMediaToInbox({id: 'imgA', title: 'Anh A', url: '/api/media/files/imgA'})")
+
+        # 1. Original repro: A removed from WAITING_HUMAN list, B remains, A draft & media & active conv survive
+        page.evaluate(f"async () => await ({POLL_FN_JS})()")
+        ids = page.locator("[data-pk-conv-item]").evaluate_all(
+            "rows => rows.map(row => row.getAttribute('data-pk-conv-item'))"
+        )
+        assert ids == ["B"], f"Filtered polling retained absent conversation: {ids}"
+        assert page.locator("#pk-live-reply-input").input_value() == "draft A must survive"
+        assert page.locator("#pk-reply-media-ids").input_value() == "imgA"
+        assert page.locator("#pancake-inbox-root").get_attribute("data-selected-conv") == "A"
+        assert page.locator("#pk-total-conv-count").text_content() == "1"
+
+        # 2. Empty filtered snapshot removes remaining rows, shows empty state, updates count to 0, preserves draft/media
+        page.evaluate("qaItems = []")
+        page.evaluate(f"async () => await ({POLL_FN_JS})()")
+        assert page.locator("[data-pk-conv-item]").count() == 0, "Empty snapshot retained stale rows"
+        assert page.locator(".pk-empty-list").count() == 1, "Empty snapshot missing empty placeholder"
+        assert page.locator("#pk-total-conv-count").text_content() == "0"
+        assert page.locator("#pk-live-reply-input").input_value() == "draft A must survive"
+        assert page.locator("#pk-reply-media-ids").input_value() == "imgA"
+
+        # 3. Recovery from empty state removes placeholder, renders new rows in exact order, updates count
+        page.evaluate("""qaItems = [
+          {id: 'C', customer_name: 'Khach C', handoff_state: 'WAITING_HUMAN'},
+          {id: 'B', customer_name: 'Khach B', handoff_state: 'WAITING_HUMAN'}
+        ]""")
+        page.evaluate(f"async () => await ({POLL_FN_JS})()")
+        assert page.locator(".pk-empty-list").count() == 0, "Empty placeholder not cleared on recovery"
+        ids_rec = page.locator("[data-pk-conv-item]").evaluate_all(
+            "rows => rows.map(row => row.getAttribute('data-pk-conv-item'))"
+        )
+        assert ids_rec == ["C", "B"], f"Expected recovery order ['C', 'B'], got {ids_rec}"
+        assert page.locator("#pk-total-conv-count").text_content() == "2"
+        assert page.locator("#pk-live-reply-input").input_value() == "draft A must survive"
+
+        # 4. Error / malformed / network-failure responses preserve existing list ['C', 'B'] and count '2'
+        bad_modes = [
+            "() => new Response('err', {status: 503})",
+            "() => Promise.reject(new TypeError('offline'))",
+            "() => new Response('not-json{', {status: 200, headers: {'Content-Type': 'application/json'}})",
+            "() => new Response(JSON.stringify({ok: false, conversations: []}), {status: 200, headers: {'Content-Type': 'application/json'}})",
+            "() => new Response(JSON.stringify({ok: true}), {status: 200, headers: {'Content-Type': 'application/json'}})",
+            "() => new Response(JSON.stringify({ok: true, conversations: [null]}), {status: 200, headers: {'Content-Type': 'application/json'}})",
+            "() => new Response(JSON.stringify({ok: true, conversations: [{customer_name: 'missing id'}]}), {status: 200, headers: {'Content-Type': 'application/json'}})",
+        ]
+        for mode_js in bad_modes:
+            page.evaluate(f"() => {{ window.qaLiveHandler = {mode_js}; }}")
+            page.evaluate(f"async () => await ({POLL_FN_JS})()")
+            cur_ids = page.locator("[data-pk-conv-item]").evaluate_all(
+                "rows => rows.map(row => row.getAttribute('data-pk-conv-item'))"
+            )
+            assert cur_ids == ["C", "B"], f"Bad response clobbered list: {cur_ids}"
+            assert page.locator("#pk-total-conv-count").text_content() == "2"
+
+        # 5. Overlapping polls: older slow poll must NOT overwrite newer resolved snapshot
+        page.evaluate("""() => {
+          window.qaDeferred = [];
+          window.qaLiveHandler = () => new Promise(resolve => window.qaDeferred.push(resolve));
+        }""")
+        page.evaluate(f"""async () => {{
+          const poll = {POLL_FN_JS};
+          const p1 = poll();
+          const p2 = poll();
+          // Resolve poll 2 first (newer)
+          qaDeferred[1](new Response(JSON.stringify({{
+            ok: true, conversations: [{{id: 'NEW_2', customer_name: 'New 2', handoff_state: 'WAITING_HUMAN'}}]
+          }}), {{headers: {{'Content-Type': 'application/json'}}}}));
+          await p2;
+          // Resolve poll 1 later (older stale)
+          qaDeferred[0](new Response(JSON.stringify({{
+            ok: true, conversations: [{{id: 'OLD_1', customer_name: 'Old 1', handoff_state: 'WAITING_HUMAN'}}]
+          }}), {{headers: {{'Content-Type': 'application/json'}}}}));
+          await p1;
+        }}""")
+        overlap_ids = page.locator("[data-pk-conv-item]").evaluate_all(
+            "rows => rows.map(row => row.getAttribute('data-pk-conv-item'))"
+        )
+        assert overlap_ids == ["NEW_2"], f"Stale overlapping poll overwrote newer snapshot: {overlap_ids}"
+        assert page.locator("#pk-total-conv-count").text_content() == "1"
+
+        # 6. Clicking a recovered/newly rendered row switches active conversation cleanly
+        page.evaluate("() => { window.qaLiveHandler = null; }")
+        page.locator("[data-select-conv='NEW_2']").click()
+        page.wait_for_function("document.querySelector('#pancake-inbox-root').getAttribute('data-selected-conv') === 'NEW_2'")
+        assert page.locator("#pk-live-reply-input").input_value() == ""
+        assert page.locator("#pk-reply-media-ids").input_value() == ""
+
+        assert not errors, errors
+        browser.close()
+        print("PASS filtered polling removes absent rows, handles empty/recovery, preserves draft, ignores bad/stale polls")
+
+
+if __name__ == "__main__":
+    main()

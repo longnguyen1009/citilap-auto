@@ -4,14 +4,25 @@ from __future__ import annotations
 import hashlib
 import hmac
 import time
+import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.core.models import Account, ChannelType
+from app.core.models import (
+    Account,
+    ChannelType,
+    Conversation,
+    HandoffState,
+    Message,
+    SenderOrigin,
+    SyncState,
+    utcnow,
+)
 
 
 def verify_webhook_hmac_signature(
@@ -123,7 +134,9 @@ def normalize_native_chatwoot_webhook(
 
     channel_str = str(inbox_obj.get("channel_type") or "")
     channel_upper = acc.channel_type.upper()
-    if channel_upper == ChannelType.FANPAGE.value or "FacebookPage" in channel_str:
+    if acc.id.startswith("acc_pancake_") and "FacebookPage" not in channel_str:
+        inbox_type = "PANCAKE_API_CHANNEL"
+    elif channel_upper == ChannelType.FANPAGE.value or "FacebookPage" in channel_str:
         inbox_type = "FANPAGE_NATIVE"
     elif channel_upper == ChannelType.WEBSITE.value or "WebWidget" in channel_str:
         inbox_type = "WEBSITE_WIDGET"
@@ -537,3 +550,502 @@ class ChatwootClient:
         resp = self._request("POST", endpoint, json=payload)
         resp.raise_for_status()
         return resp.json()
+
+    def ensure_api_inbox(self, *, name: str, webhook_url: str = "") -> int | None:
+        """Ensure an API Channel Inbox exists in Chatwoot by name (or return existing ID)."""
+        if self.dry_run or not name.strip():
+            return None
+        clean_name = name.strip()[:100]
+        try:
+            resp, inboxes = self._fetch_inboxes_for_account(self.chatwoot_account_id)
+            if resp.status_code in (403, 404):
+                chk = self.check_connection()
+                if not chk.get("ok"):
+                    return None
+                inboxes = chk.get("inboxes") or []
+            for ib in inboxes:
+                if str(ib.get("name") or "").strip().lower() == clean_name.lower():
+                    ib_id = ib.get("id")
+                    if isinstance(ib_id, int) and not isinstance(ib_id, bool) and ib_id > 0:
+                        return ib_id
+            create_resp = self._request(
+                "POST",
+                f"{self.base_url}/api/v1/accounts/{self.chatwoot_account_id}/inboxes",
+                json={
+                    "name": clean_name,
+                    "channel": {
+                        "type": "api",
+                        "webhook_url": webhook_url,
+                    },
+                },
+            )
+            if create_resp.status_code not in (200, 201):
+                return None
+            c_json = create_resp.json()
+            new_id = c_json.get("id") if isinstance(c_json, dict) else None
+            return new_id if isinstance(new_id, int) and not isinstance(new_id, bool) and new_id > 0 else None
+        except Exception:
+            return None
+
+    def ensure_account_webhook(
+        self,
+        *,
+        webhook_url: str,
+        subscriptions: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Ensure Chatwoot Account Webhook points to Bridge `/api/webhooks/chatwoot`."""
+        if self.dry_run or not webhook_url.strip():
+            return {"ok": False, "reason": "dry_run_or_empty_url"}
+        subs = subscriptions or ["message_created", "conversation_status_changed"]
+        acct_wh_url = f"{self.base_url}/api/v1/accounts/{self.chatwoot_account_id}/webhooks"
+        try:
+            list_resp = self._request("GET", acct_wh_url)
+            if list_resp.status_code == 200:
+                data = list_resp.json()
+                wh_list = (
+                    (data.get("payload") or {}).get("webhooks")
+                    if isinstance(data, dict) and isinstance(data.get("payload"), dict)
+                    else (data.get("payload") if isinstance(data, dict) else data)
+                )
+                if isinstance(wh_list, list):
+                    for w in wh_list:
+                        if isinstance(w, dict) and str(w.get("url") or "").strip() == webhook_url.strip():
+                            return {"ok": True, "already_exists": True, "id": w.get("id")}
+            create_resp = self._request(
+                "POST",
+                acct_wh_url,
+                json={"webhook": {"url": webhook_url.strip(), "subscriptions": subs}},
+            )
+            if create_resp.status_code in (200, 201):
+                return {"ok": True, "created": True}
+            return {"ok": False, "status_code": create_resp.status_code}
+        except Exception as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def build_default_chatwoot_bridge_webhook_url(base_override: str | None = None) -> str:
+    """
+    Build the Bridge webhook URL that Chatwoot should call:
+    - When Chatwoot runs in local Docker (`127.0.0.1:3000` / `localhost:3000`), uses `http://host.docker.internal:8080`
+      unless `base_override` is explicitly supplied.
+    - Appends `?webhook_token=<secret>` when `chatwoot_webhook_auth_mode == 'v3_14_shared_token'`.
+    """
+    base = (base_override or "").strip().rstrip("/")
+    if not base:
+        cw_low = (settings.chatwoot_base_url or "").lower()
+        if "127.0.0.1" in cw_low or "localhost" in cw_low:
+            base = "http://host.docker.internal:8080"
+        else:
+            base = (settings.meta_oauth_public_base_url or "http://127.0.0.1:8080").strip().rstrip("/")
+    url = f"{base}/api/webhooks/chatwoot"
+    if (
+        settings.chatwoot_webhook_auth_mode.strip().lower() == "v3_14_shared_token"
+        and settings.chatwoot_webhook_secret.strip()
+    ):
+        url = f"{url}?webhook_token={settings.chatwoot_webhook_secret.strip()}"
+    return url
+
+
+def sync_single_conversation_to_chatwoot(
+    db: Session,
+    conv: Conversation,
+    *,
+    chatwoot_client: ChatwootClient | None = None,
+) -> dict[str, Any]:
+    """
+    Best-effort idempotent sync of one Bridge `Conversation` and any unsynced `Message` rows
+    into Chatwoot (`chatwoot_conversation_id` + `chatwoot_message_id`).
+    No-ops cleanly in offline/test mode when `CHATWOOT_API_ACCESS_TOKEN` is empty.
+    """
+    cw = chatwoot_client or ChatwootClient(dry_run=not bool(settings.chatwoot_api_access_token.strip()))
+    if cw.dry_run:
+        return {"ok": False, "skipped": "dry_run"}
+
+    acc = db.get(Account, conv.account_id)
+    if acc is None:
+        return {"ok": False, "skipped": "missing_account"}
+
+    # Verify or auto-provision the Account's API Inbox on Chatwoot
+    resp_ib, live_inboxes = cw._fetch_inboxes_for_account(cw.chatwoot_account_id)
+    if resp_ib.status_code != 200:
+        chk = cw.check_connection()
+        if not chk.get("ok"):
+            return {"ok": False, "error": chk.get("error")}
+        live_inboxes = chk.get("inboxes") or []
+
+    live_ids = {int(i["id"]) for i in live_inboxes if isinstance(i.get("id"), int)}
+    inbox_id = acc.chatwoot_inbox_id if (acc.chatwoot_inbox_id and acc.chatwoot_inbox_id in live_ids) else None
+    if inbox_id is None:
+        inbox_label = acc.name or acc.id
+        created_ib = cw.ensure_api_inbox(name=inbox_label)
+        if created_ib is not None:
+            acc.chatwoot_inbox_id = created_ib
+            inbox_id = created_ib
+            db.commit()
+
+    if inbox_id is None:
+        return {"ok": False, "error": "could_not_provision_inbox"}
+
+    cw_conv_id = conv.chatwoot_conversation_id
+    if cw_conv_id is None or cw_conv_id <= 0:
+        cw_conv_id = cw.ensure_contact_and_conversation(
+            inbox_id=inbox_id,
+            external_thread_id=conv.external_thread_id,
+            customer_name=conv.customer_name,
+            source_tag=conv.source_tag,
+        )
+        if cw_conv_id is not None and cw_conv_id > 0:
+            conv.chatwoot_conversation_id = cw_conv_id
+            db.commit()
+
+    if cw_conv_id is None or cw_conv_id <= 0:
+        return {"ok": False, "error": "could_not_provision_conversation"}
+
+    unsynced_msgs = (
+        db.query(Message)
+        .filter(
+            Message.conversation_id == conv.id,
+            Message.chatwoot_message_id.is_(None),
+        )
+        .order_by(Message.created_at.asc(), Message.id.asc())
+        .limit(80)
+        .all()
+    )
+    pushed = 0
+    for m in unsynced_msgs:
+        txt = (m.content_text or "").strip()
+        if not txt:
+            continue
+        is_private_draft = txt.startswith("[AI NHÁP") or txt.startswith("🤖 **[AI Nháp")
+        m_type = "incoming" if m.sender_origin == SenderOrigin.CUSTOMER.value else "outgoing"
+        src_id = f"br:sync:{m.id}"
+        try:
+            res_msg = cw.create_message(
+                chatwoot_conversation_id=cw_conv_id,
+                content=txt,
+                message_type=m_type,
+                private=is_private_draft,
+                source_id=src_id,
+            )
+            cw_mid = res_msg.get("id") if isinstance(res_msg, dict) else None
+            if isinstance(cw_mid, int) and not isinstance(cw_mid, bool) and cw_mid > 0:
+                m.chatwoot_message_id = cw_mid
+            else:
+                m.chatwoot_message_id = -1
+            pushed += 1
+        except Exception:
+            break
+    if pushed > 0:
+        db.commit()
+
+    return {
+        "ok": True,
+        "inbox_id": inbox_id,
+        "chatwoot_conversation_id": cw_conv_id,
+        "messages_pushed": pushed,
+    }
+
+
+def provision_and_sync_all_to_chatwoot(
+    db: Session,
+    *,
+    bridge_webhook_url: str | None = None,
+    chatwoot_client: ChatwootClient | None = None,
+) -> dict[str, Any]:
+    """
+    One-touch Omnichannel Provisioning & Backfill:
+    1. Verifies Chatwoot connectivity (auto-correcting `chatwoot_account_id` if needed).
+    2. Provisions real Chatwoot API Inboxes for active Sale, Pancake, Zalo & Fanpage accounts.
+    3. Registers Bridge's `/api/webhooks/chatwoot` webhook in Chatwoot.
+    4. Backfills all unsynced `Conversation` + `Message` rows into Chatwoot so Sales see full history immediately.
+    """
+    cw = chatwoot_client or ChatwootClient(dry_run=not bool(settings.chatwoot_api_access_token.strip()))
+    if cw.dry_run:
+        return {"ok": False, "error": "Chưa cấu hình CHATWOOT_API_ACCESS_TOKEN."}
+
+    chk = cw.check_connection()
+    if not chk.get("ok"):
+        return {"ok": False, "error": chk.get("error") or "Không thể kết nối Chatwoot."}
+
+    live_inboxes = chk.get("inboxes") or []
+    live_ids = {int(i["id"]) for i in live_inboxes if isinstance(i.get("id"), int)}
+    wh_url = build_default_chatwoot_bridge_webhook_url(bridge_webhook_url)
+    wh_res = cw.ensure_account_webhook(webhook_url=wh_url)
+
+    # Provision API inboxes for accounts that either have conversations or are active primary channels
+    conv_acc_ids = {row[0] for row in db.query(Conversation.account_id).distinct().all() if row[0]}
+    inboxes_ready = 0
+    for acc in db.query(Account).order_by(Account.id).all():
+        should_provision = (
+            acc.id in conv_acc_ids
+            or acc.id == "acc_sale_1"
+            or acc.id.startswith("acc_pancake_")
+            or acc.id.startswith("acc_zalo_")
+        )
+        if not should_provision:
+            continue
+        if acc.chatwoot_inbox_id and acc.chatwoot_inbox_id in live_ids:
+            inboxes_ready += 1
+            continue
+        new_ib = cw.ensure_api_inbox(name=acc.name or acc.id)
+        if new_ib is not None:
+            acc.chatwoot_inbox_id = new_ib
+            live_ids.add(new_ib)
+            inboxes_ready += 1
+    db.commit()
+
+    convs_synced = 0
+    msgs_pushed = 0
+    for conv in db.query(Conversation).order_by(Conversation.created_at.asc()).limit(200).all():
+        res_c = sync_single_conversation_to_chatwoot(db, conv, chatwoot_client=cw)
+        if res_c.get("ok"):
+            convs_synced += 1
+            msgs_pushed += int(res_c.get("messages_pushed") or 0)
+
+    return {
+        "ok": True,
+        "account_id": cw.chatwoot_account_id,
+        "account_id_auto_corrected": bool(chk.get("account_id_auto_corrected")),
+        "inboxes_ready": inboxes_ready,
+        "webhook": wh_res,
+        "webhook_url": wh_url,
+        "conversations_synced": convs_synced,
+        "messages_pushed": msgs_pushed,
+    }
+
+
+def _parse_chatwoot_timestamp(raw_ts: Any, *, fallback: datetime | None = None) -> datetime:
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        return datetime.fromtimestamp(float(raw_ts), tz=UTC)
+    if isinstance(raw_ts, str) and raw_ts.strip():
+        txt = raw_ts.strip()
+        if txt.isdigit():
+            return datetime.fromtimestamp(float(txt), tz=UTC)
+        try:
+            dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+            return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        except ValueError:
+            pass
+    return fallback or utcnow()
+
+
+def pull_recent_conversations_from_chatwoot(
+    db: Session,
+    *,
+    lookback_days: int = 7,
+    max_pages: int = 5,
+    chatwoot_client: ChatwootClient | None = None,
+) -> dict[str, Any]:
+    """
+    Pull recent conversations & messages from Chatwoot (within `lookback_days`, default 7 days)
+    into Bridge DB idempotently, skipping private notes and `br:` outbound echoes.
+    """
+    from datetime import timedelta
+
+    cw = chatwoot_client or ChatwootClient(dry_run=not bool(settings.chatwoot_api_access_token.strip()))
+    if cw.dry_run:
+        return {"ok": False, "skipped": "dry_run", "conversations_imported": 0, "messages_imported": 0}
+
+    chk = cw.check_connection()
+    if not chk.get("ok"):
+        return {
+            "ok": False,
+            "error": chk.get("error") or "Không thể kết nối Chatwoot.",
+            "conversations_imported": 0,
+            "messages_imported": 0,
+        }
+
+    cutoff_dt = utcnow() - timedelta(days=max(1, int(lookback_days)))
+    cutoff_epoch = cutoff_dt.timestamp()
+    accounts = db.query(Account).order_by(Account.id).all()
+    acc_by_inbox_id = {int(a.chatwoot_inbox_id): a for a in accounts if a.chatwoot_inbox_id is not None}
+    fallback_acc = next((a for a in accounts if a.channel_type == ChannelType.PERSONAL.value), None) or (
+        accounts[0] if accounts else None
+    )
+    if fallback_acc is None:
+        return {"ok": True, "conversations_imported": 0, "messages_imported": 0}
+
+    convs_imported = 0
+    msgs_imported = 0
+    seen_cw_conv_ids: set[int] = set()
+
+    for page_num in range(1, max(1, int(max_pages)) + 1):
+        try:
+            resp = cw._request(
+                "GET",
+                f"{cw.base_url}/api/v1/accounts/{cw.chatwoot_account_id}/conversations",
+                params={"status": "all", "page": page_num},
+            )
+        except Exception as exc:
+            if page_num == 1:
+                return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "conversations_imported": 0, "messages_imported": 0}
+            break
+        if resp.status_code != 200:
+            if page_num == 1:
+                return {"ok": False, "error": f"HTTP {resp.status_code}", "conversations_imported": 0, "messages_imported": 0}
+            break
+
+        raw_data = resp.json() if resp.content else {}
+        payload_obj = raw_data.get("data") if isinstance(raw_data, dict) else raw_data
+        cw_convs = payload_obj.get("payload") if isinstance(payload_obj, dict) else (payload_obj if isinstance(payload_obj, list) else [])
+        if not isinstance(cw_convs, list) or not cw_convs:
+            break
+
+        reached_cutoff = False
+        for c_item in cw_convs:
+            if not isinstance(c_item, dict):
+                continue
+            cw_cid = c_item.get("id")
+            if not isinstance(cw_cid, int) or isinstance(cw_cid, bool) or cw_cid in seen_cw_conv_ids:
+                continue
+            seen_cw_conv_ids.add(cw_cid)
+
+            last_act = c_item.get("last_activity_at") or c_item.get("updated_at") or c_item.get("created_at")
+            if last_act is not None:
+                last_act_dt = _parse_chatwoot_timestamp(last_act)
+                if last_act_dt.timestamp() < cutoff_epoch:
+                    reached_cutoff = True
+                    continue
+
+            inbox_id_raw = c_item.get("inbox_id")
+            acc = acc_by_inbox_id.get(int(inbox_id_raw)) if isinstance(inbox_id_raw, int) else None
+            if acc is None:
+                acc = fallback_acc
+
+            raw_meta = c_item.get("meta")
+            meta = raw_meta if isinstance(raw_meta, dict) else {}
+            raw_sender = meta.get("sender")
+            sender_meta = raw_sender if isinstance(raw_sender, dict) else {}
+            cust_name = str(sender_meta.get("name") or "").strip() or None
+            ext_thread = str(sender_meta.get("identifier") or "").strip() or f"cw:{cw_cid}"
+
+            conv = (
+                db.query(Conversation)
+                .filter(Conversation.chatwoot_conversation_id == cw_cid)
+                .first()
+            )
+            if conv is None:
+                conv = (
+                    db.query(Conversation)
+                    .filter(
+                        Conversation.channel_type == acc.channel_type,
+                        Conversation.account_id == acc.id,
+                        Conversation.external_thread_id == ext_thread,
+                    )
+                    .first()
+                )
+            if conv is None:
+                conv = Conversation(
+                    id=f"conv_cw_{cw_cid}",
+                    channel_type=acc.channel_type,
+                    account_id=acc.id,
+                    external_thread_id=ext_thread[:128],
+                    customer_name=cust_name[:256] if cust_name else None,
+                    chatwoot_conversation_id=cw_cid,
+                    source_tag="src:chatwoot_sync",
+                    handoff_state=HandoffState.HUMAN_ACTIVE.value,
+                    sync_state=SyncState.READY.value,
+                    created_at=_parse_chatwoot_timestamp(c_item.get("created_at")),
+                )
+                db.add(conv)
+                db.flush()
+                convs_imported += 1
+            else:
+                if conv.chatwoot_conversation_id is None:
+                    conv.chatwoot_conversation_id = cw_cid
+                if cust_name and not conv.customer_name:
+                    conv.customer_name = cust_name[:256]
+
+            # Fetch messages for this conversation within 7 days
+            try:
+                m_resp = cw._request(
+                    "GET",
+                    f"{cw.base_url}/api/v1/accounts/{cw.chatwoot_account_id}/conversations/{cw_cid}/messages",
+                )
+            except Exception:
+                continue
+            if m_resp.status_code != 200:
+                continue
+            m_data = m_resp.json() if m_resp.content else {}
+            m_list = m_data.get("payload") if isinstance(m_data, dict) else (m_data if isinstance(m_data, list) else [])
+            if not isinstance(m_list, list):
+                continue
+
+            for m_obj in m_list:
+                if not isinstance(m_obj, dict) or m_obj.get("private") is True:
+                    continue
+                cw_mid = m_obj.get("id")
+                src_id = str(m_obj.get("source_id") or "").strip() or None
+                if src_id and src_id.startswith("br:"):
+                    continue
+                m_type = m_obj.get("message_type")
+                is_incoming = m_type in (0, "incoming")
+                is_outgoing = m_type in (1, "outgoing")
+                if not (is_incoming or is_outgoing):
+                    continue
+                content = str(m_obj.get("content") or "").strip()
+                if not content:
+                    continue
+                m_ts = _parse_chatwoot_timestamp(m_obj.get("created_at"))
+                if m_ts.timestamp() < cutoff_epoch:
+                    continue
+
+                ext_mid = (
+                    f"cw_msg_{cw_mid}"
+                    if isinstance(cw_mid, int) and not isinstance(cw_mid, bool)
+                    else f"cw_msg_{uuid.uuid4().hex[:10]}"
+                )
+                exists_msg = None
+                if isinstance(cw_mid, int) and not isinstance(cw_mid, bool):
+                    exists_msg = (
+                        db.query(Message)
+                        .filter(Message.chatwoot_message_id == cw_mid)
+                        .first()
+                    )
+                if exists_msg is None:
+                    exists_msg = (
+                        db.query(Message)
+                        .filter(
+                            Message.channel_type == conv.channel_type,
+                            Message.account_id == conv.account_id,
+                            Message.external_msg_id == ext_mid,
+                        )
+                        .first()
+                    )
+                if exists_msg is not None:
+                    if exists_msg.chatwoot_message_id is None and isinstance(cw_mid, int) and not isinstance(cw_mid, bool):
+                        exists_msg.chatwoot_message_id = cw_mid
+                    continue
+
+                db.add(
+                    Message(
+                        id=f"msg_cw_{uuid.uuid4().hex[:10]}",
+                        conversation_id=conv.id,
+                        channel_type=conv.channel_type,
+                        account_id=conv.account_id,
+                        external_msg_id=ext_mid[:128],
+                        chatwoot_message_id=cw_mid if isinstance(cw_mid, int) and not isinstance(cw_mid, bool) else None,
+                        sender_origin=SenderOrigin.CUSTOMER.value if is_incoming else SenderOrigin.HUMAN_CHATWOOT.value,
+                        source_id=src_id[:128] if src_id else None,
+                        content_text=content,
+                        created_at=m_ts,
+                    )
+                )
+                conv.context_version = (conv.context_version or 1) + 1
+                msgs_imported += 1
+
+        if reached_cutoff:
+            break
+
+    db.commit()
+    if msgs_imported > 0:
+        from app.core.realtime_bus import publish_inbox_event
+
+        publish_inbox_event(source="chatwoot_backfill", imported=msgs_imported)
+
+    return {
+        "ok": True,
+        "lookback_days": int(lookback_days),
+        "conversations_imported": convs_imported,
+        "messages_imported": msgs_imported,
+    }

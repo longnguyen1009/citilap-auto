@@ -671,3 +671,214 @@ class ExternalConnection(Base):
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+# ==================== Pancake-Pro Inbox & Media Library Models (v2.1) ====================
+
+
+class MediaFolder(Base):
+    """Folder taxonomy for organizing product photos, showroom images & feedback screenshots."""
+    __tablename__ = "media_folders"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(128))
+    slug: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    color: Mapped[str] = mapped_column(String(24), default="#f59e0b")
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class MediaAsset(Base):
+    """Validated local image asset stored inside a MediaFolder for Inbox replies & Group/Page posts."""
+    __tablename__ = "media_assets"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    folder_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("media_folders.id", ondelete="CASCADE"), index=True
+    )
+    sku: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    title: Mapped[str] = mapped_column(String(200), default="")
+    file_name: Mapped[str] = mapped_column(String(256))
+    mime_type: Mapped[str] = mapped_column(String(64), default="image/png")
+    width: Mapped[int] = mapped_column(Integer, default=0)
+    height: Mapped[int] = mapped_column(Integer, default=0)
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    sha256_hex: Mapped[str] = mapped_column(String(64), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class QuickReplyShortcut(Base):
+    """Pancake-style '/' canned reply shortcuts with safe variable interpolation ({ten_khach}, {ten_sale})."""
+    __tablename__ = "quick_reply_shortcuts"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    shortcut: Mapped[str] = mapped_column(String(64), unique=True, index=True)  # stored without leading '/'
+    title: Mapped[str] = mapped_column(String(160))
+    category: Mapped[str] = mapped_column(String(32), default="CHINH_SACH")
+    body_text: Mapped[str] = mapped_column(Text)
+    media_asset_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    usage_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ConversationTagAssignment(Base):
+    """Colored CRM tags attached to a Conversation (Pancake-style visual tag pills)."""
+    __tablename__ = "conversation_tag_assignments"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "tag_key", name="uq_conv_tag_key"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("conversations.id", ondelete="CASCADE"), index=True
+    )
+    tag_key: Mapped[str] = mapped_column(String(48), index=True)
+    tag_label: Mapped[str] = mapped_column(String(80))
+    tag_color: Mapped[str] = mapped_column(String(24), default="#f59e0b")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ConversationInternalNote(Base):
+    """Sticky internal Sale handover notes per Conversation (never sent to customers)."""
+    __tablename__ = "conversation_internal_notes"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("conversations.id", ondelete="CASCADE"), index=True
+    )
+    author: Mapped[str] = mapped_column(String(64), default="Sale")
+    note_text: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class CustomerPhoneIdentity(Base):
+    """Cross-channel phone identity link for Unified Customer 360 (Messenger, Pancake, Zalo, FB Groups)."""
+    __tablename__ = "customer_phone_identities"
+    __table_args__ = (
+        UniqueConstraint("phone_norm", "conversation_id", name="uq_phone_conv"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    phone_norm: Mapped[str] = mapped_column(String(20), index=True)
+    conversation_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    discovered_post_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("discovered_posts.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    channel_type: Mapped[str] = mapped_column(String(32), default="PERSONAL")
+    source_label: Mapped[str] = mapped_column(String(128), default="")
+    customer_name: Mapped[str] = mapped_column(String(200), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+# ==================== Phase 3 (v2.3): Post-Purchase Retention (B3) & AI QA Coach (B5) ====================
+
+
+class PostPurchaseCareSchedule(Base):
+    """B3: 3-day check-in/feedback & 6-month free cleaning/thermal-paste retention schedule for WON orders."""
+    __tablename__ = "post_purchase_care_schedules"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "milestone_type", name="uq_care_conv_milestone"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("conversations.id", ondelete="CASCADE"), index=True
+    )
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    customer_name: Mapped[str] = mapped_column(String(200), default="")
+    order_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sku: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    milestone_type: Mapped[str] = mapped_column(String(32), index=True)  # DAY_3_CHECKIN | MONTH_6_MAINTENANCE
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    status: Mapped[str] = mapped_column(String(32), default="SCHEDULED", index=True)  # SCHEDULED | DRAFT_CREATED | QUEUED | SENT | CANCELLED
+    draft_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SaleQaAuditReport(Base):
+    """B5: AI Sales Quality Assurance evaluation per conversation (response speed, showroom/COD, installment, warranty)."""
+    __tablename__ = "sale_qa_audit_reports"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("conversations.id", ondelete="CASCADE"), unique=True, index=True
+    )
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    channel_type: Mapped[str] = mapped_column(String(32), default="PERSONAL")
+    customer_name: Mapped[str] = mapped_column(String(200), default="")
+    lead_outcome: Mapped[str] = mapped_column(String(32), default="QUALIFIED")
+    overall_score: Mapped[int] = mapped_column(Integer, default=0)
+    first_response_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    checklist_json: Mapped[str] = mapped_column(Text, default="{}")
+    missed_opportunities_json: Mapped[str] = mapped_column(Text, default="[]")
+    coaching_tip: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ConversationInboxState(Base):
+    """Per-conversation Pancake-style unread tracking & auto-generated AI_DRAFT storage."""
+    __tablename__ = "conversation_inbox_states"
+
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
+    )
+    is_unread: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    unread_count: Mapped[int] = mapped_column(Integer, default=0)
+    marked_unread_manually: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_customer_message_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ai_draft_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ai_draft_context_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ai_draft_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class BrainReasoningEpisode(Base):
+    """Autonomous chat-reading & self-reasoning Second Brain cycle history."""
+    __tablename__ = "brain_reasoning_episodes"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    brain_name: Mapped[str] = mapped_column(String(64), default="default", index=True)
+    trigger_reason: Mapped[str] = mapped_column(String(64), default="manual")
+    mode: Mapped[str] = mapped_column(String(24), default="auto")
+    conversations_scanned: Mapped[int] = mapped_column(Integer, default=0)
+    messages_read: Mapped[int] = mapped_column(Integer, default=0)
+    hypotheses_count: Mapped[int] = mapped_column(Integer, default=0)
+    hypotheses_json: Mapped[str] = mapped_column(Text, default="[]")
+    playbooks_json: Mapped[str] = mapped_column(Text, default="[]")
+    contradictions_json: Mapped[str] = mapped_column(Text, default="[]")
+    open_questions_json: Mapped[str] = mapped_column(Text, default="[]")
+    vault_paths_written_json: Mapped[str] = mapped_column(Text, default="[]")
+    summary_text: Mapped[str] = mapped_column(Text, default="")
+    git_commit_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="COMPLETED")  # COMPLETED | NO_NEW_DATA | PROPOSED | BLOCKED
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class SyncCheckpoint(Base):
+    """Per-channel / per-connection 7-day startup & incremental history sync checkpoint."""
+    __tablename__ = "sync_checkpoints"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    source_type: Mapped[str] = mapped_column(String(32), index=True)  # meta_page | pancake_chat | zalo_personal | chatwoot | personal_messenger
+    target_id: Mapped[str] = mapped_column(String(128), default="")
+    status: Mapped[str] = mapped_column(String(24), default="IDLE")  # IDLE | SYNCING | SYNCED | ERROR
+    lookback_days: Mapped[int] = mapped_column(Integer, default=7)
+    initial_7d_done: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_cursor: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    cutoff_since_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    conversations_synced: Mapped[int] = mapped_column(Integer, default=0)
+    messages_synced: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+
+
+

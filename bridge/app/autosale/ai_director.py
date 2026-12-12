@@ -35,29 +35,26 @@ from app.autosale.multi_sale import fan_out_post_to_multiple_sales
 from app.autosale.reverse_matching import find_reverse_demand_matches
 from app.autosale.spec_card import generate_spec_card_png, validate_persona_id
 from app.brain import (
+    ask_brain_with_reasoning,
     build_brain_prompt_context,
     get_brain_root,
     mine_golden_sales_exemplars,
+    run_chat_reasoning_cycle,
     run_curator,
     run_learning_cycle,
     search_brain,
 )
 from app.connectors import (
     fb_page_comments,
-    fb_page_post,
     fb_page_posts,
-    fb_page_reply_comment,
-    fb_page_send_messenger_reply,
     list_connected_meta_pages,
     list_pancake_connections,
     list_zalo_connections,
     meta_ads_read_insights,
     pancake_get_messages,
     pancake_list_conversations,
-    pancake_reply_conversation,
     sync_pancake_to_inbox_and_kb,
     zalo_list_threads,
-    zalo_send_message,
 )
 from app.catalog.adapter import CatalogAdapter, CatalogStatus
 from app.config import settings
@@ -235,6 +232,25 @@ class MineGoldenSalesRepliesArgs(_StrictToolArgs):
     distill_to_brain: bool = True
 
 
+class RunBrainChatReasoningArgs(_StrictToolArgs):
+    brain_name: StrictStr | None = Field(default=None, max_length=60)
+    limit_conversations: StrictInt = Field(default=20, ge=1, le=100)
+    rescan_all: bool = False
+
+
+class AskBrainReasoningArgs(_StrictToolArgs):
+    question: StrictStr = Field(min_length=2, max_length=1000)
+    brain_name: StrictStr | None = Field(default=None, max_length=60)
+
+    @field_validator("question")
+    @classmethod
+    def _clean_question(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("question must not be blank")
+        return cleaned
+
+
 class MetaListPagesArgs(_StrictToolArgs):
     pass
 
@@ -323,6 +339,15 @@ class PancakeReplySafeArgs(_StrictToolArgs):
         return cleaned
 
 
+class RunPostPurchaseRetentionArgs(_StrictToolArgs):
+    pass
+
+
+class RunDailyQaCoachArgs(_StrictToolArgs):
+    limit_conversations: StrictInt = Field(default=30, ge=1, le=200)
+    send_telegram: bool = True
+
+
 TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
     "analyze_catalog_and_demand": AnalyzeCatalogAndDemandArgs,
     "find_reverse_demand_matches": FindReverseDemandMatchesArgs,
@@ -336,6 +361,8 @@ TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
     "remember_to_second_brain": RememberToSecondBrainArgs,
     "run_brain_learning_or_curator": RunBrainLearningOrCuratorArgs,
     "mine_golden_sales_replies": MineGoldenSalesRepliesArgs,
+    "run_brain_chat_reasoning": RunBrainChatReasoningArgs,
+    "ask_brain_reasoning": AskBrainReasoningArgs,
     "meta_list_pages": MetaListPagesArgs,
     "meta_page_read_posts_comments": MetaPageReadPostsCommentsArgs,
     "meta_ads_read_insights": MetaAdsReadInsightsArgs,
@@ -346,6 +373,8 @@ TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
     "pancake_read_messages": PancakeReadMessagesArgs,
     "pancake_sync_inbox_and_kb": PancakeSyncInboxAndKbArgs,
     "pancake_reply_safe": PancakeReplySafeArgs,
+    "run_post_purchase_retention": RunPostPurchaseRetentionArgs,
+    "run_daily_qa_coach": RunDailyQaCoachArgs,
 }
 
 
@@ -538,6 +567,36 @@ class AISalesDirector:
         {
             "type": "function",
             "function": {
+                "name": "run_brain_chat_reasoning",
+                "description": "Agent đọc các đoạn chat chưa đọc trên Zalo/Pancake/Messenger/Group, tự suy luận nguyên nhân thắng/thua (WON/LOST), điểm yếu khi Sale thật tiếp quản, mâu thuẫn & tự cập nhật vào Second Brain.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "brain_name": {"type": "string"},
+                        "limit_conversations": {"type": "integer", "default": 20},
+                        "rescan_all": {"type": "boolean", "default": False},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "ask_brain_reasoning",
+                "description": "Hỏi Bộ não Tự Suy Luận dựa trên Vault, các chu kỳ suy luận chat gần đây và Semantic KB (trích dẫn [[wikilink]], không bịa giá).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "question": {"type": "string"},
+                        "brain_name": {"type": "string"},
+                    },
+                    "required": ["question"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "meta_list_pages",
                 "description": "Liệt kê các Fanpage Meta đã kết nối trong hệ thống CitiLap (chỉ đọc).",
                 "parameters": {"type": "object", "properties": {}},
@@ -577,7 +636,7 @@ class AISalesDirector:
             "type": "function",
             "function": {
                 "name": "meta_page_reply_or_post",
-                "description": "Đăng bài lên Fanpage, trả lời bình luận công khai hoặc trả lời tin nhắn Messenger (chặn khi STOP_ALL bật, cần FULL_AUTO hoặc chủ duyệt).",
+                "description": "[BỊ CHẶN — FAIL-CLOSED] Không gửi/đăng bài trực tiếp qua Meta (kể cả FULL_AUTO) vì thiếu Truth Guardrail, kiểm tra HUMAN_ACTIVE và fencing. Hãy dùng draft_proactive_outreach, schedule_or_run_followups, quy trình duyệt bài đăng hoặc Sale trả lời trong Hộp chat.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -609,7 +668,7 @@ class AISalesDirector:
             "type": "function",
             "function": {
                 "name": "zalo_send_message_safe",
-                "description": "Gửi tin nhắn qua Zalo Agent MCP (chặn khi STOP_ALL bật hoặc nick dừng, cần FULL_AUTO hoặc chủ duyệt).",
+                "description": "[BỊ CHẶN — FAIL-CLOSED] Không gửi tin Zalo trực tiếp từ văn bản LLM tự do (kể cả FULL_AUTO) vì thiếu Truth Guardrail, kiểm tra HUMAN_ACTIVE và fencing. Hãy dùng draft_proactive_outreach, schedule_or_run_followups hoặc Sale trả lời trong Hộp chat.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -674,7 +733,7 @@ class AISalesDirector:
             "type": "function",
             "function": {
                 "name": "pancake_reply_safe",
-                "description": "Trả lời tin nhắn hoặc bình luận qua Pancake Hội thoại (chặn khi STOP_ALL bật, kết nối Chỉ đọc hoặc hội thoại HUMAN_ACTIVE; cần FULL_AUTO hoặc chủ duyệt).",
+                "description": "[BỊ CHẶN — FAIL-CLOSED] Không gửi trả lời Pancake trực tiếp từ văn bản LLM tự do (kể cả FULL_AUTO) vì thiếu Truth Guardrail và fencing. Hãy dùng draft_proactive_outreach, schedule_or_run_followups hoặc Sale trả lời trong Hộp chat.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -685,6 +744,28 @@ class AISalesDirector:
                         "connection_id": {"type": "string"},
                     },
                     "required": ["conversation_id", "message"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_post_purchase_retention",
+                "description": "Đồng bộ các đơn hàng đã chốt WON để lên lịch chăm sóc sau bán 3 ngày (xin feedback) & 6 tháng (nhắc vệ sinh tra keo miễn phí) và xử lý các lịch đến hạn.",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_daily_qa_coach",
+                "description": "Chấm điểm chất lượng tư vấn của Sale (thang 100đ: tốc độ SLA, gửi ảnh/cấu hình, mời qua shop/COD, trả góp/thu cũ, bảo hành) và gửi tóm tắt 5 dòng về Telegram chủ shop.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "limit_conversations": {"type": "integer", "default": 30},
+                        "send_telegram": {"type": "boolean", "default": True},
+                    },
                 },
             },
         },
@@ -768,7 +849,21 @@ class AISalesDirector:
                     "ok": False,
                     "error": "STOP_ALL_ACTIVE",
                     "blocked_by_stop_all": True,
+                    "delivery_status": "blocked",
                 }
+
+        blocked_raw_workflows = {
+            "meta_page_reply_or_post": "draft_proactive_outreach|schedule_or_run_followups|publish_plan_approval|inbox_human_reply",
+            "zalo_send_message_safe": "draft_proactive_outreach|schedule_or_run_followups|inbox_human_reply",
+            "pancake_reply_safe": "draft_proactive_outreach|schedule_or_run_followups|inbox_human_reply",
+        }
+        if valid_tool in blocked_raw_workflows:
+            return {
+                "ok": False,
+                "delivery_status": "blocked",
+                "error": f"RAW_OUTBOUND_TOOL_BLOCKED:{valid_tool}",
+                "recommended_workflow": blocked_raw_workflows[valid_tool],
+            }
 
         try:
             if valid_tool == "analyze_catalog_and_demand":
@@ -812,6 +907,36 @@ class AISalesDirector:
                     "due_processed": run_res.get("processed_count", 0),
                     "items": run_res.get("items", []),
                 }
+
+            if valid_tool == "run_post_purchase_retention":
+                from app.autosale.retention_and_qa import (
+                    bootstrap_retention_for_existing_won_orders,
+                    trigger_or_process_due_care_schedules,
+                )
+
+                newly_bootstrapped = bootstrap_retention_for_existing_won_orders(db)
+                care_res = trigger_or_process_due_care_schedules(
+                    db,
+                    autonomous_send=(clean_level == "FULL_AUTO"),
+                )
+                if not care_res.get("ok"):
+                    return care_res
+                return {
+                    "ok": True,
+                    "newly_scheduled": newly_bootstrapped,
+                    "due_processed": care_res.get("processed_count", 0),
+                    "items": care_res.get("items", []),
+                }
+
+            if valid_tool == "run_daily_qa_coach":
+                from app.autosale.retention_and_qa import run_daily_qa_coach_audit
+
+                return run_daily_qa_coach_audit(
+                    db,
+                    limit_conversations=int(valid_args["limit_conversations"]),
+                    send_telegram=bool(valid_args["send_telegram"]),
+                    telegram_notifier=notifier,
+                )
 
             if valid_tool == "generate_spec_card":
                 sku = str(valid_args["sku"])
@@ -1098,6 +1223,24 @@ class AISalesDirector:
                     distill_to_brain=bool(valid_args["distill_to_brain"]),
                 )
 
+            if valid_tool == "run_brain_chat_reasoning":
+                b_root = get_brain_root(valid_args.get("brain_name"), auto_init=True)
+                return run_chat_reasoning_cycle(
+                    db,
+                    b_root,
+                    limit_conversations=int(valid_args["limit_conversations"]),
+                    rescan_all=bool(valid_args["rescan_all"]),
+                    reason="ai_director",
+                )
+
+            if valid_tool == "ask_brain_reasoning":
+                b_root = get_brain_root(valid_args.get("brain_name"), auto_init=True)
+                return ask_brain_with_reasoning(
+                    db,
+                    b_root,
+                    question=str(valid_args["question"]),
+                )
+
             if valid_tool == "meta_list_pages":
                 pages = list_connected_meta_pages(db)
                 return {"ok": True, "pages_count": len(pages), "pages": pages}
@@ -1125,46 +1268,11 @@ class AISalesDirector:
                     level=str(valid_args["level"]),
                 )
 
-            if valid_tool == "meta_page_reply_or_post":
-                m_act = str(valid_args["action"])
-                if m_act == "post":
-                    return fb_page_post(
-                        db,
-                        message=str(valid_args["message"]),
-                        page_ref=valid_args.get("page_ref"),
-                        link=valid_args.get("link"),
-                    )
-                target_id = str(valid_args.get("target_id") or "").strip()
-                if not target_id:
-                    return {"ok": False, "error": "MISSING_TARGET_ID"}
-                if m_act == "reply_comment":
-                    return fb_page_reply_comment(
-                        db,
-                        comment_id=target_id,
-                        message=str(valid_args["message"]),
-                        page_ref=valid_args.get("page_ref"),
-                    )
-                return fb_page_send_messenger_reply(
-                    db,
-                    recipient_psid=target_id,
-                    message=str(valid_args["message"]),
-                    page_ref=valid_args.get("page_ref"),
-                )
-
             if valid_tool == "zalo_read_inbox_or_threads":
                 if str(valid_args["mode"]) == "threads":
                     return zalo_list_threads(db, connection_id=valid_args.get("connection_id"))
                 conns = list_zalo_connections(db)
                 return {"ok": True, "connections_count": len(conns), "connections": conns}
-
-            if valid_tool == "zalo_send_message_safe":
-                return zalo_send_message(
-                    db,
-                    thread_id=str(valid_args["thread_id"]),
-                    message=str(valid_args["message"]),
-                    thread_type=int(valid_args["thread_type"]),
-                    connection_id=valid_args.get("connection_id"),
-                )
 
             if valid_tool == "pancake_list_conversations":
                 if not valid_args.get("connection_id") and not list_pancake_connections(db):
@@ -1192,17 +1300,6 @@ class AISalesDirector:
                     connection_id=valid_args.get("connection_id"),
                     limit_conversations=int(valid_args["limit_conversations"]),
                     also_ingest_kb=bool(valid_args["also_ingest_kb"]),
-                )
-
-            if valid_tool == "pancake_reply_safe":
-                return pancake_reply_conversation(
-                    db,
-                    conversation_id=str(valid_args["conversation_id"]),
-                    message=str(valid_args["message"]),
-                    action=str(valid_args["action"]),
-                    comment_id=valid_args.get("comment_id"),
-                    connection_id=valid_args.get("connection_id"),
-                    allow_human_active=False,
                 )
 
             return {"ok": False, "error": f"UNKNOWN_TOOL:{valid_tool}"}
@@ -1236,10 +1333,12 @@ class AISalesDirector:
         self._last_planner_reason = None
         self._last_planner_rejected_count = 0
 
-        if settings.ai_provider_mode != "direct_9router" or not settings.ninerouter_api_key.strip():
+        if settings.ai_provider_mode not in ("direct_9router", "cloud_ai"):
             self._last_planner_reason = "offline_or_unconfigured"
             return None
-        url = f"{settings.ninerouter_base_url.rstrip('/')}/chat/completions"
+        if settings.ai_provider_mode == "direct_9router" and not settings.ninerouter_api_key.strip():
+            self._last_planner_reason = "offline_or_unconfigured"
+            return None
         brain_ctx = build_brain_prompt_context(query=goal)
         system_prompt = (
             "Bạn là AI Giám đốc Kinh doanh Tự chủ (AI Sales Director) của shop laptop CitiLap. "
@@ -1251,38 +1350,57 @@ class AISalesDirector:
             f"Mục tiêu hiện tại: {goal}\n"
             f"Tóm tắt dữ liệu hệ thống: {json.dumps(context_snapshot, ensure_ascii=False)}"
         )
-        try:
-            with httpx.Client(timeout=min(20.0, float(settings.ai_timeout_seconds))) as client:
-                resp = client.post(
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {settings.ninerouter_api_key.strip()}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": settings.ninerouter_select_model,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                        "tools": self.TOOL_SCHEMAS,
-                        "tool_choice": "auto",
-                        "temperature": 0.2,
-                    },
-                )
-            if resp.status_code != 200:
-                self._last_planner_reason = f"http_{resp.status_code}"
-                return None
-        except Exception as exc:
-            self._last_planner_reason = f"http_error:{type(exc).__name__}"
-            return None
+        if settings.ai_provider_mode == "cloud_ai":
+            from app.ai.providers import call_cloud_chat_completion
 
-        try:
-            data = resp.json()
-        except Exception:
-            self._last_planner_status = "REJECTED_MALFORMED"
-            self._last_planner_reason = "invalid_json"
-            return []
+            ok_c, data_c, meta_c = call_cloud_chat_completion(
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                role="select",
+                tools=self.TOOL_SCHEMAS,
+                tool_choice="auto",
+                temperature=0.2,
+            )
+            if not ok_c or not isinstance(data_c, dict):
+                self._last_planner_reason = str(meta_c.get("error") or "cloud_ai_unavailable")
+                return None
+            data = data_c
+        else:
+            url = f"{settings.ninerouter_base_url.rstrip('/')}/chat/completions"
+            try:
+                with httpx.Client(timeout=min(20.0, float(settings.ai_timeout_seconds))) as client:
+                    resp = client.post(
+                        url,
+                        headers={
+                            "Authorization": f"Bearer {settings.ninerouter_api_key.strip()}",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "model": settings.ninerouter_select_model,
+                            "messages": [
+                                {"role": "system", "content": system_prompt},
+                                {"role": "user", "content": user_prompt},
+                            ],
+                            "tools": self.TOOL_SCHEMAS,
+                            "tool_choice": "auto",
+                            "temperature": 0.2,
+                        },
+                    )
+                if resp.status_code != 200:
+                    self._last_planner_reason = f"http_{resp.status_code}"
+                    return None
+            except Exception as exc:
+                self._last_planner_reason = f"http_error:{type(exc).__name__}"
+                return None
+
+            try:
+                data = resp.json()
+            except Exception:
+                self._last_planner_status = "REJECTED_MALFORMED"
+                self._last_planner_reason = "invalid_json"
+                return []
         if not isinstance(data, dict):
             self._last_planner_status = "REJECTED_MALFORMED"
             self._last_planner_reason = "envelope_not_object"
@@ -1437,6 +1555,8 @@ class AISalesDirector:
             "remember_to_second_brain",
             "run_brain_learning_or_curator",
             "mine_golden_sales_replies",
+            "run_brain_chat_reasoning",
+            "ask_brain_reasoning",
             "meta_list_pages",
             "meta_page_read_posts_comments",
             "meta_ads_read_insights",
@@ -1444,6 +1564,8 @@ class AISalesDirector:
             "pancake_list_conversations",
             "pancake_read_messages",
             "pancake_sync_inbox_and_kb",
+            "run_post_purchase_retention",
+            "run_daily_qa_coach",
         }
 
         planned_actions: list[dict[str, Any]] = []
@@ -1644,6 +1766,14 @@ class AISalesDirector:
                     account_id=act.get("account_id"),
                 )
                 db.commit()
+                try:
+                    notifier.send_decision_approval_prompt(
+                        decision_id=row.id,
+                        tool_name=row.tool_name,
+                        summary=row.reasoning or json.dumps(t_args, ensure_ascii=False),
+                    )
+                except Exception:
+                    pass
                 decisions.append(
                     {
                         "id": row.id,

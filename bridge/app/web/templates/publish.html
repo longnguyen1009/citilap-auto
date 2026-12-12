@@ -1,396 +1,679 @@
 {% extends "base.html" %}
-{% block title %}Đăng bài &amp; Kho mẫu — CitiLap Auto{% endblock %}
-{% block page_title %}Đăng bài Group / Fanpage &amp; Kho mẫu câu{% endblock %}
-{% block page_subtitle %}Chọn máy trực tiếp từ danh sách còn hàng — hệ thống tự kiểm giá và cấu hình chính xác{% endblock %}
+{% block title %}Đăng bài — CitiLap Auto{% endblock %}
+{% block page_title %}Studio Đăng bài Group &amp; Fanpage{% endblock %}
+{% block page_subtitle %}Soạn 1–3 máy CON_HANG · Xem trước Facebook + Spec-Card trực tiếp · Đăng hàng loạt &amp; theo dõi duyệt bài Real-Time{% endblock %}
 
 {% block content %}
-  <!-- Hướng dẫn nhanh 3 bước cho người mới -->
-  <div class="alert alert-info" role="note">
-    <div>
-      <strong>Quy trình đăng bài 3 bước:</strong>
-      <strong>①</strong> Chọn nơi đăng (Group / Fanpage) và nick phụ trách →
-      <strong>②</strong> Tìm &amp; lọc 1–3 mẫu laptop cần bán (không hiện tràn lan toàn bộ kho) →
-      <strong>③</strong> Bấm <strong>Tạo &amp; Đăng ngay</strong> (nhớ mở cửa sổ Chrome cho nick Sale trước khi đăng Group).
-    </div>
-  </div>
-
-  <!-- Tạo bài đăng trực quan bằng bộ lọc tìm kiếm sản phẩm -->
-  <section class="card" aria-labelledby="create-post-heading">
-    <div class="card-header">
-      <div>
-        <h2 id="create-post-heading" class="card-title">Tạo bài đăng mới từ Kho máy còn hàng</h2>
-        <p class="card-desc">Tìm và chọn 1–3 mẫu laptop sẵn hàng từ {{ total_sellable_count }} máy <code>CON_HANG</code>. Hệ thống tự ghép giá, cấu hình, tình trạng pin chuẩn xác theo kho.</p>
-      </div>
-      <div class="inline-row" style="gap: 8px;">
-        <span id="sku-selected-count" class="badge badge-info" role="status" aria-live="polite">Đã chọn 0 máy</span>
-        <form method="post" action="/api/catalog/refresh">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <input type="hidden" name="redirect_to" value="/publish">
-          <button type="submit" class="btn btn-sm">Làm mới kho máy</button>
-        </form>
-      </div>
+  <!-- Thanh điều phối & KPI tóm tắt đầu trang -->
+  <section class="pub-command-bar card" aria-label="Điều phối và tổng quan kho đăng bài">
+    <div class="pub-kpi-pills">
+      <span class="badge badge-ok">Kho sẵn bán: {{ total_sellable_count }} <code>CON_HANG</code></span>
+      <span class="badge badge-info">Hàng đợi gửi: <strong id="pub-kpi-queued">{{ pub_kpi.queued }}</strong></span>
+      <span class="badge badge-warn">Chờ Admin duyệt: <strong id="pub-kpi-pending">{{ pub_kpi.pending_approval }}</strong></span>
+      <span class="badge badge-ok">Đã lên bài: <strong id="pub-kpi-approved">{{ pub_kpi.approved }}</strong></span>
+      {% if sold_out_plans_count %}
+      <span class="badge badge-danger">Cần báo Đã bán: {{ sold_out_plans_count }}</span>
+      {% endif %}
     </div>
 
-    <form id="publish-create-form" method="post" action="/api/publish-plans/create" aria-labelledby="create-post-heading">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <input type="hidden" name="redirect_to" value="/publish">
-      <input type="hidden" id="skus-csv-input" name="skus_csv" value="">
-
-      <div class="publish-step-block">
-        <div class="publish-step-label">Bước 1 · Chọn nơi đăng &amp; nick phụ trách</div>
-        <div class="form-grid">
-          <div class="field">
-            <label for="pub-target-type">Nơi đăng</label>
-            <select id="pub-target-type" name="target_type">
-              <option value="GROUP" selected>Đăng lên Group Facebook (qua Chrome Sale)</option>
-              <option value="PAGE">Đăng lên Fanpage chính (Meta API)</option>
-            </select>
-          </div>
-
-          <div class="field">
-            <label for="pub-target-id">Group / Fanpage đích</label>
-            <select id="pub-target-id" name="target_id">
-              {% for g in groups %}
-                <option
-                  value="{{ g.id }}"
-                  data-target-kind="GROUP"
-                  data-assigned-account="{{ g.assigned_account_id or '' }}"
-                  data-allow-post="{{ '1' if g.allow_post else '0' }}"
-                >{{ g.name }} ({{ g.assigned_account_id or 'Dùng chung' }}{% if not g.allow_post %} · Đang tắt đăng bài{% endif %})</option>
-              {% endfor %}
-              <option value="fanpage_main" data-target-kind="PAGE" data-assigned-account="acc_fanpage_main" data-allow-post="1">Fanpage Chính CitiLap</option>
-            </select>
-          </div>
-
-          <div class="field">
-            <label for="pub-account">Tài khoản đăng bài</label>
-            <select id="pub-account" name="account_id">
-              {% for acc in accounts %}
-                {% if acc.channel_type in ['PERSONAL', 'FANPAGE'] %}
-                <option value="{{ acc.id }}" data-acc-channel="{{ acc.channel_type }}">
-                  {{ acc.name or acc.id }} ({{ 'Fanpage' if acc.channel_type == 'FANPAGE' else 'Sale cá nhân' }})
-                </option>
-                {% endif %}
-              {% endfor %}
-            </select>
-          </div>
-        </div>
-        <div id="publish-readiness-hint" class="alert alert-warn" role="status" aria-live="polite" style="margin-top: 10px; margin-bottom: 0;" hidden></div>
-      </div>
-
-      <div class="publish-step-block" style="margin-top: 16px;" id="sku-picker-root" data-total-stock="{{ total_sellable_count }}">
-        <div class="publish-step-label">Bước 2 · Tìm &amp; lọc sản phẩm để đưa vào bài đăng (tối đa 3 máy)</div>
-
-        <!-- Khay sản phẩm đã chọn -->
-        <div id="sku-selected-tray" class="selected-sku-tray" aria-live="polite" hidden></div>
-
-        <!-- Bộ lọc tìm kiếm sản phẩm (KHÔNG hiển thị tràn lan toàn bộ kho) -->
-        <search class="sku-filter-bar" aria-label="Bộ lọc tìm kiếm sản phẩm trong kho">
-          <div class="field" style="flex: 2; min-inline-size: 220px;">
-            <label for="sku-search-input">Tìm tên máy, mã SKU, CPU, RAM, card đồ họa</label>
-            <input
-              type="search"
-              id="sku-search-input"
-              placeholder="VD: ThinkPad T14, Legion RTX, Dell i5, MacBook M1..."
-              autocomplete="off"
-              autocorrect="off"
-              autocapitalize="none"
-              spellcheck="false"
-            >
-          </div>
-
-          <div class="field" style="flex: 1; min-inline-size: 145px;">
-            <label for="sku-brand-filter">Hãng laptop</label>
-            <select id="sku-brand-filter">
-              <option value="">Tất cả hãng ({{ catalog_brands|length }})</option>
-              {% for b in catalog_brands %}
-                <option value="{{ b }}">{{ b }}</option>
-              {% endfor %}
-            </select>
-          </div>
-
-          <div class="field" style="flex: 1; min-inline-size: 155px;">
-            <label for="sku-price-filter">Tầm giá</label>
-            <select id="sku-price-filter">
-              <option value="">Mọi tầm giá</option>
-              <option value="under_10">Dưới 10 triệu</option>
-              <option value="10_15">10 – 15 triệu</option>
-              <option value="15_20">15 – 20 triệu</option>
-              <option value="over_20">Trên 20 triệu</option>
-            </select>
-          </div>
-
-          <div class="field" style="flex: 0 0 auto; align-self: end;">
-            <button type="button" id="sku-clear-filter-btn" class="btn btn-sm" hidden>Xóa lọc</button>
-          </div>
-        </search>
-
-        <!-- Nút lọc nhanh cho người mới -->
-        <div class="inline-row" style="gap: 6px; margin-top: 8px; flex-wrap: wrap;" aria-label="Gợi ý lọc nhanh">
-          <span style="font-size: 12px; color: var(--muted);">Lọc nhanh:</span>
-          <button type="button" class="btn btn-sm" data-sku-quick-price="under_10">Dưới 10tr</button>
-          <button type="button" class="btn btn-sm" data-sku-quick-price="10_15">10–15tr</button>
-          <button type="button" class="btn btn-sm" data-sku-quick-q="rtx">Gaming / RTX</button>
-          <button type="button" class="btn btn-sm" data-sku-quick-brand="Lenovo">Lenovo / ThinkPad</button>
-          <button type="button" class="btn btn-sm" data-sku-quick-brand="Dell">Dell</button>
-          <button type="button" class="btn btn-sm" data-sku-quick-brand="Apple / MacBook">MacBook</button>
-        </div>
-
-        <div id="sku-search-status" role="status" aria-live="polite" style="font-size: 12.5px; color: var(--muted); margin-top: 10px;">
-          Nhập từ khóa hoặc chọn Hãng / Tầm giá ở trên để tìm trong <strong>{{ total_sellable_count }}</strong> mẫu laptop đang sẵn hàng.
-        </div>
-
-        <!-- Khung kết quả lọc (chỉ hiển thị tối đa 8 máy khớp bộ lọc — KHÔNG đổ hết cả kho ra UI) -->
-        <div id="sku-results-grid" class="sku-grid" hidden>
-          {% if sample_item %}
-          <label class="sku-option" data-sku-option data-sku-search="{{ (sample_item.model_name ~ ' ' ~ sample_item.sku ~ ' ' ~ sample_item.specs_summary ~ ' ' ~ sample_item.price_vnd)|lower }}" hidden>
-            <input type="checkbox" data-sku-checkbox value="{{ sample_item.sku }}">
-            <div>
-              <div style="font-weight: 700; font-size: 13px;">{{ sample_item.model_name }}</div>
-              <div style="font-size: 12px; color: var(--muted);">{{ sample_item.specs_summary }}</div>
-            </div>
-          </label>
-          {% endif %}
-        </div>
-
-        <div id="sku-load-more-wrap" style="margin-top: 8px;" hidden>
-          <button type="button" id="sku-load-more-btn" class="btn btn-sm">Xem thêm kết quả</button>
-        </div>
-
-        <script type="application/json" id="catalog-items-data">{{ catalog_items_json|safe }}</script>
-        <script type="application/json" id="publish-account-readiness-data">{{ account_readiness_json|safe }}</script>
-      </div>
-
-      <div class="publish-step-block" style="margin-top: 16px;">
-        <div class="publish-step-label">Bước 3 · Tạo bài &amp; Đăng lên Facebook</div>
-        <div class="inline-row" style="gap: 10px;">
-          <button type="submit" name="dispatch_now" value="1" class="btn btn-ok">Tạo bài &amp; Đăng ngay lên Facebook</button>
-          <button type="submit" name="dispatch_now" value="0" class="btn btn-primary">Chỉ tạo bài &amp; Đưa vào hàng đợi</button>
-          <span style="font-size: 12px; color: var(--muted);">Hệ thống luôn kiểm giá lại trên Google Sheets trước khi đăng.</span>
-        </div>
-      </div>
-    </form>
-  </section>
-
-  <!-- Danh sách kế hoạch đăng bài -->
-  <section class="card" aria-labelledby="plans-heading">
-    <div class="card-header">
-      <div>
-        <h2 id="plans-heading" class="card-title">Lịch sử &amp; Trạng thái bài đăng ({{ publish_plans|length }})</h2>
-        <p class="card-desc">Theo dõi tiến trình gửi lên Group/Fanpage, xem lý do lỗi nếu có và bấm đăng lại trong 1 chạm.</p>
-      </div>
+    <div class="inline-row" style="gap: 8px; flex-wrap: wrap;">
+      <form method="post" action="/api/catalog/refresh">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect_to" value="/publish">
+        <button type="submit" class="btn btn-sm">↻ Làm mới kho</button>
+      </form>
+      <button type="button" class="btn btn-sm" data-open-dialog="templates-manager-dialog">
+        ✎ Kho mẫu câu ({{ templates|length }})
+      </button>
+      <form method="post" action="/api/leads/scan-now">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect_to" value="/publish">
+        <input type="hidden" name="max_age_hours" value="1.5">
+        <button type="submit" class="btn btn-sm" title="Quét lại Group để đối chiếu trạng thái bài đăng trên tường Group">Kiểm tra duyệt bài ngay</button>
+      </form>
       <form method="post" action="/api/publish/dispatch-now">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="redirect_to" value="/publish">
         <button type="submit" class="btn btn-primary btn-sm">
-          Chạy đăng bài đang chờ ngay{% if pending_publish_tasks %} ({{ pending_publish_tasks }}){% endif %}
+          ▶ Chạy đăng bài chờ{% if pending_publish_tasks %} ({{ pending_publish_tasks }}){% endif %}
         </button>
       </form>
     </div>
+  </section>
 
-    {% if publish_plans %}
-    <div tabindex="0" role="region" aria-labelledby="plans-heading" class="table-wrapper">
-      <table>
-        <thead>
-          <tr>
-            <th>Mã kế hoạch &amp; Tài khoản</th>
-            <th>Đích đăng</th>
-            <th>Trạng thái &amp; Tiến trình gửi</th>
-            <th>Nội dung đã kiểm giá</th>
-            <th>Thao tác</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for pp in publish_plans %}
-          {% set pst = publish_status_labels.get(pp.status, {'label': pp.status, 'badge': 'neutral'}) %}
-          {% set pt = plan_tasks_by_id.get(pp.id) %}
-          {% set tgt_grp = groups_by_id.get(pp.target_id) %}
-          <tr>
-            <td data-label="Kế hoạch">
-              <code>{{ pp.id }}</code><br>
-              <small style="color: var(--muted);">{{ pp.account_id }}</small>
-            </td>
-            <td data-label="Đích đăng">
-              <span class="badge badge-neutral">{{ 'Group' if pp.target_type == 'GROUP' else 'Fanpage' }}</span><br>
-              <small>{{ tgt_grp.name if tgt_grp else pp.target_id }}</small>
-            </td>
-            <td data-label="Trạng thái">
-              <span class="badge badge-{{ pst.badge }}">{{ pst.label }}</span>
-              {% if pt %}
-                <br><span class="badge badge-{{ pt.meta.badge }}" style="margin-top: 4px;">Hàng đợi: {{ pt.meta.label }}</span>
-                {% if pt.error_human %}
-                  <div class="error-hint-box">{{ pt.error_human }}</div>
+  <!-- Bố cục Split-Screen Studio 2 cột Full-Screen -->
+  <div class="publish-studio-grid">
+    <!-- CỘT TRÁI: Soạn bài đăng 3 bước (Chọn máy -> Giọng văn & Ảnh -> Chọn 1 hoặc Hàng loạt Group/Fanpage) -->
+    <section class="card pub-compose-col" aria-labelledby="create-post-heading">
+      <div class="card-header">
+        <div>
+          <h2 id="create-post-heading" class="card-title">Tạo bài đăng mới từ Kho máy còn hàng</h2>
+          <p class="card-desc">Chọn 1–3 mẫu laptop từ {{ total_sellable_count }} máy <code>CON_HANG</code> · Hệ thống tự chốt giá chuẩn kho.</p>
+        </div>
+        <div class="inline-row" style="gap: 8px;">
+          <span id="sku-selected-count" class="badge badge-info" role="status" aria-live="polite">Đã chọn 0 máy</span>
+          <button type="button" id="pub-recommend-golden-btn" class="btn btn-primary btn-sm" title="Ưu tiên máy chưa đăng & có ảnh thật trong kho">
+            ⚡ Gợi ý 3 máy Giờ Vàng
+          </button>
+        </div>
+      </div>
+
+      <form id="publish-create-form" method="post" action="/api/publish-plans/create" aria-labelledby="create-post-heading">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect_to" value="/publish">
+        <input type="hidden" id="skus-csv-input" name="skus_csv" value="">
+        <input type="hidden" id="pub-media-ids-input" name="media_asset_ids_csv" value="">
+        <input type="hidden" id="pub-batch-targets-input" name="batch_targets_csv" value="">
+
+        <!-- BƯỚC 1: Chọn 1–3 mẫu máy CON_HANG -->
+        <div class="publish-step-block" id="sku-picker-root" data-total-stock="{{ total_sellable_count }}">
+          <div class="publish-step-label">Bước 1 · Tìm &amp; chọn 1–3 mẫu laptop trong kho (<code>CON_HANG</code>)</div>
+
+          <div id="sku-selected-tray" class="selected-sku-tray" aria-live="polite" hidden></div>
+
+          <search class="sku-filter-bar" aria-label="Bộ lọc tìm kiếm sản phẩm trong kho">
+            <div class="field" style="flex: 2; min-inline-size: 200px;">
+              <label for="sku-search-input">Tìm tên máy, mã SKU, CPU, RAM, VGA</label>
+              <input
+                type="search"
+                id="sku-search-input"
+                placeholder="VD: ThinkPad T14, Legion RTX, Dell i5, MacBook M1..."
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+              >
+            </div>
+            <div class="field" style="flex: 1; min-inline-size: 130px;">
+              <label for="sku-brand-filter">Hãng laptop</label>
+              <select id="sku-brand-filter">
+                <option value="">Tất cả hãng ({{ catalog_brands|length }})</option>
+                {% for b in catalog_brands %}
+                  <option value="{{ b }}">{{ b }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="field" style="flex: 1; min-inline-size: 140px;">
+              <label for="sku-price-filter">Tầm giá</label>
+              <select id="sku-price-filter">
+                <option value="">Mọi tầm giá</option>
+                <option value="under_10">Dưới 10 triệu</option>
+                <option value="10_15">10 – 15 triệu</option>
+                <option value="15_20">15 – 20 triệu</option>
+                <option value="over_20">Trên 20 triệu</option>
+              </select>
+            </div>
+            <div class="field" style="flex: 0 0 auto; align-self: end;">
+              <button type="button" id="sku-clear-filter-btn" class="btn btn-sm" hidden>Xóa lọc</button>
+            </div>
+          </search>
+
+          <div class="inline-row" style="gap: 6px; margin-top: 8px; flex-wrap: wrap;" aria-label="Gợi ý lọc nhanh">
+            <span style="font-size: 11.5px; color: var(--muted);">Lọc nhanh:</span>
+            <button type="button" class="btn btn-sm" data-sku-quick-price="under_10">Dưới 10tr</button>
+            <button type="button" class="btn btn-sm" data-sku-quick-price="10_15">10–15tr</button>
+            <button type="button" class="btn btn-sm" data-sku-quick-q="rtx">Gaming / RTX</button>
+            <button type="button" class="btn btn-sm" data-sku-quick-brand="Lenovo">Lenovo / ThinkPad</button>
+            <button type="button" class="btn btn-sm" data-sku-quick-brand="Dell">Dell</button>
+            <button type="button" class="btn btn-sm" data-sku-quick-brand="Apple / MacBook">MacBook</button>
+          </div>
+
+          <div id="sku-search-status" role="status" aria-live="polite" style="font-size: 12px; color: var(--muted); margin-top: 8px;">
+            Nhập từ khóa hoặc chọn Hãng / Tầm giá ở trên để tìm trong <strong>{{ total_sellable_count }}</strong> mẫu laptop đang sẵn hàng.
+          </div>
+
+          <div id="sku-results-grid" class="sku-grid" hidden>
+            {% if sample_item %}
+            <label class="sku-option" data-sku-option data-sku-search="{{ (sample_item.model_name ~ ' ' ~ sample_item.sku ~ ' ' ~ sample_item.specs_summary ~ ' ' ~ sample_item.price_vnd)|lower }}" hidden>
+              <input type="checkbox" data-sku-checkbox value="{{ sample_item.sku }}">
+              <div>
+                <div style="font-weight: 700; font-size: 13px;">{{ sample_item.model_name }}</div>
+                <div style="font-size: 12px; color: var(--muted);">{{ sample_item.specs_summary }}</div>
+              </div>
+            </label>
+            {% endif %}
+          </div>
+
+          <div id="sku-load-more-wrap" style="margin-top: 8px;" hidden>
+            <button type="button" id="sku-load-more-btn" class="btn btn-sm">Xem thêm kết quả</button>
+          </div>
+
+          <script type="application/json" id="catalog-items-data">{{ catalog_items_json|safe }}</script>
+          <script type="application/json" id="publish-account-readiness-data">{{ account_readiness_json|safe }}</script>
+        </div>
+
+        <!-- BƯỚC 2: Giọng văn mẫu & Ảnh đính kèm -->
+        <div class="publish-step-block" style="margin-top: 12px;">
+          <div class="inline-row" style="justify-content: space-between; margin-block-end: 8px;">
+            <div class="publish-step-label" style="margin: 0;">Bước 2 · Giọng văn mẫu &amp; Ảnh Spec-Card / Ảnh thật</div>
+            <button type="button" class="btn btn-sm" style="padding: 2px 8px; font-size: 11px;" data-open-dialog="templates-manager-dialog">
+              Quản lý mẫu câu ↗
+            </button>
+          </div>
+
+          <div class="form-grid" style="margin-block-end: 10px;">
+            <div class="field">
+              <label for="pub-intro-tpl">Câu mở bài (Đã duyệt)</label>
+              <select id="pub-intro-tpl" name="intro_template_id">
+                {% for tpl in post_intro_templates %}
+                  <option value="{{ tpl.id }}">{{ tpl.id }} — {{ tpl.text_template[:48] }}...</option>
+                {% else %}
+                  <option value="post_intro_featured">Mặc định (post_intro_featured)</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="field">
+              <label for="pub-outro-tpl">Câu kết bài &amp; Kêu gọi Inbox</label>
+              <select id="pub-outro-tpl" name="outro_template_id">
+                {% for tpl in post_outro_templates %}
+                  <option value="{{ tpl.id }}">{{ tpl.id }} — {{ tpl.text_template[:48] }}...</option>
+                {% else %}
+                  <option value="post_outro_standard">Mặc định (post_outro_standard)</option>
+                {% endfor %}
+              </select>
+            </div>
+          </div>
+
+          <div class="inline-row" style="gap: 10px; flex-wrap: wrap; justify-content: space-between;">
+            <span style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600;">
+              <input type="checkbox" id="pub-attach-speccard" name="attach_spec_card" value="true" checked>
+              <label for="pub-attach-speccard" style="cursor: pointer;">Tự động sinh ảnh Spec-Card chuẩn giá kho (PNG)</label>
+            </span>
+            <button type="button" class="btn btn-sm" data-open-media-library="publish">
+              + Thêm ảnh thật từ Kho thư mục ({{ media_total_assets }})
+            </button>
+          </div>
+          <div id="pub-attached-media-tray" class="pk-media-tray" style="margin-block-start: 8px;" hidden></div>
+        </div>
+
+        <!-- BƯỚC 3: Nơi đăng (1 Đích hoặc Hàng loạt Nhiều Group + Nhiều Fanpage) -->
+        <div class="publish-step-block" style="margin-top: 12px;">
+          <div class="inline-row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-block-end: 10px;">
+            <div class="publish-step-label" style="margin: 0;">Bước 3 · Chọn đích đăng &amp; Nick phụ trách</div>
+            <div class="pub-target-mode-seg" role="group" aria-label="Chế độ chọn đích đăng">
+              <button type="button" class="pub-target-mode-btn is-active" data-pub-target-mode="single">
+                1 Group / Fanpage
+              </button>
+              <button type="button" class="pub-target-mode-btn" data-pub-target-mode="batch">
+                ⚡ Đăng hàng loạt ({{ groups|length + fanpage_targets|length }})
+              </button>
+            </div>
+          </div>
+
+          <!-- Chế độ 1 Đích -->
+          <div id="pub-single-target-panel">
+            <div class="form-grid">
+              <div class="field">
+                <label for="pub-target-type">Nơi đăng</label>
+                <select id="pub-target-type" name="target_type">
+                  <option value="GROUP" selected>Group Facebook (Chrome Sale)</option>
+                  <option value="PAGE">Fanpage Facebook (Meta API)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="pub-target-id">Group / Fanpage đích</label>
+                <select id="pub-target-id" name="target_id">
+                  {% for g in groups %}
+                    <option
+                      value="{{ g.id }}"
+                      data-target-kind="GROUP"
+                      data-assigned-account="{{ g.assigned_account_id or '' }}"
+                      data-allow-post="{{ '1' if g.allow_post else '0' }}"
+                    >{{ g.name }} ({{ g.assigned_account_id or 'Dùng chung' }}{% if not g.allow_post %} · Tắt đăng bài{% endif %})</option>
+                  {% endfor %}
+                  {% for fp in fanpage_targets %}
+                    <option
+                      value="{{ fp.target_id }}"
+                      data-target-kind="PAGE"
+                      data-assigned-account="{{ fp.account_id }}"
+                      data-allow-post="1"
+                    >{{ fp.label }}</option>
+                  {% endfor %}
+                </select>
+              </div>
+              <div class="field">
+                <label for="pub-account">Tài khoản đăng bài</label>
+                <select id="pub-account" name="account_id">
+                  {% for acc in accounts %}
+                    {% if acc.channel_type in ['PERSONAL', 'FANPAGE'] %}
+                    <option value="{{ acc.id }}" data-acc-channel="{{ acc.channel_type }}">
+                      {{ acc.name or acc.id }} ({{ 'Fanpage' if acc.channel_type == 'FANPAGE' else 'Sale cá nhân' }})
+                    </option>
+                    {% endif %}
+                  {% endfor %}
+                </select>
+              </div>
+            </div>
+            <div id="publish-readiness-hint" class="alert alert-warn" role="status" aria-live="polite" style="margin-top: 10px; margin-bottom: 0;" hidden></div>
+          </div>
+
+          <!-- Chế độ Hàng loạt Nhiều Group + Nhiều Fanpage -->
+          <div id="pub-batch-target-panel" hidden>
+            <div class="inline-row" style="justify-content: space-between; gap: 6px; margin-block-end: 8px; flex-wrap: wrap;">
+              <div class="inline-row" style="gap: 6px; flex-wrap: wrap;">
+                <button type="button" id="pub-batch-select-groups" class="btn btn-sm">+ Chọn tất cả Group được phép</button>
+                <button type="button" id="pub-batch-select-pages" class="btn btn-sm">+ Chọn tất cả Fanpage</button>
+                <button type="button" id="pub-batch-clear-btn" class="btn btn-sm">Bỏ chọn hết</button>
+              </div>
+              <span id="pub-batch-count-badge" class="badge badge-info">Đã chọn 0 đích</span>
+            </div>
+
+            <div class="pub-batch-grid">
+              {% for g in groups %}
+              <label class="pub-batch-item {{ '' if g.allow_post else 'is-disabled' }}">
+                <input
+                  type="checkbox"
+                  data-pub-batch-item
+                  data-batch-kind="GROUP"
+                  data-batch-target-id="{{ g.id }}"
+                  data-batch-account="{{ g.assigned_account_id or 'acc_sale_1' }}"
+                  {% if not g.allow_post %}disabled{% endif %}
+                >
+                <div style="min-inline-size: 0; flex: 1;">
+                  <div class="pub-batch-title">
+                    <span class="badge badge-neutral" style="font-size: 10px;">Group</span>
+                    <span>{{ g.name }}</span>
+                  </div>
+                  <div class="pub-batch-meta">
+                    {% if g.allow_post %}
+                      Nick: <code>{{ g.assigned_account_id or 'Mặc định' }}</code>
+                    {% else %}
+                      Đang tắt quyền đăng bài (allow_post=False)
+                    {% endif %}
+                  </div>
+                </div>
+              </label>
+              {% endfor %}
+
+              {% for fp in fanpage_targets %}
+              <label class="pub-batch-item">
+                <input
+                  type="checkbox"
+                  data-pub-batch-item
+                  data-batch-kind="PAGE"
+                  data-batch-target-id="{{ fp.target_id }}"
+                  data-batch-account="{{ fp.account_id }}"
+                >
+                <div style="min-inline-size: 0; flex: 1;">
+                  <div class="pub-batch-title">
+                    <span class="badge badge-info" style="font-size: 10px;">Fanpage</span>
+                    <span>{{ fp.label }}</span>
+                  </div>
+                  <div class="pub-batch-meta">Tài khoản: <code>{{ fp.account_id }}</code> · Meta API</div>
+                </div>
+              </label>
+              {% endfor %}
+            </div>
+          </div>
+        </div>
+
+        <div class="inline-row" style="gap: 10px; margin-block-start: 14px; flex-wrap: wrap;">
+          <button type="submit" id="pub-submit-now-btn" name="dispatch_now" value="1" class="btn btn-ok">
+            🚀 Tạo bài &amp; Đăng ngay lên Facebook
+          </button>
+          <button type="submit" id="pub-submit-queue-btn" name="dispatch_now" value="0" class="btn btn-primary">
+            📥 Chỉ tạo bài &amp; Đưa vào hàng đợi
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <!-- CỘT PHẢI: Xem trước Facebook Post Card trực tiếp + Hàng đợi & Lịch sử duyệt bài Real-Time -->
+    <aside class="pub-monitor-col" aria-label="Xem trước bài đăng và lịch sử duyệt bài">
+      <!-- Khung mô phỏng bài đăng Facebook luôn hiển thị -->
+      <section id="pub-live-preview-box" class="card pub-fb-card" aria-label="Xem trước bài đăng Facebook trực tiếp">
+        <div class="pub-fb-head">
+          <div class="pub-fb-avatar" id="pub-mockup-avatar" aria-hidden="true">C</div>
+          <div style="min-inline-size: 0; flex: 1;">
+            <div class="pub-fb-author-line">
+              <strong id="pub-mockup-author">Sale CitiLap</strong>
+              <span style="color: var(--muted);">▶</span>
+              <span id="pub-mockup-target" style="color: var(--brand);">Chọn đích đăng</span>
+            </div>
+            <div style="font-size: 11px; color: var(--muted);">Xem trước bài viết · Chuẩn giá kho <code>CatalogAdapter</code></div>
+          </div>
+          <span class="badge badge-info" style="font-size: 10.5px;">Live Mockup</span>
+        </div>
+
+        <div id="pub-preview-empty-state" class="pub-preview-empty">
+          <p style="margin: 0; font-weight: 600;">Chưa chọn mẫu máy nào</p>
+          <small style="color: var(--muted);">Tìm và tick 1–3 mẫu laptop ở Bước 1 bên trái (hoặc bấm <strong>⚡ Gợi ý 3 máy Giờ Vàng</strong>) để xem trước nội dung Facebook &amp; ảnh Spec-Card ngay tại đây.</small>
+        </div>
+
+        <div id="pub-preview-ready-body" hidden>
+          <pre id="pub-live-preview-text" class="pub-fb-text"></pre>
+          <div id="pub-speccard-preview-wrap" class="pub-fb-media-stage">
+            <img
+              id="pub-speccard-preview-img"
+              src=""
+              alt="Xem trước ảnh Spec-Card đóng dấu CitiLap"
+              width="540"
+              height="360"
+              loading="lazy"
+            >
+          </div>
+          <div id="pub-preview-extra-photos" class="pub-fb-extra-photos" hidden></div>
+        </div>
+      </section>
+
+      <!-- Danh sách kế hoạch đăng bài & Theo dõi duyệt bài Real-Time -->
+      <section id="publish-plans-live-region" data-realtime-region="publish" class="card pub-history-card" aria-labelledby="plans-heading">
+        <div class="card-header" style="margin-block-end: 8px;">
+          <div>
+            <h2 id="plans-heading" class="card-title">Lịch sử &amp; Trạng thái duyệt bài ({{ pub_kpi.total }})</h2>
+            <p class="card-desc">Tự động cập nhật Real-Time khi bài được đăng hoặc Admin Group duyệt hiển thị.</p>
+          </div>
+        </div>
+
+        <div class="pub-history-filters">
+          <div class="pub-status-tabs" role="tablist" aria-label="Lọc trạng thái bài đăng">
+            <button type="button" class="pk-filter-chip is-active" data-pub-plan-filter="ALL">Tất cả</button>
+            <button type="button" class="pk-filter-chip" data-pub-plan-filter="QUEUED">Hàng đợi</button>
+            <button type="button" class="pk-filter-chip" data-pub-plan-filter="PENDING_APPROVAL">Chờ duyệt</button>
+            <button type="button" class="pk-filter-chip" data-pub-plan-filter="APPROVED">Đã lên bài</button>
+            <button type="button" class="pk-filter-chip" data-pub-plan-filter="ATTENTION">Lỗi / Đã bán</button>
+          </div>
+          <input
+            type="search"
+            id="pub-history-search-inp"
+            placeholder="Tìm mã plan, tên Group, mã máy..."
+            aria-label="Tìm trong lịch sử đăng bài"
+            style="inline-size: 100%; padding: 5px 9px; font-size: 12px;"
+          >
+        </div>
+
+        <div id="pub-plan-list" class="pub-plan-list">
+          {% if publish_plans %}
+            {% for pp in publish_plans %}
+            {% set pst = publish_status_labels.get(pp.status, {'label': pp.status, 'badge': 'neutral'}) %}
+            {% set pt = plan_tasks_by_id.get(pp.id) %}
+            {% set tgt_grp = groups_by_id.get(pp.target_id) %}
+            {% set sh = (plan_stock_health or {}).get(pp.id) %}
+            {% set status_grp = 'APPROVED' if pp.status == 'APPROVED' else ('PENDING_APPROVAL' if pp.status in ['PENDING_APPROVAL', 'SUBMITTED'] else ('ATTENTION' if (pp.status in ['REJECTED', 'UNKNOWN', 'BLOCKED_CATALOG_CHANGED'] or (sh and sh.needs_sold_out_sync) or (pt and pt.can_retry)) else 'QUEUED')) %}
+            <article
+              class="pub-plan-card"
+              data-pub-plan-card="{{ pp.id }}"
+              data-plan-group="{{ status_grp }}"
+              data-plan-search="{{ (pp.id ~ ' ' ~ pp.account_id ~ ' ' ~ (tgt_grp.name if tgt_grp else pp.target_id) ~ ' ' ~ pp.rendered_text[:200])|lower }}"
+            >
+              <div class="pub-plan-card-head">
+                <div style="min-inline-size: 0;">
+                  <div class="inline-row" style="gap: 6px; flex-wrap: wrap;">
+                    <span class="badge badge-neutral">{{ 'Group' if pp.target_type == 'GROUP' else 'Fanpage' }}</span>
+                    <strong>{{ tgt_grp.name if tgt_grp else ('Fanpage Chính CitiLap' if pp.target_id == 'fanpage_main' else pp.target_id) }}</strong>
+                    <code style="font-size: 11px;">{{ pp.id }}</code>
+                  </div>
+                  <div style="font-size: 11.5px; color: var(--muted); margin-top: 2px;">
+                    Nick: <strong>{{ pp.account_id }}</strong>
+                    {% if pp.external_post_id and pp.external_post_id.startswith('http') %}
+                      · <a href="{{ pp.external_post_id }}" target="_blank" rel="noopener noreferrer">Xem bài đã đăng ↗</a>
+                    {% endif %}
+                  </div>
+                </div>
+                <div style="text-align: end; flex: none;">
+                  <span class="badge badge-{{ pst.badge }}">{{ pst.label }}</span>
+                  {% if pt %}
+                    <br><span class="badge badge-{{ pt.meta.badge }}" style="margin-top: 4px;">{{ pt.meta.label }}</span>
+                  {% endif %}
+                </div>
+              </div>
+
+              {% if pt and pt.error_human %}
+              <div class="error-hint-box" style="margin-top: 6px;">{{ pt.error_human }}</div>
+              {% endif %}
+              {% if sh and sh.needs_sold_out_sync %}
+              <div style="margin-top: 6px;">
+                <span class="badge badge-danger">Đã bán: {{ sh.sold_out_skus|join(', ') }}</span>
+              </div>
+              {% endif %}
+
+              <div class="pre-box pub-plan-snippet">{{ pp.rendered_text[:280] }}</div>
+
+              <div class="pub-plan-actions">
+                {% if sh and sh.needs_sold_out_sync %}
+                <button type="button" class="btn btn-primary btn-sm" data-soldout-plan="{{ pp.id }}">
+                  Báo Đã bán &amp; Gợi ý mẫu sẵn
+                </button>
                 {% endif %}
-              {% endif %}
-            </td>
-            <td data-label="Nội dung">
-              <div class="pre-box">{{ pp.rendered_text[:280] }}</div>
-              {% if pp.status in ['PLANNED', 'BLOCKED_CATALOG_CHANGED'] %}
-              <details style="margin-top: 6px; font-size: 12px;">
-                <summary style="cursor: pointer; color: var(--brand); font-weight: 600;">Sửa nội dung bài đăng</summary>
-                <form method="post" action="/api/publish-plans/{{ pp.id }}/edit" style="margin-top: 6px; display: flex; flex-direction: column; gap: 6px;">
-                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                  <input type="hidden" name="redirect_to" value="/publish">
-                  <textarea name="rendered_text" rows="4" aria-label="Sửa nội dung bài đăng">{{ pp.rendered_text }}</textarea>
-                  <button type="submit" class="btn btn-primary btn-sm">Lưu nội dung</button>
-                </form>
-              </details>
-              {% endif %}
-            </td>
-            <td data-label="Thao tác">
-              <div style="display: flex; flex-direction: column; gap: 6px;">
                 {% if pt and pt.can_retry %}
                 <form method="post" action="/api/publish-plans/{{ pp.id }}/retry">
                   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                   <input type="hidden" name="redirect_to" value="/publish">
                   <input type="hidden" name="dispatch_now" value="1">
-                  <button type="submit" class="btn btn-ok btn-sm btn-block">Đăng lại ngay</button>
+                  <button type="submit" class="btn btn-ok btn-sm">Đăng lại</button>
                 </form>
                 {% endif %}
-                <form method="post" action="/api/publish-plans/{{ pp.id }}/state" class="inline-row">
-                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                  <input type="hidden" name="redirect_to" value="/publish">
-                  <select name="dom_state" aria-label="Trạng thái duyệt" style="width: auto; padding: 5px 8px; font-size: 12px;">
-                    <option value="PENDING_APPROVAL" {% if pp.status == 'PENDING_APPROVAL' %}selected{% endif %}>Chờ Admin duyệt</option>
-                    <option value="APPROVED" {% if pp.status == 'APPROVED' %}selected{% endif %}>Đã duyệt hiển thị</option>
-                    <option value="REJECTED" {% if pp.status == 'REJECTED' %}selected{% endif %}>Bị Group từ chối</option>
-                  </select>
-                  <button type="submit" class="btn btn-primary btn-sm">Cập nhật</button>
-                </form>
-                <form method="post" action="/api/publish-plans/{{ pp.id }}/delete" onsubmit="return confirm('Xóa kế hoạch đăng bài {{ pp.id }}?');">
-                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                  <input type="hidden" name="redirect_to" value="/publish">
-                  <button type="submit" class="btn btn-sm">Xóa kế hoạch</button>
-                </form>
+                <details class="action-more" style="margin-inline-start: auto;">
+                  <summary>Tùy chọn ▾</summary>
+                  <div class="action-more-menu">
+                    {% if pp.status in ['PLANNED', 'BLOCKED_CATALOG_CHANGED'] %}
+                    <form method="post" action="/api/publish-plans/{{ pp.id }}/edit" style="display: flex; flex-direction: column; gap: 6px;">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                      <input type="hidden" name="redirect_to" value="/publish">
+                      <textarea name="rendered_text" rows="3" aria-label="Sửa nội dung bài đăng">{{ pp.rendered_text }}</textarea>
+                      <button type="submit" class="btn btn-primary btn-sm">Lưu nội dung</button>
+                    </form>
+                    {% endif %}
+                    <form method="post" action="/api/publish-plans/{{ pp.id }}/state" class="inline-row" style="gap: 4px;">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                      <input type="hidden" name="redirect_to" value="/publish">
+                      <select name="dom_state" aria-label="Trạng thái duyệt" style="flex: 1; padding: 4px 6px; font-size: 11.5px;">
+                        <option value="PENDING_APPROVAL" {% if pp.status == 'PENDING_APPROVAL' %}selected{% endif %}>Chờ duyệt</option>
+                        <option value="APPROVED" {% if pp.status == 'APPROVED' %}selected{% endif %}>Đã duyệt</option>
+                        <option value="REJECTED" {% if pp.status == 'REJECTED' %}selected{% endif %}>Bị từ chối</option>
+                      </select>
+                      <button type="submit" class="btn btn-primary btn-sm">Lưu</button>
+                    </form>
+                    <form method="post" action="/api/publish-plans/{{ pp.id }}/delete" onsubmit="return confirm('Xóa kế hoạch đăng bài {{ pp.id }}?');">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                      <input type="hidden" name="redirect_to" value="/publish">
+                      <button type="submit" class="btn btn-danger btn-sm btn-block">Xóa</button>
+                    </form>
+                  </div>
+                </details>
               </div>
-            </td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
-    {% else %}
-      <p class="card-desc">Chưa có bài đăng nào được tạo.</p>
-    {% endif %}
-  </section>
+            </article>
+            {% endfor %}
+          {% else %}
+            <p class="card-desc">Chưa có bài đăng nào được tạo.</p>
+          {% endif %}
+        </div>
 
-  <!-- Kho mẫu câu 5 phong cách Sale -->
-  <section class="card" aria-labelledby="templates-heading">
-    <div class="card-header">
-      <div>
-        <h2 id="templates-heading" class="card-title">Kho mẫu câu đã duyệt (5 phong cách Sale)</h2>
-        <p class="card-desc">AI chỉ được chọn câu mở đầu/kết thúc từ kho mẫu đã duyệt này, kết hợp thông số thật từ Catalog để tránh bịa đặt.</p>
+        <div id="pub-plans-load-more-wrap" style="margin-top: 10px;" {% if not has_more_plans %}hidden{% endif %}>
+          <button type="button" id="pub-plans-load-more-btn" class="btn btn-sm btn-block" data-next-offset="{{ publish_plans|length }}">
+            Tải thêm lịch sử bài đăng cũ ↓
+          </button>
+        </div>
+      </section>
+    </aside>
+  </div>
+
+  <!-- Modal Kho mẫu câu đã duyệt (5 phong cách Sale) -->
+  <dialog id="templates-manager-dialog" class="modal-wide" closedby="any" aria-labelledby="templates-heading" data-csrf="{{ csrf_token }}">
+    <div class="dialog-body">
+      <div class="inline-row" style="justify-content: space-between; margin-block-end: 10px;">
+        <div>
+          <h2 id="templates-heading" style="margin: 0;">Kho mẫu câu đã duyệt ({{ templates|length }} mẫu · 5 phong cách Sale)</h2>
+          <small style="color: var(--muted);">Quản lý mẫu mở đầu &amp; kết câu chuẩn quy định của shop (chống sai giá &amp; trùng lặp).</small>
+        </div>
+        <form method="dialog"><button type="submit" class="btn btn-sm">Đóng</button></form>
       </div>
-      <span class="badge badge-info">{{ templates|length }} mẫu câu</span>
-    </div>
 
-    <form method="post" action="/api/templates/add" class="form-grid" style="margin-bottom: 16px; align-items: end;">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <input type="hidden" name="redirect_to" value="/publish">
+      <form method="post" action="/api/templates/add" class="form-grid" style="margin-bottom: 14px; align-items: end; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-subtle);">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect_to" value="/publish">
 
-      <div class="field">
-        <label for="tpl-id">Mã mẫu</label>
-        <input type="text" id="tpl-id" name="template_id" placeholder="VD: s1_intro_sv_moi" required>
-      </div>
-      <div class="field">
-        <label for="tpl-persona">Phong cách Sale</label>
-        <select id="tpl-persona" name="persona_id">
-          <option value="sale_1">Sale 1 (Sinh viên)</option>
-          <option value="sale_2">Sale 2 (Kỹ thuật)</option>
-          <option value="sale_3">Sale 3 (Doanh nhân)</option>
-          <option value="sale_4">Sale 4 (Săn kèo)</option>
-          <option value="sale_5">Sale 5 (Chăm sóc)</option>
+        <div class="field">
+          <label for="tpl-id">Mã mẫu</label>
+          <input type="text" id="tpl-id" name="template_id" placeholder="VD: s1_intro_sv_moi" required>
+        </div>
+        <div class="field">
+          <label for="tpl-persona">Phong cách Sale</label>
+          <select id="tpl-persona" name="persona_id">
+            <option value="sale_1">Sale 1 (Sinh viên)</option>
+            <option value="sale_2">Sale 2 (Kỹ thuật)</option>
+            <option value="sale_3">Sale 3 (Doanh nhân)</option>
+            <option value="sale_4">Sale 4 (Săn kèo)</option>
+            <option value="sale_5">Sale 5 (Chăm sóc)</option>
+            <option value="ALL">Dùng chung (ALL)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="tpl-slot">Vị trí câu</label>
+          <select id="tpl-slot" name="slot_type">
+            <option value="INTRO">Câu mở đầu (INTRO)</option>
+            <option value="OUTRO">Câu kết / Kêu gọi inbox (OUTRO)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="tpl-task">Dùng cho</label>
+          <select id="tpl-task" name="task_type">
+            <option value="comment">Bình luận Group</option>
+            <option value="post">Đăng bài</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="tpl-need">Nhóm nhu cầu</label>
+          <input type="text" id="tpl-need" name="need_tag" value="general" placeholder="student / office / gaming / general">
+        </div>
+        <div class="field" style="grid-column: 1 / -1;">
+          <label for="tpl-text">Nội dung mẫu câu</label>
+          <input type="text" id="tpl-text" name="text_template" placeholder="Nhập nội dung mẫu câu tư vấn tự nhiên..." required>
+        </div>
+        <div>
+          <button type="submit" class="btn btn-primary btn-sm">Lưu mẫu câu</button>
+        </div>
+      </form>
+
+      <div class="filter-bar" style="margin-bottom: 10px;">
+        <input type="search" id="tpl-search-input" placeholder="Tìm nhanh theo mã mẫu, phong cách (sale_1..5), nội dung..." aria-label="Tìm mẫu câu" style="max-inline-size: 340px;">
+        <select id="tpl-persona-filter" aria-label="Lọc theo phong cách Sale" style="width: auto; padding: 6px 8px; font-size: 12.5px;">
+          <option value="">Tất cả phong cách</option>
+          <option value="sale_1">Sale 1</option>
+          <option value="sale_2">Sale 2</option>
+          <option value="sale_3">Sale 3</option>
+          <option value="sale_4">Sale 4</option>
+          <option value="sale_5">Sale 5</option>
           <option value="ALL">Dùng chung (ALL)</option>
         </select>
       </div>
-      <div class="field">
-        <label for="tpl-slot">Vị trí câu</label>
-        <select id="tpl-slot" name="slot_type">
-          <option value="INTRO">Câu mở đầu (INTRO)</option>
-          <option value="OUTRO">Câu kết / Kêu gọi inbox (OUTRO)</option>
-        </select>
-      </div>
-      <div class="field">
-        <label for="tpl-task">Dùng cho</label>
-        <select id="tpl-task" name="task_type">
-          <option value="comment">Bình luận Group</option>
-          <option value="post">Đăng bài</option>
-        </select>
-      </div>
-      <div class="field">
-        <label for="tpl-need">Nhóm nhu cầu</label>
-        <input type="text" id="tpl-need" name="need_tag" value="general" placeholder="student / office / gaming / general">
-      </div>
-      <div class="field" style="grid-column: 1 / -1;">
-        <label for="tpl-text">Nội dung mẫu câu</label>
-        <input type="text" id="tpl-text" name="text_template" placeholder="Nhập nội dung mẫu câu tư vấn tự nhiên..." required>
-      </div>
-      <div>
-        <button type="submit" class="btn btn-primary btn-sm">Lưu mẫu câu</button>
-      </div>
-    </form>
 
-    <div class="filter-bar" style="margin-bottom: 12px;">
-      <input type="search" id="tpl-search-input" placeholder="Tìm nhanh theo mã mẫu, phong cách (sale_1..5), nội dung..." aria-label="Tìm mẫu câu" style="max-inline-size: 340px;">
-      <select id="tpl-persona-filter" aria-label="Lọc theo phong cách Sale" style="width: auto; padding: 6px 8px; font-size: 12.5px;">
-        <option value="">Tất cả phong cách</option>
-        <option value="sale_1">Sale 1</option>
-        <option value="sale_2">Sale 2</option>
-        <option value="sale_3">Sale 3</option>
-        <option value="sale_4">Sale 4</option>
-        <option value="sale_5">Sale 5</option>
-        <option value="ALL">Dùng chung (ALL)</option>
-      </select>
+      <div tabindex="0" role="region" aria-labelledby="templates-heading" class="table-wrapper" style="max-block-size: 46dvh; overflow-y: auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Mã mẫu</th>
+              <th>Sale</th>
+              <th>Vị trí &amp; Loại</th>
+              <th>Nội dung mẫu</th>
+              <th>Phiên bản</th>
+              <th>Thao tác</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for tpl in templates %}
+            <tr
+              data-tpl-row
+              data-tpl-persona="{{ tpl.persona_id }}"
+              data-tpl-search="{{ (tpl.id ~ ' ' ~ tpl.persona_id ~ ' ' ~ tpl.slot_type ~ ' ' ~ tpl.task_type ~ ' ' ~ tpl.need_tag ~ ' ' ~ tpl.text_template)|lower }}"
+            >
+              <td data-label="Mã mẫu"><code>{{ tpl.id }}</code></td>
+              <td data-label="Sale"><span class="badge badge-neutral">{{ tpl.persona_id }}</span></td>
+              <td data-label="Loại">{{ 'Mở đầu' if tpl.slot_type == 'INTRO' else 'Kết câu' }} · {{ tpl.task_type }} (<code>{{ tpl.need_tag }}</code>)</td>
+              <td data-label="Nội dung">{{ tpl.text_template }}</td>
+              <td data-label="Phiên bản">v{{ tpl.version }}</td>
+              <td data-label="Thao tác">
+                <div class="inline-row" style="gap: 6px;">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    data-edit-tpl
+                    data-tpl-id="{{ tpl.id }}"
+                    data-tpl-persona="{{ tpl.persona_id }}"
+                    data-tpl-slot="{{ tpl.slot_type }}"
+                    data-tpl-task="{{ tpl.task_type }}"
+                    data-tpl-need="{{ tpl.need_tag }}"
+                    data-tpl-text="{{ tpl.text_template }}"
+                  >Sửa</button>
+                  <form method="post" action="/api/templates/{{ tpl.id }}/delete" onsubmit="return confirm('Xóa mẫu câu {{ tpl.id }}?');">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="redirect_to" value="/publish">
+                    <button type="submit" class="btn btn-danger btn-sm">Xóa</button>
+                  </form>
+                </div>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
     </div>
+  </dialog>
 
-    <div tabindex="0" role="region" aria-labelledby="templates-heading" class="table-wrapper">
-      <table>
-        <thead>
-          <tr>
-            <th>Mã mẫu</th>
-            <th>Sale</th>
-            <th>Vị trí &amp; Loại</th>
-            <th>Nội dung mẫu</th>
-            <th>Phiên bản</th>
-            <th>Thao tác</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for tpl in templates %}
-          <tr
-            data-tpl-row
-            data-tpl-persona="{{ tpl.persona_id }}"
-            data-tpl-search="{{ (tpl.id ~ ' ' ~ tpl.persona_id ~ ' ' ~ tpl.slot_type ~ ' ' ~ tpl.task_type ~ ' ' ~ tpl.need_tag ~ ' ' ~ tpl.text_template)|lower }}"
-          >
-            <td data-label="Mã mẫu"><code>{{ tpl.id }}</code></td>
-            <td data-label="Sale"><span class="badge badge-neutral">{{ tpl.persona_id }}</span></td>
-            <td data-label="Loại">{{ 'Mở đầu' if tpl.slot_type == 'INTRO' else 'Kết câu' }} · {{ tpl.task_type }} (<code>{{ tpl.need_tag }}</code>)</td>
-            <td data-label="Nội dung">{{ tpl.text_template }}</td>
-            <td data-label="Phiên bản">v{{ tpl.version }}</td>
-            <td data-label="Thao tác">
-              <div class="inline-row" style="gap: 6px;">
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  data-edit-tpl
-                  data-tpl-id="{{ tpl.id }}"
-                  data-tpl-persona="{{ tpl.persona_id }}"
-                  data-tpl-slot="{{ tpl.slot_type }}"
-                  data-tpl-task="{{ tpl.task_type }}"
-                  data-tpl-need="{{ tpl.need_tag }}"
-                  data-tpl-text="{{ tpl.text_template }}"
-                >Sửa</button>
-                <form method="post" action="/api/templates/{{ tpl.id }}/delete" onsubmit="return confirm('Xóa mẫu câu {{ tpl.id }}?');">
-                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                  <input type="hidden" name="redirect_to" value="/publish">
-                  <button type="submit" class="btn btn-danger btn-sm">Xóa</button>
-                </form>
-              </div>
-            </td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
+  <!-- Modal Kho Ảnh Theo Thư Mục dùng trên màn hình Đăng bài -->
+  <dialog id="media-library-dialog" class="modal-wide" closedby="any" aria-labelledby="media-dialog-title" data-csrf="{{ csrf_token }}">
+    <div class="dialog-body">
+      <div class="inline-row" style="justify-content: space-between; margin-block-end: 10px;">
+        <div>
+          <h2 id="media-dialog-title" style="margin: 0;">Kho Ảnh Theo Thư Mục</h2>
+          <small style="color: var(--muted);">Chọn ảnh thật máy từ các thư mục để đính kèm vào bài đăng Group / Fanpage.</small>
+        </div>
+        <form method="dialog"><button type="submit" class="btn btn-sm">Đóng</button></form>
+      </div>
+      <div class="media-lib-layout">
+        <div class="media-lib-sidebar">
+          <div class="pk-crm-label">Thư mục ảnh</div>
+          <div id="media-folder-list" class="media-folder-list">
+            <button type="button" class="media-folder-btn is-active" data-media-folder="ALL">Tất cả ảnh ({{ media_total_assets }})</button>
+            {% for fld in media_folders %}
+            <button type="button" class="media-folder-btn" data-media-folder="{{ fld.id }}">
+              <span class="brain-cat-dot" style="background: {{ fld.color }};"></span>
+              <span style="flex: 1; text-align: start;">{{ fld.name }}</span>
+              <small>{{ fld.count }}</small>
+            </button>
+            {% endfor %}
+          </div>
+          <form id="media-new-folder-form" style="margin-block-start: 10px; display: flex; flex-direction: column; gap: 6px;">
+            <label for="media-new-folder-name" class="visually-hidden">Tên thư mục mới</label>
+            <input type="text" id="media-new-folder-name" name="name" placeholder="+ Tên thư mục mới..." style="padding: 5px 8px; font-size: 12px;" required>
+            <button type="submit" class="btn btn-sm">Tạo thư mục</button>
+          </form>
+        </div>
+        <div class="media-lib-main">
+          <div class="media-upload-bar">
+            <form id="media-upload-form" enctype="multipart/form-data" class="inline-row" style="gap: 8px; flex: 1;">
+              <input type="hidden" id="media-upload-folder-id" name="folder_id" value="{{ media_folders[0].id if media_folders else '' }}">
+              <label for="media-upload-files" class="btn btn-primary btn-sm" style="cursor: pointer;">+ Tải ảnh lên thư mục</label>
+              <input type="file" id="media-upload-files" name="files" accept="image/png,image/jpeg,image/webp" multiple class="visually-hidden">
+              <label for="media-upload-sku" class="visually-hidden">Gắn mã SKU</label>
+              <input type="text" id="media-upload-sku" name="sku" placeholder="Mã SKU (tùy chọn)" autocorrect="off" autocapitalize="none" spellcheck="false" style="inline-size: 150px; padding: 5px 8px; font-size: 12px;">
+              <span id="media-upload-status" role="status" aria-live="polite" style="font-size: 12px; color: var(--muted);"></span>
+            </form>
+            <search>
+              <label for="media-search-inp" class="visually-hidden">Tìm ảnh</label>
+              <input type="search" id="media-search-inp" placeholder="Tìm tên ảnh / SKU..." autocorrect="off" autocapitalize="none" spellcheck="false" style="inline-size: 180px; padding: 5px 8px; font-size: 12px;">
+            </search>
+          </div>
+          <div id="media-assets-grid" class="media-assets-grid"></div>
+        </div>
+      </div>
     </div>
-  </section>
+  </dialog>
+
+  <!-- Modal Soạn bình luận Cập nhật Máy Đã Bán & Gợi ý mẫu tương đương (B2) -->
+  <dialog id="soldout-sync-dialog" class="modal-wide" closedby="any" aria-labelledby="soldout-dlg-title" data-csrf="{{ csrf_token }}">
+    <div class="dialog-body">
+      <div class="inline-row" style="justify-content: space-between; margin-block-end: 10px;">
+        <div>
+          <h1 id="soldout-dlg-title" style="margin: 0; font-size: 16px;">Cập nhật Bài đăng có Máy Đã Bán</h1>
+          <small style="color: var(--muted);">Nội dung bên dưới đã đối chiếu chuẩn kho <code>CON_HANG</code> — sao chép để bình luận/cập nhật dưới bài đăng cũ giúp kéo tương tác mới!</small>
+        </div>
+        <form method="dialog"><button type="submit" class="btn btn-sm">Đóng</button></form>
+      </div>
+      <pre id="soldout-sync-out" class="pre-box" data-draft-state="idle" role="status" aria-live="polite" style="min-block-size: 110px;">Đang tạo nội dung cập nhật...</pre>
+      <div class="inline-row" style="justify-content: flex-end; margin-block-start: 10px;">
+        <button type="button" class="btn btn-primary btn-sm" data-copy-target="#soldout-sync-out" disabled>Sao chép bình luận cập nhật</button>
+      </div>
+    </div>
+  </dialog>
 {% endblock %}

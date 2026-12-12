@@ -119,6 +119,8 @@ toàn tại một nơi duy nhất{% endblock %}
         <select id="cfg-ai-mode" name="ai_provider_mode">
           <option value="direct_9router" {% if cfg.ai_provider_mode=='direct_9router' %}selected{% endif %}>9Router AI
             (Khuyên dùng)</option>
+          <option value="cloud_ai" {% if cfg.ai_provider_mode=='cloud_ai' %}selected{% endif %}>Cloud AI Đa nhà cung cấp
+            (Gemini / ChatGPT / Claude · Tự Fallback)</option>
           <option value="dify_workflow" {% if cfg.ai_provider_mode=='dify_workflow' %}selected{% endif %}>Dify Workflow
           </option>
           <option value="heuristic_fallback" {% if cfg.ai_provider_mode=='heuristic_fallback' %}selected{% endif %}>Bộ
@@ -232,11 +234,64 @@ toàn tại một nơi duy nhất{% endblock %}
     </div>
   </section>
 
-  <!-- 4. An toàn & Hạn mức chống khóa nick -->
+  <!-- 4. Tài khoản Ngân hàng nhận cọc VietQR -->
+  <section class="card" aria-labelledby="set-vietqr-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="set-vietqr-heading" class="card-title">4. Tài khoản Ngân hàng nhận tiền / Đặt cọc (VietQR)</h2>
+        <p class="card-desc">Cài đặt sẵn Số tài khoản ngân hàng của CitiLap để tạo mã QR nhận cọc 1 chạm ngay trong Hộp chat.</p>
+      </div>
+      <span class="badge {{ 'badge-ok' if vietqr_config.account_no else 'badge-warn' }}">
+        {{ (vietqr_config.bank_short_name ~ ' · ' ~ vietqr_config.account_no) if vietqr_config.account_no else 'Chưa nhập STK' }}
+      </span>
+    </div>
+
+    <div class="form-grid">
+      <div class="field">
+        <label for="cfg-vqr-bank">Ngân hàng nhận (NAPAS 247)</label>
+        <select id="cfg-vqr-bank" name="vietqr_bank_bin">
+          {% for b in vietqr_banks %}
+          <option value="{{ b.bin }}" {% if vietqr_config.bank_bin == b.bin %}selected{% endif %}>{{ b.short_name }} — {{ b.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="cfg-vqr-acc">Số tài khoản nhận tiền</label>
+        <input
+          type="text"
+          inputmode="numeric"
+          id="cfg-vqr-acc"
+          name="vietqr_account_no"
+          value="{{ vietqr_config.account_no }}"
+          placeholder="VD: 0987654321 hoặc STK ngân hàng CitiLap"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+        >
+      </div>
+
+      <div class="field">
+        <label for="cfg-vqr-name">Tên chủ tài khoản (Không dấu)</label>
+        <input
+          type="text"
+          id="cfg-vqr-name"
+          name="vietqr_account_name"
+          value="{{ vietqr_config.account_name }}"
+          placeholder="VD: NGUYEN VAN A hoặc CITILAP"
+          autocorrect="off"
+          autocapitalize="characters"
+          spellcheck="false"
+        >
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. An toàn & Hạn mức chống khóa nick -->
   <section class="card" aria-labelledby="set-safety-heading">
     <div class="card-header">
       <div>
-        <h2 id="set-safety-heading" class="card-title">4. Hạn mức An toàn chống khóa nick Facebook</h2>
+        <h2 id="set-safety-heading" class="card-title">5. Hạn mức An toàn chống khóa nick Facebook</h2>
         <p class="card-desc">Các thông số giới hạn tốc độ mặc định giúp nick Facebook Sale bình luận tự nhiên như người
           thật.</p>
       </div>
@@ -301,37 +356,128 @@ toàn tại một nơi duy nhất{% endblock %}
   </section>
 </form>
 
-<!-- 5. Mockup tích hợp API mở rộng sắp ra mắt -->
+<!-- 5. Cloud AI Đa nhà cung cấp (Javis OS Style: Gemini, ChatGPT, Claude, Presets & Lock Breaker) -->
+<section class="card" aria-labelledby="set-cloud-ai-heading">
+  <div class="card-header">
+    <div>
+      <h2 id="set-cloud-ai-heading" class="card-title">5. Cloud AI Đa nhà cung cấp &amp; Thứ tự Fallback (Javis OS)</h2>
+      <p class="card-desc">Kết nối trực tiếp Gemini, ChatGPT (OpenAI), Claude (Anthropic), OpenRouter, DeepSeek, Grok hoặc Preset OpenAI/Claude-compatible. Tự động chuyển provider kế tiếp khi hết lượt hoặc gặp cầu dao khóa tài khoản.</p>
+    </div>
+    <span class="badge {{ 'badge-ok' if cfg.ai_provider_mode=='cloud_ai' else 'badge-neutral' }}">
+      {{ 'Đang kích hoạt Cloud AI' if cfg.ai_provider_mode=='cloud_ai' else 'Chọn Cloud AI ở mục 2 để bật' }}
+    </span>
+  </div>
+
+  <form method="post" action="/api/settings/cloud-ai/save">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="redirect_to" value="/settings">
+
+    <div class="form-grid" style="margin-bottom: 14px;">
+      <div class="field" style="grid-column: 1 / -1;">
+        <label for="cfg-cloud-order">Thứ tự ưu tiên Fallback (cách nhau dấu phẩy)</label>
+        <input type="text" id="cfg-cloud-order" name="ai_provider_order" value="{{ cloud_ai_order }}"
+          placeholder="gemini,openai,claude,9router,openrouter,deepseek,grok,openai_compat,anthropic_compat">
+      </div>
+      <div class="field" style="grid-column: 1 / -1;">
+        <label for="cfg-cloud-preset">Điền nhanh Preset tương thích Javis OS (áp vào OpenAI Compatible / Claude Compatible)</label>
+        <select id="cfg-cloud-preset" onchange="(function(sel){var o=sel.options[sel.selectedIndex];if(!o||!o.dataset.base)return;var card=o.dataset.card;var b=document.getElementById('cloud-base-'+card);var m=document.getElementById('cloud-sel-'+card);var c=document.getElementById('cloud-cls-'+card);if(b)b.value=o.dataset.base;if(o.dataset.model){if(m)m.value=o.dataset.model;if(c)c.value=o.dataset.model;}})(this)">
+          <option value="">-- Chọn nhanh Preset (Kimi Code, GLM, Qwen, MiniMax, Mistral, NVIDIA...) --</option>
+          {% for pr in cloud_ai_presets %}
+          <option value="{{ pr.id }}" data-card="{{ pr.card }}" data-base="{{ pr.base }}" data-model="{{ pr.models[0] if pr.models else '' }}">
+            {{ pr.name }} ({{ 'Coding Plan' if pr.plan else 'API' }} · {{ pr.card }})
+          </option>
+          {% endfor %}
+        </select>
+      </div>
+    </div>
+
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px;">
+      {% for p in cloud_ai_providers %}
+      <article class="step-card" style="padding: 12px;">
+        <div class="inline-row" style="justify-content: space-between; margin-bottom: 8px;">
+          <label style="font-weight: 600; display: flex; align-items: center; gap: 6px; margin: 0;">
+            <input type="checkbox" name="enabled_{{ p.id }}" {% if p.enabled %}checked{% endif %}>
+            <span>{{ p.name }}</span>
+          </label>
+          {% if p.breaker %}
+          <span class="badge badge-danger">Tạm ngắt ({{ p.breaker.kind }})</span>
+          {% elif p.has_key %}
+          <span class="badge badge-ok">Đã lưu Key</span>
+          {% else %}
+          <span class="badge badge-neutral">Chưa cấu hình</span>
+          {% endif %}
+        </div>
+
+        <div class="field" style="margin-bottom: 6px;">
+          <label for="cloud-key-{{ p.id }}">API Key</label>
+          <input type="password" id="cloud-key-{{ p.id }}" name="api_key_{{ p.id }}"
+            placeholder="{{ '•••••••• (đã lưu — nhập mới nếu đổi)' if p.has_key else 'Dán API Key...' }}" autocomplete="off">
+        </div>
+        <div class="field" style="margin-bottom: 6px;">
+          <label for="cloud-base-{{ p.id }}">Base URL ({{ p.protocol }})</label>
+          <input type="text" id="cloud-base-{{ p.id }}" name="base_url_{{ p.id }}" value="{{ p.base_url }}" placeholder="https://...">
+        </div>
+        <div class="form-grid" style="gap: 6px;">
+          <div class="field">
+            <label for="cloud-cls-{{ p.id }}">Model Phân loại</label>
+            <input type="text" id="cloud-cls-{{ p.id }}" name="classify_model_{{ p.id }}" value="{{ p.classify_model }}">
+          </div>
+          <div class="field">
+            <label for="cloud-sel-{{ p.id }}">Model Tư vấn / Tool</label>
+            <input type="text" id="cloud-sel-{{ p.id }}" name="select_model_{{ p.id }}" value="{{ p.select_model }}">
+          </div>
+        </div>
+        <div class="inline-row" style="justify-content: space-between; margin-top: 8px; gap: 6px;">
+          <label style="font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 4px;">
+            <input type="checkbox" name="clear_key_{{ p.id }}"> Xoá key
+          </label>
+          <div class="inline-row" style="gap: 6px;">
+            <button type="submit" formaction="/api/settings/cloud-ai/test" name="provider_id" value="{{ p.id }}" class="btn btn-sm">Kiểm tra</button>
+            {% if p.breaker %}
+            <button type="submit" formaction="/api/settings/cloud-ai/reset-breaker" name="provider_id" value="{{ p.id }}" class="btn btn-sm">Mở lại thẻ</button>
+            {% endif %}
+          </div>
+        </div>
+      </article>
+      {% endfor %}
+    </div>
+
+    <div class="inline-row" style="justify-content: flex-end; margin-top: 14px;">
+      <button type="submit" class="btn btn-primary">Lưu cấu hình Cloud AI</button>
+    </div>
+  </form>
+</section>
+
+<!-- 6. Lộ trình tích hợp mở rộng -->
 <section class="card" style="border-style: dashed;" aria-labelledby="set-mockup-heading">
   <div class="card-header">
     <div>
-      <h2 id="set-mockup-heading" class="card-title">Tích hợp API Mở rộng (Mockup · Sắp ra mắt)</h2>
-      <p class="card-desc">Khung cấu hình chuẩn bị sẵn khi bạn muốn mở rộng sang Zalo OA, TikTok Shop và Proxy riêng
-        từng nick Sale.</p>
+      <h2 id="set-mockup-heading" class="card-title">Kênh Mở rộng &amp; Proxy</h2>
+      <p class="card-desc">Zalo OA, Zalo Cá nhân, Fanpage Messenger, TikTok và Pancake đã sẵn sàng tại Studio Kết nối.</p>
     </div>
-    <span class="badge badge-warn">Mockup · Đang phát triển</span>
+    <a href="/connections" class="btn btn-sm">Mở Studio Kết nối ↗</a>
   </div>
   <div class="cards-grid-3">
     <article class="step-card">
       <div class="step-head">
-        <span class="step-num">ZALO OA API</span>
-        <span class="badge badge-neutral">Sắp ra mắt</span>
+        <span class="step-num">ZALO OA &amp; CÁ NHÂN</span>
+        <span class="badge badge-ok">Đã tích hợp</span>
       </div>
-      <h3 class="step-title">Kết nối Zalo Official Account</h3>
-      <p class="step-body">Tự động nhận tin nhắn khách từ Zalo OA về chung Chatwoot và gửi báo giá đúng kho máy.</p>
+      <h3 class="step-title">Zalo OA v4 + Zalo Personal MCP</h3>
+      <p class="step-body">Nhận &amp; gửi 2 chiều Zalo OA (xoay vòng refresh token an toàn) và Zalo cá nhân qua QR.</p>
     </article>
     <article class="step-card">
       <div class="step-head">
-        <span class="step-num">TIKTOK SHOP</span>
-        <span class="badge badge-neutral">Sắp ra mắt</span>
+        <span class="step-num">TIKTOK / PANCAKE</span>
+        <span class="badge badge-ok">Đã tích hợp</span>
       </div>
-      <h3 class="step-title">Đồng bộ Chat &amp; Đơn TikTok</h3>
-      <p class="step-body">Trả lời tin nhắn hỏi cấu hình máy trên TikTok Shop và cập nhật tồn kho tự động.</p>
+      <h3 class="step-title">Đồng bộ Chat đa kênh</h3>
+      <p class="step-body">Hợp nhất Messenger Fanpage, TikTok Business, Pancake Hội thoại về chung Hộp chat CitiLap.</p>
     </article>
     <article class="step-card">
       <div class="step-head">
         <span class="step-num">PROXY MANAGER</span>
-        <span class="badge badge-neutral">Sắp ra mắt</span>
+        <span class="badge badge-neutral">Đang mở rộng</span>
       </div>
       <h3 class="step-title">Gán IP Proxy riêng từng nick Sale</h3>
       <p class="step-body">Mỗi nick Facebook Sale dùng 1 IP dân cư Việt Nam riêng biệt khi mở rộng lên 10–30 nick.</p>

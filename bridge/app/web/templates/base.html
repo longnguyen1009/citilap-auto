@@ -6,7 +6,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark">
   <title>{% block title %}CitiLap Auto{% endblock %}</title>
-  <link rel="stylesheet" href="/static/app.css">
+  <script>(function(){try{var t=localStorage.getItem('citilap.theme');if(t==='light'||t==='studio-dark'){document.documentElement.setAttribute('data-theme',t);var m=document.querySelector('meta[name="color-scheme"]');if(m)m.setAttribute('content',t==='light'?'light':'dark');}}catch(e){}})();</script>
+  <link rel="stylesheet" href="/static/app.css?v={{ static_version or '2' }}">
 </head>
 
 <body>
@@ -25,11 +26,11 @@
         </a>
 
         <nav class="rail-nav" aria-label="Điều hướng chính">
-          <div class="rail-group-label" aria-hidden="true">Hằng ngày</div>
+          <div class="rail-group-label" aria-hidden="true">Vận hành</div>
           <ul class="nav-list">
             <li>
               <a href="/" class="nav-link" {% if active_nav=='overview' %}aria-current="page" {% endif %}
-                title="Bước 0: Tổng quan &amp; Lộ trình bắt đầu nhanh">
+                title="Tổng quan &amp; Bảng điều hành">
                 <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
                   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M3 10.5 12 3l9 7.5"></path>
@@ -39,22 +40,8 @@
               </a>
             </li>
             <li>
-              <a href="/accounts" class="nav-link" {% if active_nav=='accounts' %}aria-current="page" {% endif %}
-                title="Bước 1: Tài khoản Sale &amp; Mở Chrome đăng nhập Facebook">
-                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
-                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path>
-                  <circle cx="9" cy="7" r="4"></circle>
-                  <path d="M22 21v-2a4 4 0 0 0-3-3.87"></path>
-                  <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
-                </svg>
-                <span class="nav-label">Tài khoản</span>
-                <span class="rail-badge">{{ nav_accounts_count or 5 }}</span>
-              </a>
-            </li>
-            <li>
               <a href="/leads" class="nav-link" {% if active_nav=='leads' %}aria-current="page" {% endif %}
-                title="Bước 2: Quét Group, duyệt &amp; gửi bình luận">
+                title="Quét Group Real-Time, lọc khách nét &amp; gửi bình luận">
                 <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
                   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <circle cx="12" cy="12" r="9"></circle>
@@ -62,14 +49,12 @@
                   <path d="M12 3v3M12 18v3M3 12h3M18 12h3"></path>
                 </svg>
                 <span class="nav-label">Săn khách</span>
-                {% if nav_pending_leads %}
-                <span class="rail-badge warn">{{ nav_pending_leads }}</span>
-                {% endif %}
+                <span id="rail-badge-leads" class="rail-badge warn" {% if not nav_pending_leads %}hidden{% endif %}>{{ nav_pending_leads or 0 }}</span>
               </a>
             </li>
             <li>
               <a href="/publish" class="nav-link" {% if active_nav=='publish' %}aria-current="page" {% endif %}
-                title="Bước 3: Tìm máy trong kho &amp; Đăng bài Group / Fanpage">
+                title="Tìm máy trong kho &amp; Đăng bài Group / Fanpage">
                 <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
                   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M12 20h9"></path>
@@ -80,19 +65,45 @@
             </li>
             <li>
               <a href="/inbox" class="nav-link" {% if active_nav=='inbox' %}aria-current="page" {% endif %}
-                title="Bước 4: Hộp chat Chatwoot &amp; Chốt đơn">
+                title="Hộp chat Omnichannel &amp; Chốt đơn">
                 <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
                   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
                 </svg>
                 <span class="nav-label">Hộp chat</span>
+                <span id="rail-badge-inbox" class="rail-badge warn" hidden>0</span>
               </a>
             </li>
           </ul>
 
           <div class="rail-divider" role="separator"></div>
-          <div class="rail-group-label" aria-hidden="true">Mở rộng</div>
+          <div class="rail-group-label" aria-hidden="true">Kênh &amp; AI</div>
           <ul class="nav-list">
+            <li>
+              <a href="/accounts" class="nav-link" {% if active_nav=='accounts' %}aria-current="page" {% endif %}
+                title="Tài khoản Sale &amp; Mở Chrome đăng nhập Facebook">
+                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path>
+                  <circle cx="9" cy="7" r="4"></circle>
+                  <path d="M22 21v-2a4 4 0 0 0-3-3.87"></path>
+                  <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+                </svg>
+                <span class="nav-label">Tài khoản</span>
+                <span id="rail-badge-accounts" class="rail-badge">{{ nav_accounts_count or 5 }}</span>
+              </a>
+            </li>
+            <li>
+              <a href="/connections" class="nav-link" {% if active_nav=='connections' %}aria-current="page" {% endif %}
+                title="Kết nối Meta (Fanpage, Messenger, Ads), Zalo &amp; Pancake">
+                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+                  <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+                </svg>
+                <span class="nav-label">Kết nối</span>
+              </a>
+            </li>
             <li>
               <a href="/ai-hub" class="nav-link" {% if active_nav=='ai_hub' %}aria-current="page" {% endif %}
                 title="Trung tâm AI Tự chủ &amp; AUTO Sale">
@@ -121,17 +132,6 @@
               </a>
             </li>
             <li>
-              <a href="/connections" class="nav-link" {% if active_nav=='connections' %}aria-current="page" {% endif %}
-                title="Kết nối Meta (Fanpage, Messenger, Ads), Zalo &amp; Pancake">
-                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
-                  stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
-                  <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
-                </svg>
-                <span class="nav-label">Kết nối</span>
-              </a>
-            </li>
-            <li>
               <a href="/settings" class="nav-link" {% if active_nav=='settings' %}aria-current="page" {% endif %}
                 title="Cài đặt App, API &amp; Key">
                 <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
@@ -152,9 +152,7 @@
                   <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
                 </svg>
                 <span class="nav-label">Hệ thống</span>
-                {% if nav_uncertain_count %}
-                <span class="rail-badge danger">{{ nav_uncertain_count }}</span>
-                {% endif %}
+                <span id="rail-badge-system" class="rail-badge danger" {% if not nav_uncertain_count %}hidden{% endif %}>{{ nav_uncertain_count or 0 }}</span>
               </a>
             </li>
           </ul>
@@ -173,12 +171,12 @@
               <span class="nav-label">Đăng xuất</span>
             </button>
           </form>
-          <div class="rail-version">v1.0.0</div>
+          <div class="rail-version">v2.0</div>
         </div>
     </aside>
 
     <div class="main-col">
-      <header class="topbar">
+      <header class="topbar" data-global-csrf="{{ csrf_token }}">
         <div class="topbar-left">
           <button type="button" id="mobile-menu-btn" class="btn btn-sm mobile-menu-btn" aria-controls="app-sidebar"
             aria-expanded="false">
@@ -186,19 +184,47 @@
           </button>
           <div>
             <h1 class="page-title">{% block page_title %}Tổng quan hệ thống{% endblock %}</h1>
-            <p class="page-subtitle">{% block page_subtitle %}CitiLap Auto — Tự động hóa bán hàng Laptop{% endblock %}
-            </p>
+            <p class="page-subtitle">{% block page_subtitle %}CitiLap Auto{% endblock %}</p>
           </div>
         </div>
 
         <div class="topbar-actions">
+          <button
+            type="button"
+            id="global-sync-pill"
+            class="rt-live-pill sync-pill-btn"
+            title="Đồng bộ tự động lịch sử 7 ngày gần nhất từ Meta, Pancake, Zalo, Chatwoot (bấm để đồng bộ lại ngay)"
+          >
+            <span id="global-sync-dot" class="live-dot" aria-hidden="true"></span>
+            <span id="global-sync-text">Đồng bộ 7 ngày</span>
+          </button>
+          <span id="global-rt-pill" class="rt-live-pill" title="Màn hình tự động cập nhật Real-Time">
+            <span id="global-rt-dot" class="live-dot active" aria-hidden="true"></span>
+            <span id="global-rt-text">Real-Time</span>
+          </span>
+          <button
+            type="button"
+            id="theme-toggle-btn"
+            class="btn btn-sm theme-toggle-btn"
+            aria-pressed="false"
+            title="Đổi giao diện Sáng / Tối (theo phong cách Javis OS)"
+            aria-label="Đổi giao diện Sáng / Tối"
+          >
+            <svg class="ic-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7Z"></path>
+            </svg>
+            <svg class="ic-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2M12 19.5v2M4.3 4.3l1.4 1.4M18.3 18.3l1.4 1.4M2.5 12h2M19.5 12h2M4.3 19.7l1.4-1.4M18.3 5.7l1.4-1.4"></path>
+            </svg>
+          </button>
           {% if stop_all %}
-          <span class="badge badge-danger">Đang tạm dừng gửi ra Facebook</span>
+          <span class="badge badge-danger">STOP_ALL</span>
           <button type="button" class="btn btn-ok btn-sm" data-open-dialog="stop-all-dialog">
-            Bật cho phép chạy
+            Bật chạy lại
           </button>
           {% else %}
-          <span class="badge badge-ok">Hệ thống đang hoạt động</span>
+          <span class="badge badge-ok">Đang chạy</span>
           <button type="button" class="btn btn-danger btn-sm" data-open-dialog="stop-all-dialog">
             Tạm dừng khẩn cấp
           </button>
@@ -206,7 +232,7 @@
         </div>
       </header>
 
-      <main class="content-wrap">
+      <main class="content-wrap {% block main_class %}{% endblock %}">
         {% if flash_msg %}
         <div class="alert alert-{{ flash_kind if flash_kind in ['ok', 'warn', 'danger', 'info'] else 'info' }}"
           role="status">
@@ -261,7 +287,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js" defer></script>
+  <script src="/static/app.js?v={{ static_version or '1' }}" defer></script>
 </body>
 
 </html>

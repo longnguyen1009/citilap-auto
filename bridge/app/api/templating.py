@@ -157,6 +157,18 @@ jinja_env.filters["vnd"] = format_vnd
 jinja_env.filters["humanize_error"] = humanize_task_error
 
 
+def _compute_static_version() -> str:
+    try:
+        mtimes = [
+            int((STATIC_DIR / fname).stat().st_mtime)
+            for fname in ("app.js", "app.css")
+            if (STATIC_DIR / fname).is_file()
+        ]
+        return str(max(mtimes)) if mtimes else "1"
+    except Exception:
+        return "1"
+
+
 def render_html(
     request: Request,
     template_name: str,
@@ -174,6 +186,7 @@ def render_html(
         "request": request,
         "active_nav": active_nav,
         "csrf_token": csrf_token or "",
+        "static_version": _compute_static_version(),
         "chatwoot_base_url": settings.chatwoot_base_url.rstrip("/"),
         "group_mode_labels": GROUP_MODE_LABELS,
         "messenger_mode_labels": MESSENGER_MODE_LABELS,

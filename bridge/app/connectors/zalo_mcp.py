@@ -16,9 +16,12 @@ Key Architectural Guarantees:
 from __future__ import annotations
 
 import base64
+from collections import deque
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import threading
@@ -26,6 +29,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from sqlalchemy.orm import Session
 
@@ -170,6 +174,467 @@ def parse_cli_json(stdout_text: str) -> Any:
             except ValueError:
                 continue
     return None
+
+
+# ==================== Live Push Token & Persistent MCP Stdio Pool (Javis OS parity) ====================
+
+_ZALO_PUSH_TOKEN: str = secrets.token_urlsafe(24)
+
+
+def get_zalo_push_token() -> str:
+    """Return the per-process bearer token expected on `POST /api/webhooks/zalo-push`."""
+    return _ZALO_PUSH_TOKEN
+
+
+def verify_zalo_push_token(authorization_header: str | None) -> bool:
+    """Fail-closed constant-time verification for `javis-zalo` live-push wake-ups."""
+    raw = str(authorization_header or "").strip()
+    if raw[:7].lower() != "bearer ":
+        return False
+    token = raw[7:].strip()
+    if not token or not _ZALO_PUSH_TOKEN:
+        return False
+    return hmac.compare_digest(token.encode("utf-8"), _ZALO_PUSH_TOKEN.encode("utf-8"))
+
+
+def build_zalo_mcp_start_argv() -> list[str] | None:
+    """Build `javis-zalo mcp start` argv (without `--json`, for persistent stdio MCP server)."""
+    head = npx_head_command()
+    if head is None:
+        return None
+    return [*head, "-y", "--prefer-offline", settings.zalo_cli_package, "mcp", "start"]
+
+
+def parse_mcp_tool_json(resp: dict[str, Any]) -> Any:
+    """Unwrap an MCP JSON-RPC `tools/call` response into parsed JSON or `{'text': ...}`."""
+    if not isinstance(resp, dict):
+        return None
+    if resp.get("error"):
+        err = resp["error"]
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        raise RuntimeError(str(msg or "MCP_TOOL_ERROR")[:300])
+    result = resp.get("result")
+    if not isinstance(result, dict):
+        return result
+    if result.get("isError"):
+        content = result.get("content") or []
+        parts = [
+            str(item.get("text") or "")
+            for item in content
+            if isinstance(item, dict) and item.get("text")
+        ]
+        raise RuntimeError((" ".join(parts).strip() or "MCP tool returned isError")[:300])
+    structured = result.get("structuredContent")
+    if isinstance(structured, (dict, list)):
+        return structured
+    content = result.get("content")
+    if isinstance(content, list):
+        chunks = [
+            str(item.get("text") or "").strip()
+            for item in content
+            if isinstance(item, dict) and item.get("text")
+        ]
+        joined = "\n".join(c for c in chunks if c).strip()
+        if not joined:
+            return {}
+        parsed = parse_cli_json(joined)
+        return parsed if parsed is not None else {"text": joined}
+    return result
+
+
+def _as_non_neg_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and value >= 0:
+        return int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+class ZaloMcpLiveClient:
+    """Persistent stdio JSON-RPC 2.0 client running `javis-zalo mcp start` for one Zalo account."""
+
+    def __init__(self, *, connection_id: str, home_dir: str, push_url: str) -> None:
+        self.connection_id = connection_id
+        self.home_dir = str(home_dir)
+        self.push_url = push_url
+        self.epoch = int(time.time() * 1000)
+        self._proc: subprocess.Popen[str] | None = None
+        self._io_lock = threading.Lock()
+        self._req_id = 0
+        self._initialized = False
+        self._stderr: deque[str] = deque(maxlen=40)
+        self._stderr_thread: threading.Thread | None = None
+        self.last_error = ""
+        self.since_seq = 0
+        self.thread_names: dict[str, str] = {}
+        self.thread_names_at = 0.0
+
+    def is_alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def pid(self) -> int | None:
+        return self._proc.pid if self.is_alive() and self._proc is not None else None
+
+    def _drain_stderr(self, proc: subprocess.Popen[str]) -> None:
+        try:
+            if proc.stderr is None:
+                return
+            for line in iter(proc.stderr.readline, ""):
+                clean = _ANSI_RE.sub("", line or "").strip()
+                if clean:
+                    self._stderr.append(clean[:300])
+        except Exception:
+            pass
+
+    def _start_process(self) -> None:
+        argv = build_zalo_mcp_start_argv()
+        if argv is None:
+            raise RuntimeError("Chưa cài Node.js 20+ (npx) trên máy chủ.")
+        unsafe = check_cmd_safety(argv)
+        if unsafe:
+            raise RuntimeError(unsafe)
+        env = dict(os.environ)
+        env["HOME"] = self.home_dir
+        env["USERPROFILE"] = self.home_dir
+        if self.push_url:
+            env["JAVIS_ZALO_PUSH_URL"] = self.push_url
+            env["JAVIS_ZALO_PUSH_TOKEN"] = get_zalo_push_token()
+
+        self._stderr.clear()
+        self._initialized = False
+        self._req_id = 0
+        self.since_seq = 0
+        self.epoch = int(time.time() * 1000)
+
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            env=env,
+            creationflags=_no_window_flags(),
+        )
+        self._proc = proc
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr,
+            args=(proc,),
+            name=f"zalo-mcp-err-{self.connection_id[-6:]}",
+            daemon=True,
+        )
+        self._stderr_thread.start()
+
+    def _send_line(self, payload: dict[str, Any]) -> None:
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            raise RuntimeError("Zalo MCP process exited")
+        raw = json.dumps(payload, ensure_ascii=False) + "\n"
+        proc.stdin.write(raw)
+        proc.stdin.flush()
+
+    def _read_response(self, expected_id: int, timeout: float = 25.0) -> dict[str, Any]:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            raise RuntimeError("Zalo MCP stdout unavailable")
+        result_box: dict[str, Any] = {}
+        err_box: list[BaseException] = []
+
+        def _reader() -> None:
+            try:
+                assert proc.stdout is not None
+                for raw_line in iter(proc.stdout.readline, ""):
+                    s = (raw_line or "").strip()
+                    if not s or not s.startswith("{"):
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict) and obj.get("id") == expected_id:
+                        result_box["msg"] = obj
+                        return
+            except BaseException as exc:  # noqa: BLE001
+                err_box.append(exc)
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        t.join(timeout=max(1.0, float(timeout)))
+        if err_box:
+            raise RuntimeError(f"MCP read error: {err_box[0]}")
+        if "msg" not in result_box:
+            tail = " | ".join(list(self._stderr)[-4:])
+            raise TimeoutError(f"Zalo MCP timeout after {timeout:.0f}s" + (f" ({tail[:160]})" if tail else ""))
+        return result_box["msg"]
+
+    def ensure_initialized(self) -> None:
+        with self._io_lock:
+            if not self.is_alive():
+                self._start_process()
+            if self._initialized:
+                return
+            self._req_id += 1
+            init_id = self._req_id
+            self._send_line(
+                {
+                    "jsonrpc": "2.0",
+                    "id": init_id,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "citilap-auto", "version": "2.0"},
+                    },
+                }
+            )
+            self._read_response(init_id, timeout=45.0)
+            self._send_line(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/initialized",
+                    "params": {},
+                }
+            )
+            self._initialized = True
+            self.last_error = ""
+
+    def call_tool(self, tool_name: str, arguments: dict[str, Any] | None = None, *, timeout: float = 25.0) -> Any:
+        try:
+            self.ensure_initialized()
+            with self._io_lock:
+                self._req_id += 1
+                req_id = self._req_id
+                self._send_line(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/call",
+                        "params": {
+                            "name": tool_name,
+                            "arguments": arguments or {},
+                        },
+                    }
+                )
+                resp = self._read_response(req_id, timeout=timeout)
+            return parse_mcp_tool_json(resp)
+        except Exception as exc:
+            self.last_error = str(exc)[:240]
+            if not self.is_alive():
+                self._initialized = False
+            raise
+
+    def close(self) -> None:
+        with self._io_lock:
+            proc = self._proc
+            self._proc = None
+            self._initialized = False
+            self.since_seq = 0
+        if proc is not None and proc.poll() is None:
+            try:
+                if not kill_process_tree(proc.pid):
+                    proc.terminate()
+            except Exception:
+                pass
+
+
+class ZaloMcpLivePool:
+    """Thread-safe pool keeping 1 persistent `javis-zalo mcp start` process per Zalo Personal account."""
+
+    THREAD_CACHE_TTL = 180.0
+    MAX_POLL_PAGES = 5
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._clients: dict[str, ZaloMcpLiveClient] = {}
+        self._push_stats: dict[str, dict[str, Any]] = {}
+
+    def _get_or_create_client(self, *, connection_id: str, home_dir: str, push_url: str) -> ZaloMcpLiveClient:
+        real_home = os.path.realpath(home_dir)
+        to_close: list[ZaloMcpLiveClient] = []
+        with self._lock:
+            # One Zalo account = ONE live WebSocket: close any other client claiming the same HOME
+            for cid, cl in list(self._clients.items()):
+                if cid != connection_id and os.path.realpath(cl.home_dir) == real_home:
+                    to_close.append(self._clients.pop(cid))
+            client = self._clients.get(connection_id)
+            if client is None or os.path.realpath(client.home_dir) != real_home:
+                if client is not None:
+                    to_close.append(client)
+                client = ZaloMcpLiveClient(connection_id=connection_id, home_dir=home_dir, push_url=push_url)
+                self._clients[connection_id] = client
+            elif push_url and not client.push_url:
+                client.push_url = push_url
+        for old in to_close:
+            old.close()
+        return client
+
+    def ensure_running(self, *, connection_id: str, home_dir: str, push_url: str = "") -> bool:
+        try:
+            client = self._get_or_create_client(connection_id=connection_id, home_dir=home_dir, push_url=push_url)
+            client.ensure_initialized()
+            return client.is_alive()
+        except Exception:
+            return False
+
+    def _refresh_thread_names(self, client: ZaloMcpLiveClient, *, force: bool = False) -> dict[str, str]:
+        now = time.time()
+        if not force and client.thread_names and (now - client.thread_names_at) < self.THREAD_CACHE_TTL:
+            return client.thread_names
+        try:
+            raw = client.call_tool("zalo_list_threads", {}, timeout=12.0)
+            rows = (
+                raw
+                if isinstance(raw, list)
+                else (raw.get("threads") or raw.get("data") or [] if isinstance(raw, dict) else [])
+            )
+            mapping: dict[str, str] = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                tid = str(row.get("threadId") or row.get("thread_id") or row.get("id") or "").strip()
+                tname = str(row.get("name") or row.get("dName") or row.get("title") or "").strip()
+                if tid and tname:
+                    mapping[tid] = tname[:160]
+            if mapping:
+                client.thread_names = mapping
+                client.thread_names_at = now
+        except Exception:
+            pass
+        return client.thread_names
+
+    def poll_messages(self, *, connection_id: str, home_dir: str, push_url: str = "") -> dict[str, Any]:
+        client = self._get_or_create_client(connection_id=connection_id, home_dir=home_dir, push_url=push_url)
+        client.ensure_initialized()
+        all_items: list[dict[str, Any]] = []
+        since = client.since_seq
+        epoch_before = client.epoch
+
+        for _ in range(self.MAX_POLL_PAGES):
+            args: dict[str, Any] = {"limit": 100}
+            if since > 0:
+                args["since"] = since
+            data = client.call_tool("zalo_get_messages", args, timeout=20.0)
+            if since > 0 and client.epoch != epoch_before:
+                since = 0
+                epoch_before = client.epoch
+                data = client.call_tool("zalo_get_messages", {"limit": 100}, timeout=20.0)
+
+            batch = (
+                data
+                if isinstance(data, list)
+                else (data.get("messages") or data.get("data") or [] if isinstance(data, dict) else [])
+            )
+            dict_batch = [m for m in batch if isinstance(m, dict)]
+            all_items.extend(dict_batch)
+
+            next_cursor = None
+            has_more = False
+            if isinstance(data, dict):
+                next_cursor = _as_non_neg_int(data.get("cursor"))
+                if next_cursor is None:
+                    next_cursor = _as_non_neg_int(data.get("nextCursor"))
+                has_more = bool(data.get("hasMore"))
+
+            if next_cursor is not None:
+                client.since_seq = next_cursor
+                if not (has_more and dict_batch and next_cursor > since):
+                    break
+                since = next_cursor
+            else:
+                break
+
+        if all_items:
+            tmap = self._refresh_thread_names(client)
+            missing_name = any(
+                not (m.get("threadName") or m.get("senderName") or m.get("dName"))
+                and str(m.get("threadId") or m.get("thread_id") or "").strip() not in tmap
+                for m in all_items
+            )
+            if missing_name:
+                tmap = self._refresh_thread_names(client, force=True)
+            for m in all_items:
+                tid = str(m.get("threadId") or m.get("thread_id") or "").strip()
+                if tid and tid in tmap and not m.get("threadName"):
+                    m["threadName"] = tmap[tid]
+
+        return {"ok": True, "messages": all_items, "alive": client.is_alive(), "since_seq": client.since_seq}
+
+    def send_message_live(
+        self,
+        *,
+        connection_id: str,
+        home_dir: str,
+        thread_id: str,
+        message: str,
+        thread_type: int = 0,
+        push_url: str = "",
+    ) -> dict[str, Any]:
+        client = self._get_or_create_client(connection_id=connection_id, home_dir=home_dir, push_url=push_url)
+        data = client.call_tool(
+            "zalo_send_message",
+            {
+                "threadId": str(thread_id),
+                "message": str(message),
+                "type": 1 if int(thread_type) == 1 else 0,
+            },
+            timeout=20.0,
+        )
+        return {"ok": True, "data": data}
+
+    def mark_push_received(self, connection_id: str, payload: dict[str, Any] | None = None) -> None:
+        cid = str(connection_id or "").strip()
+        if not cid:
+            return
+        with self._lock:
+            st = self._push_stats.setdefault(cid, {"seq": 0})
+            st["seq"] = int(st.get("seq") or 0) + 1
+            st["last_push_at"] = time.time()
+            if isinstance(payload, dict):
+                st["events"] = payload.get("events") or []
+                if isinstance(payload.get("connected"), bool):
+                    st["connected"] = payload["connected"]
+
+    def get_status(self, connection_id: str) -> dict[str, Any]:
+        cid = str(connection_id or "").strip()
+        with self._lock:
+            cl = self._clients.get(cid)
+            pst = dict(self._push_stats.get(cid) or {})
+        return {
+            "alive": bool(cl and cl.is_alive()),
+            "pid": cl.pid() if cl else None,
+            "last_error": cl.last_error if cl else "",
+            "last_push_at": pst.get("last_push_at"),
+            "push_seq": int(pst.get("seq") or 0),
+            "push_active": bool(pst.get("last_push_at")) and bool(cl and cl.is_alive()),
+        }
+
+    def stop_connection(self, connection_id: str) -> None:
+        cid = str(connection_id or "").strip()
+        with self._lock:
+            cl = self._clients.pop(cid, None)
+            self._push_stats.pop(cid, None)
+        if cl is not None:
+            cl.close()
+
+    def stop_all(self) -> None:
+        with self._lock:
+            clients = list(self._clients.values())
+            self._clients.clear()
+            self._push_stats.clear()
+        for cl in clients:
+            cl.close()
+
+
+zalo_live_pool = ZaloMcpLivePool()
+
+
+def build_zalo_push_url(connection_id: str) -> str:
+    """Build local `POST /api/webhooks/zalo-push?conn=...` callback URL for `javis-zalo`."""
+    return f"http://127.0.0.1:{int(settings.server_port)}/api/webhooks/zalo-push?conn={quote(connection_id, safe='')}"
 
 
 def interpret_zalo_cli_result(rc: int | None, stdout: str | None, stderr: str) -> tuple[bool, Any, str]:
@@ -336,6 +801,82 @@ def _sweep_expired_qr_sessions() -> None:
             _qr_sessions.pop(sid, None)
 
 
+def _read_qr_png_from_folder(home_dir: str) -> str:
+    base = Path(str(home_dir or "")) / ".zalo-agent-cli"
+    candidates = [base / "qr.png"]
+    if base.is_dir():
+        for fp in sorted(base.glob("qr*.png")):
+            if fp not in candidates:
+                candidates.append(fp)
+    for fp in candidates:
+        if fp.is_file():
+            try:
+                raw = fp.read_bytes()
+                if len(raw) > 64:
+                    encoded = base64.b64encode(raw).decode("ascii")
+                    return f"data:image/png;base64,{encoded}"
+            except OSError:
+                pass
+    return ""
+
+
+def _qr_stderr_tail(sess: dict[str, Any]) -> str:
+    buf = sess.get("stderr_tail")
+    if isinstance(buf, deque):
+        text = "".join(str(x) for x in buf).strip()
+        return _ANSI_RE.sub("", text)[-240:]
+    return ""
+
+
+def _qr_drain_stderr_worker(sess: dict[str, Any]) -> None:
+    proc = sess.get("proc")
+    if proc is None or proc.stderr is None:
+        return
+    buf: deque[str] = sess.setdefault("stderr_tail", deque(maxlen=40))
+    try:
+        for line in iter(proc.stderr.readline, ""):
+            if line:
+                buf.append(line)
+    except Exception:
+        pass
+
+
+def _qr_watch_folder_worker(sid: str) -> None:
+    """Poll the isolated session folder as a fallback when CLI stdout JSON lines are delayed (Javis OS #2238)."""
+    saved_seen_at: float | None = None
+    while True:
+        with _qr_lock:
+            sess = _qr_sessions.get(sid)
+            if not sess or sess.get("state") in ("done", "error"):
+                return
+            home_dir = str(sess.get("home") or "")
+            cur_qr = str(sess.get("qr") or "")
+            proc = sess.get("proc")
+
+        if not cur_qr and home_dir:
+            qr_url = _read_qr_png_from_folder(home_dir)
+            if qr_url:
+                with _qr_lock:
+                    s2 = _qr_sessions.get(sid)
+                    if s2 and s2.get("state") == "starting":
+                        s2["state"] = "qr"
+                        s2["qr"] = qr_url
+
+        if home_dir:
+            ids = read_zalo_own_ids(home_dir)
+            if ids:
+                if saved_seen_at is None:
+                    saved_seen_at = time.time()
+                # Grace period (3s) so stdout JSON with displayName arrives first if it's about to
+                if time.time() - saved_seen_at >= 3.0 or (proc is not None and proc.poll() is not None):
+                    _finalize_qr_login(sid, {"ownId": sorted(ids)[0]})
+                    return
+
+        if proc is not None and proc.poll() is not None:
+            return
+        time.sleep(1.0)
+
+
 def _qr_reader_worker(sid: str) -> None:
     with _qr_lock:
         sess = _qr_sessions.get(sid)
@@ -389,29 +930,30 @@ def _qr_reader_worker(sid: str) -> None:
         with _qr_lock:
             dup_flag = bool(sess.get("duplicate"))
             cur_state = str(sess.get("state") or "")
+            if sess.get("qr"):
+                got_qr = True
         if dup_flag:
             cancel_zalo_qr_login(sid, keep_state=True)
-            shutil.rmtree(str(sess["home"]), ignore_errors=True)
         elif cur_state not in ("done", "error"):
-            if rc == 0 and got_qr:
+            if rc == 0 and (got_qr or read_zalo_own_ids(str(sess["home"]))):
                 _finalize_qr_login(sid, {})
             else:
-                err_tail = ""
-                try:
-                    if proc.stderr is not None:
-                        err_tail = (proc.stderr.read() or "")[-300:]
-                except Exception:
-                    pass
+                err_tail = _qr_stderr_tail(sess)
                 with _qr_lock:
                     sess["state"] = "error"
-                    sess["error"] = "Đăng nhập Zalo chưa hoàn tất" + (f" (exit {rc}): {err_tail}" if rc else "")
+                    sess["error"] = "Đăng nhập Zalo chưa hoàn tất" + (f" (exit {rc})" if rc else "") + (f": {err_tail}" if err_tail else "")
+        with _qr_lock:
+            final_state = str(sess.get("state") or "")
+        if final_state != "done":
+            # Javis OS #2238: never leave unused/duplicate/failed session folders on disk
+            shutil.rmtree(str(sess["home"]), ignore_errors=True)
 
 
 def _finalize_qr_login(sid: str, obj: dict[str, Any]) -> None:
     with _qr_lock:
         sess = _qr_sessions.get(sid)
-    if not sess:
-        return
+        if not sess or sess.get("state") == "done":
+            return
     own_id = str(obj.get("ownId") or obj.get("own_id") or "").strip()
     display = str(
         obj.get("displayName") or obj.get("display_name") or obj.get("name") or sess.get("label") or own_id or "Zalo Sale"
@@ -424,6 +966,8 @@ def _finalize_qr_login(sid: str, obj: dict[str, Any]) -> None:
             own_id=own_id,
         )
     with _qr_lock:
+        if sess.get("state") == "done":
+            return
         if res.get("ok"):
             sess["state"] = "done"
             sess["label"] = res["label"]
@@ -440,15 +984,39 @@ def _qr_watchdog_worker(sid: str) -> None:
         sess = _qr_sessions.get(sid)
         should_expire = bool(sess and sess.get("state") in ("starting", "qr"))
         if should_expire and sess is not None:
+            if sess.get("state") == "qr":
+                sess["error"] = "Mã QR Zalo đã hết hạn (3 phút). Bấm thử lại để tạo mã mới."
+            else:
+                tail = _qr_stderr_tail(sess)
+                sess["error"] = (
+                    "Sau 3 phút Zalo vẫn chưa gửi mã QR. Kiểm tra kết nối mạng rồi bấm thử lại."
+                    + (f" ({tail})" if tail else "")
+                )
             sess["state"] = "error"
-            sess["error"] = "Mã QR Zalo đã hết hạn (3 phút). Bấm thử lại để tạo mã mới."
     if should_expire:
         cancel_zalo_qr_login(sid, keep_state=True)
 
 
 def start_zalo_qr_login(*, label: str = "") -> dict[str, Any]:
-    """Start an isolated `javis-zalo login --json` QR scan session."""
+    """Start an isolated `javis-zalo login --json` QR scan session (reusing an active pending session)."""
     _sweep_expired_qr_sessions()
+    with _qr_lock:
+        for existing_sid, existing in list(_qr_sessions.items()):
+            proc_ex = existing.get("proc")
+            if (
+                existing.get("state") in ("starting", "qr")
+                and proc_ex is not None
+                and proc_ex.poll() is None
+            ):
+                if (label or "").strip():
+                    existing["label"] = label.strip()
+                return {
+                    "ok": True,
+                    "sid": existing_sid,
+                    "state": str(existing.get("state") or "starting"),
+                    "qr": str(existing.get("qr") or ""),
+                    "reused": True,
+                }
     head = npx_head_command()
     if head is None:
         return {
@@ -478,10 +1046,11 @@ def start_zalo_qr_login(*, label: str = "") -> dict[str, Any]:
             creationflags=_no_window_flags(),
         )
     except OSError as exc:
+        shutil.rmtree(home, ignore_errors=True)
         return {"ok": False, "error": f"Không khởi chạy được tiến trình javis-zalo: {exc}"}
 
     with _qr_lock:
-        _qr_sessions[sid] = {
+        sess_obj: dict[str, Any] = {
             "state": "starting",
             "qr": "",
             "label": (label or "").strip(),
@@ -491,8 +1060,12 @@ def start_zalo_qr_login(*, label: str = "") -> dict[str, Any]:
             "proc": proc,
             "home": str(home),
             "ts": time.time(),
+            "stderr_tail": deque(maxlen=40),
         }
+        _qr_sessions[sid] = sess_obj
     threading.Thread(target=_qr_reader_worker, args=(sid,), name=f"zalo-qr-{sid}", daemon=True).start()
+    threading.Thread(target=_qr_watch_folder_worker, args=(sid,), name=f"zalo-qr-dir-{sid}", daemon=True).start()
+    threading.Thread(target=_qr_drain_stderr_worker, args=(sess_obj,), name=f"zalo-qr-err-{sid}", daemon=True).start()
     threading.Thread(target=_qr_watchdog_worker, args=(sid,), name=f"zalo-qr-wd-{sid}", daemon=True).start()
     return {"ok": True, "sid": sid, "state": "starting"}
 
@@ -531,6 +1104,55 @@ def cancel_zalo_qr_login(sid: str, *, keep_state: bool = False) -> dict[str, Any
                 sess["state"] = "error"
                 sess["error"] = sess.get("error") or "Đã hủy phiên quét QR."
     return {"ok": True}
+
+
+def zalo_resolve_thread_by_name_safe(
+    threads: list[dict[str, Any]],
+    query_name: str,
+) -> dict[str, Any]:
+    """
+    Safe Zalo thread name matching (adapted from Javis OS 0.689.6 / javis-zalo 1.15.0+):
+    Classifies matches as `exact`, `word`, or `partial` so messaging "Quý" never accidentally
+    picks "Quỳnh". Sends only when there is a single unambiguous safe match.
+    """
+    q = re.sub(r"\s+", " ", (query_name or "").strip().lower())
+    if not q:
+        return {"ok": False, "ambiguous": False, "match": None, "candidates": [], "error": "EMPTY_QUERY_NAME"}
+
+    exact: list[dict[str, Any]] = []
+    word: list[dict[str, Any]] = []
+    partial: list[dict[str, Any]] = []
+    word_re = re.compile(rf"(?<!\w){re.escape(q)}(?!\w)", re.IGNORECASE)
+
+    for t in threads:
+        if not isinstance(t, dict):
+            continue
+        tid = str(t.get("threadId") or t.get("thread_id") or t.get("id") or "").strip()
+        name = re.sub(r"\s+", " ", str(t.get("name") or t.get("dName") or t.get("title") or "").strip())
+        if not tid or not name:
+            continue
+        low = name.lower()
+        row = {"thread_id": tid, "name": name, "type": t.get("type", 0)}
+        if low == q:
+            exact.append({**row, "match_kind": "exact"})
+        elif word_re.search(name):
+            word.append({**row, "match_kind": "word"})
+        elif q in low:
+            partial.append({**row, "match_kind": "partial"})
+
+    if len(exact) == 1:
+        return {"ok": True, "ambiguous": False, "match": exact[0], "candidates": exact}
+    if len(exact) > 1:
+        return {"ok": False, "ambiguous": True, "match": None, "candidates": exact, "error": "AMBIGUOUS_EXACT_MATCH"}
+    if len(word) == 1 and not partial:
+        return {"ok": True, "ambiguous": False, "match": word[0], "candidates": word}
+    if len(word) == 1:
+        return {"ok": True, "ambiguous": False, "match": word[0], "candidates": word + partial}
+    if len(word) > 1:
+        return {"ok": False, "ambiguous": True, "match": None, "candidates": word, "error": "AMBIGUOUS_WORD_MATCH"}
+    if partial:
+        return {"ok": False, "ambiguous": True, "match": None, "candidates": partial, "error": "PARTIAL_MATCH_REQUIRES_CONFIRMATION"}
+    return {"ok": False, "ambiguous": False, "match": None, "candidates": [], "error": "NO_THREAD_MATCH"}
 
 
 # ==================== Zalo CLI Execution, Inbox Sync & Safe Sending ====================
@@ -627,6 +1249,78 @@ def zalo_list_threads(db: Session, *, connection_id: str | None = None) -> dict[
     return {"ok": True, "connection_id": conn.id, "label": conn.label, "threads": threads}
 
 
+def _coerce_valid_zalo_msg_id(val: Any) -> str:
+    if isinstance(val, bool):
+        return ""
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, str):
+        return val.strip()
+    return ""
+
+
+def _payload_signals_uncertain_or_error(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if data.get("uncertain") is True or data.get("ok") is False or bool(data.get("error")):
+        return True
+    for key in ("data", "message"):
+        sub = data.get(key)
+        if isinstance(sub, dict) and (
+            sub.get("uncertain") is True or sub.get("ok") is False or bool(sub.get("error"))
+        ):
+            return True
+    return False
+
+
+def _extract_zalo_cli_msg_id(data: Any) -> str:
+    if isinstance(data, dict):
+        for k in ("msgId", "msg_id", "messageId", "message_id", "id"):
+            mid = _coerce_valid_zalo_msg_id(data.get(k))
+            if mid:
+                return mid
+        sub = data.get("data") or data.get("message")
+        if isinstance(sub, dict):
+            for k in ("msgId", "msg_id", "messageId", "message_id", "id"):
+                mid = _coerce_valid_zalo_msg_id(sub.get(k))
+                if mid:
+                    return mid
+    return ""
+
+
+def _is_zalo_timeout_error(cli_err: str) -> bool:
+    low = (cli_err or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "timeout",
+            "timed out",
+            "etimedout",
+            "giây chưa xong",
+            "quá thời gian",
+            "hết thời gian chờ",
+        )
+    )
+
+
+def _is_zalo_cli_uncertain_error(cli_err: str) -> bool:
+    if _is_zalo_timeout_error(cli_err):
+        return True
+    low = (cli_err or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "không trả dữ liệu json",
+            "econnreset",
+            "socket hang up",
+            "connection reset",
+            "broken pipe",
+            "remoteprotocolerror",
+            "read error",
+        )
+    )
+
+
 def zalo_send_message(
     db: Session,
     *,
@@ -634,8 +1328,16 @@ def zalo_send_message(
     message: str,
     thread_type: int = 0,
     connection_id: str | None = None,
+    sender_origin: str = "AI",
 ) -> dict[str, Any]:
-    """Send a Zalo message via `javis-zalo` (strictly enforces STOP_ALL & Account.stop_flag)."""
+    """Send a Zalo message via `javis-zalo` (strictly enforces STOP_ALL & Account.stop_flag).
+
+    The send is noted in the Zalo Sent Ledger first (Javis OS #1775) so its own-account echo is never mistaken
+    for the Sale typing on the phone (which would flip the chat to HUMAN_ACTIVE and cancel AI work).
+    Ambiguous outcomes fail closed with `uncertain=True`, never fall back to a second transport,
+    and keep the ledger entry so a late echo from a possible remote delivery is still absorbed.
+    """
+    from app.connectors import zalo_sent_ledger
     if is_stop_all_enabled(db):
         return {"ok": False, "error": "STOP_ALL_ACTIVE", "blocked_by_stop_all": True}
     conn, err = _resolve_zalo_conn(db, connection_id)
@@ -654,15 +1356,405 @@ def zalo_send_message(
         return {"ok": False, "error": "Thiếu thread_id hoặc nội dung tin nhắn."}
 
     t_type = "1" if int(thread_type) == 1 else "0"
+    ledger_entry = zalo_sent_ledger.note(conn.id, clean_tid, text=clean_msg, origin=sender_origin)
+
+    if settings.ai_provider_mode != "heuristic_fallback":
+        try:
+            live_res = zalo_live_pool.send_message_live(
+                connection_id=conn.id,
+                home_dir=conn.home_dir,
+                thread_id=clean_tid,
+                message=clean_msg,
+                thread_type=int(t_type),
+                push_url=build_zalo_push_url(conn.id),
+            )
+        except TimeoutError:
+            return {
+                "ok": False,
+                "uncertain": True,
+                "connection_id": conn.id,
+                "error": "ZALO_LIVE_SEND_TIMEOUT",
+            }
+        except Exception:
+            return {
+                "ok": False,
+                "uncertain": True,
+                "connection_id": conn.id,
+                "error": "ZALO_LIVE_SEND_UNCERTAIN",
+            }
+
+        if not isinstance(live_res, dict) or live_res.get("ok") is not True or live_res.get("uncertain") is True:
+            return {
+                "ok": False,
+                "uncertain": True,
+                "connection_id": conn.id,
+                "error": "ZALO_LIVE_SEND_UNCERTAIN",
+            }
+
+        data = live_res.get("data")
+        if _payload_signals_uncertain_or_error(data):
+            return {
+                "ok": False,
+                "uncertain": True,
+                "connection_id": conn.id,
+                "error": "ZALO_LIVE_SEND_UNCERTAIN",
+            }
+        sent_mid = _extract_zalo_cli_msg_id(data)
+        if not sent_mid:
+            return {
+                "ok": False,
+                "uncertain": True,
+                "connection_id": conn.id,
+                "error": "ZALO_LIVE_SEND_UNCONFIRMED",
+            }
+        zalo_sent_ledger.confirm(ledger_entry, sent_mid)
+        return {
+            "ok": True,
+            "connection_id": conn.id,
+            "thread_id": clean_tid,
+            "message_id": sent_mid,
+            "result": data,
+        }
+
+    try:
+        ok, data, cli_err = run_zalo_cli_command(
+            conn.home_dir,
+            ["msg", "send"],
+            positionals=[clean_tid, clean_msg],
+            options=["-t", t_type],
+        )
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return {
+            "ok": False,
+            "uncertain": True,
+            "connection_id": conn.id,
+            "error": "ZALO_CLI_SEND_TIMEOUT",
+        }
+    except Exception:
+        return {
+            "ok": False,
+            "uncertain": True,
+            "connection_id": conn.id,
+            "error": "ZALO_CLI_SEND_UNCERTAIN",
+        }
+
+    if not ok:
+        if (isinstance(data, dict) and data.get("uncertain") is True) or _is_zalo_cli_uncertain_error(cli_err):
+            return {
+                "ok": False,
+                "uncertain": True,
+                "connection_id": conn.id,
+                "error": "ZALO_CLI_SEND_TIMEOUT" if _is_zalo_timeout_error(cli_err) else "ZALO_CLI_SEND_UNCERTAIN",
+            }
+        zalo_sent_ledger.forget(ledger_entry)
+        return {"ok": False, "uncertain": False, "connection_id": conn.id, "error": cli_err}
+
+    if _payload_signals_uncertain_or_error(data):
+        return {
+            "ok": False,
+            "uncertain": True,
+            "connection_id": conn.id,
+            "error": "ZALO_CLI_SEND_UNCERTAIN",
+        }
+    sent_mid = _extract_zalo_cli_msg_id(data)
+    if not sent_mid:
+        return {
+            "ok": False,
+            "uncertain": True,
+            "connection_id": conn.id,
+            "error": "ZALO_CLI_SEND_UNCONFIRMED",
+        }
+    zalo_sent_ledger.confirm(ledger_entry, sent_mid)
+    return {
+        "ok": True,
+        "connection_id": conn.id,
+        "thread_id": clean_tid,
+        "message_id": sent_mid,
+        "result": data,
+    }
+
+
+def zalo_send_image(
+    db: Session,
+    *,
+    thread_id: str,
+    image_path: str | Path,
+    caption: str = "",
+    thread_type: int = 0,
+    connection_id: str | None = None,
+    sender_origin: str = "AI",
+) -> dict[str, Any]:
+    """
+    Ported from Javis OS `zalo_personal_channel.py`:
+    Send a local image file to a Zalo conversation via `javis-zalo msg send-image`
+    (fail-closed: never falls back to a second send attempt after error/timeout/ambiguous output).
+    """
+    if is_stop_all_enabled(db):
+        return {"ok": False, "error": "STOP_ALL_ACTIVE", "blocked_by_stop_all": True}
+    conn, err = _resolve_zalo_conn(db, connection_id)
+    if err or conn is None or not conn.home_dir:
+        return {"ok": False, "error": err or "Thiếu thư mục phiên Zalo."}
+    if conn.perm_level == "readonly":
+        return {"ok": False, "error": "CONNECTION_READONLY"}
+    if conn.account_id:
+        acc = db.get(Account, conn.account_id)
+        if acc is not None and (acc.stop_flag or acc.status != AccountStatus.ACTIVE.value):
+            return {"ok": False, "error": f"ACCOUNT_INACTIVE_OR_STOPPED:{acc.id}"}
+
+    clean_tid = thread_id.strip()
+    fpath = Path(str(image_path))
+    if not clean_tid or not fpath.is_file():
+        return {"ok": False, "error": "Thiếu thread_id hoặc tệp ảnh đính kèm không tồn tại."}
+
+    from app.connectors import zalo_sent_ledger
+
+    t_type = "1" if int(thread_type) == 1 else "0"
+    ledger_entry = zalo_sent_ledger.note(
+        conn.id, clean_tid, text=caption.strip()[:1000], media=1, origin=sender_origin
+    )
+    opts = ["-t", t_type]
+    if caption.strip():
+        opts.extend(["-m", caption.strip()[:1000]])
+    try:
+        ok, data, cli_err = run_zalo_cli_command(
+            conn.home_dir,
+            ["msg", "send-image"],
+            positionals=[clean_tid, str(fpath)],
+            options=opts,
+        )
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return {
+            "ok": False,
+            "uncertain": True,
+            "connection_id": conn.id,
+            "error": "ZALO_IMAGE_SEND_TIMEOUT",
+        }
+    except Exception:
+        return {
+            "ok": False,
+            "uncertain": True,
+            "connection_id": conn.id,
+            "error": "ZALO_IMAGE_SEND_UNCERTAIN",
+        }
+
+    if not ok:
+        if (isinstance(data, dict) and data.get("uncertain") is True) or _is_zalo_cli_uncertain_error(cli_err):
+            return {
+                "ok": False,
+                "uncertain": True,
+                "connection_id": conn.id,
+                "error": "ZALO_IMAGE_SEND_TIMEOUT" if _is_zalo_timeout_error(cli_err) else "ZALO_IMAGE_SEND_UNCERTAIN",
+            }
+        zalo_sent_ledger.forget(ledger_entry)
+        return {"ok": False, "uncertain": False, "connection_id": conn.id, "error": cli_err}
+
+    if _payload_signals_uncertain_or_error(data):
+        return {
+            "ok": False,
+            "uncertain": True,
+            "connection_id": conn.id,
+            "error": "ZALO_IMAGE_SEND_UNCERTAIN",
+        }
+    sent_mid = _extract_zalo_cli_msg_id(data)
+    if not sent_mid:
+        return {
+            "ok": False,
+            "uncertain": True,
+            "connection_id": conn.id,
+            "error": "ZALO_IMAGE_SEND_UNCONFIRMED",
+        }
+    zalo_sent_ledger.confirm(ledger_entry, sent_mid)
+    return {
+        "ok": True,
+        "connection_id": conn.id,
+        "thread_id": clean_tid,
+        "message_id": sent_mid,
+        "result": data,
+    }
+
+
+def zalo_rename_thread(
+    db: Session,
+    *,
+    thread_id: str,
+    name: str,
+    is_group: bool = False,
+    connection_id: str | None = None,
+) -> dict[str, Any]:
+    """
+    Ported from Javis OS `channels/zalo_personal.py` (`rename`):
+    Rename a Zalo group (`group rename`) or set a friend's alias (`friend alias`) via `javis-zalo`,
+    and mirror the new name onto the local Inbox Conversation row if present.
+    """
+    if is_stop_all_enabled(db):
+        return {"ok": False, "error": "STOP_ALL_ACTIVE", "blocked_by_stop_all": True}
+    conn, err = _resolve_zalo_conn(db, connection_id)
+    if err or conn is None or not conn.home_dir:
+        return {"ok": False, "error": err or "Thiếu thư mục phiên Zalo."}
+    if conn.perm_level == "readonly":
+        return {"ok": False, "error": "CONNECTION_READONLY"}
+    if conn.account_id:
+        acc = db.get(Account, conn.account_id)
+        if acc is not None and (acc.stop_flag or acc.status != AccountStatus.ACTIVE.value):
+            return {"ok": False, "error": f"ACCOUNT_INACTIVE_OR_STOPPED:{acc.id}"}
+
+    clean_tid = (thread_id or "").strip()
+    clean_name = re.sub(r"\s+", " ", (name or "")).strip()[:120]
+    if not clean_tid or not clean_name:
+        return {"ok": False, "error": "Thiếu thread_id hoặc tên mới."}
+
+    cmd = ["group", "rename"] if is_group else ["friend", "alias"]
     ok, data, cli_err = run_zalo_cli_command(
         conn.home_dir,
-        ["msg", "send"],
-        positionals=[clean_tid, clean_msg],
-        options=["-t", t_type],
+        cmd,
+        positionals=[clean_tid, clean_name],
     )
     if not ok:
         return {"ok": False, "connection_id": conn.id, "error": cli_err}
-    return {"ok": True, "connection_id": conn.id, "thread_id": clean_tid, "result": data}
+
+    ext_thread = f"zalo:{conn.id}:{clean_tid}"
+    conv = (
+        db.query(Conversation)
+        .filter(
+            Conversation.channel_type == ChannelType.ZALO.value,
+            Conversation.external_thread_id == ext_thread,
+        )
+        .first()
+    )
+    if conv is not None:
+        conv.customer_name = clean_name[:200]
+        db.commit()
+
+    return {
+        "ok": True,
+        "connection_id": conn.id,
+        "thread_id": clean_tid,
+        "name": clean_name,
+        "is_group": bool(is_group),
+        "result": data,
+    }
+
+
+def _parse_zalo_item_timestamp(item: dict[str, Any]):
+    from datetime import UTC, datetime
+
+    for k in ("ts", "timestamp", "createdAt", "created_at", "time"):
+        raw = item.get(k)
+        if raw is None or raw == "":
+            continue
+        try:
+            fval = float(raw)
+            if fval > 1e12:
+                fval = fval / 1000.0
+            if fval > 946684800:  # >= year 2000
+                return datetime.fromtimestamp(fval, tz=UTC)
+        except (TypeError, ValueError, OverflowError, OSError):
+            if isinstance(raw, str):
+                try:
+                    dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+                    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+                except (ValueError, OverflowError):
+                    continue
+    return utcnow()
+
+
+def _format_zalo_item_content(item: dict[str, Any]) -> tuple[str, str, bool]:
+    """
+    Ported from Javis OS `zalo_personal_channel.chuan_hoa_tin`:
+    Extract text caption AND safe HTTPS image/file attachments so captionless Zalo photos are never dropped!
+    Returns `(formatted_text, raw_caption, has_attachments)`.
+    """
+    from app.connectors.meta_graph import sanitize_safe_https_attachment_url
+    from app.connectors.zalo_content import (
+        E2EE_PLACEHOLDER,
+        describe_raw_kind,
+        is_e2ee_ciphertext,
+        location_of,
+        location_text,
+        raw_zalo_kind,
+    )
+
+    # Javis OS 0.708.2 (issue #2216): a shared location is a customer message the AI must see (delivery quotes).
+    loc = location_of(item)
+    if loc is not None:
+        loc_line = location_text(loc)
+        return loc_line, loc_line, False
+
+    raw_content = item.get("content")
+    raw_caption = ""
+    att_lines: list[str] = []
+
+    if isinstance(raw_content, dict):
+        raw_caption = str(raw_content.get("title") or raw_content.get("description") or raw_content.get("text") or "").strip()
+        raw_img = str(raw_content.get("href") or raw_content.get("hd") or raw_content.get("thumb") or raw_content.get("url") or "").strip()
+        safe_u = sanitize_safe_https_attachment_url(raw_img)
+        msg_type = str(item.get("msgType") or item.get("type") or "").lower()
+        if "sticker" in msg_type:
+            att_lines.append("[Sticker từ Zalo]")
+        elif safe_u:
+            if "photo" in msg_type or "image" in msg_type or safe_u.lower().split("?", 1)[0].endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")) or "zdn.vn" in safe_u.lower():
+                att_lines.append(f"[Ảnh đính kèm: Ảnh Zalo]({safe_u})")
+            else:
+                att_lines.append(f"[Tệp đính kèm]({safe_u})")
+    else:
+        raw_caption = str(raw_content if raw_content is not None else (item.get("text") or item.get("message") or "")).strip()
+
+    # Javis OS zalo_e2ee: Signal ciphertext from an end-to-end encrypted chat -> placeholder, never an AI question.
+    if raw_caption and is_e2ee_ciphertext(raw_caption):
+        return E2EE_PLACEHOLDER, "", False
+    # A flattened `[chat.sticker: {...}]` data line is not something the customer typed.
+    raw_kind = raw_zalo_kind(raw_caption)
+    if raw_kind:
+        att_lines.append(describe_raw_kind(raw_kind))
+        raw_caption = ""
+
+    for img_key in ("imageUrl", "image_url", "photoUrl", "thumb"):
+        u_cand = str(item.get(img_key) or "").strip()
+        if u_cand:
+            safe_img = sanitize_safe_https_attachment_url(u_cand)
+            if safe_img:
+                tag = f"[Ảnh đính kèm: Ảnh Zalo]({safe_img})"
+                if tag not in att_lines:
+                    att_lines.append(tag)
+                break
+
+    att_obj = item.get("attachment")
+    if isinstance(att_obj, dict):
+        safe_att = sanitize_safe_https_attachment_url(str(att_obj.get("url") or att_obj.get("href") or "").strip())
+        if safe_att:
+            att_name = str(att_obj.get("name") or "Tệp Zalo").strip()[:80]
+            if safe_att.lower().split("?", 1)[0].endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")):
+                tag = f"[Ảnh đính kèm: {att_name}]({safe_att})"
+            else:
+                tag = f"[Tệp đính kèm]({safe_att})"
+            if tag not in att_lines:
+                att_lines.append(tag)
+
+    msg_type_low = str(item.get("msgType") or item.get("type") or "").lower()
+    if "sticker" in msg_type_low and raw_caption and raw_caption.startswith("[") and raw_caption.endswith("]"):
+        raw_caption = ""
+        if "[Sticker từ Zalo]" not in att_lines:
+            att_lines.append("[Sticker từ Zalo]")
+    if not raw_caption and not att_lines:
+        if "sticker" in msg_type_low:
+            att_lines.append("[Sticker từ Zalo]")
+        elif "voice" in msg_type_low or "audio" in msg_type_low:
+            att_lines.append("[Tin nhắn thoại từ Zalo]")
+        elif "photo" in msg_type_low or "image" in msg_type_low:
+            att_lines.append("[Ảnh đính kèm từ Zalo]")
+
+    # If raw_caption itself is just a bare zdn.vn image URL, convert it into an image attachment tag
+    if raw_caption and not att_lines and raw_caption.startswith("https://"):
+        safe_bare = sanitize_safe_https_attachment_url(raw_caption)
+        if safe_bare and (
+            safe_bare.lower().split("?", 1)[0].endswith((".jpg", ".jpeg", ".png", ".webp", ".gif"))
+            or "zdn.vn" in safe_bare.lower()
+        ):
+            att_lines.append(f"[Ảnh đính kèm: Ảnh Zalo]({safe_bare})")
+            raw_caption = ""
+
+    parts = ([raw_caption] if raw_caption else []) + att_lines
+    return "\n".join(parts).strip(), raw_caption, bool(att_lines)
 
 
 def sync_zalo_messages_to_inbox(
@@ -675,6 +1767,18 @@ def sync_zalo_messages_to_inbox(
     Import Zalo messages (either fetched live via `javis-zalo` or passed directly for tests/push)
     idempotently into CitiLap `Conversation` (`ChannelType.ZALO`) + `Message` + `CustomerProfile`.
     """
+    from app.autosale.inbox_pro import (
+        clear_conversation_ai_draft,
+        find_matching_recent_outbound_message,
+        get_account_yield_minutes,
+        is_likely_channel_auto_greeting,
+        mark_conversation_read,
+        mark_conversation_unread,
+        record_human_yield_window,
+        trigger_ai_for_inbound_conversation,
+    )
+    from app.core.models import Task, TaskOrigin, TaskStatus
+
     conn = db.get(ExternalConnection, connection_id)
     if conn is None or conn.connector_type != "zalo_personal":
         return {"ok": False, "error": f"ZALO_CONNECTION_NOT_FOUND:{connection_id}"}
@@ -686,27 +1790,34 @@ def sync_zalo_messages_to_inbox(
     else:
         if not conn.home_dir:
             return {"ok": False, "error": "Thiếu thư mục phiên Zalo."}
-        ok, data, cli_err = run_zalo_cli_command(conn.home_dir, ["msg", "list"])
-        if not ok:
-            return {"ok": False, "error": cli_err}
-        if isinstance(data, list):
-            items = [x for x in data if isinstance(x, dict)]
-        elif isinstance(data, dict):
-            raw_list = data.get("messages") or data.get("data") or []
-            items = [x for x in raw_list if isinstance(x, dict)]
-        else:
-            items = []
+        if settings.ai_provider_mode == "heuristic_fallback":
+            return {"ok": True, "connection_id": conn.id, "imported_messages": 0, "skipped_offline": True}
+        try:
+            poll_res = zalo_live_pool.poll_messages(
+                connection_id=conn.id,
+                home_dir=conn.home_dir,
+                push_url=build_zalo_push_url(conn.id),
+            )
+            items = [x for x in (poll_res.get("messages") or []) if isinstance(x, dict)]
+        except Exception as exc:
+            return {"ok": False, "connection_id": conn.id, "error": f"Lỗi đọc Zalo Live MCP: {str(exc)[:240]}"}
 
     imported = 0
     touched_convs: set[str] = set()
+    latest_customer_text_by_conv: dict[str, str] = {}
     for item in items:
         tid = str(item.get("threadId") or item.get("thread_id") or "").strip()
         mid = str(item.get("msgId") or item.get("msg_id") or item.get("id") or "").strip()
-        text = str(item.get("content") or item.get("text") or item.get("message") or "").strip()
+        text, raw_caption, has_attachments = _format_zalo_item_content(item)
         if not tid or not mid or not text:
             continue
         is_self = bool(item.get("isSelf") or item.get("is_self"))
-        sender_name = str(item.get("senderName") or item.get("dName") or item.get("threadName") or f"Khách Zalo {tid[-6:]}").strip()
+        msg_ts = _parse_zalo_item_timestamp(item)
+        if is_self:
+            # Javis OS #1971: an own message carries the SALE's name in senderName; the customer is the thread.
+            sender_name = str(item.get("threadName") or item.get("thread_name") or f"Khách Zalo {tid[-6:]}").strip()
+        else:
+            sender_name = str(item.get("senderName") or item.get("dName") or item.get("threadName") or f"Khách Zalo {tid[-6:]}").strip()
 
         ext_thread = f"zalo:{conn.id}:{tid}"
         conv = (
@@ -719,6 +1830,13 @@ def sync_zalo_messages_to_inbox(
             .first()
         )
         if conv is None:
+            acc_obj = db.get(Account, acc_id)
+            init_ho = HandoffState.HUMAN_ACTIVE.value
+            if not is_self and acc_obj is not None:
+                if acc_obj.messenger_mode == MessengerMode.AI_AUTO.value:
+                    init_ho = HandoffState.AI_AUTO.value
+                elif acc_obj.messenger_mode == MessengerMode.AI_DRAFT.value:
+                    init_ho = HandoffState.AI_DRAFT.value
             conv = Conversation(
                 id=f"conv_zalo_{uuid.uuid4().hex[:10]}",
                 channel_type=ChannelType.ZALO.value,
@@ -726,7 +1844,7 @@ def sync_zalo_messages_to_inbox(
                 external_thread_id=ext_thread,
                 customer_name=sender_name[:200],
                 source_tag=f"src:zalo:{conn.id}",
-                handoff_state=HandoffState.HUMAN_ACTIVE.value,
+                handoff_state=init_ho,
                 handoff_version=1,
                 context_version=1,
                 sync_state=SyncState.READY.value,
@@ -734,6 +1852,12 @@ def sync_zalo_messages_to_inbox(
             )
             db.add(conv)
             db.flush()
+        elif (
+            sender_name
+            and not sender_name.startswith("Khách Zalo ")
+            and (not conv.customer_name or conv.customer_name.startswith("Khách Zalo "))
+        ):
+            conv.customer_name = sender_name[:200]
 
         exists = (
             db.query(Message)
@@ -744,7 +1868,65 @@ def sync_zalo_messages_to_inbox(
             )
             .first()
         )
+        matched_own_echo: Message | None = None
+        if exists is None and is_self:
+            matched_own_echo = find_matching_recent_outbound_message(
+                db,
+                conversation_id=conv.id,
+                content_text=text,
+                remote_msg_id=mid,
+            )
+            if matched_own_echo is not None:
+                if str(matched_own_echo.external_msg_id or "").startswith(("m_hum_ui_", "m_ai_", "zalo_sent_")):
+                    matched_own_echo.external_msg_id = mid[:128]
+                exists = matched_own_echo
+
+        ledger_hit: dict[str, Any] | None = None
+        if is_self and exists is None and matched_own_echo is None:
+            # Javis OS #1775: echo of something CitiLap itself sent (AI reply, AI Director tool, follow-up,
+            # Closing-Suite greeting) that arrived before/without a local Message row, or came back cut/tagged.
+            from app.connectors import zalo_sent_ledger
+
+            ledger_hit = zalo_sent_ledger.take(
+                conn.id,
+                tid,
+                text=raw_caption or text,
+                message_id=mid,
+                is_media=has_attachments and not raw_caption,
+            )
+
+        # Only an AI-origin ledger echo skips the takeover; a HUMAN-origin send keeps the conservative behaviour.
+        if is_self and exists is None and matched_own_echo is None and (ledger_hit is None or ledger_hit.get("origin") != "AI"):
+            # Owner/Sale sent directly from Zalo phone/desktop app -> apply takeover or Javis yield cooldown
+            yield_min = get_account_yield_minutes(db, acc_id)
+            if yield_min < 0:
+                conv.handoff_state = HandoffState.HUMAN_ACTIVE.value
+                conv.takeover_acked_at = utcnow()
+            elif yield_min > 0 and not is_likely_channel_auto_greeting(db, conv.id, echo_timestamp=msg_ts):
+                record_human_yield_window(db, conv.id, minutes=yield_min, now_utc=utcnow(), commit=False)
+            conv.handoff_version = (conv.handoff_version or 1) + 1
+            for pending_ai in (
+                db.query(Task)
+                .filter(
+                    Task.conversation_id == conv.id,
+                    Task.origin == TaskOrigin.AI.value,
+                    Task.status.in_([TaskStatus.PENDING.value, TaskStatus.LEASED.value]),
+                )
+                .all()
+            ):
+                pending_ai.status = TaskStatus.CANCELLED_STALE.value
+                pending_ai.error_message = "Cancelled by external Zalo phone/app reply"
+            clear_conversation_ai_draft(db, conv.id, commit=False)
+            mark_conversation_read(db, conv.id, commit=False)
+            latest_customer_text_by_conv.pop(conv.id, None)
+
         if exists is None:
+            if ledger_hit is not None:
+                own_origin = (
+                    SenderOrigin.AI.value if ledger_hit.get("origin") == "AI" else SenderOrigin.HUMAN_CHATWOOT.value
+                )
+            else:
+                own_origin = SenderOrigin.HUMAN_CHATWOOT.value
             db.add(
                 Message(
                     id=f"msg_zalo_{uuid.uuid4().hex[:10]}",
@@ -752,21 +1934,66 @@ def sync_zalo_messages_to_inbox(
                     channel_type=ChannelType.ZALO.value,
                     account_id=acc_id,
                     external_msg_id=mid,
-                    sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if is_self else SenderOrigin.CUSTOMER.value,
+                    sender_origin=own_origin if is_self else SenderOrigin.CUSTOMER.value,
+                    source_id="zalo_ledger_echo" if ledger_hit is not None else None,
                     content_text=text,
-                    created_at=utcnow(),
+                    created_at=msg_ts,
                 )
             )
             conv.context_version = (conv.context_version or 1) + 1
             db.flush()
             imported += 1
             touched_convs.add(conv.id)
+            if not is_self:
+                from app.autosale.closing_suite import capture_customer_phones_from_text
+
+                mark_conversation_unread(db, conv.id, increment=True, commit=False)
+                if has_attachments:
+                    latest_customer_text_by_conv.pop(conv.id, None)
+                elif raw_caption:
+                    latest_customer_text_by_conv[conv.id] = raw_caption
+                if raw_caption:
+                    capture_customer_phones_from_text(
+                        db,
+                        text=raw_caption,
+                        conversation_id=conv.id,
+                        channel_type=ChannelType.ZALO.value,
+                        customer_name=conv.customer_name or "",
+                        source_label=f"Zalo {conn.label}",
+                        account_id=acc_id,
+                        commit=False,
+                    )
+        elif is_self:
+            latest_customer_text_by_conv.pop(conv.id, None)
 
     for conv_id in touched_convs:
         refresh_customer_profile(db, conversation_id=conv_id)
 
     conn.last_synced_at = utcnow()
     db.commit()
+
+    for cid, cust_txt in latest_customer_text_by_conv.items():
+        try:
+            trigger_ai_for_inbound_conversation(db, conversation_id=cid, customer_text=cust_txt, commit=True)
+        except Exception:
+            pass
+
+    if raw_messages is None and settings.chatwoot_api_access_token.strip():
+        from app.transport.chatwoot import sync_single_conversation_to_chatwoot
+
+        for conv_id in touched_convs:
+            conv_row = db.get(Conversation, conv_id)
+            if conv_row is not None:
+                try:
+                    sync_single_conversation_to_chatwoot(db, conv_row)
+                except Exception:
+                    pass
+
+    if imported > 0:
+        from app.core.realtime_bus import publish_inbox_event
+
+        publish_inbox_event(source="zalo_personal", imported=imported)
+
     return {
         "ok": True,
         "connection_id": conn.id,

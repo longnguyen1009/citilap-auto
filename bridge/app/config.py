@@ -19,14 +19,23 @@ class Settings(BaseSettings):
     # Database
     database_url: str = "sqlite:///./citilap_bridge.db"
 
-    # AI / 9Router / Dify
-    ai_provider_mode: str = "direct_9router"  # direct_9router | dify_workflow | heuristic_fallback
+    # AI / 9Router / Cloud AI Multi-Provider / Dify
+    ai_provider_mode: str = "direct_9router"  # direct_9router | cloud_ai | dify_workflow | heuristic_fallback
     ninerouter_base_url: str = "http://127.0.0.1:20128/v1"
     ninerouter_api_key: str = "internal_9router_key"
     ninerouter_classify_model: str = "gemini-2.5-flash"
     ninerouter_select_model: str = "gpt-4o-mini"
     ninerouter_fallback_model: str = "deepseek-chat"
     ai_timeout_seconds: float = 25.0
+
+    # Cloud AI Multi-Provider Gateway (adapted from Javis OS provider_presets & model_routing)
+    gemini_api_key: str = ""
+    openai_api_key: str = ""
+    anthropic_api_key: str = ""
+    openrouter_api_key: str = ""
+    deepseek_api_key: str = ""
+    xai_api_key: str = ""
+    ai_provider_order: str = "gemini,openai,claude,9router,openrouter,deepseek,grok"
 
     dify_base_url: str = "http://127.0.0.1:5001/v1"
     dify_workflow_api_key: str = "app-dify-workflow-secret"
@@ -60,9 +69,17 @@ class Settings(BaseSettings):
 
     # Meta Pages API
     meta_graph_api_version: str = "v19.0"
+    meta_app_id: str = ""
     meta_page_id: str = ""
     meta_page_access_token: str = ""
     meta_app_secret: str = ""
+
+    # Zalo OA & TikTok Business Messaging OAuth (Option C 1-click Connectors)
+    server_port: int = Field(default=8080, ge=1, le=65535)
+    zalo_oa_app_id: str = ""
+    zalo_oa_app_secret: str = ""
+    tiktok_client_key: str = ""
+    tiktok_client_secret: str = ""
 
     # Telegram Notify
     telegram_bot_token: str = ""
@@ -116,9 +133,25 @@ class Settings(BaseSettings):
     connectors_state_dir: str = str(Path(__file__).resolve().parents[2] / "data" / "connectors")
     meta_webhook_verify_token: str = "citilap_meta_verify_token"
     meta_oauth_public_base_url: str = ""
-    zalo_cli_package: str = "https://codeload.github.com/blogminhquy/javis-zalo/tar.gz/refs/tags/v1.14.0"
+    # Javis OS 0.708.1 pins javis-zalo v1.16.0 (group photos readable again, safe name-only matching from 1.15.0).
+    zalo_cli_package: str = "https://codeload.github.com/blogminhquy/javis-zalo/tar.gz/refs/tags/v1.16.0"
     pancake_api_base_url: str = "https://pages.fm/api"
     pancake_webhook_secret: str = ""
+    connector_sync_interval_seconds: int = Field(default=2, ge=1, le=300)
+    auto_omnichannel_sync_enabled: bool = True
+
+    # Unified Startup Sync & Distributed Realtime (Docker Postgres + Redis 7)
+    redis_url: str = ""
+    sync_history_lookback_days: int = Field(default=7, ge=1, le=90)
+    auto_sync_on_startup: bool = True
+    offline_test_mode: bool = False
+
+    # Cloudflare R2 Object Storage (Optional S3-compatible CDN for Media Library & VietQR images)
+    r2_account_id: str = ""
+    r2_access_key_id: str = ""
+    r2_secret_access_key: str = ""
+    r2_bucket_name: str = ""
+    r2_public_base_url: str = ""
 
     @model_validator(mode="after")
     def _resolve_repo_relative_paths(self) -> "Settings":

@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
+import httpx
 from sqlalchemy import inspect, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -24,6 +25,8 @@ from app.config import settings
 from app.core.engine import (
     FairnessScheduler,
     acquire_account_lock,
+    authorize_dispatch,
+    complete_task_dispatch,
     is_stop_all_enabled,
     lease_next_task,
     release_account_lock,
@@ -34,10 +37,16 @@ from app.core.models import (
     AuditLog,
     AutomationJobState,
     ChannelType,
+    Conversation,
+    ExternalConnection,
     FacebookGroup,
     GroupMode,
     MessengerMode,
+    PublishPlan,
+    PublishPlanStatus,
+    SystemFlag,
     Task,
+    TaskOrigin,
     TaskStatus,
     TaskType,
     utcnow,
@@ -49,6 +58,38 @@ from app.transport.playwright_facebook import (
     PersonalMessengerAdapter,
     PersonalMessengerTier,
 )
+
+
+def _extract_task_external_thread_id(session: Session, task: Task) -> str:
+    try:
+        payload = json.loads(task.payload_json or "{}")
+    except json.JSONDecodeError:
+        payload = {}
+    if isinstance(payload, dict):
+        ext = str(payload.get("external_thread_id") or "").strip()
+        if ext:
+            return ext
+    if task.conversation_id:
+        conv = session.get(Conversation, task.conversation_id)
+        if conv is not None and conv.external_thread_id:
+            return str(conv.external_thread_id).strip()
+    return ""
+
+
+def is_connector_outbound_target(
+    *,
+    channel_type: str | None,
+    account_id: str | None,
+    external_thread_id: str | None = None,
+) -> bool:
+    """Return True when an outbound MESSENGER_SEND target routes to an API connector."""
+    if channel_type == ChannelType.ZALO.value:
+        return True
+    ext_tid = str(external_thread_id or "").strip()
+    if ext_tid.startswith(("meta_msg:", "meta_cmt:", "pancake:")):
+        return True
+    acc_id = str(account_id or "")
+    return acc_id.startswith(("acc_meta_", "acc_pancake_"))
 
 
 class AccountWorkerOrchestrator:
@@ -201,11 +242,31 @@ class AccountWorkerOrchestrator:
                         "ai_actions": poll_res.get("ai_actions") or [],
                     }
 
-                # Run 1 Group scan slice if Group mode allows scanning (Round-Robin across all assigned groups)
-                if acc.group_mode in (
-                    GroupMode.SHADOW.value,
-                    GroupMode.AI_DRAFT.value,
-                    GroupMode.AI_AUTO.value,
+                # Run 1 Group scan slice if Group mode allows scanning OR if there is an unverified Group PublishPlan
+                unverified_plan_group_ids = {
+                    row[0]
+                    for row in session.query(PublishPlan.target_id)
+                    .filter(
+                        PublishPlan.account_id == account_id,
+                        PublishPlan.target_type == "GROUP",
+                        PublishPlan.status.in_(
+                            [
+                                PublishPlanStatus.SUBMITTED.value,
+                                PublishPlanStatus.PENDING_APPROVAL.value,
+                            ]
+                        ),
+                    )
+                    .all()
+                    if row[0]
+                }
+                if (
+                    acc.group_mode
+                    in (
+                        GroupMode.SHADOW.value,
+                        GroupMode.AI_DRAFT.value,
+                        GroupMode.AI_AUTO.value,
+                    )
+                    or unverified_plan_group_ids
                 ):
                     assigned_groups = (
                         session.query(FacebookGroup)
@@ -242,7 +303,8 @@ class AccountWorkerOrchestrator:
                                 idx_cand = (start_cur + offset) % len(assigned_groups)
                                 cand = assigned_groups[idx_cand]
                                 last_scan = self._group_last_scanned_mono.get((account_id, cand.id), 0.0)
-                                if min_scan_gap <= 0 or (now_mono - last_scan) >= min_scan_gap:
+                                eff_gap = 15.0 if (cand.id in unverified_plan_group_ids and is_real_pw_page) else min_scan_gap
+                                if eff_gap <= 0 or (now_mono - last_scan) >= eff_gap:
                                     grp = cand
                                     self._group_rr_cursor[account_id] = (idx_cand + 1) % len(assigned_groups)
                                     self._group_last_scanned_mono[(account_id, cand.id)] = now_mono
@@ -314,6 +376,32 @@ class AccountWorkerOrchestrator:
                 "ok": ok,
                 "account_id": account_id,
                 "action": "EXECUTED_PAGE_POST",
+                "task_id": task.id,
+                "detail": detail,
+            }
+
+        if task.type == TaskType.MESSENGER_SEND.value and is_connector_outbound_target(
+            channel_type=acc.channel_type,
+            account_id=acc.id,
+            external_thread_id=_extract_task_external_thread_id(session, task),
+        ):
+            ok, detail = self._execute_connector_outbound_task(
+                session,
+                acc=acc,
+                task=task,
+                worker_id=wid,
+                task_lease_generation=leased.lease_generation,
+                account_lock_generation=lock.lock_generation,
+            )
+            self.scheduler.record_slice(
+                account_id,
+                TaskType.MESSENGER_SEND.value,
+                max(0.1, time.perf_counter() - t0),
+            )
+            return {
+                "ok": ok,
+                "account_id": account_id,
+                "action": "EXECUTED_CONNECTOR_REPLY",
                 "task_id": task.id,
                 "detail": detail,
             }
@@ -431,6 +519,1104 @@ class AccountWorkerOrchestrator:
             "action": f"UNSUPPORTED_TASK_TYPE:{task.type}",
             "task_id": task.id,
         }
+
+    def _execute_connector_outbound_task(
+        self,
+        session: Session,
+        *,
+        acc: Account,
+        task: Task,
+        worker_id: str,
+        task_lease_generation: int,
+        account_lock_generation: int,
+    ) -> tuple[bool, str]:
+        is_ai_task = bool(task.origin == TaskOrigin.AI.value and task.conversation_id)
+        conv_id_for_ai = str(task.conversation_id or "")
+        if is_ai_task and conv_id_for_ai:
+            from app.core.realtime_bus import set_conversation_ai_activity
+
+            set_conversation_ai_activity(
+                conv_id_for_ai,
+                phase="thinking",
+                label="AI đang suy nghĩ & kiểm tra kho sẵn + hàng sắp về...",
+            )
+        try:
+            ok, detail = self._execute_connector_outbound_task_impl(
+                session,
+                acc=acc,
+                task=task,
+                worker_id=worker_id,
+                task_lease_generation=task_lease_generation,
+                account_lock_generation=account_lock_generation,
+            )
+        except Exception as exc:
+            if is_ai_task and conv_id_for_ai:
+                from app.autosale.inbox_pro import humanize_ai_failure_reason
+                from app.brain.customer_profiles import record_ai_consultation_thought
+                from app.core.realtime_bus import set_conversation_ai_activity
+
+                err_d = f"WORKER_EXCEPTION:{type(exc).__name__}"
+                human_err = humanize_ai_failure_reason(err_d)
+                set_conversation_ai_activity(
+                    conv_id_for_ai,
+                    phase="blocked",
+                    level="error",
+                    label=human_err,
+                    detail=err_d,
+                )
+                try:
+                    record_ai_consultation_thought(
+                        session,
+                        conversation_id=conv_id_for_ai,
+                        paused_reason=human_err,
+                    )
+                except Exception:
+                    pass
+            raise
+
+        if is_ai_task and conv_id_for_ai:
+            from app.autosale.inbox_pro import humanize_ai_failure_reason
+            from app.brain.customer_profiles import record_ai_consultation_thought
+            from app.core.realtime_bus import (
+                clear_conversation_ai_activity,
+                set_conversation_ai_activity,
+            )
+
+            try:
+                payload_after = json.loads(task.payload_json or "{}")
+                if not isinstance(payload_after, dict):
+                    payload_after = {}
+            except Exception:
+                payload_after = {}
+            thought_after = str(payload_after.get("_ai_thought_summary") or "").strip()
+            updated_ctx_after = str(payload_after.get("_ai_updated_context") or "").strip()
+            paused_after = str(payload_after.get("_ai_paused_reason") or "").strip()
+            reply_prev = str(payload_after.get("text") or "").strip()[:160]
+            try:
+                skus_after = payload_after.get("_ai_thought_skus")
+                if not isinstance(skus_after, list):
+                    skus_after = json.loads(task.referenced_skus_json or "[]")
+            except Exception:
+                skus_after = []
+
+            upper_d = str(detail or "").upper()
+            if ok:
+                clear_conversation_ai_activity(conv_id_for_ai, emit_event=True)
+                try:
+                    record_ai_consultation_thought(
+                        session,
+                        conversation_id=conv_id_for_ai,
+                        thought_summary=thought_after,
+                        updated_context=updated_ctx_after,
+                        referenced_skus=skus_after,
+                        reply_preview=reply_prev,
+                    )
+                except Exception:
+                    pass
+            elif any(tok in upper_d for tok in ("HANDOFF_NO_LONGER_AI_AUTO", "HUMAN_ACTIVE")):
+                clear_conversation_ai_activity(conv_id_for_ai, emit_event=True)
+            else:
+                human_err = paused_after or humanize_ai_failure_reason(str(detail or ""))
+                set_conversation_ai_activity(
+                    conv_id_for_ai,
+                    phase="blocked",
+                    level="error",
+                    label=human_err,
+                    detail=str(detail or "")[:240],
+                )
+                try:
+                    record_ai_consultation_thought(
+                        session,
+                        conversation_id=conv_id_for_ai,
+                        thought_summary=thought_after,
+                        updated_context=updated_ctx_after,
+                        referenced_skus=skus_after,
+                        paused_reason=human_err,
+                    )
+                except Exception:
+                    pass
+        return ok, detail
+
+    def _execute_connector_outbound_task_impl(
+        self,
+        session: Session,
+        *,
+        acc: Account,
+        task: Task,
+        worker_id: str,
+        task_lease_generation: int,
+        account_lock_generation: int,
+    ) -> tuple[bool, str]:
+        """
+        Execute a bridged outbound reply task (`MESSENGER_SEND`) for API connectors (`ZALO` & `PANCAKE`)
+        without requiring a Playwright Chrome window:
+        - Synthesizes deferred AI reply if `task.origin == AI` and only `customer_text` is set.
+        - Validates `authorize_dispatch` (fencing + catalog validator + `HUMAN_ACTIVE` guard).
+        - Dispatches via `zalo_send_message` or `pancake_reply_conversation`.
+        """
+        try:
+            payload = json.loads(task.payload_json or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
+        except Exception:
+            payload = {}
+
+        conv = session.get(Conversation, task.conversation_id) if task.conversation_id else None
+        msg_text = str(payload.get("text") or "").strip()
+        ext_thread = str(payload.get("external_thread_id") or (conv.external_thread_id if conv else "") or "").strip()
+
+        if not msg_text and task.origin == TaskOrigin.AI.value and str(payload.get("customer_text") or "").strip():
+            from app.ai.client import StatelessAIOrchestrator
+            from app.content.guardrail import get_allowed_template_ids, render_and_validate_ai_output
+
+            from app.core.models import HandoffState, Message
+
+            def _handoff_ai_failure(reason_str: str) -> tuple[bool, str]:
+                task.status = TaskStatus.CANCELLED_STALE.value
+                task.error_message = reason_str[:240]
+                if task.conversation_id:
+                    fresh_conv = session.execute(
+                        select(Conversation)
+                        .where(Conversation.id == task.conversation_id)
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    ).scalar_one_or_none()
+                    if fresh_conv is not None:
+                        hv_ok = (
+                            task.expected_handoff_v is None
+                            or fresh_conv.handoff_version == task.expected_handoff_v
+                        )
+                        cv_ok = (
+                            task.expected_context_v is None
+                            or fresh_conv.context_version == task.expected_context_v
+                        )
+                        if (
+                            fresh_conv.handoff_state == HandoffState.AI_AUTO.value
+                            and hv_ok
+                            and cv_ok
+                        ):
+                            from app.autosale.inbox_pro import clear_conversation_ai_draft, mark_conversation_unread
+
+                            fresh_conv.handoff_state = HandoffState.WAITING_HUMAN.value
+                            fresh_conv.handoff_version = (fresh_conv.handoff_version or 1) + 1
+                            clear_conversation_ai_draft(session, fresh_conv.id, commit=False)
+                            mark_conversation_unread(session, fresh_conv.id, increment=False, manual=True, commit=False)
+                            for other_ai in (
+                                session.query(Task)
+                                .filter(
+                                    Task.conversation_id == fresh_conv.id,
+                                    Task.id != task.id,
+                                    Task.origin == TaskOrigin.AI.value,
+                                    Task.status.in_([TaskStatus.PENDING.value, TaskStatus.LEASED.value]),
+                                )
+                                .all()
+                            ):
+                                other_ai.status = TaskStatus.CANCELLED_STALE.value
+                                other_ai.error_message = f"Cancelled after AI failure handoff:{reason_str}"[:240]
+                session.commit()
+                return False, reason_str
+
+            persona_id = acc.persona_id or "sale_1"
+            src_customer_text = str(payload.get("customer_text") or "").strip()
+            chat_tpls = get_allowed_template_ids(session, persona_id=persona_id, task_type="chat")
+            eff_type = "chat" if chat_tpls else "comment"
+            allowed_tpls = (
+                chat_tpls if eff_type == "chat" else get_allowed_template_ids(session, persona_id=persona_id, task_type="comment")
+            )
+            history_turns: list[str] = []
+            living_cust_mem: dict[str, Any] | None = None
+            if conv is not None:
+                from app.autosale.inbox_pro import (
+                    build_conversation_history_with_profile,
+                    build_living_customer_memory,
+                )
+
+                recent_msgs = (
+                    session.query(Message)
+                    .filter(Message.conversation_id == conv.id)
+                    .order_by(Message.created_at.desc())
+                    .limit(24)
+                    .all()
+                )
+                history_turns = build_conversation_history_with_profile(session, conv.id, recent_msgs)
+                living_cust_mem = build_living_customer_memory(session, conv)
+            ai_orch = StatelessAIOrchestrator()
+            if settings.ai_provider_mode in ("direct_9router", "cloud_ai"):
+                try:
+                    ok_auto, auto_out, auto_info = ai_orch.execute_autonomous_chat_reply(
+                        session,
+                        account_id=acc.id,
+                        entity_id=conv.id if conv else task.id,
+                        persona_id=persona_id,
+                        customer_text=src_customer_text,
+                        catalog_adapter=self.catalog_adapter,
+                        conversation_history=history_turns or None,
+                        customer_memory=living_cust_mem,
+                    )
+                except Exception as exc:
+                    ok_auto, auto_out, auto_info = False, None, f"PROVIDER_EXCEPTION:{type(exc).__name__}"
+
+                if ok_auto and auto_out and auto_out.get("need_handoff") is True:
+                    handoff_txt = str(auto_out.get("handoff_reason") or "").strip() or "AI đề xuất Sale trực tiếp hỗ trợ khách"
+                    payload["_ai_thought_summary"] = str(auto_out.get("deep_thinking") or auto_out.get("ai_thought_summary") or "").strip()
+                    payload["_ai_updated_context"] = str(auto_out.get("updated_customer_context") or "").strip()
+                    payload["_ai_paused_reason"] = handoff_txt
+                    payload["_ai_thought_skus"] = list(
+                        dict.fromkeys([*(auto_out.get("referenced_skus") or []), *(auto_out.get("sap_ve_skus") or [])])
+                    )
+                    task.payload_json = json.dumps(payload, ensure_ascii=False)
+                    return _handoff_ai_failure(f"AI_EXPLICIT_HANDOFF:{handoff_txt}")
+                if not ok_auto or not auto_out:
+                    from app.autosale.inbox_pro import humanize_ai_failure_reason
+
+                    reason_stay = f"AI_RETRY_OR_FAIL:{auto_info}"[:240]
+                    payload["_ai_paused_reason"] = humanize_ai_failure_reason(reason_stay)
+                    task.payload_json = json.dumps(payload, ensure_ascii=False)
+                    task.status = TaskStatus.CANCELLED_STALE.value
+                    task.error_message = reason_stay
+                    session.commit()
+                    return False, reason_stay
+
+                msg_text = str(auto_out["reply_text"])
+                skus_auto = list(auto_out.get("referenced_skus") or [])
+                skus_sap_ve = list(auto_out.get("sap_ve_skus") or [])
+                snap_auto = dict(auto_out.get("catalog_snapshot_map") or {})
+                payload["text"] = msg_text
+                payload["_ai_thought_summary"] = str(auto_out.get("deep_thinking") or auto_out.get("ai_thought_summary") or "").strip()
+                payload["_ai_updated_context"] = str(auto_out.get("updated_customer_context") or "").strip()
+                payload["_ai_thought_skus"] = list(dict.fromkeys([*skus_auto, *skus_sap_ve]))
+                task.payload_json = json.dumps(payload, ensure_ascii=False)
+                task.referenced_skus_json = json.dumps(skus_auto)
+                task.catalog_snapshot_json = json.dumps(snap_auto) if skus_auto else None
+                session.flush()
+            else:
+                try:
+                    ok_ai, ai_out, ai_info = ai_orch.execute_stateless_workflow(
+                        session,
+                        account_id=acc.id,
+                        entity_id=conv.id if conv else task.id,
+                        task_type=eff_type,
+                        persona_id=persona_id,
+                        customer_text=src_customer_text,
+                        catalog_adapter=self.catalog_adapter,
+                        conversation_history=history_turns or None,
+                    )
+                except Exception as exc:
+                    ok_ai, ai_out, ai_info = False, None, f"PROVIDER_EXCEPTION:{type(exc).__name__}"
+
+                if (not ok_ai or not ai_out) and ai_info == "NO_SELLABLE_CATALOG_ITEMS":
+                    from app.content.guardrail import generate_conversational_out_of_stock_reply
+
+                    if conv is not None:
+                        from app.core.realtime_bus import set_conversation_ai_activity
+
+                        set_conversation_ai_activity(
+                            conv.id,
+                            phase="drafting",
+                            label="Kho trống (0 máy) — AI đang soạn phản hồi lịch sự...",
+                        )
+                    msg_text = generate_conversational_out_of_stock_reply(
+                        customer_text=src_customer_text,
+                        conversation_history=history_turns or None,
+                    )
+                    payload["text"] = msg_text
+                    task.payload_json = json.dumps(payload, ensure_ascii=False)
+                    task.referenced_skus_json = "[]"
+                    task.catalog_snapshot_json = None
+                    session.flush()
+                elif not ok_ai or not ai_out or ai_out.get("need_handoff") is True:
+                    return _handoff_ai_failure(f"AI_HANDOFF_OR_FAIL:{ai_info}")
+                else:
+                    if conv is not None:
+                        from app.core.realtime_bus import set_conversation_ai_activity
+
+                        set_conversation_ai_activity(
+                            conv.id,
+                            phase="drafting",
+                            label="AI đang soạn nội dung & kiểm tra giá chuẩn...",
+                        )
+                    render_res = render_and_validate_ai_output(
+                        ai_output=ai_out,
+                        allowed_templates=allowed_tpls,
+                        catalog_adapter=self.catalog_adapter,
+                        customer_source_text=src_customer_text,
+                        max_length=1200,
+                    )
+                    if not render_res.passed or not render_res.rendered_text:
+                        return _handoff_ai_failure(f"GUARDRAIL_BLOCKED:{render_res.failure_reason}")
+                    msg_text = render_res.rendered_text
+                    payload["text"] = msg_text
+                    task.payload_json = json.dumps(payload, ensure_ascii=False)
+                    task.referenced_skus_json = json.dumps(render_res.referenced_skus)
+                    task.catalog_snapshot_json = json.dumps(render_res.catalog_snapshot_map)
+                    session.flush()
+
+        validator = self.catalog_adapter.make_task_validator()
+        authorized, reason = authorize_dispatch(
+            session,
+            task_id=task.id,
+            worker_id=worker_id,
+            task_lease_generation=task_lease_generation,
+            account_lock_generation=account_lock_generation,
+            pre_send_catalog_validator=validator,
+        )
+        if not authorized:
+            if (
+                task.origin == TaskOrigin.AI.value
+                and task.conversation_id
+                and str(reason or "").startswith("BLOCKED_CATALOG")
+            ):
+                from app.autosale.inbox_pro import clear_conversation_ai_draft, mark_conversation_unread
+                from app.core.models import HandoffState
+
+                fresh_conv = session.execute(
+                    select(Conversation)
+                    .where(Conversation.id == task.conversation_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                ).scalar_one_or_none()
+                if (
+                    fresh_conv is not None
+                    and fresh_conv.handoff_state == HandoffState.AI_AUTO.value
+                    and (task.expected_handoff_v is None or fresh_conv.handoff_version == task.expected_handoff_v)
+                    and (task.expected_context_v is None or fresh_conv.context_version == task.expected_context_v)
+                ):
+                    fresh_conv.handoff_state = HandoffState.WAITING_HUMAN.value
+                    fresh_conv.handoff_version = (fresh_conv.handoff_version or 1) + 1
+                    clear_conversation_ai_draft(session, fresh_conv.id, commit=False)
+                    mark_conversation_unread(session, fresh_conv.id, increment=False, manual=True, commit=False)
+                    session.commit()
+            return False, reason
+
+        if not msg_text:
+            complete_task_dispatch(
+                session,
+                task_id=task.id,
+                outcome=TaskStatus.FAILED,
+                worker_id=worker_id,
+                task_lease_generation=task_lease_generation,
+                account_lock_generation=account_lock_generation,
+                error_message="EMPTY_CONNECTOR_TEXT",
+            )
+            return False, "EMPTY_CONNECTOR_TEXT"
+
+        is_human_origin = task.origin == TaskOrigin.HUMAN.value
+        if not is_human_origin and conv is not None:
+            from app.core.realtime_bus import set_conversation_ai_activity
+
+            set_conversation_ai_activity(
+                conv.id,
+                phase="sending",
+                label="AI đang gửi tin nhắn tới khách...",
+            )
+
+        if ext_thread.startswith("zalo_oa:"):
+            import re as _re_zoa
+
+            from app.catalog.r2_storage import build_r2_public_url
+            from app.connectors.meta_graph import sanitize_safe_https_attachment_url
+            from app.connectors.oa_tiktok import zalo_oa_send_image, zalo_oa_send_message
+            from app.core.models import MediaAsset
+
+            zoa_parts = ext_thread.split(":", 2)
+            zoa_id = zoa_parts[1] if len(zoa_parts) == 3 else None
+            zoa_uid = zoa_parts[2] if len(zoa_parts) == 3 else ext_thread
+
+            img_pat_zoa = _re_zoa.compile(r"\[Ảnh đính kèm:[^\]]*\]\(([^)]+)\)")
+            zoa_img_urls: list[str] = []
+            for raw_url in img_pat_zoa.findall(msg_text)[:4]:
+                if raw_url.startswith("/api/media/files/"):
+                    mid_tok = raw_url.rsplit("/", 1)[-1].split("?", 1)[0]
+                    asset = session.get(MediaAsset, mid_tok)
+                    pub = build_r2_public_url(asset.file_name) if asset is not None else ""
+                    if not pub and asset is not None:
+                        pub_base = (settings.meta_oauth_public_base_url or "").strip().rstrip("/")
+                        if pub_base.startswith("https://"):
+                            pub = f"{pub_base}/api/media/files/{asset.id}"
+                    if pub:
+                        zoa_img_urls.append(pub)
+                else:
+                    safe_u = sanitize_safe_https_attachment_url(raw_url)
+                    if safe_u:
+                        zoa_img_urls.append(safe_u)
+            clean_zoa_text = img_pat_zoa.sub("", msg_text).strip()
+
+            def _complete_zoa(
+                outcome_status: TaskStatus,
+                *,
+                ext_mid: str | None = None,
+                err: str | None = None,
+            ) -> None:
+                complete_task_dispatch(
+                    session,
+                    task_id=task.id,
+                    outcome=outcome_status,
+                    worker_id=worker_id,
+                    task_lease_generation=task_lease_generation,
+                    account_lock_generation=account_lock_generation,
+                    external_msg_id=ext_mid,
+                    error_message=err[:240] if err else None,
+                )
+
+            sent_zoa_ids: list[str] = []
+            if clean_zoa_text:
+                res_zoa = zalo_oa_send_message(
+                    session,
+                    recipient_user_id=zoa_uid,
+                    message=clean_zoa_text,
+                    oa_id=zoa_id,
+                )
+                if not isinstance(res_zoa, dict) or res_zoa.get("ok") is not True:
+                    err_zoa = str((res_zoa or {}).get("error") or "ZALO_OA_SEND_FAILED")[:240]
+                    out_zoa = TaskStatus.UNCERTAIN if (res_zoa or {}).get("uncertain") else TaskStatus.FAILED
+                    _complete_zoa(out_zoa, err=err_zoa)
+                    return False, err_zoa
+                sent_zoa_ids.append(str(res_zoa["message_id"]))
+
+            for img_u in zoa_img_urls:
+                res_zi = zalo_oa_send_image(
+                    session,
+                    recipient_user_id=zoa_uid,
+                    image_url=img_u,
+                    oa_id=zoa_id,
+                )
+                if not isinstance(res_zi, dict) or res_zi.get("ok") is not True:
+                    err_zoa = str((res_zi or {}).get("error") or "ZALO_OA_IMAGE_FAILED")[:240]
+                    out_zoa = (
+                        TaskStatus.UNCERTAIN
+                        if (sent_zoa_ids or (res_zi or {}).get("uncertain"))
+                        else TaskStatus.FAILED
+                    )
+                    _complete_zoa(out_zoa, err=err_zoa)
+                    return False, err_zoa
+                sent_zoa_ids.append(str(res_zi["message_id"]))
+
+            if not sent_zoa_ids:
+                _complete_zoa(TaskStatus.FAILED, err="EMPTY_ZALO_OA_MESSAGE")
+                return False, "EMPTY_ZALO_OA_MESSAGE"
+
+            ext_mid = sent_zoa_ids[0]
+            self._reconcile_connector_sent_message(
+                session,
+                conv=conv,
+                acc=acc,
+                task=task,
+                payload=payload,
+                msg_text=msg_text,
+                remote_msg_id=ext_mid,
+                source_id=f"br:zalo_oa:{task.id}",
+            )
+            _complete_zoa(TaskStatus.SUCCEEDED, ext_mid=ext_mid)
+            return True, ext_mid
+
+        if acc.channel_type == ChannelType.ZALO.value:
+            import re as _re_zl
+
+            from app.autosale.inbox_pro import resolve_media_asset_path
+            from app.connectors.zalo_mcp import zalo_send_image, zalo_send_message
+
+            img_pat_zl = _re_zl.compile(r"\[Ảnh đính kèm:[^\]]*\]\(/api/media/files/([A-Za-z0-9_-]+)\)")
+            zl_media_ids = img_pat_zl.findall(msg_text)[:4]
+            clean_zl_text = img_pat_zl.sub("", msg_text).strip()
+
+            # Pre-validate all local media files BEFORE sending anything so missing assets have 0 side effects
+            zl_image_paths: list[tuple[str, Any]] = []
+            for z_mid in zl_media_ids:
+                try:
+                    _a_obj, z_fpath = resolve_media_asset_path(session, z_mid)
+                except FileNotFoundError:
+                    err_zm = f"MISSING_MEDIA_ASSET:{z_mid}"
+                    complete_task_dispatch(
+                        session,
+                        task_id=task.id,
+                        outcome=TaskStatus.FAILED,
+                        worker_id=worker_id,
+                        task_lease_generation=task_lease_generation,
+                        account_lock_generation=account_lock_generation,
+                        error_message=err_zm,
+                    )
+                    return False, err_zm
+                zl_image_paths.append((z_mid, z_fpath))
+
+            if not clean_zl_text and not zl_image_paths:
+                complete_task_dispatch(
+                    session,
+                    task_id=task.id,
+                    outcome=TaskStatus.FAILED,
+                    worker_id=worker_id,
+                    task_lease_generation=task_lease_generation,
+                    account_lock_generation=account_lock_generation,
+                    error_message="EMPTY_ZALO_MESSAGE",
+                )
+                return False, "EMPTY_ZALO_MESSAGE"
+
+            # external_thread_id format: "zalo:<conn_id>:<raw_tid>" or "<raw_tid>"
+            parts = ext_thread.split(":", 2)
+            conn_id = parts[1] if len(parts) == 3 and parts[0] == "zalo" else None
+            raw_tid = parts[2] if len(parts) == 3 and parts[0] == "zalo" else ext_thread
+
+            def _is_uncertain_zalo_err(res_obj: dict[str, Any]) -> bool:
+                if res_obj.get("uncertain") is True:
+                    return True
+                err_low = str(res_obj.get("error") or "").lower()
+                return any(
+                    tok in err_low
+                    for tok in (
+                        "timeout",
+                        "timed out",
+                        "uncertain",
+                        "unconfirmed",
+                        "giây chưa xong",
+                        "quá thời gian",
+                        "hết thời gian chờ",
+                        "connection reset",
+                        "socket hang up",
+                    )
+                )
+
+            def _complete_zalo(
+                outcome_status: TaskStatus,
+                *,
+                ext_mid: str | None = None,
+                err: str | None = None,
+            ) -> None:
+                complete_task_dispatch(
+                    session,
+                    task_id=task.id,
+                    outcome=outcome_status,
+                    worker_id=worker_id,
+                    task_lease_generation=task_lease_generation,
+                    account_lock_generation=account_lock_generation,
+                    external_msg_id=ext_mid,
+                    error_message=err[:240] if err else None,
+                )
+
+            sent_zl_ids: list[str] = []
+            if clean_zl_text:
+                try:
+                    res = zalo_send_message(
+                        session,
+                        thread_id=raw_tid,
+                        message=clean_zl_text,
+                        connection_id=conn_id,
+                        sender_origin="HUMAN" if is_human_origin else "AI",
+                    )
+                except Exception as exc:
+                    err_str = f"ZALO_SEND_UNCERTAIN:{type(exc).__name__}"[:240]
+                    _complete_zalo(TaskStatus.UNCERTAIN, err=err_str)
+                    return False, err_str
+                if not isinstance(res, dict) or res.get("ok") is not True or res.get("uncertain") is True:
+                    res_dict = res if isinstance(res, dict) else {}
+                    err_str = str(res_dict.get("error") or "ZALO_SEND_FAILED")[:240]
+                    outcome_txt = (
+                        TaskStatus.UNCERTAIN
+                        if (not isinstance(res, dict) or _is_uncertain_zalo_err(res_dict))
+                        else TaskStatus.FAILED
+                    )
+                    _complete_zalo(outcome_txt, err=err_str)
+                    return False, err_str
+                raw_txt_mid = res.get("message_id")
+                txt_mid = (
+                    str(raw_txt_mid).strip()
+                    if isinstance(raw_txt_mid, (str, int)) and not isinstance(raw_txt_mid, bool)
+                    else ""
+                )
+                if not txt_mid:
+                    err_str = "ZALO_TEXT_MISSING_MESSAGE_ID"
+                    _complete_zalo(TaskStatus.UNCERTAIN, err=err_str)
+                    return False, err_str
+                sent_zl_ids.append(txt_mid)
+
+            for z_mid, z_fpath in zl_image_paths:
+                try:
+                    res_img_zl = zalo_send_image(
+                        session,
+                        thread_id=raw_tid,
+                        image_path=z_fpath,
+                        connection_id=conn_id,
+                        sender_origin="HUMAN" if is_human_origin else "AI",
+                    )
+                except Exception as exc:
+                    if sent_zl_ids:
+                        payload["sent_meta_message_ids"] = list(sent_zl_ids)
+                        payload["partial_sent_count"] = len(sent_zl_ids)
+                        task.payload_json = json.dumps(payload, ensure_ascii=False)
+                        session.flush()
+                    prefix = "PARTIAL_ZALO_SEND" if (clean_zl_text or sent_zl_ids) else "ZALO_IMAGE_UNCERTAIN"
+                    err_zi = f"{prefix}:{z_mid}:{type(exc).__name__}"[:240]
+                    _complete_zalo(TaskStatus.UNCERTAIN, err=err_zi)
+                    return False, err_zi
+
+                if not isinstance(res_img_zl, dict) or res_img_zl.get("ok") is not True or res_img_zl.get("uncertain") is True:
+                    res_img_dict = res_img_zl if isinstance(res_img_zl, dict) else {}
+                    raw_z_err = str(res_img_dict.get("error") or "ZALO_IMAGE_SEND_FAILED")
+                    is_partial_zl = bool(clean_zl_text or sent_zl_ids)
+                    if sent_zl_ids:
+                        payload["sent_meta_message_ids"] = list(sent_zl_ids)
+                        payload["partial_sent_count"] = len(sent_zl_ids)
+                        task.payload_json = json.dumps(payload, ensure_ascii=False)
+                        session.flush()
+                    is_uncertain_zl = (
+                        is_partial_zl
+                        or not isinstance(res_img_zl, dict)
+                        or _is_uncertain_zalo_err(res_img_dict)
+                    )
+                    outcome_zl = TaskStatus.UNCERTAIN if is_uncertain_zl else TaskStatus.FAILED
+                    if is_partial_zl:
+                        prefix = "PARTIAL_ZALO_SEND"
+                    elif outcome_zl == TaskStatus.UNCERTAIN:
+                        prefix = "ZALO_IMAGE_UNCERTAIN"
+                    else:
+                        prefix = "ZALO_IMAGE_FAILED"
+                    err_zi = f"{prefix}:{z_mid}:{raw_z_err}"[:240]
+                    _complete_zalo(outcome_zl, err=err_zi)
+                    return False, err_zi
+
+                raw_img_mid = res_img_zl.get("message_id")
+                img_mid = (
+                    str(raw_img_mid).strip()
+                    if isinstance(raw_img_mid, (str, int)) and not isinstance(raw_img_mid, bool)
+                    else ""
+                )
+                if not img_mid:
+                    if sent_zl_ids:
+                        payload["sent_meta_message_ids"] = list(sent_zl_ids)
+                        payload["partial_sent_count"] = len(sent_zl_ids)
+                        task.payload_json = json.dumps(payload, ensure_ascii=False)
+                        session.flush()
+                    prefix = "PARTIAL_ZALO_SEND" if (clean_zl_text or sent_zl_ids) else "ZALO_IMAGE_MISSING_MESSAGE_ID"
+                    err_zi = f"{prefix}:{z_mid}"[:240]
+                    _complete_zalo(TaskStatus.UNCERTAIN, err=err_zi)
+                    return False, err_zi
+                sent_zl_ids.append(img_mid)
+
+            if not sent_zl_ids:
+                err_empty = "ZALO_SEND_MISSING_MESSAGE_ID"
+                _complete_zalo(TaskStatus.UNCERTAIN, err=err_empty)
+                return False, err_empty
+
+            payload["sent_meta_message_ids"] = list(sent_zl_ids)
+            task.payload_json = json.dumps(payload, ensure_ascii=False)
+            session.flush()
+
+            ext_mid = sent_zl_ids[0]
+            self._reconcile_connector_sent_message(
+                session,
+                conv=conv,
+                acc=acc,
+                task=task,
+                payload=payload,
+                msg_text=msg_text,
+                remote_msg_id=ext_mid,
+                source_id=f"br:zalo:{task.id}",
+            )
+            _complete_zalo(TaskStatus.SUCCEEDED, ext_mid=ext_mid)
+            return True, ext_mid
+
+        if ext_thread.startswith(("meta_msg:", "meta_cmt:")) or (
+            acc.id.startswith("acc_meta_") and not ext_thread.startswith("pancake:")
+        ):
+            import re as _re
+
+            from app.catalog.r2_storage import build_r2_public_url
+            from app.connectors.meta_graph import (
+                fb_page_reply_comment,
+                fb_page_send_messenger_image,
+                fb_page_send_messenger_reply,
+                sanitize_safe_https_attachment_url,
+            )
+            from app.core.models import MediaAsset
+
+            def _is_uncertain_meta_err(res_obj: dict[str, Any]) -> bool:
+                if res_obj.get("uncertain") is True:
+                    return True
+                err_low = str(res_obj.get("error") or "").lower()
+                return any(
+                    tok in err_low
+                    for tok in (
+                        "timeout",
+                        "timed out",
+                        "readtimeout",
+                        "connecttimeout",
+                        "remoteprotocolerror",
+                        "connection reset",
+                        "connecterror",
+                        "network error",
+                        "quá thời gian",
+                    )
+                )
+
+            def _complete_meta(outcome_status: TaskStatus, *, ext_mid: str | None = None, err: str | None = None) -> None:
+                complete_task_dispatch(
+                    session,
+                    task_id=task.id,
+                    outcome=outcome_status,
+                    worker_id=worker_id,
+                    task_lease_generation=task_lease_generation,
+                    account_lock_generation=account_lock_generation,
+                    external_msg_id=ext_mid,
+                    error_message=err[:240] if err else None,
+                )
+
+            # Extract any attached Media Library images `[Ảnh đính kèm: ...](/api/media/files/<id>)`
+            img_pat = _re.compile(r"\[Ảnh đính kèm:[^\]]*\]\(/api/media/files/([A-Za-z0-9_-]+)\)")
+            media_ids = img_pat.findall(msg_text)[:4]
+            clean_text = img_pat.sub("", msg_text).strip()
+
+            if ext_thread.startswith("meta_cmt:"):
+                cmt_parts = ext_thread.split(":", 2)
+                page_ref_m = cmt_parts[1] if len(cmt_parts) >= 2 else acc.id.removeprefix("acc_meta_")
+                target_cmt = cmt_parts[2] if len(cmt_parts) == 3 else ""
+                try:
+                    res_cmt = fb_page_reply_comment(
+                        session,
+                        comment_id=target_cmt,
+                        message=clean_text or msg_text,
+                        page_ref=page_ref_m,
+                    )
+                except Exception as exc:
+                    err_c = f"META_COMMENT_SEND_UNCERTAIN:{type(exc).__name__}:{exc}"[:240]
+                    _complete_meta(TaskStatus.UNCERTAIN, err=err_c)
+                    return False, err_c
+                if not res_cmt.get("ok"):
+                    err_c = str(res_cmt.get("error") or "META_COMMENT_SEND_FAILED")[:240]
+                    status_c = TaskStatus.UNCERTAIN if _is_uncertain_meta_err(res_cmt) else TaskStatus.FAILED
+                    _complete_meta(status_c, err=err_c)
+                    return False, err_c
+                raw_cmt_mid = str(res_cmt.get("reply_id") or res_cmt.get("message_id") or "").strip()
+                if not raw_cmt_mid:
+                    err_c = "META_COMMENT_MISSING_REPLY_ID"
+                    _complete_meta(TaskStatus.UNCERTAIN, err=err_c)
+                    return False, err_c
+                ext_cmt_mid = f"meta_out_{raw_cmt_mid}"
+                self._reconcile_connector_sent_message(
+                    session,
+                    conv=conv,
+                    acc=acc,
+                    task=task,
+                    payload=payload,
+                    msg_text=clean_text or msg_text,
+                    remote_msg_id=raw_cmt_mid,
+                    source_id=f"br:meta:{task.id}",
+                )
+                _complete_meta(TaskStatus.SUCCEEDED, ext_mid=ext_cmt_mid)
+                return True, ext_cmt_mid
+
+            # Messenger outbound reply (`meta_msg:`): pre-validate ALL assets & public HTTPS URLs before any side effect
+            if not clean_text and not media_ids:
+                _complete_meta(TaskStatus.FAILED, err="EMPTY_META_MESSAGE")
+                return False, "EMPTY_META_MESSAGE"
+
+            resolved_images: list[tuple[str, str]] = []
+            pub_base = (settings.meta_oauth_public_base_url or "").strip().rstrip("/")
+            for mid_asset in media_ids:
+                asset_row = session.get(MediaAsset, mid_asset)
+                if asset_row is None:
+                    err_m = f"MISSING_MEDIA_ASSET:{mid_asset}"
+                    _complete_meta(TaskStatus.FAILED, err=err_m)
+                    return False, err_m
+                pub_img_url = build_r2_public_url(asset_row.file_name)
+                if not pub_img_url and pub_base.startswith("https://"):
+                    pub_img_url = f"{pub_base}/api/media/files/{asset_row.id}"
+                safe_pub_url = sanitize_safe_https_attachment_url(pub_img_url)
+                if not safe_pub_url:
+                    err_m = f"MISSING_PUBLIC_IMAGE_URL:{mid_asset}"
+                    _complete_meta(TaskStatus.FAILED, err=err_m)
+                    return False, err_m
+                resolved_images.append((mid_asset, safe_pub_url))
+
+            msg_parts = ext_thread.split(":", 2)
+            page_ref_m = msg_parts[1] if len(msg_parts) >= 2 else acc.id.removeprefix("acc_meta_")
+            recip_psid = msg_parts[2] if len(msg_parts) == 3 else ext_thread
+            sent_mids: list[str] = []
+
+            if clean_text:
+                try:
+                    res_txt = fb_page_send_messenger_reply(
+                        session,
+                        recipient_psid=recip_psid,
+                        message=clean_text,
+                        page_ref=page_ref_m,
+                    )
+                except Exception as exc:
+                    err_t = f"META_TEXT_SEND_UNCERTAIN:{type(exc).__name__}:{exc}"[:240]
+                    _complete_meta(TaskStatus.UNCERTAIN, err=err_t)
+                    return False, err_t
+                if not res_txt.get("ok"):
+                    err_t = str(res_txt.get("error") or "META_TEXT_SEND_FAILED")[:240]
+                    status_t = TaskStatus.UNCERTAIN if _is_uncertain_meta_err(res_txt) else TaskStatus.FAILED
+                    _complete_meta(status_t, err=err_t)
+                    return False, err_t
+                txt_mid = str(res_txt.get("message_id") or "").strip()
+                if not txt_mid:
+                    err_t = "META_TEXT_MISSING_MESSAGE_ID"
+                    _complete_meta(TaskStatus.UNCERTAIN, err=err_t)
+                    return False, err_t
+                sent_mids.append(txt_mid)
+
+            for mid_asset, pub_img_url in resolved_images:
+                try:
+                    res_img = fb_page_send_messenger_image(
+                        session,
+                        recipient_psid=recip_psid,
+                        image_url=pub_img_url,
+                        page_ref=page_ref_m,
+                    )
+                except Exception as exc:
+                    if sent_mids:
+                        payload["sent_meta_message_ids"] = list(sent_mids)
+                        payload["partial_sent_count"] = len(sent_mids)
+                        task.payload_json = json.dumps(payload, ensure_ascii=False)
+                        session.flush()
+                    prefix = "PARTIAL_SEND_UNCERTAIN" if sent_mids else "META_IMAGE_SEND_UNCERTAIN"
+                    err_i = f"{prefix}:{mid_asset}:{type(exc).__name__}:{exc}"[:240]
+                    _complete_meta(TaskStatus.UNCERTAIN, err=err_i)
+                    return False, err_i
+
+                if not res_img.get("ok"):
+                    raw_err = str(res_img.get("error") or "META_IMAGE_SEND_FAILED")
+                    if sent_mids:
+                        payload["sent_meta_message_ids"] = list(sent_mids)
+                        payload["partial_sent_count"] = len(sent_mids)
+                        task.payload_json = json.dumps(payload, ensure_ascii=False)
+                        session.flush()
+                        err_i = f"PARTIAL_SEND_UNCERTAIN:{mid_asset}:{raw_err}"[:240]
+                        _complete_meta(TaskStatus.UNCERTAIN, err=err_i)
+                        return False, err_i
+                    status_i = TaskStatus.UNCERTAIN if _is_uncertain_meta_err(res_img) else TaskStatus.FAILED
+                    prefix = "META_IMAGE_SEND_UNCERTAIN" if status_i == TaskStatus.UNCERTAIN else "META_IMAGE_REJECTED"
+                    err_i = f"{prefix}:{mid_asset}:{raw_err}"[:240]
+                    _complete_meta(status_i, err=err_i)
+                    return False, err_i
+
+                img_mid = str(res_img.get("message_id") or "").strip()
+                if not img_mid:
+                    if sent_mids:
+                        payload["sent_meta_message_ids"] = list(sent_mids)
+                        payload["partial_sent_count"] = len(sent_mids)
+                        task.payload_json = json.dumps(payload, ensure_ascii=False)
+                        session.flush()
+                    prefix = "PARTIAL_SEND_UNCERTAIN" if sent_mids else "META_IMAGE_MISSING_MESSAGE_ID"
+                    err_i = f"{prefix}:{mid_asset}"[:240]
+                    _complete_meta(TaskStatus.UNCERTAIN, err=err_i)
+                    return False, err_i
+                sent_mids.append(img_mid)
+
+            payload["sent_meta_message_ids"] = list(sent_mids)
+            task.payload_json = json.dumps(payload, ensure_ascii=False)
+            session.flush()
+
+            primary_meta_mid = sent_mids[0]
+            ext_meta_mid = f"meta_out_{primary_meta_mid}"
+            self._reconcile_connector_sent_message(
+                session,
+                conv=conv,
+                acc=acc,
+                task=task,
+                payload=payload,
+                msg_text=msg_text,
+                remote_msg_id=primary_meta_mid,
+                source_id=f"br:meta:{task.id}",
+            )
+            _complete_meta(TaskStatus.SUCCEEDED, ext_mid=ext_meta_mid)
+            return True, ext_meta_mid
+
+        # Pancake outbound reply ("pancake:<page_id>:<conv_id>") or legacy acc_pancake_*
+        pk_parts = ext_thread.split(":", 2)
+        is_canonical_pk = (
+            ext_thread.startswith("pancake:")
+            and len(pk_parts) == 3
+            and bool(pk_parts[1].strip())
+            and bool(pk_parts[2].strip())
+        )
+        is_legacy_pk = acc.id.startswith("acc_pancake_") and not ext_thread.startswith("pancake:")
+        if not (is_canonical_pk or is_legacy_pk):
+            err_unknown = "UNSUPPORTED_CONNECTOR_TARGET"
+            complete_task_dispatch(
+                session,
+                task_id=task.id,
+                outcome=TaskStatus.FAILED,
+                worker_id=worker_id,
+                task_lease_generation=task_lease_generation,
+                account_lock_generation=account_lock_generation,
+                error_message=err_unknown,
+            )
+            return False, err_unknown
+
+        from app.connectors.pancake_chat import pancake_reply_conversation
+
+        pk_page_id = pk_parts[1].strip() if is_canonical_pk else acc.id.removeprefix("acc_pancake_")
+        pk_conv_id = pk_parts[2].strip() if is_canonical_pk else ext_thread
+        try:
+            res_pk = pancake_reply_conversation(
+                session,
+                conversation_id=pk_conv_id,
+                message=msg_text,
+                connection_id=pk_page_id,
+                allow_human_active=is_human_origin,
+            )
+        except Exception as exc:
+            err_pk = f"PANCAKE_SEND_UNCERTAIN:{type(exc).__name__}"[:240]
+            complete_task_dispatch(
+                session,
+                task_id=task.id,
+                outcome=TaskStatus.UNCERTAIN,
+                worker_id=worker_id,
+                task_lease_generation=task_lease_generation,
+                account_lock_generation=account_lock_generation,
+                error_message=err_pk,
+            )
+            return False, err_pk
+
+        if not isinstance(res_pk, dict) or res_pk.get("ok") is not True or res_pk.get("uncertain") is True:
+            res_pk_dict = res_pk if isinstance(res_pk, dict) else {}
+            err_pk = str(res_pk_dict.get("error") or "PANCAKE_SEND_FAILED")[:240]
+            err_low = err_pk.lower()
+            is_uncertain_pk = (
+                not isinstance(res_pk, dict)
+                or res_pk_dict.get("ok") is not False
+                or res_pk_dict.get("uncertain") is True
+                or any(tok in err_low for tok in ("timeout", "uncertain", "unconfirmed", "transport_error", "non_json"))
+            )
+            outcome_pk = TaskStatus.UNCERTAIN if is_uncertain_pk else TaskStatus.FAILED
+            if conv is not None and conv.chatwoot_conversation_id and settings.chatwoot_api_access_token.strip():
+                try:
+                    from app.transport.chatwoot import ChatwootClient
+
+                    ChatwootClient(dry_run=False).create_message(
+                        chatwoot_conversation_id=conv.chatwoot_conversation_id,
+                        content=f"⚠️ Chưa gửi được sang Pancake: {err_pk}",
+                        message_type="outgoing",
+                        private=True,
+                        source_id=f"br:err:{task.id}",
+                    )
+                except Exception:
+                    pass
+            complete_task_dispatch(
+                session,
+                task_id=task.id,
+                outcome=outcome_pk,
+                worker_id=worker_id,
+                task_lease_generation=task_lease_generation,
+                account_lock_generation=account_lock_generation,
+                error_message=err_pk,
+            )
+            return False, err_pk
+
+        raw_id_val = res_pk.get("message_id")
+        raw_pk_mid = (
+            str(raw_id_val).strip()
+            if isinstance(raw_id_val, (str, int)) and not isinstance(raw_id_val, bool)
+            else ""
+        )
+        if not raw_pk_mid:
+            err_pk = "PANCAKE_MISSING_MESSAGE_ID"
+            complete_task_dispatch(
+                session,
+                task_id=task.id,
+                outcome=TaskStatus.UNCERTAIN,
+                worker_id=worker_id,
+                task_lease_generation=task_lease_generation,
+                account_lock_generation=account_lock_generation,
+                error_message=err_pk,
+            )
+            return False, err_pk
+
+        ext_pk_mid = f"pk_out_{raw_pk_mid}"
+        self._reconcile_connector_sent_message(
+            session,
+            conv=conv,
+            acc=acc,
+            task=task,
+            payload=payload,
+            msg_text=msg_text,
+            remote_msg_id=f"pk_{pk_page_id}_{raw_pk_mid}"[:128],
+            source_id=f"pancake:{pk_page_id}:{raw_pk_mid}"[:128],
+        )
+        complete_task_dispatch(
+            session,
+            task_id=task.id,
+            outcome=TaskStatus.SUCCEEDED,
+            worker_id=worker_id,
+            task_lease_generation=task_lease_generation,
+            account_lock_generation=account_lock_generation,
+            external_msg_id=ext_pk_mid,
+        )
+        return True, ext_pk_mid
+
+    def _reconcile_connector_sent_message(
+        self,
+        session: Session,
+        *,
+        conv: Conversation | None,
+        acc: Account,
+        task: Task,
+        payload: dict[str, Any],
+        msg_text: str,
+        remote_msg_id: str,
+        source_id: str,
+    ) -> None:
+        """
+        Keep local Inbox messages deduplicated & visible after connector send:
+        - HUMAN reply: update the already-stored local Message's `external_msg_id` (and `source_id`
+          for Pancake) to the real remote ID so webhook/polling echo never inserts a 2nd copy.
+        - AI reply: insert a `SenderOrigin.AI` Message with the real remote ID & clear any AI draft.
+        """
+        from app.autosale.inbox_pro import clear_conversation_ai_draft, mark_conversation_read
+        from app.core.models import Message, SenderOrigin
+
+        if conv is None:
+            return
+        local_mid = str(payload.get("local_message_id") or "").strip()
+        if task.origin == TaskOrigin.HUMAN.value and local_mid:
+            local_msg = session.get(Message, local_mid)
+            if local_msg is not None:
+                if remote_msg_id:
+                    exists_same = (
+                        session.query(Message)
+                        .filter(
+                            Message.channel_type == local_msg.channel_type,
+                            Message.account_id == local_msg.account_id,
+                            Message.external_msg_id == remote_msg_id,
+                            Message.id != local_msg.id,
+                        )
+                        .first()
+                    )
+                    if exists_same is None:
+                        local_msg.external_msg_id = remote_msg_id[:128]
+                if source_id.startswith("pancake:"):
+                    local_msg.source_id = source_id[:128]
+                session.flush()
+            return
+
+        if task.origin == TaskOrigin.AI.value and msg_text:
+            exists_ai = (
+                session.query(Message)
+                .filter(
+                    Message.channel_type == conv.channel_type,
+                    Message.account_id == acc.id,
+                    Message.external_msg_id == remote_msg_id[:128],
+                )
+                .first()
+            )
+            if exists_ai is None:
+                session.add(
+                    Message(
+                        id=f"msg_ai_{uuid.uuid4().hex[:10]}",
+                        conversation_id=conv.id,
+                        channel_type=conv.channel_type,
+                        account_id=acc.id,
+                        external_msg_id=remote_msg_id[:128],
+                        sender_origin=SenderOrigin.AI.value,
+                        source_id=source_id[:128],
+                        content_text=msg_text,
+                        created_at=utcnow(),
+                    )
+                )
+                conv.context_version = (conv.context_version or 1) + 1
+            clear_conversation_ai_draft(session, conv.id, commit=False)
+            mark_conversation_read(session, conv.id, commit=False)
+            session.flush()
 
 
 AUTOMATION_JOB_FOLLOWUPS = "due_followups"
@@ -774,6 +1960,316 @@ class BackgroundWorkerManager:
         self._last_summary: dict[str, Any] = {}
         self._last_error: str | None = None
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=30)
+        self._last_connector_sync_mono: float = 0.0
+        self._last_pancake_kb_sync_mono: float = 0.0
+        self._omni_stop_event = threading.Event()
+        self._omni_thread: threading.Thread | None = None
+        self._omni_outbound_thread: threading.Thread | None = None
+        self._in_flight_lock = threading.Lock()
+        self._in_flight_connectors: set[str] = set()
+        self._http_client_lock = threading.Lock()
+        self._meta_http_client: httpx.Client | None = None
+        self._pancake_http_client: httpx.Client | None = None
+
+    def _get_meta_http_client(self) -> httpx.Client:
+        with self._http_client_lock:
+            if self._meta_http_client is None or self._meta_http_client.is_closed:
+                self._meta_http_client = httpx.Client(
+                    timeout=httpx.Timeout(12.0, connect=5.0),
+                    limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+                )
+            return self._meta_http_client
+
+    def _get_pancake_http_client(self) -> httpx.Client:
+        with self._http_client_lock:
+            if self._pancake_http_client is None or self._pancake_http_client.is_closed:
+                self._pancake_http_client = httpx.Client(
+                    timeout=httpx.Timeout(12.0, connect=5.0),
+                    limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+                )
+            return self._pancake_http_client
+
+    def start_omnichannel_sync_daemon(self) -> bool:
+        """
+        Dedicated low-latency background loops:
+        1) Inbound connector polling loop (`citilap-omnichannel-sync`) every `connector_sync_interval_seconds` (default 2s)
+           using keep-alive HTTP pools and non-blocking per-connector in-flight guards.
+        2) Outbound connector dispatch loop (`citilap-connector-outbound`) waking immediately on queued AI/Human replies.
+        """
+        if not settings.auto_omnichannel_sync_enabled or settings.offline_test_mode:
+            return False
+        with self._lock:
+            self._omni_stop_event.clear()
+
+            if self._omni_thread is None or not self._omni_thread.is_alive():
+                def _omni_loop() -> None:
+                    from app.core.realtime_bus import wait_omnichannel_sync
+
+                    while not self._omni_stop_event.is_set():
+                        try:
+                            self._run_omnichannel_connectors_tick(db_mod.SessionLocal)
+                        except Exception:
+                            pass
+                        wait_s = max(1.0, float(settings.connector_sync_interval_seconds))
+                        deadline = time.monotonic() + wait_s
+                        while not self._omni_stop_event.is_set():
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                break
+                            if wait_omnichannel_sync(min(0.25, rem)):
+                                break
+
+                t = threading.Thread(target=_omni_loop, name="citilap-omnichannel-sync", daemon=True)
+                self._omni_thread = t
+                t.start()
+
+            if self._omni_outbound_thread is None or not self._omni_outbound_thread.is_alive():
+                def _outbound_loop() -> None:
+                    from app.core.realtime_bus import wait_connector_outbound
+
+                    while not self._omni_stop_event.is_set():
+                        try:
+                            self._dispatch_pending_connector_outbound_tasks(db_mod.SessionLocal)
+                        except Exception:
+                            pass
+                        wait_connector_outbound(0.5)
+
+                t_out = threading.Thread(target=_outbound_loop, name="citilap-connector-outbound", daemon=True)
+                self._omni_outbound_thread = t_out
+                t_out.start()
+        return True
+
+    def stop_omnichannel_sync_daemon(self) -> None:
+        self._omni_stop_event.set()
+        try:
+            from app.core.realtime_bus import wake_connector_outbound, wake_omnichannel_sync
+
+            wake_omnichannel_sync()
+            wake_connector_outbound()
+        except Exception:
+            pass
+        try:
+            from app.connectors.zalo_mcp import zalo_live_pool
+
+            zalo_live_pool.stop_all()
+        except Exception:
+            pass
+        t = self._omni_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
+        t_out = self._omni_outbound_thread
+        if t_out is not None and t_out.is_alive():
+            t_out.join(timeout=2.0)
+        with self._http_client_lock:
+            for c_attr in ("_meta_http_client", "_pancake_http_client"):
+                cli = getattr(self, c_attr, None)
+                if cli is not None:
+                    try:
+                        cli.close()
+                    except Exception:
+                        pass
+                    setattr(self, c_attr, None)
+
+    def _dispatch_pending_connector_outbound_tasks(self, session_factory: Any) -> int:
+        """Dispatch queued P0/AI outbound replies for Meta Fanpage, Zalo & Pancake accounts immediately."""
+        if settings.offline_test_mode:
+            return 0
+        dispatched = 0
+        try:
+            with session_factory() as s:
+                if is_stop_all_enabled(s):
+                    return 0
+                active_accs = {
+                    a.id: a
+                    for a in s.query(Account)
+                    .filter(
+                        Account.stop_flag.is_(False),
+                        Account.status == AccountStatus.ACTIVE.value,
+                    )
+                    .all()
+                }
+                pending_tasks = (
+                    s.query(Task)
+                    .filter(
+                        Task.account_id.in_(list(active_accs.keys())),
+                        Task.type == TaskType.MESSENGER_SEND.value,
+                        Task.status == TaskStatus.PENDING.value,
+                    )
+                    .all()
+                    if active_accs
+                    else []
+                )
+                target_ids = list(
+                    dict.fromkeys(
+                        t.account_id
+                        for t in pending_tasks
+                        if is_connector_outbound_target(
+                            channel_type=active_accs[t.account_id].channel_type,
+                            account_id=t.account_id,
+                            external_thread_id=_extract_task_external_thread_id(s, t),
+                        )
+                    )
+                )
+            for aid in target_ids:
+                with session_factory() as s_acc:
+                    has_pending = (
+                        s_acc.query(Task.id)
+                        .filter(
+                            Task.account_id == aid,
+                            Task.type == TaskType.MESSENGER_SEND.value,
+                            Task.status == TaskStatus.PENDING.value,
+                        )
+                        .first()
+                        is not None
+                    )
+                    if has_pending:
+                        res = self.orchestrator.run_account_tick(s_acc, account_id=aid)
+                        if res.get("action") == "EXECUTED_CONNECTOR_REPLY":
+                            dispatched += 1
+        except Exception:
+            pass
+        return dispatched
+
+    def _run_omnichannel_connectors_tick(self, session_factory: Any) -> dict[str, int]:
+        """
+        Periodically pull new messages from enabled Meta Fanpage, Zalo & Pancake connectors
+        in parallel into Bridge Inbox + Chatwoot every `connector_sync_interval_seconds` (default 2s),
+        using persistent HTTP pools and skipping still-running connectors to avoid head-of-line lag.
+        """
+        if settings.offline_test_mode:
+            return {"meta_msgs": 0, "pancake_msgs": 0, "zalo_msgs": 0}
+        now_m = time.monotonic()
+        min_gap = max(1.0, float(settings.connector_sync_interval_seconds))
+        if (now_m - self._last_connector_sync_mono) < min_gap:
+            return {"meta_msgs": 0, "pancake_msgs": 0, "zalo_msgs": 0}
+        self._last_connector_sync_mono = now_m
+
+        should_ingest_pk_kb = (now_m - self._last_pancake_kb_sync_mono) >= 60.0
+        if should_ingest_pk_kb:
+            self._last_pancake_kb_sync_mono = now_m
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        meta_msgs = 0
+        pk_msgs = 0
+        zl_msgs = 0
+        try:
+            with session_factory() as s:
+                conns = (
+                    s.query(ExternalConnection)
+                    .filter(ExternalConnection.enabled.is_(True))
+                    .all()
+                )
+                meta_ids = [c.id for c in conns if c.connector_type == "meta_page"]
+                pk_ids = [c.id for c in conns if c.connector_type == "pancake_chat"]
+                zl_rows = [(c.id, c.home_dir) for c in conns if c.connector_type == "zalo_personal"]
+
+            if zl_rows:
+                from app.connectors.zalo_mcp import build_zalo_push_url, zalo_live_pool
+
+                for zid, zhome in zl_rows:
+                    if zhome:
+                        zalo_live_pool.ensure_running(
+                            connection_id=zid,
+                            home_dir=zhome,
+                            push_url=build_zalo_push_url(zid),
+                        )
+
+            def _try_claim_conn(key: str) -> bool:
+                with self._in_flight_lock:
+                    if key in self._in_flight_connectors:
+                        return False
+                    self._in_flight_connectors.add(key)
+                    return True
+
+            def _release_conn(key: str) -> None:
+                with self._in_flight_lock:
+                    self._in_flight_connectors.discard(key)
+
+            meta_client = self._get_meta_http_client()
+            pancake_client = self._get_pancake_http_client()
+
+            def _sync_one_meta(mid: str) -> tuple[str, int]:
+                key = f"meta:{mid}"
+                if not _try_claim_conn(key):
+                    return "meta", 0
+                try:
+                    from app.connectors.meta_graph import sync_meta_page_conversations_to_inbox
+
+                    with session_factory() as s_meta:
+                        r_meta = sync_meta_page_conversations_to_inbox(
+                            s_meta,
+                            connection_id=mid,
+                            limit_conversations=8,
+                            limit_messages_per_conv=8,
+                            client=meta_client,
+                        )
+                        return "meta", int(r_meta.get("imported_messages") or 0)
+                except Exception:
+                    return "meta", 0
+                finally:
+                    _release_conn(key)
+
+            def _sync_one_pancake(pid: str) -> tuple[str, int]:
+                key = f"pk:{pid}"
+                if not _try_claim_conn(key):
+                    return "pancake", 0
+                try:
+                    from app.connectors.pancake_chat import sync_pancake_to_inbox_and_kb
+
+                    with session_factory() as s_pk:
+                        r_pk = sync_pancake_to_inbox_and_kb(
+                            s_pk,
+                            connection_id=pid,
+                            limit_conversations=8,
+                            limit_messages_per_conv=12,
+                            also_ingest_kb=should_ingest_pk_kb,
+                            also_learn_brain=False,
+                            client=pancake_client,
+                        )
+                        return "pancake", int(r_pk.get("messages_imported") or 0)
+                except Exception:
+                    return "pancake", 0
+                finally:
+                    _release_conn(key)
+
+            def _sync_one_zalo(zid: str) -> tuple[str, int]:
+                key = f"zalo:{zid}"
+                if not _try_claim_conn(key):
+                    return "zalo", 0
+                try:
+                    from app.connectors.zalo_mcp import sync_zalo_messages_to_inbox
+
+                    with session_factory() as s_zl:
+                        r_zl = sync_zalo_messages_to_inbox(s_zl, connection_id=zid)
+                        return "zalo", int(r_zl.get("imported_messages") or 0)
+                except Exception:
+                    return "zalo", 0
+                finally:
+                    _release_conn(key)
+
+            total_tasks = len(meta_ids) + len(pk_ids) + len(zl_rows)
+            if total_tasks > 0:
+                with ThreadPoolExecutor(max_workers=min(6, total_tasks)) as pool:
+                    futures = [
+                        *[pool.submit(_sync_one_meta, mid) for mid in meta_ids],
+                        *[pool.submit(_sync_one_pancake, pid) for pid in pk_ids],
+                        *[pool.submit(_sync_one_zalo, zid) for zid, _ in zl_rows],
+                    ]
+                    for fut in as_completed(futures, timeout=18):
+                        try:
+                            kind, cnt = fut.result()
+                            if kind == "meta":
+                                meta_msgs += cnt
+                            elif kind == "pancake":
+                                pk_msgs += cnt
+                            elif kind == "zalo":
+                                zl_msgs += cnt
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        return {"meta_msgs": meta_msgs, "pancake_msgs": pk_msgs, "zalo_msgs": zl_msgs}
 
     def run_automation_tick(
         self,
@@ -1162,12 +2658,14 @@ class BackgroundWorkerManager:
                     followup_executor=followup_executor,
                     director_executor=director_executor,
                 )
+                connector_sync = self._run_omnichannel_connectors_tick(factory)
                 summary = {
                     "ok": True,
                     "action": "CYCLE_COMPLETED",
                     "results": results,
                     "processed": processed,
                     "automation_results": automation_results,
+                    "connector_sync": connector_sync,
                 }
 
         now_dt = utcnow()
@@ -1210,7 +2708,86 @@ class BackgroundWorkerManager:
                             "detail": str(item.get("detail") or "")[:180],
                         }
                     )
+        try:
+            from app.core.realtime_bus import publish_realtime_event
+
+            publish_realtime_event(
+                topic="worker",
+                event_type="worker_tick",
+                data={
+                    "ticks_completed": self._ticks_completed,
+                    "processed": processed,
+                    "action": str(summary.get("action") or ""),
+                },
+            )
+            if any(
+                isinstance(it, dict)
+                and (
+                    str(it.get("action") or "").startswith("EXECUTED_GROUP_")
+                    or int(it.get("new_posts_count") or 0) > 0
+                    or int(it.get("created_tasks") or 0) > 0
+                )
+                for it in results
+            ):
+                publish_realtime_event(
+                    topic="leads",
+                    event_type="leads_cycle_update",
+                    data={"processed": processed, "ticks_completed": self._ticks_completed},
+                )
+        except Exception:
+            pass
         return summary
+
+    def persist_worker_flags(
+        self,
+        session: Session,
+        *,
+        enabled: bool,
+        interval_seconds: float | None = None,
+        max_post_age_hours: float | None = None,
+    ) -> None:
+        """Persist scanner auto-run state so reopening the tool resumes cleanly (honoring STOP_ALL)."""
+        if not inspect(session.connection()).has_table(SystemFlag.__tablename__):
+            return
+        now_dt = utcnow()
+        updates: dict[str, str] = {
+            "WORKER_AUTO_SCAN_ENABLED": "TRUE" if enabled else "FALSE",
+        }
+        if interval_seconds is not None:
+            updates["WORKER_INTERVAL_SECONDS"] = str(max(3.0, float(interval_seconds)))
+        if max_post_age_hours is not None:
+            updates["WORKER_MAX_POST_AGE_HOURS"] = str(max(0.0, float(max_post_age_hours)))
+        for k, v in updates.items():
+            row = session.get(SystemFlag, k)
+            if row is None:
+                session.add(SystemFlag(key=k, value=v, updated_at=now_dt))
+            else:
+                row.value = v
+                row.updated_at = now_dt
+        session.commit()
+
+    def restore_persisted_state(self, session: Session) -> bool:
+        """Restore persisted scanner running state on startup (no-op in offline_test_mode)."""
+        if settings.offline_test_mode:
+            return False
+        if not inspect(session.connection()).has_table(SystemFlag.__tablename__):
+            return False
+        flag_row = session.get(SystemFlag, "WORKER_AUTO_SCAN_ENABLED")
+        if flag_row is None or str(flag_row.value or "").strip().upper() != "TRUE":
+            return False
+        iv_row = session.get(SystemFlag, "WORKER_INTERVAL_SECONDS")
+        age_row = session.get(SystemFlag, "WORKER_MAX_POST_AGE_HOURS")
+        try:
+            iv = float(iv_row.value) if iv_row and iv_row.value else 30.0
+        except ValueError:
+            iv = 30.0
+        try:
+            raw_age = float(age_row.value) if age_row and age_row.value else 1.5
+            age_val: float | None = raw_age if raw_age > 0 else None
+        except ValueError:
+            age_val = 1.5
+        ok, _ = self.start(interval_seconds=iv, max_post_age_hours=age_val)
+        return ok
 
     def start(
         self,

@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.api.auth import (
@@ -19,24 +20,30 @@ from app.api.routes_ui import _authorize_html_or_redirect
 from app.api.state import seed_initial_demo_data
 from app.api.templating import render_html
 from app.brain import (
+    ask_brain_with_reasoning,
+    build_compact_wiki_map,
     create_brain,
     delete_brain,
     delete_vault_file,
     get_brain_root,
     get_brain_stats,
     get_learn_config,
+    get_reasoning_state,
     graph_with_etag,
     ingest_document,
     list_brains,
     list_learn_commits,
+    list_reasoning_episodes,
     list_skills,
     list_vault_files,
     mine_golden_sales_exemplars,
+    query_wiki_sections,
     read_learn_logs,
     read_vault_file,
     refresh_all_recent_customer_profiles,
     refresh_customer_profile,
     revert_last_learn,
+    run_chat_reasoning_cycle,
     run_curator,
     run_learning_cycle,
     save_learn_config,
@@ -82,7 +89,7 @@ def second_brain_page(
     if db.query(Account).count() == 0:
         seed_initial_demo_data(db)
 
-    valid_tabs = ("graph", "files", "learn", "skills", "profiles")
+    valid_tabs = ("graph", "files", "learn", "reason", "skills", "profiles")
     active_tab = tab if tab in valid_tabs else "graph"
 
     brains = list_brains()
@@ -113,7 +120,18 @@ def second_brain_page(
                 selected_file = None
 
     conversations = db.query(Conversation).order_by(Conversation.created_at.desc()).limit(30).all()
-    profiles_map = {p.conversation_id: p for p in db.query(CustomerProfile).all()}
+    profiles_total_count = int(db.query(func.count(CustomerProfile.conversation_id)).scalar() or 0)
+    conv_ids = [c.id for c in conversations]
+    profiles_map = (
+        {
+            p.conversation_id: p
+            for p in db.query(CustomerProfile).filter(CustomerProfile.conversation_id.in_(conv_ids)).all()
+        }
+        if conv_ids
+        else {}
+    )
+    reasoning_state = get_reasoning_state(brain_root)
+    reasoning_episodes = list_reasoning_episodes(db, brain_name=active_brain, limit=15)
 
     return render_html(
         request,
@@ -134,6 +152,9 @@ def second_brain_page(
             "search_hits": search_hits,
             "conversations": conversations,
             "profiles_map": profiles_map,
+            "profiles_total_count": profiles_total_count,
+            "reasoning_state": reasoning_state,
+            "reasoning_episodes": reasoning_episodes,
         },
         db=db,
         active_nav="brain",
@@ -636,3 +657,102 @@ def brain_profiles_save_endpoint(
         f"Đã lưu hồ sơ khách hàng cho hội thoại {conversation_id}.",
         kind="ok",
     )
+
+
+# ==================== Self-Reasoning & Chat-Reading Agent ====================
+
+
+@router.get("/api/brain/reason/episodes")
+def brain_reason_episodes_endpoint(
+    brain: str = Query(""),
+    limit: int = Query(15, ge=1, le=50),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    brain_root = get_brain_root(brain or None, auto_init=True)
+    return {
+        "ok": True,
+        "brain": brain_root.name,
+        "state": get_reasoning_state(brain_root),
+        "episodes": list_reasoning_episodes(db, brain_name=brain_root.name, limit=limit),
+    }
+
+
+@router.post("/api/brain/reason/run")
+def brain_reason_run_endpoint(
+    request: Request,
+    brain: str = Form(""),
+    limit_conversations: int = Form(20),
+    rescan_all: bool = Form(False),
+    mode: str = Form(""),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    verify_admin_form_csrf(request, csrf_token)
+    brain_root = get_brain_root(brain or None, auto_init=True)
+    res = run_chat_reasoning_cycle(
+        db,
+        brain_root,
+        limit_conversations=max(1, min(100, int(limit_conversations))),
+        rescan_all=bool(rescan_all),
+        mode=mode.strip() or None,
+        reason="manual_ui",
+    )
+    if _wants_json(request):
+        return res
+    kind = "ok" if res.get("ok") else "danger"
+    if res.get("status") == "NO_NEW_DATA":
+        kind = "warn"
+    return _redirect_flash(
+        f"/brain?brain={quote(brain_root.name)}&tab=reason",
+        f"[{res.get('status')}] {res.get('summary') or 'Hoàn tất chu kỳ suy luận.'}",
+        kind=kind,
+    )
+
+
+@router.post("/api/brain/reason/ask")
+def brain_reason_ask_endpoint(
+    request: Request,
+    brain: str = Form(""),
+    question: str = Form(...),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    verify_admin_form_csrf(request, csrf_token)
+    brain_root = get_brain_root(brain or None, auto_init=True)
+    res = ask_brain_with_reasoning(db, brain_root, question=question)
+    if _wants_json(request):
+        return res
+    if not res.get("ok"):
+        return _redirect_flash(
+            f"/brain?brain={quote(brain_root.name)}&tab=reason",
+            str(res.get("error") or "Không thể trả lời câu hỏi."),
+            kind="danger",
+        )
+    return _redirect_flash(
+        f"/brain?brain={quote(brain_root.name)}&tab=reason",
+        str(res.get("answer") or "")[:600],
+        kind="ok",
+    )
+
+
+@router.get("/api/brain/wiki-recall")
+def brain_wiki_recall_endpoint(
+    q: str = Query(..., min_length=1),
+    brain: str = Query(""),
+    max_chars: int = Query(2400, ge=300, le=8000),
+    _auth: str = Depends(require_admin_read),
+) -> dict[str, Any]:
+    brain_root = get_brain_root(brain or None, auto_init=True)
+    return query_wiki_sections(brain_root, q, max_chars=max_chars)
+
+
+@router.get("/api/brain/wiki-map")
+def brain_wiki_map_endpoint(
+    brain: str = Query(""),
+    _auth: str = Depends(require_admin_read),
+) -> dict[str, Any]:
+    brain_root = get_brain_root(brain or None, auto_init=True)
+    return build_compact_wiki_map(brain_root)

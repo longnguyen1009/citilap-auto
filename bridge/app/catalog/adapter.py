@@ -631,6 +631,23 @@ class CatalogAdapter:
     def last_refresh_error(self) -> str | None:
         return self._last_refresh_error
 
+    def reload_from_settings(self) -> None:
+        """Re-read live catalog settings (`sheets_range`, `source_mode`, etc.) and clear cached snapshot."""
+        self.csv_path = Path(settings.catalog_local_csv_path)
+        self.source_mode = str(settings.catalog_source_mode or "").strip().lower()
+        self.spreadsheet_id = (settings.google_sheets_spreadsheet_id or "").strip()
+        self.sheets_range = (settings.google_sheets_range or "").strip()
+        self.service_account_json_path = Path(settings.google_service_account_json_path)
+        self.import_price_markup_vnd = max(0, int(settings.catalog_import_price_markup_vnd))
+        self.cache_ttl_seconds = settings.catalog_cache_ttl_seconds
+        self.stale_seconds = settings.catalog_stale_seconds
+        self.policy_version = settings.current_policy_version
+        self._oauth_token = None
+        self._oauth_token_expires_at = 0.0
+        self._snapshot = None
+        self._last_refresh_error = None
+        self._last_refresh_error_at = None
+
     def load_from_csv(self, now: datetime | None = None) -> CatalogSnapshot:
         ts = _as_utc(now) if now is not None else datetime.now(UTC)
         try:
@@ -835,6 +852,169 @@ class CatalogAdapter:
             sellable.sort(key=lambda it: it.price_vnd)
 
         return sellable[:limit]
+
+    def search_sellable_items_for_query(
+        self,
+        query_text: str,
+        *,
+        budget_vnd: int | None = None,
+        limit: int = 12,
+        now: datetime | None = None,
+    ) -> list[CatalogItem]:
+        """
+        Rank all `CON_HANG` items against the customer's exact model/year/spec/use-case query
+        BEFORE slicing to `limit`, and deduplicate identical `(model_name, price_vnd)` variants so
+        the AI always receives the most relevant distinct models (not just the cheapest 8 laptops).
+        """
+        import unicodedata
+
+        def _fold(txt: str) -> str:
+            raw = unicodedata.normalize("NFD", (txt or "").lower())
+            no_m = "".join(ch for ch in raw if unicodedata.category(ch) != "Mn")
+            return no_m.replace("đ", "d")
+
+        all_sellable = self.get_sellable_items(limit=500, now=now)
+        if not all_sellable:
+            return []
+
+        folded_q = _fold(query_text)
+        stop_words = {
+            "con", "khong", "ko", "ma", "ban", "shop", "gia", "bao", "nhieu", "bn",
+            "em", "anh", "chi", "minh", "ban", "tim", "can", "mua", "laptop", "may",
+            "chiec", "the", "loai", "nao", "tu", "van", "cho", "hoi", "voi", "nha",
+            "nhe", "vay", "gi", "dau", "a", "ah", "oi", "co", "san", "hang", "khong",
+            "duoc", "dc", "ko", "nhung", "cac", "mau", "giup", "toi", "gui", "xem",
+        }
+        raw_tokens = [t for t in re.findall(r"[a-z0-9]{2,}", folded_q) if t not in stop_words]
+        year_tokens = {t for t in raw_tokens if re.fullmatch(r"20[1-2][0-9]", t)}
+        query_tokens = [t for t in raw_tokens if t not in year_tokens]
+
+        boost_groups: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+            (("y7000", "y7000p", "r7000", "r7000p", "r9000", "r9000p", "legion"), ("legion", "y7000", "r7000", "r9000")),
+            (("gaming", "game", "do hoa", "render", "cad", "revit", "3d", "adobe", "premiere"), ("rtx", "gtx", "legion", "rog", "nitro", "tuf", "zephyrus")),
+            (("van phong", "sinh vien", "ke toan", "mong nhe", "ultrabook", "hoc tap"), ("thinkpad", "latitude", "matebook", "magicbook", "inspiron", "pavilion", "zenbook", "elitebook")),
+            (("phim so", "ke toan"), ("phim so", "15.6", "16")),
+            (("macbook", "mac"), ("macbook", "air", "pro", "m1", "m2", "m3")),
+        ]
+        active_boosts: list[tuple[str, ...]] = [
+            targets
+            for triggers, targets in boost_groups
+            if any(tr in folded_q for tr in triggers)
+        ]
+
+        def _rank_key(it: CatalogItem) -> tuple[int, int, int, str]:
+            hay = _fold(f"{it.model_name} {it.specs_summary} {it.sku}")
+            hay_tokens = set(re.findall(r"[a-z0-9]{2,}", hay))
+            score = 0
+            for tok in query_tokens:
+                has_digit = any(c.isdigit() for c in tok)
+                has_alpha = any(c.isalpha() for c in tok)
+                is_model_code = has_digit and has_alpha
+                if tok in hay_tokens:
+                    score += 30 if is_model_code else (18 if has_digit else 10)
+                elif tok in hay:
+                    score += 12 if is_model_code else (8 if has_digit else 5)
+            for yt in year_tokens:
+                if yt in hay_tokens or yt in hay:
+                    score += 20
+                else:
+                    other_years = [y for y in hay_tokens if re.fullmatch(r"20[1-2][0-9]", y)]
+                    if other_years:
+                        score -= 4
+            for targets in active_boosts:
+                if any(tgt in hay for tgt in targets):
+                    score += 6
+            dist = abs(it.price_vnd - budget_vnd) if (budget_vnd and budget_vnd > 0) else it.price_vnd
+            return (-score, dist, it.price_vnd, it.sku)
+
+        ranked = sorted(all_sellable, key=_rank_key)
+        deduped: list[CatalogItem] = []
+        seen_sigs: set[tuple[str, int]] = set()
+        for it in ranked:
+            sig = (_fold(it.model_name).strip(), int(it.price_vnd))
+            if sig in seen_sigs:
+                continue
+            seen_sigs.add(sig)
+            deduped.append(it)
+            if len(deduped) >= max(1, int(limit)):
+                break
+        return deduped
+
+    def get_all_distinct_sellable_items(
+        self,
+        *,
+        max_items: int = 250,
+        now: datetime | None = None,
+    ) -> list[CatalogItem]:
+        """
+        Return ALL `CON_HANG` catalog items without keyword/budget pre-filtering so an
+        autonomous LLM (`9Router` / Cloud AI) can inspect the entire live stock itself.
+        Deduplicates exact `(model_name, specs_summary, price_vnd)` repeats to keep prompts lean.
+        """
+        snap = self.prepare_snapshot(now=now)
+        if snap is None or self.is_stale(now=now):
+            return []
+        sellable = [
+            it
+            for it in snap.items_by_sku.values()
+            if it.status == CatalogStatus.CON_HANG.value
+        ]
+        sellable.sort(key=lambda it: (it.price_vnd, it.model_name.lower(), it.sku))
+        distinct: list[CatalogItem] = []
+        seen: set[tuple[str, str, int]] = set()
+        for it in sellable:
+            sig = (it.model_name.strip().lower(), it.specs_summary.strip().lower(), int(it.price_vnd))
+            if sig in seen:
+                continue
+            seen.add(sig)
+            distinct.append(it)
+            if len(distinct) >= max(1, int(max_items)):
+                break
+        return distinct
+
+    def get_all_distinct_consultation_items(
+        self,
+        *,
+        max_items: int = 300,
+        now: datetime | None = None,
+    ) -> list[CatalogItem]:
+        """
+        Return distinct `CON_HANG` (in-stock) and `SAP_VE` (incoming) catalog items
+        sorted with `CON_HANG` first, so autonomous AI sales chat can recommend
+        ready stock or pre-order incoming units naturally without rigid filtering.
+        """
+        snap = self.prepare_snapshot(now=now)
+        if snap is None or self.is_stale(now=now):
+            return []
+        consultable = [
+            it
+            for it in snap.items_by_sku.values()
+            if it.status in (CatalogStatus.CON_HANG.value, CatalogStatus.SAP_VE.value)
+        ]
+        consultable.sort(
+            key=lambda it: (
+                0 if it.status == CatalogStatus.CON_HANG.value else 1,
+                it.price_vnd,
+                it.model_name.lower(),
+                it.sku,
+            )
+        )
+        distinct: list[CatalogItem] = []
+        seen: set[tuple[str, str, int, str]] = set()
+        for it in consultable:
+            sig = (
+                it.model_name.strip().lower(),
+                it.specs_summary.strip().lower(),
+                int(it.price_vnd),
+                it.status,
+            )
+            if sig in seen:
+                continue
+            seen.add(sig)
+            distinct.append(it)
+            if len(distinct) >= max(1, int(max_items)):
+                break
+        return distinct
 
     def verify_pre_send(
         self,

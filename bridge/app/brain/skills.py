@@ -302,7 +302,10 @@ def match_relevant_skills(
     norm_q = _fold_skill_text(query)
     if not norm_q:
         return []
-    stop_words = {"em", "anh", "chi", "shop", "minh", "ban", "cho", "hoi", "co", "khong", "may", "laptop", "can", "mua"}
+    stop_words = {
+        "em", "anh", "chi", "shop", "minh", "ban", "cho", "hoi",
+        "co", "khong", "may", "laptop", "can", "mua", "khach",
+    }
     tokens = [t for t in norm_q.split() if len(t) >= 2 and t not in stop_words]
     if not tokens:
         return []
@@ -312,17 +315,21 @@ def match_relevant_skills(
     for sk in list_enabled_skills(brain_root):
         hay_head = _fold_skill_text(f"{sk['slug']} {sk['name']} {sk['description']} {sk['group']}")
         hay_body = _fold_skill_text(str(sk.get("body") or ""))
+        head_words = set(hay_head.split())
+        body_words = set(hay_body.split())
+        padded_head = f" {hay_head} "
+        padded_body = f" {hay_body} "
         score = 0.0
         for bg in bigrams:
-            if bg in hay_head:
-                score += 5.0
-            elif bg in hay_body:
-                score += 2.5
-        for tok in tokens:
-            if tok in hay_head:
+            if f" {bg} " in padded_head:
+                score += 8.0
+            elif f" {bg} " in padded_body:
                 score += 2.0
-            elif tok in hay_body:
-                score += 0.75
+        for tok in tokens:
+            if tok in head_words:
+                score += 4.0
+            elif tok in body_words:
+                score += 0.5
         if score >= 2.0:
             scored.append((score, sk))
 

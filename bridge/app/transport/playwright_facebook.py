@@ -484,6 +484,18 @@ _PENDING_APPROVAL_MARKERS = (
     "thanks for your post",
 )
 
+# Strict toast/banner markers for newly submitted Group posts (avoids false positives from Group left-sidebar 'Bài viết đang chờ' menu links)
+_POST_PENDING_TOAST_MARKERS = (
+    "chờ quản trị viên phê duyệt",
+    "đã gửi cho quản trị viên",
+    "quản trị viên phê duyệt bài viết",
+    "bài viết của bạn đang chờ",
+    "bài viết của bạn đã được gửi",
+    "pending admin approval",
+    "submitted for approval",
+    "thanks for your post",
+)
+
 _POST_COMMENTS_DISABLED_MARKERS = (
     "đã tắt tính năng bình luận",
     "tính năng bình luận đã bị tắt",
@@ -794,6 +806,16 @@ class GroupPlaywrightDriver:
             plan.external_post_id = external_post_id
         plan.updated_at = utcnow()
         session.commit()
+        try:
+            from app.core.realtime_bus import publish_realtime_event
+
+            publish_realtime_event(
+                topic="publish",
+                event_type="plan_state_changed",
+                data={"plan_id": plan.id, "status": plan.status},
+            )
+        except Exception:
+            pass
         return plan
 
     def scan_page_slice(
@@ -948,6 +970,75 @@ class GroupPlaywrightDriver:
                 except Exception:
                     pass
 
+    def reconcile_group_publish_plans_from_feed(
+        self,
+        session: Session,
+        *,
+        group_id: str,
+        extracted_posts: list[ExtractedGroupPost],
+        feed_text: str = "",
+    ) -> int:
+        """
+        Auto-reconcile Group `PublishPlan` rows in `SUBMITTED` or `PENDING_APPROVAL` against live
+        Group feed posts so pre-approved or newly approved posts automatically transition to `APPROVED`
+        and update on `/publish` in real-time without manual operator clicks.
+        """
+        open_plans = (
+            session.query(PublishPlan)
+            .filter(
+                PublishPlan.target_type == "GROUP",
+                PublishPlan.target_id == group_id,
+                PublishPlan.status.in_(
+                    [
+                        PublishPlanStatus.SUBMITTED.value,
+                        PublishPlanStatus.PENDING_APPROVAL.value,
+                    ]
+                ),
+            )
+            .all()
+        )
+        if not open_plans:
+            return 0
+
+        norm_posts: list[tuple[str, ExtractedGroupPost]] = [
+            (_norm_ws(p.content_text), p)
+            for p in extracted_posts
+            if p.content_text and len(_norm_ws(p.content_text)) >= 10
+        ]
+        norm_feed_blob = _norm_ws(feed_text)
+        updated_cnt = 0
+
+        for pp in open_plans:
+            lines = [ln.strip() for ln in (pp.rendered_text or "").splitlines() if ln.strip()]
+            anchors = [_norm_ws(ln[:32]) for ln in lines[:4] if len(_norm_ws(ln[:32])) >= 8]
+            if not anchors:
+                continue
+
+            matched_post: ExtractedGroupPost | None = None
+            for p_norm, p_obj in norm_posts:
+                hit_cnt = sum(1 for a in anchors if a in p_norm)
+                if hit_cnt >= min(2, len(anchors)):
+                    matched_post = p_obj
+                    break
+
+            feed_hit = matched_post is not None or (
+                bool(norm_feed_blob)
+                and sum(1 for a in anchors if a in norm_feed_blob) >= min(2, len(anchors))
+            )
+            if feed_hit:
+                pp.status = PublishPlanStatus.APPROVED.value
+                if matched_post is not None:
+                    if matched_post.post_url:
+                        pp.external_post_id = matched_post.post_url[:128]
+                    elif matched_post.fb_post_id:
+                        pp.external_post_id = matched_post.fb_post_id[:128]
+                pp.updated_at = utcnow()
+                updated_cnt += 1
+
+        if updated_cnt > 0:
+            session.commit()
+        return updated_cnt
+
     def scan_and_process_group_page(
         self,
         session: Session,
@@ -1000,7 +1091,7 @@ class GroupPlaywrightDriver:
 
         ai_orch = getattr(pipeline, "ai", None)
         if (
-            settings.ai_provider_mode == "direct_9router"
+            settings.ai_provider_mode in ("direct_9router", "cloud_ai")
             and ai_orch is not None
             and callable(getattr(ai_orch, "classify_posts_batch_with_ai", None))
             and extracted_posts
@@ -1056,6 +1147,20 @@ class GroupPlaywrightDriver:
             if task is not None:
                 task_ids.append(task.id)
 
+        feed_text_live = ""
+        feed_el_scan = _query_first_selector(page, ["div[role='feed']"])
+        if feed_el_scan is not None and callable(getattr(feed_el_scan, "inner_text", None)):
+            try:
+                feed_text_live = str(feed_el_scan.inner_text() or "")
+            except Exception:
+                feed_text_live = ""
+        reconciled_plans = self.reconcile_group_publish_plans_from_feed(
+            session,
+            group_id=group_id,
+            extracted_posts=extracted_posts,
+            feed_text=feed_text_live,
+        )
+
         return {
             "ok": True,
             "slice_status": slice_status,
@@ -1063,6 +1168,7 @@ class GroupPlaywrightDriver:
             "created_task_ids": task_ids,
             "new_posts_count": new_posts_count,
             "already_seen_count": already_seen_count,
+            "reconciled_publish_plans": reconciled_plans,
         }
 
     def execute_group_comment_task(
@@ -1549,6 +1655,30 @@ class GroupPlaywrightDriver:
                     fill_fn = getattr(box, "fill", None)
                     if callable(fill_fn):
                         fill_fn(post_text)
+                # Attach local Spec-Card / Media Library images to Facebook Group composer if present
+                raw_imgs = payload.get("image_urls")
+                if isinstance(raw_imgs, list) and raw_imgs:
+                    from pathlib import Path
+
+                    local_files = [
+                        str(Path(str(p)))
+                        for p in raw_imgs[:4]
+                        if isinstance(p, str) and not p.startswith(("http://", "https://")) and Path(p).is_file()
+                    ]
+                    if local_files:
+                        file_inp = _query_first_selector(
+                            page,
+                            [
+                                "div[role='dialog'] input[type='file'][accept*='image']",
+                                "div[role='dialog'] input[type='file']",
+                            ],
+                        )
+                        if file_inp is not None and callable(getattr(file_inp, "set_input_files", None)):
+                            try:
+                                file_inp.set_input_files(local_files)
+                                _safe_wait_ms(page, 1800)
+                            except Exception:
+                                pass
                 _safe_wait_ms(page, 600)
                 submit_btn = _query_first_selector(
                     page,
@@ -1611,6 +1741,8 @@ class GroupPlaywrightDriver:
         ]
         dom_confirmed = False
         detected_pending_approval = False
+        detected_live_in_feed = False
+        live_permalink: str | None = None
         if callable(verify_fn):
             dom_confirmed = bool(verify_fn(post_text))
         elif not is_real_pw_page:
@@ -1625,11 +1757,37 @@ class GroupPlaywrightDriver:
                     continue
                 after_body = str(body_fn("body") or "") if callable(body_fn) else ""
                 norm_body = _norm_ws(after_body)
-                if any(m in norm_body for m in _PENDING_APPROVAL_MARKERS):
+                feed_el = _query_first_selector(page, ["div[role='feed']"])
+                feed_txt = ""
+                if feed_el is not None and callable(getattr(feed_el, "inner_text", None)):
+                    try:
+                        feed_txt = str(feed_el.inner_text() or "")
+                    except Exception:
+                        feed_txt = ""
+                norm_feed = _norm_ws(feed_txt)
+                # 1. Check if post text is ALREADY rendered live inside the Group feed (pre-approved / instant publish)
+                if norm_anchors and norm_feed and any(a in norm_feed for a in norm_anchors):
+                    if not any(m in norm_feed for m in _POST_PENDING_TOAST_MARKERS):
+                        detected_live_in_feed = True
+                        dom_confirmed = True
+                        link_el = _query_first_selector(
+                            feed_el,
+                            ["a[href*='/posts/']", "a[href*='/permalink/']", "a[href*='multi_permalinks=']"],
+                        )
+                        if link_el is not None and callable(getattr(link_el, "get_attribute", None)):
+                            try:
+                                raw_href = link_el.get_attribute("href")
+                                live_permalink = clean_facebook_url(raw_href)
+                            except Exception:
+                                live_permalink = None
+                        break
+                # 2. Check explicit submission pending-approval toast/banner
+                if any(m in norm_body for m in _POST_PENDING_TOAST_MARKERS):
                     detected_pending_approval = True
                     dom_confirmed = True
                     break
                 if norm_anchors and any(a in norm_body for a in norm_anchors):
+                    detected_live_in_feed = True
                     dom_confirmed = True
                     break
                 # Dialog closed cleanly after submit and >= 2.5s elapsed (e.g. moderated group toast already faded)
@@ -1648,15 +1806,16 @@ class GroupPlaywrightDriver:
             )
             return False, "UNCERTAIN"
 
-        ext_id = f"fb_grp_post_{task.publish_plan_id or task.id}"
+        ext_id = (live_permalink[:128] if live_permalink else None) or f"fb_grp_post_{task.publish_plan_id or task.id}"
         if task.publish_plan_id:
             pp = session.get(PublishPlan, task.publish_plan_id)
             if pp is not None:
-                pp.status = (
-                    PublishPlanStatus.PENDING_APPROVAL.value
-                    if detected_pending_approval
-                    else PublishPlanStatus.SUBMITTED.value
-                )
+                if detected_live_in_feed and not detected_pending_approval:
+                    pp.status = PublishPlanStatus.APPROVED.value
+                elif detected_pending_approval:
+                    pp.status = PublishPlanStatus.PENDING_APPROVAL.value
+                else:
+                    pp.status = PublishPlanStatus.SUBMITTED.value
                 pp.external_post_id = ext_id
                 pp.updated_at = utcnow()
         complete_task_dispatch(
@@ -2037,7 +2196,6 @@ class PersonalMessengerAdapter:
         # 2. Synthesize & Truth-Guardrail validate deferred AI tasks (created by sync.py / smart_delay.py)
         if not msg_text and task.origin == TaskOrigin.AI.value and str(payload.get("customer_text") or "").strip():
             from app.ai.client import StatelessAIOrchestrator
-            from app.brain.customer_profiles import get_customer_profile_context
             from app.catalog.adapter import CatalogAdapter
             from app.content.guardrail import get_allowed_template_ids, render_and_validate_ai_output
 
@@ -2056,72 +2214,141 @@ class PersonalMessengerAdapter:
             cust_mem: dict[str, Any] = {}
             history_turns: list[str] = []
             if conv is not None:
-                prof_txt = get_customer_profile_context(session, conv.id)
-                if prof_txt:
-                    cust_mem["distilled_profile"] = prof_txt[:1500]
+                from app.autosale.inbox_pro import (
+                    build_conversation_history_with_profile,
+                    build_living_customer_memory,
+                )
+                from app.brain.customer_profiles import record_ai_consultation_thought
+
+                cust_mem = build_living_customer_memory(session, conv)
+                if cust_mem.get("living_conversation_context"):
+                    cust_mem["distilled_profile"] = str(cust_mem["living_conversation_context"])[:3600]
                 recent = (
                     session.query(Message)
                     .filter(Message.conversation_id == conv.id)
                     .order_by(Message.created_at.desc())
-                    .limit(8)
+                    .limit(24)
                     .all()
                 )
-                history_turns = [
-                    f"{m.sender_origin}: {(m.content_text or '').strip()[:300]}"
-                    for m in reversed(recent)
-                    if (m.content_text or "").strip()
-                ]
+                history_turns = build_conversation_history_with_profile(session, conv.id, recent)
 
             ai_orch = StatelessAIOrchestrator()
-            ok_ai, ai_out, ai_info = ai_orch.execute_stateless_workflow(
-                session,
-                account_id=task.account_id,
-                entity_id=conv.id if conv else task.id,
-                task_type=eff_task_type,
-                persona_id=persona_id,
-                customer_text=src_customer_text,
-                catalog_adapter=eff_adapter,
-                customer_memory=cust_mem or None,
-                conversation_history=history_turns or None,
-            )
-            if not ok_ai or not ai_out or ai_out.get("need_handoff") is True:
-                reason_tag = (
-                    f"HANDOFF:{ai_out.get('handoff_reason')}"
-                    if (ai_out and ai_out.get("need_handoff") is True)
-                    else f"AI_SYNTHESIS_FAILED:{ai_info}"
+            if ai_orch.mode in ("direct_9router", "cloud_ai"):
+                ok_auto, auto_out, auto_info = ai_orch.execute_autonomous_chat_reply(
+                    session,
+                    account_id=task.account_id,
+                    entity_id=conv.id if conv else task.id,
+                    persona_id=persona_id,
+                    customer_text=src_customer_text,
+                    catalog_adapter=eff_adapter,
+                    conversation_history=history_turns or None,
+                    customer_memory=cust_mem or None,
                 )
-                if conv is not None:
-                    conv.handoff_state = HandoffState.WAITING_HUMAN.value
-                    conv.handoff_version = (conv.handoff_version or 0) + 1
-                task.status = TaskStatus.CANCELLED_STALE.value
-                task.error_message = reason_tag[:240]
-                session.commit()
-                return False, reason_tag
+                if not ok_auto or not auto_out or auto_out.get("need_handoff") is True:
+                    reason_tag = (
+                        f"HANDOFF:{auto_out.get('handoff_reason')}"
+                        if (auto_out and auto_out.get("need_handoff") is True)
+                        else f"AI_SYNTHESIS_FAILED:{auto_info}"
+                    )
+                    if conv is not None:
+                        try:
+                            record_ai_consultation_thought(
+                                session,
+                                conversation_id=conv.id,
+                                thought_summary=str(auto_out.get("deep_thinking") or auto_out.get("ai_thought_summary") or "").strip()
+                                if isinstance(auto_out, dict)
+                                else "",
+                                updated_context=str(auto_out.get("updated_customer_context") or "").strip()
+                                if isinstance(auto_out, dict)
+                                else "",
+                                paused_reason=str(auto_out.get("handoff_reason") or reason_tag).strip()
+                                if isinstance(auto_out, dict)
+                                else reason_tag,
+                                commit=False,
+                            )
+                        except Exception:
+                            pass
+                        conv.handoff_state = HandoffState.WAITING_HUMAN.value
+                        conv.handoff_version = (conv.handoff_version or 0) + 1
+                    task.status = TaskStatus.CANCELLED_STALE.value
+                    task.error_message = reason_tag[:240]
+                    session.commit()
+                    return False, reason_tag
 
-            render_res = render_and_validate_ai_output(
-                ai_output=ai_out,
-                allowed_templates=allowed_tpls,
-                catalog_adapter=eff_adapter,
-                customer_source_text=src_customer_text,
-                max_length=1200,
-            )
-            if not render_res.passed or not render_res.rendered_text:
+                msg_text = str(auto_out["reply_text"])
+                skus_auto = list(auto_out.get("referenced_skus") or [])
+                skus_sap_ve = list(auto_out.get("sap_ve_skus") or [])
+                snap_auto = dict(auto_out.get("catalog_snapshot_map") or {})
+                payload["text"] = msg_text
+                if thread_id:
+                    payload["external_thread_id"] = thread_id
+                task.payload_json = json.dumps(payload, ensure_ascii=False)
+                task.referenced_skus_json = json.dumps(skus_auto)
+                task.catalog_snapshot_json = json.dumps(snap_auto) if skus_auto else None
                 if conv is not None:
-                    conv.handoff_state = HandoffState.WAITING_HUMAN.value
-                    conv.handoff_version = (conv.handoff_version or 0) + 1
-                task.status = TaskStatus.CANCELLED_STALE.value
-                task.error_message = f"GUARDRAIL_BLOCKED:{render_res.failure_reason}"[:240]
-                session.commit()
-                return False, f"GUARDRAIL_BLOCKED:{render_res.failure_reason}"
+                    try:
+                        record_ai_consultation_thought(
+                            session,
+                            conversation_id=conv.id,
+                            thought_summary=str(auto_out.get("deep_thinking") or auto_out.get("ai_thought_summary") or "").strip(),
+                            updated_context=str(auto_out.get("updated_customer_context") or "").strip(),
+                            referenced_skus=list(dict.fromkeys([*skus_auto, *skus_sap_ve])),
+                            reply_preview=msg_text[:160],
+                            commit=False,
+                        )
+                    except Exception:
+                        pass
+                session.flush()
+            else:
+                ok_ai, ai_out, ai_info = ai_orch.execute_stateless_workflow(
+                    session,
+                    account_id=task.account_id,
+                    entity_id=conv.id if conv else task.id,
+                    task_type=eff_task_type,
+                    persona_id=persona_id,
+                    customer_text=src_customer_text,
+                    catalog_adapter=eff_adapter,
+                    customer_memory=cust_mem or None,
+                    conversation_history=history_turns or None,
+                )
+                if not ok_ai or not ai_out or ai_out.get("need_handoff") is True:
+                    reason_tag = (
+                        f"HANDOFF:{ai_out.get('handoff_reason')}"
+                        if (ai_out and ai_out.get("need_handoff") is True)
+                        else f"AI_SYNTHESIS_FAILED:{ai_info}"
+                    )
+                    if conv is not None:
+                        conv.handoff_state = HandoffState.WAITING_HUMAN.value
+                        conv.handoff_version = (conv.handoff_version or 0) + 1
+                    task.status = TaskStatus.CANCELLED_STALE.value
+                    task.error_message = reason_tag[:240]
+                    session.commit()
+                    return False, reason_tag
 
-            msg_text = render_res.rendered_text
-            payload["text"] = msg_text
-            if thread_id:
-                payload["external_thread_id"] = thread_id
-            task.payload_json = json.dumps(payload, ensure_ascii=False)
-            task.referenced_skus_json = json.dumps(render_res.referenced_skus)
-            task.catalog_snapshot_json = json.dumps(render_res.catalog_snapshot_map)
-            session.flush()
+                render_res = render_and_validate_ai_output(
+                    ai_output=ai_out,
+                    allowed_templates=allowed_tpls,
+                    catalog_adapter=eff_adapter,
+                    customer_source_text=src_customer_text,
+                    max_length=1200,
+                )
+                if not render_res.passed or not render_res.rendered_text:
+                    if conv is not None:
+                        conv.handoff_state = HandoffState.WAITING_HUMAN.value
+                        conv.handoff_version = (conv.handoff_version or 0) + 1
+                    task.status = TaskStatus.CANCELLED_STALE.value
+                    task.error_message = f"GUARDRAIL_BLOCKED:{render_res.failure_reason}"[:240]
+                    session.commit()
+                    return False, f"GUARDRAIL_BLOCKED:{render_res.failure_reason}"
+
+                msg_text = render_res.rendered_text
+                payload["text"] = msg_text
+                if thread_id:
+                    payload["external_thread_id"] = thread_id
+                task.payload_json = json.dumps(payload, ensure_ascii=False)
+                task.referenced_skus_json = json.dumps(render_res.referenced_skus)
+                task.catalog_snapshot_json = json.dumps(render_res.catalog_snapshot_map)
+                session.flush()
 
         validator = catalog_adapter.make_task_validator() if catalog_adapter is not None else None
         authorized, reason = authorize_dispatch(

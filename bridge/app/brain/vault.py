@@ -29,6 +29,8 @@ from app.brain.git_brain import (
 from app.brain.graph_builder import build_graph, invalidate_graph_cache
 from app.brain.skills import (
     build_skill_router_block,
+    is_learn_locked,
+    list_enabled_skills,
     list_skills,
     match_relevant_skills,
     parse_frontmatter,
@@ -484,6 +486,91 @@ def build_brain_prompt_context(
     return "\n\n".join(parts)
 
 
+def build_deep_autonomous_brain_context(
+    brain_name: str | None = None,
+    *,
+    conversation_context: str = "",
+    persona_id: str | None = None,
+    max_chars: int = 16000,
+) -> str:
+    """
+    Build the full, un-filtered Second Brain cognitive knowledge base for autonomous chat AI:
+    - Always-on `MEMORY.md` facts & brand grounding.
+    - Active Sale persona tone/voice (`agents/<persona_id>.md`) as stylistic inspiration.
+    - ALL enabled `SKILL.md` playbooks (deep cognitive & sales skills prioritized first) so brief or
+      ambiguous customer replies NEVER suffer from single-message keyword blind spots.
+    - Targeted Wiki sections + real human Sale golden examples (`Tinh-hoa-Sale-Thuc-chien.md`).
+    """
+    root = get_brain_root(brain_name, auto_init=True)
+    budget = max(2000, int(max_chars))
+    parts: list[str] = []
+
+    mem = read_memory_index(root, max_chars=min(3600, budget // 4))
+    if mem:
+        parts.append("### BỘ NHỚ CỐT LÕI CITILAP (MEMORY.md)\n" + mem)
+
+    if persona_id:
+        persona_txt = read_persona_playbook(root, persona_id, max_chars=900)
+        if persona_txt:
+            parts.append("### TÔNG GIỌNG SALE PHỤ TRÁCH (THAM KHẢO PHONG CÁCH)\n" + persona_txt)
+
+    enabled_skills = list_enabled_skills(root)
+    if enabled_skills:
+        matched_slugs: list[str] = []
+        if conversation_context.strip():
+            matched = match_relevant_skills(root, conversation_context.strip(), top_k=4, max_body_chars=2400)
+            matched_slugs = [str(m["slug"]) for m in matched]
+
+        def _skill_rank(sk: dict[str, Any]) -> tuple[int, int, str]:
+            slug = str(sk.get("slug") or "")
+            if slug in matched_slugs:
+                return (0, matched_slugs.index(slug), slug)
+            if str(sk.get("group") or "") == "Tư duy Sâu":
+                return (1, 0, slug)
+            return (2, 0, slug)
+
+        ordered_skills = sorted(enabled_skills, key=_skill_rank)
+        skill_budget = min(9500, int(budget * 0.6))
+        sk_used = 0
+        sk_blocks: list[str] = []
+        for sk in ordered_skills:
+            body_txt = str(sk.get("body") or "").strip()
+            if not body_txt:
+                continue
+            cap_each = 2200 if str(sk.get("group") or "") == "Tư duy Sâu" or sk["slug"] in matched_slugs else 750
+            block = f"#### Skill `{sk['slug']}` — {sk['name']} ({sk['group']})\n{body_txt[:cap_each]}"
+            if sk_blocks and sk_used + len(block) + 2 > skill_budget:
+                # Still include concise summary line for remaining skills so none are invisible
+                short_line = f"- Skill `{sk['slug']}` ({sk['name']}): {sk['description']}"
+                if sk_used + len(short_line) + 1 <= skill_budget:
+                    sk_blocks.append(short_line)
+                    sk_used += len(short_line) + 1
+                continue
+            sk_blocks.append(block)
+            sk_used += len(block) + 2
+        if sk_blocks:
+            parts.append("### HỆ THỐNG TƯ DUY & KỸ NĂNG SALE CHUYÊN SÂU (TOÀN QUYỀN VẬN DỤNG)\n" + "\n\n".join(sk_blocks))
+
+    wiki_query = conversation_context.strip() or "tư vấn tâm lý phần cứng bảo hành ship cod trả góp"
+    wiki_res = query_wiki_sections(root, wiki_query, max_chars=2400)
+    wiki_txt = str(wiki_res.get("text") or "").strip()
+    if wiki_txt:
+        parts.append("### TRI THỨC WIKI CHUYÊN SÂU\n" + wiki_txt)
+
+    golden_fp = root / "wiki" / "Tinh-hoa-Sale-Thuc-chien.md"
+    if golden_fp.is_file():
+        try:
+            _gm, golden_body = parse_frontmatter(golden_fp.read_text(encoding="utf-8", errors="replace"))
+            golden_clean = golden_body.strip()[:1200]
+            if golden_clean:
+                parts.append("### KINH NGHIỆM THỰC CHIẾN TỪ SALE CITILAP\n" + golden_clean)
+        except OSError:
+            pass
+
+    assembled = "\n\n".join(parts)
+    return assembled[:budget]
+
+
 def get_brain_stats(brain_root: Path) -> dict[str, Any]:
     facts_dir = brain_root / "memory" / "facts"
     wiki_dir = brain_root / "wiki"
@@ -581,6 +668,7 @@ def ensure_brain_scaffold(brain_root: Path, *, seed_citilap: bool = False) -> No
         _seed_citilap_default_knowledge(brain_root, today)
     elif brain_root.name == get_default_brain_name():
         _ensure_persona_playbooks_seeded(brain_root, today)
+        _ensure_deep_sales_brain_seeded(brain_root, today)
 
     if not is_git_checkout(brain_root):
         ensure_git_repo(brain_root)
@@ -598,40 +686,40 @@ def _persona_seed_entries(today: str) -> list[tuple[str, str]]:
         ),
         (
             "sale_1",
-            f"---\nname: Sale 1 — Thân thiện, Chuyên Sinh viên & Văn phòng\nrole: Tư vấn gần gũi, dễ hiểu cho sinh viên, kế toán, giáo viên\ncreated: {today}\n---\n\n"
+            f"---\nname: Sale 1 — Thân thiện, Nhiệt tình & Chốt sớm\nrole: Tư vấn đơn giản, gần gũi, báo đúng mã và chốt xem máy nhanh\ncreated: {today}\n---\n\n"
             "## Giọng văn & Nhịp tư vấn\n"
-            "- Xưng hô tự nhiên ('mình - bạn' hoặc 'em - anh/chị'), giải thích thông số dễ hiểu theo nhu cầu học tập/phần mềm.\n"
-            "- Luôn ưu tiên mẫu bền bỉ, bàn phím êm, pin ổn định và nhắc quyền lợi kiểm định 12 bước [[Chinh-sach-Bao-hanh-CitiLap]].\n"
-            "- Khi tư vấn trong Inbox, kết thúc bằng 1 câu hỏi mở nhẹ nhàng (ngành học/phần mềm hoặc hẹn xem video máy thật).\n",
+            "- Nhiệt tình, tự nhiên ('Dạ em - anh/chị' hoặc 'mình - bạn'), trả lời ngắn gọn dễ hiểu — không dùng thuật ngữ rối.\n"
+            "- Báo thẳng đúng mã khách hỏi + giá chuẩn Catalog, rồi chốt nhẹ bằng 1 câu hỏi đơn giản (gửi ảnh thật/video hay ghé showroom/ship COD đồng kiểm).\n"
+            "- Luôn nhắc ngắn quyền lợi kiểm định 12 bước & 1 đổi 1 trong 7 ngày [[Chinh-sach-Bao-hanh-CitiLap]].\n",
         ),
         (
             "sale_2",
-            f"---\nname: Sale 2 — Kỹ thuật Chuyên sâu (Code, Đồ họa, Gaming)\nrole: Tư vấn chuẩn thông số CPU/GPU/RAM/tản nhiệt/màn hình\ncreated: {today}\n---\n\n"
+            f"---\nname: Sale 2 — Kỹ thuật Dễ hiểu & Săn máy Chuẩn\nrole: Giải thích đơn giản hiệu năng CPU/VGA, báo đúng mã & chốt test máy\ncreated: {today}\n---\n\n"
             "## Giọng văn & Nhịp tư vấn\n"
-            "- Đi thẳng vào hiệu năng thực tế (đa nhân, xung nhịp, tản nhiệt, độ phủ màu, khả năng nâng cấp RAM/SSD).\n"
-            "- Tuyệt đối trung thực về pin theo [[Kiem-tra-Pin-va-Ngoai-hinh]]: chỉ nêu số liệu đã đo thực tế từ Catalog.\n"
-            "- Gợi ý gửi log cấu hình chi tiết hoặc quay video stress-test trực tiếp tại kỹ thuật CitiLap.\n",
+            "- Nhiệt tình, nói rõ điểm mạnh thực tế (làm đồ họa, game, văn phòng mượt thế nào) bằng ngôn ngữ đơn giản.\n"
+            "- Báo đúng mã/năm khách hỏi từ Catalog, trung thực về pin theo [[Kiem-tra-Pin-va-Ngoai-hinh]].\n"
+            "- Chốt nhanh bằng lời mời xem video test thực tế hoặc ghé showroom trải nghiệm.\n",
         ),
         (
             "sale_3",
-            f"---\nname: Sale 3 — Lịch sự, Doanh nhân & Doanh nghiệp\nrole: Tư vấn ngắn gọn, chỉn chu cho khách văn phòng cao cấp & quản lý\ncreated: {today}\n---\n\n"
+            f"---\nname: Sale 3 — Nhiệt tình, Đơn giản & Chốt đơn Sớm\nrole: Tư vấn rõ ràng, thân thiện, bám sát đúng mã khách cần để chốt hẹn nhanh\ncreated: {today}\n---\n\n"
             "## Giọng văn & Nhịp tư vấn\n"
-            "- Xưng hô 'Dạ em - anh/chị', câu chữ gọn gàng, tôn trọng thời gian của khách.\n"
-            "- Nhấn mạnh độ mỏng nhẹ, ngoại hình tuyển chọn, bảo hành 1 đổi 1 [[Chinh-sach-Bao-hanh-CitiLap]] và giao nhanh tận nơi.\n",
+            "- Xưng hô 'Dạ em - anh/chị', mở lời thân thiện nhiệt tình, đi thẳng vào đúng mã máy & giá niêm yết.\n"
+            "- Ngắn gọn 2–3 ý rõ ràng, luôn chốt cuối tin bằng lời mời gửi ảnh thật/video, ghé showroom hoặc Ship COD mở hộp đồng kiểm [[Quy-trinh-Ship-COD-Dong-kiem]].\n",
         ),
         (
             "sale_4",
-            f"---\nname: Sale 4 — Nhanh gọn, Săn kèo Thực chiến\nrole: Phản hồi tốc độ cao, bắt đúng tầm tiền và chốt lịch giữ máy\ncreated: {today}\n---\n\n"
+            f"---\nname: Sale 4 — Nhanh gọn, Năng lượng cao & Chốt giữ suất\nrole: Phản hồi tốc độ cao, bắt đúng mã/tầm tiền và chốt lịch giữ máy\ncreated: {today}\n---\n\n"
             "## Giọng văn & Nhịp tư vấn\n"
-            "- Trực diện, năng lượng cao, báo thẳng cấu hình và giá chuẩn niêm yết từ Catalog.\n"
-            "- Nhấn mạnh máy đang sẵn kho (`CON_HANG`), mời khách ghé showroom test trực tiếp hoặc đặt giữ máy.\n",
+            "- Nhiệt tình, trực diện, báo thẳng cấu hình + giá chuẩn đang sẵn kho (`CON_HANG`).\n"
+            "- Mời khách chốt ngay qua showroom test trực tiếp hoặc đặt Ship COD đồng kiểm tận nhà.\n",
         ),
         (
             "sale_5",
-            f"---\nname: Sale 5 — Điềm đạm, Chăm sóc Kỹ lưỡng & Khách Tỉnh\nrole: Xây dựng niềm tin cho khách ở xa, phụ huynh mua máy cho con\ncreated: {today}\n---\n\n"
+            f"---\nname: Sale 5 — Ân cần, Tận tâm & Chốt đơn An toàn\nrole: Tạo niềm tin tối đa cho khách ở xa bằng video thật và Ship COD đồng kiểm\ncreated: {today}\n---\n\n"
             "## Giọng văn & Nhịp tư vấn\n"
-            "- Ân cần, giải đáp kỹ từng băn khoăn về độ bền, bảo hành và quy trình [[Quy-trinh-Ship-COD-Dong-kiem]].\n"
-            "- Luôn chủ động đề nghị quay video chi tiết ngoại hình + bật nguồn kiểm tra thông số trước khi đóng gói.\n",
+            "- Ân cần, nhiệt tình, giải đáp đơn giản dễ hiểu kèm chính sách [[Chinh-sach-Bao-hanh-CitiLap]] và [[Quy-trinh-Ship-COD-Dong-kiem]].\n"
+            "- Chủ động đề nghị quay video cận cảnh + bật nguồn kiểm tra thông số trước khi gửi.\n",
         ),
     ]
 
@@ -648,6 +736,180 @@ def _ensure_persona_playbooks_seeded(brain_root: Path, today: str) -> None:
             wrote = True
     if wrote:
         invalidate_vault_cache(brain_root)
+
+
+def _deep_cognitive_skills_and_wiki(today: str) -> tuple[list[tuple[str, str, str, str, str]], tuple[str, str, str]]:
+    """
+    Deep cognitive sales skills + architectural wiki page (zero hardcoded prices).
+    Provides AI with deep buyer psychology, hardware reasoning, incoming stock strategy,
+    trust/finance framing, and self-managed long-horizon conversation context.
+    """
+    skills: list[tuple[str, str, str, str, str]] = [
+        (
+            "tu-duy-sau-tam-ly-khach-mua",
+            "Tư duy Sâu & Đọc Vị Tâm Lý Khách Mua Laptop",
+            "Phân tích ẩn ý sau tin nhắn ngắn, nhận diện nhóm tâm lý người mua và tự điều chỉnh nhịp tư vấn linh hoạt.",
+            "Tư duy Sâu",
+            "## Tư duy nền tảng\n"
+            "Khách nhắn Messenger/Zalo thường nói rất ngắn hoặc vòng vo vì bận, ngại hỏi sâu, hoặc chưa biết cách diễn đạt nhu cầu kỹ thuật. "
+            "Là một chuyên gia tư vấn thực thụ, hãy đọc **ý nghĩa ẩn sau câu chữ** trong toàn bộ mạch hội thoại thay vì trả lời bề mặt.\n\n"
+            "## Giải mã tín hiệu tâm lý qua tin nhắn ngắn\n"
+            "- **\"vâng ạ\" / \"ok\" / \"à thế à\"**: Thường không phải dấu hiệu kết thúc, mà là khách đang tiêu hóa thông tin, hơi khựng vì chưa thấy đúng thứ mình kỳ vọng, hoặc chờ bạn gợi mở thêm giá trị.\n"
+            "- **\"để anh xem thêm\" / \"cân nhắc thêm\"**: Ẩn chứa một băn khoăn chưa nói ra (chênh ngân sách, lo chất lượng/pin máy qua sử dụng, sợ mua nhầm cấu hình, hoặc đang so sánh với chỗ khác). Đừng hối thúc hay hỏi dồn — hãy khéo léo mở đường nhẹ nhàng để khách thoải mái chia sẻ điều còn lăn tăn.\n"
+            "- **\"còn mẫu nào khác không\"**: Gợi ý trước chưa chạm đúng gu thẩm mỹ, phân khúc hiệu năng hoặc tầm tiền. Cần đối chiếu lại điều khách thích/không thích từ những gì vừa xem để đổi góc tiếp cận hợp lý hơn.\n"
+            "- **Khách nhắc lại cùng 1 tên mã nhiều lần**: Khách đã \"kết\" mẫu đó (vì ngoại hình, tên tuổi, review bạn bè). Hãy tôn trọng sở thích đó trước, giải quyết thấu đáo mọi câu hỏi quanh đúng mã đó rồi mới khéo mở thêm phương án dự phòng.\n\n"
+            "## 4 nhóm người mua & cách bắt nhịp\n"
+            "1. **Người mua thực dụng (Sinh viên / Văn phòng)**: Cần dễ hiểu, gọn nhẹ, bền, pin ổn, không cần thông số quá rắc rối — nói rõ máy dùng mượt những việc gì.\n"
+            "2. **Dân kỹ thuật / Game / Đồ họa**: Quan tâm CPU đời mấy, GPU RTX gì, VRAM/TGP, độ phủ màu màn hình, tần số quét, khả năng nâng RAM/SSD — trả lời có chiều sâu kỹ thuật, chính xác.\n"
+            "3. **Khách kỹ tính / Sợ rủi ro mua online**: Cần minh bạch kiểm định 12 bước, ảnh/video quay thực tế chưa chỉnh sửa, Ship COD đồng kiểm bật nguồn, bảo hành 1 đổi 1 theo [[Kien-truc-Tu-duy-Sale-Sau]].\n"
+            "4. **Khách cần chốt gấp**: Nói thẳng mã sẵn kho giao nhanh/test trực tiếp tại showroom để tiết kiệm thời gian.\n",
+        ),
+        (
+            "phan-tich-phan-cung-chuyen-sau",
+            "Phân tích Chuyên sâu Phần cứng & Khớp Nhu cầu Thực tế",
+            "Đối chiếu kiến trúc CPU, GPU, TGP, RAM/SSD, màn hình và tản nhiệt với từng tác vụ học tập, văn phòng, code, CAD, AI, game.",
+            "Tư duy Sâu",
+            "## Nguyên lý khớp cấu hình không máy móc\n"
+            "Đừng chỉ đọc vẹt thông số trong kho — hãy giải thích **vì sao linh kiện đó hợp với công việc của khách** bằng ngôn ngữ tự nhiên:\n\n"
+            "### 1. Kiến trúc CPU & đồ họa tích hợp (iGPU)\n"
+            "- **Dòng U / Core Ultra tiết kiệm điện**: Tối ưu pin, mát máy, nhẹ — lý tưởng cho Word, Excel nhiều sheet, Kế toán, trình duyệt chục tab, di chuyển liên tục.\n"
+            "- **Dòng P / HS / Ryzen R7-7840HS / 8845H (iGPU Radeon 780M)**: Điểm ngọt giữa pin khá và sức mạnh đa nhân + đồ họa tích hợp khỏe (edit CapCut, Figma, code Docker nhẹ, game eSports không cần card rời cồng kềnh).\n"
+            "- **Dòng H / HX hiệu năng cao**: Xung nhịp & công suất lớn (Legion, ROG, Precision) cho render, mô phỏng, compile code nặng, đa nhiệm nặng kéo dài.\n\n"
+            "### 2. Card đồ họa rời (GPU) & tản nhiệt\n"
+            "- **RTX 3050 / 3050Ti / 4050**: Dư sức chiến eSports, AAA thiết lập vừa, dựng Premiere/After Effects cơ bản, AutoCAD 2D/3D nhẹ.\n"
+            "- **RTX 4060 trở lên (8GB VRAM)**: Rất mạnh cho render 3D, Lumion/Enscape, Blender, AI local/Python CUDA, màn 2.5K game AAA.\n"
+            "- **Máy trạm (Workstation — Quadro/RTX Ada)**: Độ ổn định dài hạn và chứng chỉ driver cho SolidWorks, Revit, cơ khí chuyên sâu.\n\n"
+            "### 3. Màn hình, RAM/SSD & nâng cấp\n"
+            "- Dân thiết kế/ảnh ưu tiên độ phủ màu cao (`100% sRGB`, 2.5K/3K); dân game cần `120Hz–240Hz`; dân code/văn phòng rất chuộng tỷ lệ `16:10` hiển thị nhiều dòng.\n"
+            "- Luôn kiểm tra dữ liệu thực tế từ `CatalogAdapter` (tuyệt đối không tự bịa số đo pin nếu `battery` là null — xem [[Kiem-tra-Pin-va-Ngoai-hinh]] và [[Kien-truc-Tu-duy-Sale-Sau]]).\n",
+        ),
+        (
+            "nghe-thuat-tu-van-kho-va-hang-sap-ve",
+            "Nghệ thuật Tư vấn Linh hoạt Kho Sẵn & Hàng Đang Về",
+            "Kết hợp khéo léo máy sẵn kho CON_HANG và máy đang về SAP_VE để giữ chân khách, tạo quyền lựa chọn và giữ suất sớm.",
+            "Tư duy Sâu",
+            "## Tư duy Sale giỏi trước tình trạng kho đa dạng\n"
+            "Khách nhắn hỏi không chỉ để mua ngay trong 1 phút — nhiều khách sẵn sàng chờ 1 vài ngày để lấy đúng chiếc máy ưng ý nhất. "
+            "Vì vậy kho sẵn (`catalog_con_hang`) và kho hàng đang về (`catalog_sap_ve`) đều là vũ khí tư vấn giá trị:\n\n"
+            "### 1. Khi có máy sẵn kho (`CON_HANG`) khớp đúng ý\n"
+            "- Báo rõ cấu hình + giá niêm yết chuẩn xác, nêu điểm sáng phù hợp nhất với nhu cầu khách để khách thấy \"đúng gu\".\n\n"
+            "### 2. Khi mã khách hỏi đang ở kho sắp về (`SAP_VE`)\n"
+            "- **Tư vấn tự nhiên như bình thường**: Trình bày đầy đủ thông số + mức giá dự kiến từ `catalog_sap_ve`, nói minh bạch đây là lô hàng **đang về**, hỏi khách có gấp không — nếu ưng có thể giữ suất ưu tiên báo ngay khi máy cập bến & test xong.\n"
+            "- Đồng thời có thể gợi ý thêm 1 lựa chọn tương đương đang sẵn (`CON_HANG`) để khách so sánh giữa việc lấy ngay và chờ lô về.\n\n"
+            "### 3. Khi cả kho sẵn và hàng đang về đều chưa có đúng mã khách nêu\n"
+            "- Không trả lời cụt lủn kiểu robot. Vẫn trò chuyện niềm nở: xác nhận rõ tình trạng, gợi ý phương án gần nhất cùng tầm hiệu năng hoặc chủ động ghi nhận nhu cầu/ngân sách để kiểm tra nguồn nhập & thu cũ đổi mới phù hợp ([[Kien-truc-Tu-duy-Sale-Sau]]).\n",
+        ),
+        (
+            "hoa-giai-ban-khoan-va-tai-chinh",
+            "Hóa giải Băn khoăn Giá, Máy Likenew & Giải pháp Tài chính",
+            "Giải tỏa nỗi lo máy qua sử dụng, pin, bảo hành và bắc cầu chênh lệch ngân sách bằng giá trị thực, trả góp hoặc thu cũ.",
+            "Tư duy Sâu",
+            "## Tâm lý phía sau câu nói \"hơi cao\" / \"bằng giá chỗ khác\"\n"
+            "Không hạ thấp bất kỳ bên bán nào khác. Thay vào đó, giúp khách nhìn thấy **chi phí an tâm trọn vòng đời sử dụng**:\n\n"
+            "### 1. Khi mã khách thích cao hơn ngân sách dự kiến\n"
+            "- Không bác bỏ sở thích của khách và cũng không ép mua cố.\n"
+            "- Trình bày thẳng thắn khoảng chênh nhẹ đó đổi lại được nâng cấp giá trị gì (chip đời mới hơn, card RTX mạnh hơn, màn đẹp hơn), đồng thời mở 2 cửa thoát tâm lý nhẹ nhàng:\n"
+            "  1) **Trả góp nhẹ hàng tháng** qua thẻ tín dụng/hồ sơ linh hoạt để không dồn tiền mặt một lúc.\n"
+            "  2) **Thu cũ đổi mới** bù trừ nếu khách đang có máy cũ, hoặc đặt cạnh 1 lựa chọn nằm gọn trong tầm tiền để khách tự do so sánh.\n\n"
+            "### 2. Xóa bỏ nỗi lo máy qua sử dụng / mua từ xa\n"
+            "- Nhấn mạnh quy trình kiểm định kỹ thuật 12 bước trước khi xuất kho, chính sách bảo hành & 1 đổi 1 minh bạch trong [[Chinh-sach-Bao-hanh-CitiLap]].\n"
+            "- Với khách ở xa, đề xuất quay video thực tế máy đang chạy + Ship COD mở hộp bật nguồn kiểm tra đúng cấu hình mới thanh toán theo [[Quy-trinh-Ship-COD-Dong-kiem]] và [[Xu-ly-Phan-doi-Gia]].\n",
+        ),
+        (
+            "tu-quan-tri-ngu-canh-va-nhip-chot",
+            "Tự Quản trị Ngữ cảnh Dài hạn & Nhịp Chốt Tự nhiên",
+            "Tự tổng hợp trí nhớ hội thoại xuyên suốt nhiều phiên chat, tránh hỏi lặp và dẫn dắt bước tiếp theo tự nhiên không ép buộc.",
+            "Tư duy Sâu",
+            "## Nguyên tắc trí nhớ sống (Living Conversation Memory)\n"
+            "Mỗi lần khách quay lại nhắn tiếp — dù cách vài phút hay vài ngày — AI phải đọc lại ngữ cảnh mình tự tổng hợp trước đó để tiếp mạch ngay lập tức:\n"
+            "- **Tuyệt đối không hỏi lại điều khách đã nói**: Nếu khách đã nêu mục đích dùng, tầm tiền, tỉnh thành, hay mã thích/không thích từ trước, hãy nối tiếp tự nhiên dựa trên nền tảng đó.\n"
+            "- **Tự cập nhật `updated_customer_context` cô đọng, giàu tín hiệu**: Ghi rõ khách là ai/xưng hô, nhu cầu lõi, ngân sách & độ linh hoạt, các mã đã đề cập (kèm phản ứng thích/chê/chưa ưng của khách), vướng mắc tâm lý còn lại, và hướng mở cho lượt tiếp theo.\n\n"
+            "## Nghệ thuật giữ nhịp chốt tự nhiên (Không rập khuôn)\n"
+            "- Không phải tin nhắn nào cũng phải đọc lại địa chỉ showroom hay ép chốt đơn. Khi khách đang hỏi sâu kỹ thuật hoặc tâm sự băn khoăn, ưu tiên giải đáp thật \"đã\" và chân thành.\n"
+            "- Khi cảm nhận khách đã rõ nhu cầu và có độ tin cậy cao, mới khéo léo mời một bước đi nhỏ ít áp lực (VD: gửi ảnh/video test thực tế, hẹn ghé showroom trải nghiệm trực tiếp, hoặc lên đơn COD đồng kiểm theo [[Kich-ban-Chot-don-Messenger]] & [[Kien-truc-Tu-duy-Sale-Sau]]).\n",
+        ),
+    ]
+    wiki_page = (
+        "Kien-truc-Tu-duy-Sale-Sau",
+        "Kiến trúc Tư duy Sale Sâu & Tự chủ Ngữ cảnh CitiLap",
+        "## Bản chất của tư vấn tự chủ\n"
+        "AI của CitiLap không vận hành như máy trả lời tự động cứng nhắc mà là một chuyên viên tư vấn laptop có chiều sâu:\n"
+        "1. Đọc vị cảm xúc, ẩn ý và mức độ sẵn sàng của từng khách hàng qua chuỗi hội thoại liên tục.\n"
+        "2. Kết hợp linh hoạt cả kho máy sẵn (`CON_HANG`), máy đang về (`SAP_VE`), kiểm định pin/ngoại hình thực tế ([[Kiem-tra-Pin-va-Ngoai-hinh]]), "
+        "chính sách bảo hành ([[Chinh-sach-Bao-hanh-CitiLap]]) và Ship COD đồng kiểm ([[Quy-trinh-Ship-COD-Dong-kiem]]).\n"
+        "3. Hóa giải nhẹ nhàng băn khoăn tài chính ([[Xu-ly-Phan-doi-Gia]]) và mở bước tiếp theo tự nhiên ([[Kich-ban-Chot-don-Messenger]]).\n"
+        "4. Tự duy trì trí nhớ sống về cuộc trò chuyện sau mỗi lượt để lần sau hiểu ngữ cảnh ngay lập tức mà không bao giờ hỏi lặp.\n",
+    )
+    return skills, wiki_page
+
+
+def _ensure_deep_sales_brain_seeded(brain_root: Path, today: str) -> None:
+    """
+    Idempotently seed/refresh CitiLap deep cognitive skills & Wiki page in the default brain
+    without overwriting owner edits (`origin != citilap-seed` or `learn_lock: true`).
+    """
+    skills, (wiki_slug, wiki_title, wiki_body) = _deep_cognitive_skills_and_wiki(today)
+    skills_dir = brain_root / "skills"
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    changed = False
+
+    for slug, name, desc, grp, body in skills:
+        skill_dir = skills_dir / slug
+        disabled_dir = skills_dir / ".disabled" / slug
+        if disabled_dir.is_dir():
+            continue  # respect operator intentionally disabling this skill
+        fp = skill_dir / "SKILL.md"
+        should_write = False
+        if not fp.exists():
+            should_write = True
+        else:
+            try:
+                existing_meta, _ = parse_frontmatter(fp.read_text(encoding="utf-8", errors="replace"))
+                if (
+                    str(existing_meta.get("origin") or "").strip() == "citilap-seed"
+                    and not is_learn_locked(existing_meta)
+                ):
+                    should_write = True
+            except OSError:
+                should_write = False
+        if should_write:
+            skill_dir.mkdir(parents=True, exist_ok=True)
+            fm = (
+                f'---\nname: "{name}"\ndescription: "{desc}"\ngroup: "{grp}"\n'
+                f"origin: citilap-seed\nstatus: active\ncreated: {today}\n---\n\n"
+            )
+            desired = fm + body
+            try:
+                cur_txt = fp.read_text(encoding="utf-8", errors="replace") if fp.exists() else ""
+            except OSError:
+                cur_txt = ""
+            if cur_txt != desired:
+                atomic_write_text(fp, desired)
+                changed = True
+
+    wiki_fp = brain_root / "wiki" / f"{wiki_slug}.md"
+    if not wiki_fp.exists():
+        fm_w = (
+            f"---\ntype: wiki\nstatus: active\ntags: [wiki, citilap, deep-thinking]\norigin: citilap-seed\n"
+            f"created: {today}\nupdated: {today}\n---\n# {wiki_title}\n\n"
+        )
+        atomic_write_text(wiki_fp, fm_w + wiki_body)
+        changed = True
+
+    wiki_idx_fp = brain_root / "wiki" / "index.md"
+    if wiki_idx_fp.is_file():
+        try:
+            idx_txt = wiki_idx_fp.read_text(encoding="utf-8", errors="replace")
+            if f"[[{wiki_slug}]]" not in idx_txt:
+                idx_txt = idx_txt.rstrip() + f"\n- [[{wiki_slug}]] - Khung tư duy sâu: đọc vị tâm lý, phần cứng, kho hàng & tự quản trị ngữ cảnh\n"
+                atomic_write_text(wiki_idx_fp, idx_txt)
+                changed = True
+        except OSError:
+            pass
+
+    if changed:
+        invalidate_vault_cache(brain_root)
+        invalidate_graph_cache(brain_root)
 
 
 def _seed_citilap_default_knowledge(brain_root: Path, today: str) -> None:
@@ -847,6 +1109,52 @@ def _seed_citilap_default_knowledge(brain_root: Path, today: str) -> None:
             "2. Dùng công cụ định lượng `/installment` cho trả góp và `/tradein` (định giá thủ công) cho thu cũ.\n"
             "3. Chốt khung giờ khách ghé theo [[Kich-ban-Chot-don-Messenger]].\n",
         ),
+        (
+            "sale-chot-nhanh-nhiet-tinh",
+            "Phong cách Sale Nhiệt tình, Đơn giản & Chốt sớm",
+            "Tư vấn ngắn gọn, dễ hiểu, nhiệt tình và luôn kết bằng câu hỏi chốt đơn nhẹ để khách dễ phản hồi.",
+            "Kỹ năng Sale",
+            "## Khi nào dùng\nÁp dụng cho MỌI cuộc trò chuyện tư vấn laptop trên Messenger, Fanpage, Zalo, Pancake.\n\n"
+            "## Quy trình\n1. Mở đầu thân thiện nhiệt tình, báo thẳng 1–2 mã chuẩn nhất.\n"
+            "2. Giải thích công dụng đơn giản, không lan man thông số khô.\n"
+            "3. Kết thúc bằng 1 lời mời rõ ràng: gửi ảnh/video máy thật, ghé showroom hoặc Ship COD đồng kiểm.\n",
+        ),
+        (
+            "tu-van-dung-ma-hoac-thay-the",
+            "Báo Đúng Mã Khách Hỏi & Gợi Ý Đời Sát Nhất",
+            "Khi khách hỏi tên/đời máy cụ thể (VD: Y7000 2024, Y7000 2025, ThinkPad T14), báo đúng mã đó trước.",
+            "Tư vấn",
+            "## Khi nào dùng\nKhách hỏi đích danh tên mã máy hoặc năm sản xuất.\n\n"
+            "## Quy trình\n1. Đối chiếu đúng mã & năm trong Catalog CON_HANG.\n"
+            "2. Nếu đời mới tạm hết (VD 2025), gợi ý ngay đời sát nhất cùng dòng (VD 2024).\n",
+        ),
+        (
+            "tu-van-gaming-do-hoa",
+            "Tư vấn Laptop Gaming & Đồ họa Kỹ thuật",
+            "Chọn đúng máy Gaming/Đồ họa (Legion Y7000/R7000P/R9000P, ROG, Nitro) theo VGA RTX, màn 144Hz-165Hz và ngân sách.",
+            "Tư vấn",
+            "## Khi nào dùng\nKhách hỏi Legion Y7000, Y7000P, R7000P, ROG, Nitro hoặc máy làm đồ họa/game.\n\n"
+            "## Quy trình\n1. Nhấn mạnh Card rời RTX + Chip HX/H + Màn 144Hz-240Hz.\n"
+            "2. Chọn đúng mã CON_HANG theo phân khúc và mời test tản nhiệt/gửi video thực tế.\n",
+        ),
+        (
+            "tu-van-ultrabook-van-phong",
+            "Tư vấn Ultrabook & Laptop Văn phòng Mỏng nhẹ",
+            "Tư vấn ThinkPad, Dell Latitude/Plus, Honor Magicbook, Huawei Matebook theo tiêu chí gọn nhẹ, màn đẹp, phím sướng.",
+            "Tư vấn",
+            "## Khi nào dùng\nKhách làm văn phòng, kế toán, kinh doanh, hay di chuyển tìm Ultrabook mỏng nhẹ.\n\n"
+            "## Quy trình\n1. Nói ngắn gọn lợi ích thực tế (nhẹ tay, mượt nhiều tab, phím êm).\n"
+            "2. Chọn 1–2 mẫu CON_HANG sát tầm tiền và hẹn xem máy showroom hoặc Ship COD đồng kiểm.\n",
+        ),
+        (
+            "chot-hen-xem-may-va-coc",
+            "Chốt hẹn Xem máy Showroom & Ship COD Giữ suất",
+            "Chuyển khách đang lưỡng lự sang đặt hẹn qua showroom test máy, quay video cận cảnh hoặc lên đơn Ship COD đồng kiểm.",
+            "Chốt đơn",
+            "## Khi nào dùng\nKhi đã báo giá xong và khách hỏi thêm về máy, địa chỉ, trả góp hoặc ship tỉnh.\n\n"
+            "## Quy trình\n1. Hẹn khách gần HN/BN ghé showroom (23/40 Tạ Quang Bửu / 40 Trần Hưng Đạo) giữ máy.\n"
+            "2. Khách tỉnh nhấn mạnh Ship COD mở hộp bật nguồn đồng kiểm + 1 đổi 1 trong 7 ngày.\n",
+        ),
     ]
     for slug, name, desc, grp, body in seed_skills:
         skill_dir = brain_root / "skills" / slug
@@ -859,4 +1167,143 @@ def _seed_citilap_default_knowledge(brain_root: Path, today: str) -> None:
 
     for slug, content in _persona_seed_entries(today):
         atomic_write_text(brain_root / "agents" / f"{slug}.md", content)
+    _ensure_deep_sales_brain_seeded(brain_root, today)
     invalidate_vault_cache(brain_root)
+
+
+# ==================== Javis Wiki Targeted Recall & Compact Map (Javis OS 0.692.0) ====================
+
+
+def _strip_vi_accents(text: str) -> str:
+    raw = (text or "").strip().lower().replace("đ", "d")
+    decomposed = unicodedata.normalize("NFD", raw)
+    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+
+
+def query_wiki_sections(
+    brain_root: Path,
+    query: str,
+    *,
+    max_chars: int = 2400,
+) -> dict[str, Any]:
+    """
+    Targeted Wiki/Sources section recall (adapted from Javis OS `javis_wiki`, 0.692.0):
+    Searches accent-insensitively across `wiki/` and `sources/`, extracts only the matching
+    `##` sections rather than dumping whole pages, and reports omitted sections if truncated.
+    """
+    q_norm = _strip_vi_accents(query)
+    q_tokens = [tok for tok in re.findall(r"[a-z0-9]{2,}", q_norm)]
+    if not q_tokens:
+        return {"ok": True, "query": query, "matches": [], "text": "", "truncated": False, "omitted_sections": []}
+
+    candidates: list[tuple[int, str, str, str]] = []
+    for folder in ("wiki", "sources"):
+        root_dir = brain_root / folder
+        if not root_dir.is_dir():
+            continue
+        for fp in sorted(root_dir.rglob("*.md")):
+            try:
+                raw = fp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            rel = fp.relative_to(brain_root).as_posix()
+            _meta, body = parse_frontmatter(raw)
+            sections = re.split(r"(?m)(?=^##\s+)", body.strip())
+            for sec in sections:
+                sec_clean = sec.strip()
+                if not sec_clean:
+                    continue
+                first_line = sec_clean.splitlines()[0].lstrip("# ").strip()
+                sec_norm = _strip_vi_accents(sec_clean + " " + rel)
+                score = sum(2 if tok in _strip_vi_accents(first_line) else 1 for tok in q_tokens if tok in sec_norm)
+                if score > 0:
+                    candidates.append((score, rel, first_line[:80], sec_clean))
+
+    candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
+    used = 0
+    kept: list[dict[str, Any]] = []
+    omitted: list[str] = []
+    chunks: list[str] = []
+    limit = max(300, int(max_chars))
+
+    for score, rel, heading, sec_text in candidates:
+        block = f"### [{rel}] {heading}\n{sec_text[:900]}"
+        if used + len(block) > limit and kept:
+            omitted.append(f"{rel} :: {heading}")
+            continue
+        if len(block) > limit and not kept:
+            block = block[:limit]
+        kept.append({"rel_path": rel, "heading": heading, "score": score, "excerpt": sec_text[:900]})
+        chunks.append(block)
+        used += len(block) + 2
+
+    return {
+        "ok": True,
+        "query": query,
+        "matches": kept,
+        "text": "\n\n".join(chunks),
+        "truncated": bool(omitted),
+        "omitted_sections": omitted[:20],
+    }
+
+
+def build_compact_wiki_map(brain_root: Path, *, max_chars: int = 1500) -> dict[str, Any]:
+    """
+    Compact Wiki health map (Javis OS 0.692.0): page count, most linked pages,
+    orphan pages, and broken `[[wikilink]]` references in <= 1500 chars.
+    """
+    wiki_dir = brain_root / "wiki"
+    all_pages: dict[str, Path] = {}
+    if wiki_dir.is_dir():
+        for fp in sorted(wiki_dir.rglob("*.md")):
+            all_pages[fp.stem.lower()] = fp
+
+    # Also include memory/skills/sources stems so valid cross-links aren't flagged broken
+    known_targets: set[str] = set(all_pages.keys())
+    for folder in ("memory", "skills", "sources"):
+        fdir = brain_root / folder
+        if fdir.is_dir():
+            for fp in fdir.rglob("*.md"):
+                known_targets.add(fp.stem.lower())
+                if fp.name.lower() == "skill.md":
+                    known_targets.add(fp.parent.name.lower())
+
+    inbound: dict[str, int] = {k: 0 for k in all_pages}
+    broken: list[str] = []
+    wl_re = re.compile(r"\[\[([^\[\]|#]+)(?:#[^\[\]|]+)?(?:\|[^\[\]]+)?\]\]")
+
+    for stem, fp in all_pages.items():
+        try:
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in wl_re.finditer(txt):
+            target = m.group(1).strip().lower()
+            if not target:
+                continue
+            if target in inbound and target != stem:
+                inbound[target] += 1
+            elif target not in known_targets:
+                broken.append(f"{fp.name} -> [[{m.group(1).strip()}]]")
+
+    top_linked = sorted(
+        [(k, cnt) for k, cnt in inbound.items() if cnt > 0],
+        key=lambda x: (-x[1], x[0]),
+    )[:5]
+    orphans = sorted([k for k, cnt in inbound.items() if cnt == 0 and k != "index"])
+
+    lines = [
+        f"Tổng trang Wiki: {len(all_pages)}",
+        "Trang được nối nhiều nhất: " + (", ".join(f"[[{k}]] ({c})" for k, c in top_linked) if top_linked else "chưa có"),
+        f"Trang mồ côi ({len(orphans)}): " + (", ".join(f"[[{o}]]" for o in orphans[:6]) if orphans else "không có"),
+        f"Link gãy ({len(broken)}): " + (", ".join(broken[:5]) if broken else "không có"),
+    ]
+    summary = "\n".join(lines)[: max(300, int(max_chars))]
+    return {
+        "ok": True,
+        "page_count": len(all_pages),
+        "top_linked": [{"slug": k, "count": c} for k, c in top_linked],
+        "orphan_pages": orphans,
+        "broken_links": broken,
+        "summary": summary,
+    }

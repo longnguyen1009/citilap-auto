@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.catalog.adapter import CatalogAdapter, CatalogItem, CatalogStatus
+from app.config import settings
 from app.core.models import ContentTemplate, utcnow
 
 # F5 & 02-workflows.md §3: Rich Approved Seed Templates for 5 Personas (sale_1..sale_5)
@@ -236,7 +237,7 @@ DEFAULT_APPROVED_TEMPLATES: list[dict[str, str]] = [
         "slot_type": "INTRO",
         "task_type": "chat",
         "need_tag": "general",
-        "text_template": "Dạ chào bạn, theo nhu cầu bạn vừa chia sẻ thì bên CitiLap đang sẵn cấu hình rất hợp này ạ:",
+        "text_template": "Dạ sẵn hàng bạn ơi! Mình gửi ngay mẫu chuẩn cấu hình và giá tốt nhất đang có tại CitiLap cho bạn xem nhé:",
     },
     {
         "id": "s1_chat_intro_budget_match",
@@ -268,7 +269,7 @@ DEFAULT_APPROVED_TEMPLATES: list[dict[str, str]] = [
         "slot_type": "OUTRO",
         "task_type": "chat",
         "need_tag": "battery_untested",
-        "text_template": "Về thời lượng pin chiếc này để mình nhờ kỹ thuật cắm test thực tế trên máy rồi quay video gửi bạn xem trực tiếp luôn nhé. Bạn ở Hà Nội/Bắc Ninh hay nhận ship tỉnh ạ?",
+        "text_template": "Bạn ưng chiếc này nhắn mình quay video máy thật + đo pin trực tiếp gửi bạn xem ngay nha! Bên mình bảo hành 1 đổi 1 trong 7 ngày và Ship COD đồng kiểm toàn quốc ạ.",
     },
     {
         "id": "s2_chat_intro_general",
@@ -308,7 +309,7 @@ DEFAULT_APPROVED_TEMPLATES: list[dict[str, str]] = [
         "slot_type": "INTRO",
         "task_type": "chat",
         "need_tag": "general",
-        "text_template": "Dạ chào anh/chị, em xin gửi cấu hình mẫu laptop đang sẵn hàng tại CitiLap đáp ứng đúng nhu cầu công việc của anh/chị ạ:",
+        "text_template": "Dạ sẵn hàng anh/chị ơi! Em gửi ngay mẫu đang có tại kho CitiLap đúng nhu cầu mình cần ạ:",
     },
     {
         "id": "s3_chat_intro_budget_match",
@@ -332,7 +333,7 @@ DEFAULT_APPROVED_TEMPLATES: list[dict[str, str]] = [
         "slot_type": "OUTRO",
         "task_type": "chat",
         "need_tag": "battery_untested",
-        "text_template": "Về thời lượng pin thực tế em xin phép kiểm tra trực tiếp trên máy rồi gửi kết quả cùng video ngoại hình tới anh/chị ngay ạ.",
+        "text_template": "Anh/chị ưng mẫu này nhắn em gửi ngay ảnh thật/video quay cận cảnh + kiểm tra pin thực tế nhé ạ! Shop hỗ trợ xem trực tiếp hoặc Ship COD mở hộp đồng kiểm toàn quốc.",
     },
     {
         "id": "s4_chat_intro_general",
@@ -459,9 +460,26 @@ FORBIDDEN_PHRASES = (
 )
 
 
+_LEGACY_UPGRADABLE_TEMPLATES: dict[str, set[str]] = {
+    "s1_chat_intro_general": {
+        "Dạ chào bạn, theo nhu cầu bạn vừa chia sẻ thì bên CitiLap đang sẵn cấu hình rất hợp này ạ:",
+    },
+    "s1_chat_outro_battery_untested": {
+        "Về thời lượng pin chiếc này để mình nhờ kỹ thuật cắm test thực tế trên máy rồi quay video gửi bạn xem trực tiếp luôn nhé. Bạn ở Hà Nội/Bắc Ninh hay nhận ship tỉnh ạ?",
+    },
+    "s3_chat_intro_general": {
+        "Dạ chào anh/chị, em xin gửi cấu hình mẫu laptop đang sẵn hàng tại CitiLap đáp ứng đúng nhu cầu công việc của anh/chị ạ:",
+    },
+    "s3_chat_outro_battery_untested": {
+        "Về thời lượng pin thực tế em xin phép kiểm tra trực tiếp trên máy rồi gửi kết quả cùng video ngoại hình tới anh/chị ngay ạ.",
+    },
+}
+
+
 def seed_default_templates(session: Session) -> int:
     """Seed the default approved template library into the database if not present."""
     added = 0
+    changed = 0
     for item in DEFAULT_APPROVED_TEMPLATES:
         existing = session.get(ContentTemplate, item["id"])
         if existing is None:
@@ -479,7 +497,14 @@ def seed_default_templates(session: Session) -> int:
             )
             session.add(tpl)
             added += 1
-    if added > 0:
+        elif (
+            existing.id in _LEGACY_UPGRADABLE_TEMPLATES
+            and existing.text_template in _LEGACY_UPGRADABLE_TEMPLATES[existing.id]
+            and existing.text_template != item["text_template"]
+        ):
+            existing.text_template = item["text_template"]
+            changed += 1
+    if added > 0 or changed > 0:
         session.commit()
     return added
 
@@ -710,10 +735,11 @@ def render_and_validate_ai_output(
     # Render Commercial Product Block directly from CatalogAdapter (Cases 4 & 5: immune to SKU price swap)
     product_lines: list[str] = []
     for it in verified_items:
-        warranty_str = it.warranty_note if it.warranty_note else f"BH theo {snap.policy_version}"
+        warranty_note = (it.warranty_note or "").strip()
+        warranty_suffix = f" ({warranty_note})" if warranty_note else ""
         line = (
-            f"• {it.model_name} ({it.specs_summary}) — Giá: {format_vnd(it.price_vnd)} "
-            f"({warranty_str})"
+            f"• {it.model_name} ({it.specs_summary}) — Giá: {format_vnd(it.price_vnd)}"
+            f"{warranty_suffix}"
         )
         product_lines.append(line)
     product_block = "\n".join(product_lines)
@@ -741,7 +767,11 @@ def render_and_validate_ai_output(
     if max_length and len(full_text) > max_length:
         # Compact product block if exceeding 450 chars for Group comments
         compact_lines = [
-            f"- {it.model_name} ({it.specs_summary}): {format_vnd(it.price_vnd)}, {it.warranty_note or 'BH chuẩn'}"
+            (
+                f"- {it.model_name} ({it.specs_summary}): {format_vnd(it.price_vnd)}, {(it.warranty_note or '').strip()}"
+                if (it.warranty_note or "").strip()
+                else f"- {it.model_name} ({it.specs_summary}): {format_vnd(it.price_vnd)}"
+            )
             for it in verified_items
         ]
         full_text = f"{intro_rendered}\n" + "\n".join(compact_lines) + f"\n{outro_rendered}"
@@ -779,3 +809,378 @@ def validate_manual_comment_edit(text: str | None, *, max_length: int = 600) -> 
         if phrase in lowered:
             return False, f"BLOCKED_FORBIDDEN_PHRASE:{phrase}"
     return True, cleaned
+
+
+_OOS_PRICE_OR_CURRENCY_RE = re.compile(
+    r"(?i)\b\d+(?:[.,]\d+)?\s*(?:tr|triệu|trieu|củ|cu|k|nghìn|nghin|ngàn|ngan|vnd|vnđ|đ)\b"
+)
+_OOS_ACK_EXACT: frozenset[str] = frozenset(
+    {
+        "vang",
+        "vang a",
+        "da",
+        "da vang",
+        "da ok",
+        "ok",
+        "oke",
+        "okela",
+        "ok a",
+        "ok em",
+        "ok shop",
+        "oke a",
+        "oke shop",
+        "cam on",
+        "cam on em",
+        "cam on shop",
+        "thank",
+        "thanks",
+        "tks",
+        "de anh xem",
+        "de em xem",
+        "de minh xem",
+        "uk",
+        "um",
+    }
+)
+
+
+def _fold_vi_simple(text: str) -> str:
+    import unicodedata
+
+    raw = unicodedata.normalize("NFD", str(text or "").lower())
+    no_marks = "".join(ch for ch in raw if unicodedata.category(ch) != "Mn")
+    no_marks = no_marks.replace("đ", "d")
+    no_marks = re.sub(r"[^a-z0-9\s]", " ", no_marks)
+    return " ".join(no_marks.split())
+
+
+def build_out_of_stock_sales_reply(
+    customer_text: str,
+    *,
+    conversation_history: list[str] | None = None,
+) -> str:
+    """
+    Deterministic, Truth-Safe conversational reply when `CON_HANG == 0`:
+    never invents models or prices; uses verified `CITILAP_BRAND` store/policy info.
+    """
+    from app.autosale.brand_policy import CITILAP_BRAND
+
+    folded = _fold_vi_simple(customer_text)
+    locs = CITILAP_BRAND.get("locations") or []
+    hn = locs[0] if len(locs) > 0 else {}
+    bn = locs[1] if len(locs) > 1 else {}
+    warranty = CITILAP_BRAND.get("warranty") or {}
+    shipping = CITILAP_BRAND.get("shipping") or {}
+    hotline_hn = str(CITILAP_BRAND.get("hotline_hn") or "0899.188.186")
+    hours = str(CITILAP_BRAND.get("support_hours") or "09:00 – 20:00")
+
+    if not folded or folded in _OOS_ACK_EXACT or (
+        len(folded.split()) <= 4
+        and any(tok in folded for tok in ("vang", "cam on", "thank", "tks", "ok", "oke", "da a"))
+    ):
+        return (
+            "Dạ vâng ạ! Khi nào anh/chị cần tư vấn cấu hình máy hoặc muốn qua showroom xem máy trực tiếp "
+            f"cứ nhắn em nhé ạ. Hotline hỗ trợ nhanh: {hotline_hn}."
+        )
+
+    if any(
+        kw in folded
+        for kw in ("dia chi", "o dau", "showroom", "cua hang", "chi nhanh", "mo cua", "may gio", "den xem")
+    ):
+        hn_addr = str(hn.get("address") or "Số 23/40 Tạ Quang Bửu, Hai Bà Trưng, Hà Nội")
+        bn_addr = str(bn.get("address") or "Số 40 Trần Hưng Đạo, TP. Bắc Ninh")
+        return (
+            "Dạ showroom CitiLap hiện có:\n"
+            f"• Hà Nội: {hn_addr} (SĐT: {hn.get('phone') or hotline_hn})\n"
+            f"• Bắc Ninh: {bn_addr} (SĐT: {bn.get('phone') or '0842.044.999'})\n"
+            f"Giờ mở cửa: {hours}. Tuy nhiên hiện tại kho máy sẵn bán đang tạm hết / chờ cập nhật lô mới; "
+            "anh/chị để lại nhu cầu (văn phòng, lập trình, gaming) để bên em giữ suất báo ngay khi máy về nhé ạ!"
+        )
+
+    if any(
+        kw in folded
+        for kw in ("bao hanh", "doi tra", "ship", "cod", "giao hang", "tra gop", "test may")
+    ):
+        w_used = str(warranty.get("used_laptop") or "Bảo hành 3 tháng tiêu chuẩn CitiLap (tùy chọn mở rộng 12 tháng)")
+        ret_note = str(warranty.get("return_note") or "Lỗi 1 đổi 1 trong 7 ngày đầu tiên")
+        cod_note = str(shipping.get("cod_inspection") or "Ship COD toàn quốc được mở hộp đồng kiểm trước khi thanh toán")
+        return (
+            "Dạ chính sách bên CitiLap luôn minh bạch ạ:\n"
+            f"• {w_used}; {ret_note}.\n"
+            f"• {cod_note}, và hỗ trợ trả góp (trả trước từ 0%).\n"
+            "Hiện tại kho máy sẵn hàng bên em đang tạm hết và chờ cập nhật bảng hàng mới; anh/chị đang tìm dòng máy hay tầm ngân sách nào để bên em note lại báo ngay khi có hàng ạ?"
+        )
+
+    if any(
+        kw in folded
+        for kw in ("chao", "hello", "hi", "alo", "shop oi", "ad oi", "em oi", "tu van")
+    ) and not any(
+        kw in folded
+        for kw in ("gia", "bao nhieu", "may", "laptop", "thinkpad", "dell", "asus", "lenovo", "hp", "con hang")
+    ):
+        return (
+            "Dạ CitiLap chào anh/chị ạ! Hiện tại kho máy sẵn bán bên em đang tạm hết và chuẩn bị cập nhật thêm hàng mới. "
+            "Anh/chị đang quan tâm máy dùng cho công việc gì và tầm ngân sách khoảng bao nhiêu để bên em lưu thông tin, có máy về em nhắn báo anh/chị sớm nhất nhé ạ!"
+        )
+
+    _ = conversation_history  # reserved for context checks
+    return (
+        "Dạ hiện tại các mã máy sẵn bán trong kho CitiLap đang tạm hết hoặc đang được cập nhật lô hàng mới, "
+        "nên em chưa báo giá chính xác ngay lúc này được ạ. Anh/chị cho em xin nhu cầu sử dụng (văn phòng, đồ họa, gaming...) "
+        f"và tầm ngân sách dự kiến để chuyên viên bên em kiểm tra hàng sắp về hoặc liên hệ hotline {hotline_hn} hỗ trợ anh/chị ngay ạ!"
+    )
+
+
+def generate_conversational_out_of_stock_reply(
+    *,
+    customer_text: str,
+    conversation_history: list[str] | None = None,
+) -> str:
+    """
+    Generate a natural CitiLap sales response when `CON_HANG == 0`.
+    Optionally uses configured Cloud AI / 9Router in production when enabled, with strict
+    zero-price / zero-hallucinated-model validation and deterministic `CITILAP_BRAND` fallback.
+    """
+    deterministic = build_out_of_stock_sales_reply(
+        customer_text,
+        conversation_history=conversation_history,
+    )
+    if settings.offline_test_mode or settings.ai_provider_mode != "direct_9router":
+        return deterministic
+
+    try:
+        from app.ai.providers import call_cloud_chat_completion
+        from app.autosale.brand_policy import CITILAP_BRAND
+
+        locs = CITILAP_BRAND.get("locations") or []
+        hn_addr = locs[0].get("address", "") if locs else ""
+        bn_addr = locs[1].get("address", "") if len(locs) > 1 else ""
+        hist_block = "\n".join((conversation_history or [])[-6:])
+        sys_prompt = (
+            "Bạn là nhân viên tư vấn bán hàng thân thiện, lịch sự của CitiLap.\n"
+            "TÌNH TRẠNG KHO HIỆN TẠI: Kho máy sẵn hàng (`CON_HANG`) hiện tại ĐANG TẠM HẾT (0 máy sẵn bán).\n"
+            "QUY TẮC BẮT BUỘC:\n"
+            "1. TUYỆT ĐỐI KHÔNG tự bịa tên mã máy cụ thể, cấu hình chi tiết hay bất kỳ con số giá bán nào.\n"
+            "2. Nếu khách chào, cảm ơn hoặc xác nhận ('vâng ạ', 'ok', 'cảm ơn'): đáp lại tự nhiên, lễ phép, ngắn gọn.\n"
+            "3. Nếu khách hỏi mua máy / hỏi giá / hỏi còn hàng: thành thật báo kho sẵn hàng hiện đang tạm hết hoặc đang chờ cập nhật lô mới, đồng thời hỏi nhu cầu & ngân sách dự kiến để báo ngay khi máy về.\n"
+            "4. Thông tin cửa hàng chính xác (chỉ dùng khi khách hỏi): "
+            f"Hà Nội: {hn_addr}; Bắc Ninh: {bn_addr}; Giờ mở cửa: {CITILAP_BRAND.get('support_hours')}; "
+            f"Hotline: {CITILAP_BRAND.get('hotline_hn')}; Bảo hành 3-6 tháng, 1 đổi 1 trong 7 ngày, Ship COD đồng kiểm.\n"
+            "5. Viết tiếng Việt tự nhiên, ngắn gọn 1-3 câu như nhân viên Sale thật, xưng 'em' và gọi 'anh/chị'."
+        )
+        user_msg = f"Lịch sử chat gần đây:\n{hist_block}\n\nTin nhắn mới của khách: {customer_text.strip()}"
+        ok, resp, _meta = call_cloud_chat_completion(
+            [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_msg},
+            ],
+            role="select",
+            temperature=0.3,
+            max_tokens=220,
+        )
+        if ok and isinstance(resp, dict):
+            choices = resp.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                msg_obj = choices[0].get("message") or {}
+                cand = str(msg_obj.get("content") or "").strip()
+                if cand and len(cand) <= 600:
+                    if not _OOS_PRICE_OR_CURRENCY_RE.search(cand):
+                        valid_ok, valid_txt = validate_manual_comment_edit(cand, max_length=600)
+                        if valid_ok:
+                            return valid_txt
+    except Exception:
+        pass
+    return deterministic
+
+
+def _extract_quoted_laptop_prices_vnd(text: str) -> list[tuple[int, int]]:
+    """
+    Extract explicit laptop price assertions (>= 1,000,000 VND) from natural AI reply text,
+    returning `(amount_vnd, tolerance_vnd)` pairs. Excludes shipping fees (< 1M) & hardware specs.
+    """
+    out: list[tuple[int, int]] = []
+    src = str(text or "")
+
+    # 1. Full VND with thousand separators: e.g. `28.160.000đ`, `28,160,000 vnd`
+    for m in re.finditer(r"(?<!\d)(\d{1,3}(?:[.,]\d{3}){2,})\s*(?:vnđ|vnd|đ)(?![A-Za-zÀ-Ỹà-ỹ0-9])", src, re.IGNORECASE):
+        digits = re.sub(r"[^\d]", "", m.group(1))
+        if digits:
+            val = int(digits)
+            if val >= 1_000_000:
+                out.append((val, 1000))
+
+    # 2. Unformatted VND >= 7 digits with currency unit: e.g. `28160000đ`
+    for m in re.finditer(r"(?<![.\d])([1-9]\d{6,8})\s*(?:vnđ|vnd|đ)(?![A-Za-zÀ-Ỹà-ỹ0-9])", src, re.IGNORECASE):
+        val = int(m.group(1))
+        if val >= 1_000_000:
+            out.append((val, 1000))
+
+    # 3. Million shorthand: e.g. `28,16tr`, `28.2 triệu`, `28tr`, `28tr2`
+    for m in re.finditer(
+        r"(?<!\d)(\d{1,3})(?:[.,](\d{1,3}))?\s*(?:triệu|trieu|tr|củ)(?:\s*(\d{1,2}))?(?![A-Za-zÀ-Ỹà-ỹ0-9])",
+        src,
+        re.IGNORECASE,
+    ):
+        major = int(m.group(1))
+        dec_raw = m.group(2)
+        tail_raw = m.group(3)
+        if major <= 0:
+            continue
+        if dec_raw:
+            scale = 10 ** len(dec_raw)
+            val = major * 1_000_000 + int(dec_raw) * (1_000_000 // scale)
+            tol = 150_000 if len(dec_raw) == 1 else 25_000
+            out.append((val, tol))
+        elif tail_raw:
+            val = major * 1_000_000 + int(tail_raw) * (100_000 if len(tail_raw) == 1 else 10_000)
+            out.append((val, 100_000))
+        else:
+            out.append((major * 1_000_000, 600_000))
+    return out
+
+
+def validate_autonomous_chat_reply(
+    *,
+    reply_text: str,
+    referenced_skus: list[str] | Any,
+    catalog_adapter: CatalogAdapter,
+    customer_context_text: str = "",
+    now: Any = None,
+    max_length: int = 1500,
+) -> GuardrailRenderResult:
+    """
+    Post-LLM Truth Guardrail for autonomous natural AI replies in 1-on-1 Inbox chat:
+    - Rejects empty replies or forbidden marketing claims (`validate_manual_comment_edit`).
+    - Allows verified `CON_HANG` laptop prices, customer-stated budget amounts from
+      `customer_context_text`, exact arithmetic differences (e.g. `28.16tr - 25tr = 3.16tr`),
+      and small auxiliary figures (< `min_laptop_threshold`, e.g. installment/deposit amounts).
+    - Auto-links any additional `CON_HANG` SKU whose exact `price_vnd` is cited in `reply_text`.
+    - Strictly blocks any unverified/hallucinated laptop selling price (`BLOCKED_HALLUCINATED_PRICE`).
+    """
+    clean_ok, clean_or_err = validate_manual_comment_edit(reply_text, max_length=max_length)
+    if not clean_ok:
+        return GuardrailRenderResult(
+            passed=False,
+            rendered_text=None,
+            failure_reason=clean_or_err,
+            referenced_skus=[],
+            catalog_snapshot_map={},
+        )
+
+    if not isinstance(referenced_skus, list):
+        return GuardrailRenderResult(
+            passed=False,
+            rendered_text=None,
+            failure_reason="BLOCKED_INVALID_REFERENCED_SKUS_TYPE",
+            referenced_skus=[],
+            catalog_snapshot_map={},
+        )
+
+    clean_skus = list(dict.fromkeys(str(s).strip() for s in referenced_skus if str(s).strip()))
+    quoted_prices = _extract_quoted_laptop_prices_vnd(clean_or_err)
+
+    context_prices: list[int] = [p for p, _ in _extract_quoted_laptop_prices_vnd(customer_context_text)]
+    ctx_budget = extract_verified_customer_budget_vnd(customer_context_text)
+    if ctx_budget and ctx_budget >= 1_000_000 and ctx_budget not in context_prices:
+        context_prices.append(ctx_budget)
+
+    if not clean_skus:
+        for q_price, tol in quoted_prices:
+            if not any(abs(q_price - cp) <= max(tol, 150_000) for cp in context_prices):
+                return GuardrailRenderResult(
+                    passed=False,
+                    rendered_text=None,
+                    failure_reason=f"BLOCKED_HALLUCINATED_PRICE:no_sku_for_{q_price}",
+                    referenced_skus=[],
+                    catalog_snapshot_map={},
+                )
+        return GuardrailRenderResult(
+            passed=True,
+            rendered_text=clean_or_err,
+            failure_reason=None,
+            referenced_skus=[],
+            catalog_snapshot_map={},
+        )
+
+    snap = catalog_adapter.prepare_snapshot(now=now)
+    if snap is None or catalog_adapter.is_stale(now=now):
+        return GuardrailRenderResult(
+            passed=False,
+            rendered_text=None,
+            failure_reason="BLOCKED_CATALOG_STALE",
+            referenced_skus=clean_skus,
+            catalog_snapshot_map={},
+        )
+
+    verified_items: list[CatalogItem] = []
+    snapshot_map: dict[str, dict[str, Any]] = {}
+    for sku in clean_skus:
+        item = snap.items_by_sku.get(sku)
+        if item is None:
+            return GuardrailRenderResult(
+                passed=False,
+                rendered_text=None,
+                failure_reason=f"BLOCKED_UNKNOWN_SKU:{sku}",
+                referenced_skus=clean_skus,
+                catalog_snapshot_map={},
+            )
+        if item.status != CatalogStatus.CON_HANG.value:
+            return GuardrailRenderResult(
+                passed=False,
+                rendered_text=None,
+                failure_reason=f"BLOCKED_SKU_NOT_CON_HANG:{sku}={item.status}",
+                referenced_skus=clean_skus,
+                catalog_snapshot_map={},
+            )
+        verified_items.append(item)
+        snapshot_map[item.sku] = item.commercial_fingerprint()
+
+    sellable_all = [
+        it for it in snap.items_by_sku.values() if it.status == CatalogStatus.CON_HANG.value
+    ]
+    min_sellable_price = min((int(it.price_vnd) for it in sellable_all), default=10_000_000)
+    min_laptop_threshold = min(5_000_000, int(min_sellable_price * 0.6))
+
+    verified_prices = [int(it.price_vnd) for it in verified_items]
+    base_amounts = verified_prices + context_prices
+    diff_amounts = [
+        abs(a - b)
+        for i, a in enumerate(base_amounts)
+        for b in base_amounts[i + 1 :]
+        if a != b
+    ]
+    aux_allowed = context_prices + diff_amounts
+
+    for q_price, tol in quoted_prices:
+        if any(abs(q_price - vp) <= tol for vp in verified_prices):
+            continue
+        # Auto-link an additional CON_HANG SKU if AI quoted its exact price from live stock
+        matched_other = next(
+            (it for it in sellable_all if abs(q_price - int(it.price_vnd)) <= min(tol, 150_000)),
+            None,
+        )
+        if matched_other is not None:
+            if matched_other.sku not in snapshot_map:
+                verified_items.append(matched_other)
+                snapshot_map[matched_other.sku] = matched_other.commercial_fingerprint()
+                verified_prices.append(int(matched_other.price_vnd))
+            continue
+        if q_price < min_laptop_threshold:
+            continue
+        if any(abs(q_price - aux) <= max(tol, 150_000) for aux in aux_allowed):
+            continue
+        return GuardrailRenderResult(
+            passed=False,
+            rendered_text=None,
+            failure_reason=f"BLOCKED_HALLUCINATED_PRICE:{q_price}",
+            referenced_skus=clean_skus,
+            catalog_snapshot_map=snapshot_map,
+        )
+
+    return GuardrailRenderResult(
+        passed=True,
+        rendered_text=clean_or_err,
+        failure_reason=None,
+        referenced_skus=[it.sku for it in verified_items],
+        catalog_snapshot_map=snapshot_map,
+    )

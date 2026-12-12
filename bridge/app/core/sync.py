@@ -31,7 +31,9 @@ from app.core.models import (
 
 class InboxType(StrEnum):
     FANPAGE_NATIVE = "FANPAGE_NATIVE"
+    META_API_CHANNEL = "META_API_CHANNEL"
     PERSONAL_API_CHANNEL = "PERSONAL_API_CHANNEL"
+    PANCAKE_API_CHANNEL = "PANCAKE_API_CHANNEL"
     WEBSITE_WIDGET = "WEBSITE_WIDGET"
     ZALO_API_CHANNEL = "ZALO_API_CHANNEL"
     TIKTOK_API_CHANNEL = "TIKTOK_API_CHANNEL"
@@ -39,6 +41,8 @@ class InboxType(StrEnum):
 
 _INBOX_TO_CHANNEL_TYPE: dict[str, str] = {
     InboxType.FANPAGE_NATIVE.value: ChannelType.FANPAGE.value,
+    InboxType.META_API_CHANNEL.value: ChannelType.FANPAGE.value,
+    InboxType.PANCAKE_API_CHANNEL.value: ChannelType.FANPAGE.value,
     InboxType.WEBSITE_WIDGET.value: ChannelType.WEBSITE.value,
     InboxType.ZALO_API_CHANNEL.value: ChannelType.ZALO.value,
     InboxType.TIKTOK_API_CHANNEL.value: ChannelType.TIKTOK.value,
@@ -51,7 +55,9 @@ _NATIVE_DELIVERY_INBOXES: frozenset[str] = frozenset({
 })
 
 _BRIDGED_OUTGOING_INBOXES: frozenset[str] = frozenset({
+    InboxType.META_API_CHANNEL.value,
     InboxType.PERSONAL_API_CHANNEL.value,
+    InboxType.PANCAKE_API_CHANNEL.value,
     InboxType.ZALO_API_CHANNEL.value,
     InboxType.TIKTOK_API_CHANNEL.value,
 })
@@ -115,8 +121,8 @@ def handle_chatwoot_message_webhook(
     if inbox_type == InboxType.PERSONAL_API_CHANNEL.value and message_type == "incoming":
         return WebhookRouteOutcome(action="IGNORED_PERSONAL_INCOMING")
 
-    # Rule 2 & 5: Outgoing echo from Bridge/AI (source_id starts with 'br:') -> Ignore
-    if message_type == "outgoing" and source_id and source_id.startswith("br:"):
+    # Rule 2 & 5: Echo from Bridge/AI (source_id starts with 'br:') -> Ignore
+    if source_id and source_id.startswith("br:"):
         return WebhookRouteOutcome(action="IGNORED_ECHO")
 
     channel_type = _INBOX_TO_CHANNEL_TYPE.get(inbox_type, ChannelType.PERSONAL.value)
@@ -176,6 +182,15 @@ def handle_chatwoot_message_webhook(
 
     # Rule 3: Native delivery channel (FANPAGE_NATIVE, WEBSITE_WIDGET) + outgoing without 'br:' -> Human replied on Chatwoot
     if inbox_type in _NATIVE_DELIVERY_INBOXES and message_type == "outgoing":
+        from app.autosale.inbox_pro import (
+            clear_conversation_ai_draft,
+            get_account_yield_minutes,
+            mark_conversation_read,
+            record_human_yield_window,
+        )
+        from app.autosale.response_sla import close_human_reply_sla
+        from app.autosale.smart_delay import cancel_inbound_message_batch
+
         msg = Message(
             id=f"msg_{uuid.uuid4().hex[:12]}",
             conversation_id=conv.id,
@@ -189,10 +204,14 @@ def handle_chatwoot_message_webhook(
             created_at=now,
         )
         session.add(msg)
-        conv.handoff_state = HandoffState.HUMAN_ACTIVE.value
+        yield_min = get_account_yield_minutes(session, account_id)
+        if yield_min < 0 or conv.handoff_state == HandoffState.WAITING_HUMAN.value:
+            conv.handoff_state = HandoffState.HUMAN_ACTIVE.value
+            conv.takeover_acked_at = now
+        elif yield_min > 0:
+            record_human_yield_window(session, conv.id, minutes=yield_min, now_utc=now, commit=False)
         conv.handoff_version = (conv.handoff_version or 0) + 1
         conv.context_version = (conv.context_version or 0) + 1
-        conv.takeover_acked_at = now
 
         # Cancel any in-queue AI tasks for this conversation
         for t in (
@@ -206,13 +225,15 @@ def handle_chatwoot_message_webhook(
         ):
             t.status = TaskStatus.CANCELLED_STALE.value
 
-        from app.autosale.response_sla import close_human_reply_sla
-        from app.autosale.smart_delay import cancel_inbound_message_batch
-
         cancel_inbound_message_batch(session, conversation_id=conv.id, commit=False)
         close_human_reply_sla(session, conversation_id=conv.id, now_utc=now, commit=False)
+        mark_conversation_read(session, conv.id, commit=False)
+        clear_conversation_ai_draft(session, conv.id, commit=False)
 
         session.commit()
+        from app.core.realtime_bus import publish_inbox_event
+
+        publish_inbox_event(conv_id=conv.id, source="chatwoot", imported=1)
         return WebhookRouteOutcome(
             action="HUMAN_TAKEOVER",
             conversation_id=conv.id,
@@ -224,6 +245,8 @@ def handle_chatwoot_message_webhook(
 
     # Rule 6: Bridged API channel (PERSONAL_API_CHANNEL, ZALO_API_CHANNEL, TIKTOK_API_CHANNEL) + outgoing without 'br:' -> Human replied on Chatwoot API Channel
     if inbox_type in _BRIDGED_OUTGOING_INBOXES and message_type == "outgoing":
+        from app.autosale.inbox_pro import get_account_yield_minutes, record_human_yield_window
+
         msg = Message(
             id=f"msg_{uuid.uuid4().hex[:12]}",
             conversation_id=conv.id,
@@ -237,10 +260,14 @@ def handle_chatwoot_message_webhook(
             created_at=now,
         )
         session.add(msg)
-        conv.handoff_state = HandoffState.HUMAN_ACTIVE.value
+        yield_min = get_account_yield_minutes(session, account_id)
+        if yield_min < 0 or conv.handoff_state == HandoffState.WAITING_HUMAN.value:
+            conv.handoff_state = HandoffState.HUMAN_ACTIVE.value
+            conv.takeover_acked_at = now
+        elif yield_min > 0:
+            record_human_yield_window(session, conv.id, minutes=yield_min, now_utc=now, commit=False)
         conv.handoff_version = (conv.handoff_version or 0) + 1
         conv.context_version = (conv.context_version or 0) + 1
-        conv.takeover_acked_at = now
 
         # Cancel pending AI tasks
         for t in (
@@ -274,6 +301,7 @@ def handle_chatwoot_message_webhook(
                     "external_thread_id": external_thread_id,
                     "chatwoot_message_id": chatwoot_message_id,
                     "dispatch_id": disp_id,
+                    "local_message_id": msg.id,
                 }
             ),
             created_at=now,
@@ -291,12 +319,18 @@ def handle_chatwoot_message_webhook(
             created_at=now,
         )
         session.add(dispatch)
+        from app.autosale.inbox_pro import clear_conversation_ai_draft, mark_conversation_read
         from app.autosale.response_sla import close_human_reply_sla
         from app.autosale.smart_delay import cancel_inbound_message_batch
 
         cancel_inbound_message_batch(session, conversation_id=conv.id, commit=False)
         close_human_reply_sla(session, conversation_id=conv.id, now_utc=now, commit=False)
+        mark_conversation_read(session, conv.id, commit=False)
+        clear_conversation_ai_draft(session, conv.id, commit=False)
         session.commit()
+        from app.core.realtime_bus import publish_inbox_event
+
+        publish_inbox_event(conv_id=conv.id, source="chatwoot", imported=1)
         return WebhookRouteOutcome(
             action="HUMAN_DISPATCH_QUEUED",
             conversation_id=conv.id,
@@ -326,7 +360,9 @@ def handle_chatwoot_message_webhook(
         conv.last_seen_cursor = external_msg_id
 
     from app.autosale.attribution import record_customer_attribution_mentions
+    from app.autosale.closing_suite import capture_customer_phones_from_text
     from app.autosale.followups import cancel_followups_for_conversation
+    from app.autosale.inbox_pro import mark_conversation_unread
     from app.autosale.response_sla import open_human_reply_sla
     from app.autosale.smart_delay import (
         enqueue_inbound_message_batch,
@@ -334,6 +370,17 @@ def handle_chatwoot_message_webhook(
     )
 
     session.flush()
+    mark_conversation_unread(session, conv.id, increment=True, commit=False)
+    capture_customer_phones_from_text(
+        session,
+        text=content_text,
+        conversation_id=conv.id,
+        channel_type=channel_type,
+        customer_name=conv.customer_name or "",
+        source_label=f"Chatwoot {inbox_type}",
+        account_id=account_id,
+        commit=False,
+    )
     record_customer_attribution_mentions(
         session,
         conversation=conv,
@@ -415,6 +462,9 @@ def handle_chatwoot_message_webhook(
                 created_task_id = task_id
 
     session.commit()
+    from app.core.realtime_bus import publish_inbox_event
+
+    publish_inbox_event(conv_id=conv.id, source="chatwoot_inbound", imported=1)
     return WebhookRouteOutcome(
         action="INGESTED_INBOUND",
         conversation_id=conv.id,
@@ -580,8 +630,10 @@ def observe_personal_messenger_event(
 
     from app.autosale.attribution import record_customer_attribution_mentions
     from app.autosale.followups import cancel_followups_for_conversation
+    from app.autosale.inbox_pro import mark_conversation_unread
 
     session.flush()
+    mark_conversation_unread(session, conv.id, increment=True, commit=False)
     record_customer_attribution_mentions(
         session,
         conversation=conv,
@@ -628,6 +680,9 @@ def observe_personal_messenger_event(
             created_task_id = task_id
 
     session.commit()
+    from app.core.realtime_bus import publish_inbox_event
+
+    publish_inbox_event(conv_id=conv.id, source="chatwoot_inbound", imported=1)
     return WebhookRouteOutcome(
         action="INGESTED_INBOUND",
         conversation_id=conv.id,

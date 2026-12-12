@@ -1,0 +1,20 @@
+# Cloudflare Tunnel Ingress Template for CitiLap Auto (Zero Port-Forwarding HTTPS)
+# Copy this file to `infra/cloudflared/config.yml`, replace `<YOUR_TUNNEL_ID>` and place
+# your credentials JSON in `infra/cloudflared/<YOUR_TUNNEL_ID>.json`, then run:
+#   docker compose --profile ingress up -d
+#
+# Recommended DNS CNAMEs in Cloudflare Dashboard (Proxied ON):
+#   auto.citilap.vn  -> <YOUR_TUNNEL_ID>.cfargotunnel.com  (CitiLap Bridge UI + Meta Webhook)
+#   chat.citilap.vn  -> <YOUR_TUNNEL_ID>.cfargotunnel.com  (Chatwoot Omnichannel Inbox)
+
+tunnel: <YOUR_TUNNEL_ID>
+credentials-file: /etc/cloudflared/<YOUR_TUNNEL_ID>.json
+
+ingress:
+  # CitiLap Bridge Web UI + Meta/Pancake Webhooks (/api/webhooks/meta)
+  - hostname: auto.citilap.vn
+    service: http://host.docker.internal:8080
+  # Chatwoot Omnichannel Inbox
+  - hostname: chat.citilap.vn
+    service: http://chatwoot-web:3000
+  - service: http_status:404

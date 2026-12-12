@@ -17,13 +17,16 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html as html_mod
+import ipaddress
 import json
 import re
 import secrets
 import threading
 import time
 import uuid
+from collections import deque
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
@@ -46,6 +49,9 @@ from app.core.models import (
     MessengerMode,
     SenderOrigin,
     SyncState,
+    Task,
+    TaskOrigin,
+    TaskStatus,
     utcnow,
 )
 
@@ -158,18 +164,135 @@ def verify_meta_webhook_signature(raw_body: bytes, signature_header: str | None,
     return hmac.compare_digest(expected, provided)
 
 
+_META_ERROR_HINTS: dict[int, str] = {
+    1545041: "Đã quá 24 giờ kể từ tin cuối khách nhắn cho Page — Messenger tạm khóa gửi tự do (khách nhắn lại sẽ mở lại cửa sổ 24h)",
+    2018278: "Đã quá 24 giờ kể từ tin cuối khách nhắn cho Page — Messenger tạm khóa gửi tự do (khách nhắn lại sẽ mở lại cửa sổ 24h)",
+    551: "Khách hiện không nhận được tin nhắn (đã chặn Page hoặc tài khoản không khả dụng)",
+    190: "Token đã hết hạn, bị thu hồi hoặc Fanpage không còn quyền trên App — vui lòng kết nối lại Fanpage trong mục Kết nối",
+    200: "App thiếu quyền, bị Meta tạm hạn chế hoặc còn ở chế độ Development (kiểm tra trạng thái Live và quyền pages_messaging / pages_manage_engagement)",
+    10: "App thiếu quyền hoặc ngoài cửa sổ 24 giờ cho phép của Meta",
+    100: "Tham số hoặc loại token không khớp với đối tượng trên Meta",
+    10900: "Bình luận này đã được nhắn riêng 1 lần rồi (Meta chỉ cho nhắn riêng 1 lần mỗi bình luận)",
+    10903: "Bình luận đã quá 7 ngày hoặc đã bị xóa/ẩn nên không thể nhắn riêng qua Messenger",
+    -1: "Bình luận đã nhận tin nhắn riêng trước đó hoặc đối tượng không hỗ trợ nhắn riêng từ bình luận",
+    613: "Đạt giới hạn tốc độ gửi (Rate Limit) của Meta — vui lòng thử lại sau ít giây",
+    1200: "Meta tạm thời chưa gửi được tin nhắn — có thể thử gửi lại an toàn",
+}
+_META_SAFE_RETRY_CODES = frozenset({613, 1200})
+
+# ==================== MetaClock Skew Tracker & Directional Staff-Yield (Javis OS 0.712.2 / 0.705.1) ====================
+
+_CLOCK_SAMPLES = 5
+_CLOCK_WARN_S = 300.0
+_LATE_REPLY_S = 3600.0
+_LATE_MAX_S = 7 * 86400.0
+_AUTO_REPLY_EARLY_S = 2.0
+_AUTO_REPLY_WINDOW_S = 10.0
+
+
+class MetaClock:
+    """
+    Measures `server_clock - meta_clock` from the HTTP `Date` header of Graph API responses
+    (adapted from Javis OS `messenger_bot.py` #2243). Prevents a fast server clock from
+    misclassifying fresh Messenger customer messages as hours-late redeliveries.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.samples: deque[tuple[float, float]] = deque(maxlen=_CLOCK_SAMPLES)
+
+    def note(self, response: Any, now: float | None = None) -> None:
+        try:
+            headers = getattr(response, "headers", None)
+            date_hdr = str(headers.get("date") or "") if headers is not None else ""
+            if not date_hdr:
+                return
+            meta_ts = parsedate_to_datetime(date_hdr).timestamp()
+            cur = time.time() if now is None else float(now)
+            with self._lock:
+                self.samples.append((time.monotonic(), cur - meta_ts))
+        except Exception:
+            pass
+
+    def offset(self) -> float:
+        with self._lock:
+            if not self.samples:
+                return 0.0
+            vals = sorted(v for _t, v in self.samples)
+        mid = len(vals) // 2
+        return vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2.0
+
+    def warning(self) -> str:
+        off = self.offset()
+        if abs(off) <= _CLOCK_WARN_S:
+            return ""
+        mins = round(abs(off) / 60.0)
+        span = f"{mins} phút" if mins < 120 else f"{round(mins / 60.0)} tiếng"
+        direction = "nhanh" if off > 0 else "chậm"
+        return (
+            f"Đồng hồ máy chủ đang {direction} hơn giờ Meta khoảng {span}. "
+            "Hệ thống đã tự bù độ lệch để bot vẫn trả lời khách, nhưng bạn nên bật đồng bộ giờ NTP."
+        )
+
+    def reset(self) -> None:
+        with self._lock:
+            self.samples.clear()
+
+
+META_CLOCK = MetaClock()
+
+
+def get_meta_clock_status() -> dict[str, Any]:
+    with META_CLOCK._lock:
+        sample_count = len(META_CLOCK.samples)
+    return {
+        "offset_seconds": round(META_CLOCK.offset(), 2),
+        "warning": META_CLOCK.warning(),
+        "samples": sample_count,
+    }
+
+
+def is_meta_event_late(event_timestamp_ms: Any, *, received_at: float | None = None) -> bool:
+    """Judge whether a Meta Messenger event is a real hours-old redelivery using Meta's clock."""
+    try:
+        sent_at = float(event_timestamp_ms or 0) / 1000.0
+    except (TypeError, ValueError):
+        return False
+    if sent_at <= 0:
+        return False
+    cur = time.time() if received_at is None else float(received_at)
+    age = cur - META_CLOCK.offset() - sent_at
+    return _LATE_REPLY_S < age < _LATE_MAX_S
+
+
+def is_channel_auto_reply(staff_ts: float, customer_timestamps: list[float]) -> bool:
+    """
+    Directional automatic-reply check (Javis OS 0.705.1 #2186 / #2132):
+    A Page/OA message counts as an automatic channel greeting ONLY when it occurs
+    within `[-2s, +10s]` AFTER one of the customer's gathered messages — never when the
+    customer replied shortly after a human staff member.
+    """
+    for cust_ts in customer_timestamps:
+        delta = float(staff_ts) - float(cust_ts)
+        if -_AUTO_REPLY_EARLY_S <= delta <= _AUTO_REPLY_WINDOW_S:
+            return True
+    return False
+
+
 def _explain_meta_error(data: dict[str, Any], fallback: str = "Meta API error") -> str:
     err = data.get("error") if isinstance(data, dict) else None
     if not isinstance(err, dict):
         return fallback
     code = err.get("code")
+    subcode = err.get("error_subcode")
     msg = str(err.get("message") or fallback)
-    if code == 190:
-        return f"Token đã hết hạn hoặc bị thu hồi (190): {msg}"
-    if code in (10, 200):
-        return f"App thiếu quyền hoặc chưa chuyển Live ({code}): {msg}"
-    if code == 100:
-        return f"Tham số hoặc loại token không khớp (100): {msg}"
+    for cand in (subcode, code):
+        try:
+            ci = int(cand) if cand is not None else None
+        except (TypeError, ValueError):
+            ci = None
+        if ci is not None and ci in _META_ERROR_HINTS:
+            return f"{_META_ERROR_HINTS[ci]} ({ci}): {msg}"
     return f"Meta API ({code}): {msg}" if code is not None else msg
 
 
@@ -179,13 +302,17 @@ def _graph_get(path: str, params: dict[str, Any], client: httpx.Client | None = 
     cli = client or httpx.Client(timeout=25.0)
     try:
         resp = cli.get(url, params=params)
+        META_CLOCK.note(resp)
         try:
             data = resp.json()
             return data if isinstance(data, dict) else {"data": data}
         except Exception:
-            return {"error": {"message": f"HTTP {resp.status_code}: {resp.text[:200]}"}}
+            return {
+                "error": {"message": f"HTTP {resp.status_code}: {resp.text[:200]}"},
+                "_transport_uncertain": resp.status_code >= 500,
+            }
     except Exception as exc:
-        return {"error": {"message": f"{type(exc).__name__}: {exc}"}}
+        return {"error": {"message": f"{type(exc).__name__}: {exc}"}, "_transport_uncertain": True}
     finally:
         if own:
             cli.close()
@@ -202,18 +329,37 @@ def _graph_post(
     url = f"{GRAPH_BASE}/{path.lstrip('/')}"
     own = client is None
     cli = client or httpx.Client(timeout=25.0)
+    max_attempts = 2 if own else 1
     try:
-        if as_json:
-            resp = cli.post(url, params=params, json=data_payload)
-        else:
-            resp = cli.post(url, params=params, data=data_payload)
-        try:
-            data = resp.json()
-            return data if isinstance(data, dict) else {"data": data}
-        except Exception:
-            return {"error": {"message": f"HTTP {resp.status_code}: {resp.text[:200]}"}}
+        for attempt in range(max_attempts):
+            if as_json:
+                resp = cli.post(url, params=params, json=data_payload)
+            else:
+                resp = cli.post(url, params=params, data=data_payload)
+            META_CLOCK.note(resp)
+            try:
+                raw = resp.json()
+                data: dict[str, Any] = raw if isinstance(raw, dict) else {"data": raw}
+            except Exception:
+                return {
+                    "error": {"message": f"HTTP {resp.status_code}: {resp.text[:200]}"},
+                    "_transport_uncertain": resp.status_code >= 500,
+                }
+            err_obj = data.get("error") if isinstance(data.get("error"), dict) else None
+            err_code = err_obj.get("code") if err_obj else None
+            try:
+                err_code_int = int(err_code) if err_code is not None else None
+            except (TypeError, ValueError):
+                err_code_int = None
+            # Ported from Javis OS messenger_bot._post_json: Meta 429 / 613 / 1200 means Meta refused
+            # delivery before sending, so a single short retry cannot duplicate the message.
+            if (resp.status_code == 429 or err_code_int in _META_SAFE_RETRY_CODES) and attempt + 1 < max_attempts:
+                time.sleep(1.2)
+                continue
+            return data
+        return {"error": {"message": "Meta rate limit exceeded"}}
     except Exception as exc:
-        return {"error": {"message": f"{type(exc).__name__}: {exc}"}}
+        return {"error": {"message": f"{type(exc).__name__}: {exc}"}, "_transport_uncertain": True}
     finally:
         if own:
             cli.close()
@@ -698,12 +844,25 @@ def check_meta_page_health(
         }
     )
 
+    clock_stat = get_meta_clock_status()
+    clock_warn = str(clock_stat.get("warning") or "")
+    checks.append(
+        {
+            "key": "clock_sync",
+            "title": "Đồng bộ đồng hồ máy chủ (NTP vs Meta)",
+            "status": "warn" if clock_warn else "ok",
+            "detail": clock_warn or f"Khớp giờ Meta (lệch {clock_stat['offset_seconds']}s)",
+        }
+    )
+
     overall_ok = all(c["status"] != "error" for c in checks)
     report = {
         "ok": True,
         "healthy": overall_ok,
         "checked_at": utcnow().isoformat(),
         "page_id": page_id,
+        "clock_offset_seconds": clock_stat["offset_seconds"],
+        "clock_warning": clock_warn,
         "checks": checks,
     }
     conn.status = "CONNECTED" if overall_ok else "NEEDS_AUTH"
@@ -751,6 +910,7 @@ def connect_meta_page(
     page_token = str(derived["page_token"])
     page_name = str(derived.get("page_name") or clean_pid)
     acc = _ensure_fanpage_account(db, page_id=clean_pid, page_name=page_name)
+    acc.status = AccountStatus.ACTIVE.value
 
     wh_res = register_meta_webhook_and_subscribe(
         app_id=clean_aid,
@@ -1070,8 +1230,138 @@ def fb_page_reply_comment(
         client=client,
     )
     if res.get("error"):
-        return {"ok": False, "error": _explain_meta_error(res)}
+        out: dict[str, Any] = {"ok": False, "error": _explain_meta_error(res)}
+        if res.get("_transport_uncertain"):
+            out["uncertain"] = True
+        return out
     return {"ok": True, "reply_id": res.get("id"), "comment_id": comment_id}
+
+
+def fb_page_private_reply_comment(
+    db: Session,
+    *,
+    comment_id: str,
+    message: str,
+    page_ref: str | None = None,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """
+    Ported from Javis OS `messenger_bot.private_reply`:
+    Send a 1-on-1 private Messenger message to the author of a Fanpage comment (`recipient.comment_id`).
+    Meta allows one private reply per comment within 7 days; enforces `STOP_ALL` & `_guard_meta_write`.
+    """
+    clean_cid = (comment_id or "").strip()
+    clean_msg = (message or "").strip()[:1900]
+    if not clean_cid or not clean_msg:
+        return {"ok": False, "error": "Thiếu comment_id hoặc nội dung nhắn riêng."}
+    inferred_ref = page_ref or (clean_cid.split("_", 1)[0] if "_" in clean_cid else None)
+    conn, creds, err = _resolve_meta_page_conn(db, inferred_ref)
+    if err or conn is None:
+        return {"ok": False, "error": err}
+    blocked = _guard_meta_write(db, conn)
+    if blocked:
+        return {"ok": False, "error": blocked, "blocked_by_stop_all": blocked == "STOP_ALL_ACTIVE"}
+    page_id = str(creds.get("page_id") or conn.external_id or "")
+    res = _graph_post(
+        f"{page_id}/messages",
+        {
+            "recipient": {"comment_id": clean_cid},
+            "message": {"text": clean_msg},
+        },
+        as_json=True,
+        params={"access_token": str(creds.get("page_token") or "")},
+        client=client,
+    )
+    if res.get("error"):
+        out: dict[str, Any] = {"ok": False, "error": _explain_meta_error(res)}
+        if res.get("_transport_uncertain"):
+            out["uncertain"] = True
+        return out
+    mid = str(res.get("message_id") or "").strip()
+    recip_id = str(res.get("recipient_id") or "").strip()
+    if mid and recip_id:
+        acc_id = conn.account_id or _ensure_fanpage_account(db, page_id=page_id, page_name=conn.label or page_id).id
+        dm_thread = f"meta_msg:{page_id}:{recip_id}"
+        dm_conv = (
+            db.query(Conversation)
+            .filter(
+                Conversation.channel_type == ChannelType.FANPAGE.value,
+                Conversation.account_id == acc_id,
+                Conversation.external_thread_id == dm_thread,
+            )
+            .first()
+        )
+        if dm_conv is None:
+            dm_conv = Conversation(
+                id=f"conv_meta_{uuid.uuid4().hex[:10]}",
+                channel_type=ChannelType.FANPAGE.value,
+                account_id=acc_id,
+                external_thread_id=dm_thread,
+                customer_name=f"Khách Messenger {recip_id[-6:]}",
+                source_tag=f"src:meta_private_reply:{clean_cid[:36]}",
+                handoff_state=HandoffState.HUMAN_ACTIVE.value,
+                handoff_version=1,
+                context_version=1,
+                sync_state=SyncState.READY.value,
+                created_at=utcnow(),
+            )
+            db.add(dm_conv)
+            db.flush()
+        exists_dm = (
+            db.query(Message)
+            .filter(
+                Message.channel_type == ChannelType.FANPAGE.value,
+                Message.account_id == acc_id,
+                Message.external_msg_id == mid[:128],
+            )
+            .first()
+        )
+        if exists_dm is None:
+            db.add(
+                Message(
+                    id=f"msg_priv_{uuid.uuid4().hex[:10]}",
+                    conversation_id=dm_conv.id,
+                    channel_type=ChannelType.FANPAGE.value,
+                    account_id=acc_id,
+                    external_msg_id=mid[:128],
+                    sender_origin=SenderOrigin.HUMAN_CHATWOOT.value,
+                    source_id=f"br:meta_priv:{clean_cid[:40]}:{mid[:40]}"[:128],
+                    content_text=clean_msg,
+                    created_at=utcnow(),
+                )
+            )
+            dm_conv.context_version = (dm_conv.context_version or 1) + 1
+            db.commit()
+    return {"ok": True, "comment_id": clean_cid, "message_id": mid, "recipient_id": recip_id}
+
+
+def fb_page_hide_comment(
+    db: Session,
+    *,
+    comment_id: str,
+    is_hidden: bool = True,
+    page_ref: str | None = None,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Hide or unhide a Fanpage public comment (`POST /{comment_id}` `is_hidden=true`) to shield customer phones."""
+    inferred_ref = page_ref or (comment_id.split("_", 1)[0] if "_" in comment_id else None)
+    conn, creds, err = _resolve_meta_page_conn(db, inferred_ref)
+    if err or conn is None:
+        return {"ok": False, "error": err}
+    blocked = _guard_meta_write(db, conn)
+    if blocked:
+        return {"ok": False, "error": blocked, "blocked_by_stop_all": blocked == "STOP_ALL_ACTIVE"}
+    res = _graph_post(
+        comment_id.strip(),
+        {
+            "is_hidden": "true" if is_hidden else "false",
+            "access_token": str(creds.get("page_token") or ""),
+        },
+        client=client,
+    )
+    if res.get("error"):
+        return {"ok": False, "error": _explain_meta_error(res)}
+    return {"ok": True, "comment_id": comment_id, "is_hidden": is_hidden}
 
 
 def fb_page_send_messenger_reply(
@@ -1102,8 +1392,583 @@ def fb_page_send_messenger_reply(
         client=client,
     )
     if res.get("error"):
-        return {"ok": False, "error": _explain_meta_error(res)}
+        out: dict[str, Any] = {"ok": False, "error": _explain_meta_error(res)}
+        if res.get("_transport_uncertain"):
+            out["uncertain"] = True
+        return out
     return {"ok": True, "message_id": res.get("message_id"), "recipient_id": res.get("recipient_id")}
+
+
+def fb_page_send_messenger_image(
+    db: Session,
+    *,
+    recipient_psid: str,
+    image_url: str,
+    page_ref: str | None = None,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Send an image attachment via Meta Messenger Send API using a public HTTPS URL (e.g. Cloudflare R2 / Tunnel)."""
+    clean_url = sanitize_safe_https_attachment_url(image_url)
+    if not clean_url:
+        return {"ok": False, "error": "URL ảnh gửi qua Meta Graph API phải là HTTPS công khai an toàn (Cloudflare R2 hoặc Tunnel)."}
+    conn, creds, err = _resolve_meta_page_conn(db, page_ref)
+    if err or conn is None:
+        return {"ok": False, "error": err}
+    blocked = _guard_meta_write(db, conn)
+    if blocked:
+        return {"ok": False, "error": blocked, "blocked_by_stop_all": blocked == "STOP_ALL_ACTIVE"}
+    page_id = str(creds.get("page_id") or conn.external_id or "")
+    res = _graph_post(
+        f"{page_id}/messages",
+        {
+            "messaging_type": "RESPONSE",
+            "recipient": {"id": recipient_psid.strip()},
+            "message": {
+                "attachment": {
+                    "type": "image",
+                    "payload": {"url": clean_url, "is_reusable": True},
+                }
+            },
+        },
+        as_json=True,
+        params={"access_token": str(creds.get("page_token") or "")},
+        client=client,
+    )
+    if res.get("error"):
+        out: dict[str, Any] = {"ok": False, "error": _explain_meta_error(res)}
+        if res.get("_transport_uncertain"):
+            out["uncertain"] = True
+        return out
+    return {"ok": True, "message_id": res.get("message_id"), "recipient_id": res.get("recipient_id")}
+
+
+def _parse_meta_created_time_utc(raw_value: Any) -> tuple[datetime, bool]:
+    """Parse Meta Graph `created_time` into aware UTC datetime; fallback to `utcnow()` if missing/invalid."""
+    if isinstance(raw_value, datetime):
+        try:
+            dt_utc = raw_value.replace(tzinfo=UTC) if raw_value.tzinfo is None else raw_value.astimezone(UTC)
+            return dt_utc, True
+        except (ValueError, OverflowError):
+            return utcnow(), False
+    if isinstance(raw_value, str):
+        clean = raw_value.strip()
+        if clean:
+            try:
+                parsed = datetime.fromisoformat(clean.replace("Z", "+00:00"))
+                dt_utc = parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+                return dt_utc, True
+            except (ValueError, OverflowError):
+                return utcnow(), False
+    return utcnow(), False
+
+
+def _normalize_graph_message_attachments(m_obj: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize Meta Graph API `attachments` (`image_data`/`video_data`/`file_url`/`mime_type`) to canonical list."""
+    raw_att = m_obj.get("attachments")
+    if isinstance(raw_att, dict):
+        att_list = raw_att.get("data")
+    elif isinstance(raw_att, list):
+        att_list = raw_att
+    else:
+        att_list = None
+    if not isinstance(att_list, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in att_list[:10]:
+        if not isinstance(item, dict):
+            continue
+        mime = str(item.get("mime_type") or "").strip().lower()
+        img_data = item.get("image_data") if isinstance(item.get("image_data"), dict) else None
+        vid_data = item.get("video_data") if isinstance(item.get("video_data"), dict) else None
+        payload_dict = item.get("payload") if isinstance(item.get("payload"), dict) else None
+        explicit_type = str(item.get("type") or "").strip().lower()
+
+        if explicit_type:
+            att_type = explicit_type
+        elif img_data is not None or mime.startswith("image/"):
+            att_type = "image"
+        elif vid_data is not None or mime.startswith("video/"):
+            att_type = "video"
+        elif mime.startswith("audio/"):
+            att_type = "audio"
+        elif item.get("file_url") or mime:
+            att_type = "file"
+        else:
+            att_type = "attachment"
+
+        raw_url = (
+            (img_data.get("url") or img_data.get("preview_url") if img_data else None)
+            or (vid_data.get("url") or vid_data.get("preview_url") if vid_data else None)
+            or item.get("file_url")
+            or (payload_dict.get("url") if payload_dict else None)
+            or ""
+        )
+        out.append({"type": att_type, "payload": {"url": str(raw_url or "").strip()}})
+    return out
+
+
+def _apply_external_meta_takeover(
+    db: Session,
+    conv: Conversation,
+    *,
+    source_reason: str,
+    echo_timestamp: datetime | None = None,
+) -> bool:
+    """
+    Handle an external Sale message observed via Meta webhook or polling (adapted from Javis OS `chatbot_runtime`):
+    - Always cancels PENDING/LEASED AI tasks for the answered turn & clears stale AI draft + marks read.
+    - Respects `get_account_yield_minutes`:
+      * `-1` (default 'Nhường hẳn'): transitions conversation to `HUMAN_ACTIVE` (100% backwards-compatible).
+      * `0` ('Không nhường'): keeps current AI mode without locking to `HUMAN_ACTIVE`.
+      * `5 / 10 / 30 / 60` ('Nhường N phút'): records `record_human_yield_window` (ignoring 10s channel auto-greetings)
+        while preserving `AI_AUTO` / `AI_DRAFT` so AI automatically resumes after the cooldown.
+    Returns True if `handoff_state` transitioned into `HUMAN_ACTIVE`.
+    """
+    from app.autosale.inbox_pro import (
+        clear_conversation_ai_draft,
+        get_account_yield_minutes,
+        is_likely_channel_auto_greeting,
+        mark_conversation_read,
+        record_human_yield_window,
+    )
+
+    yield_min = get_account_yield_minutes(db, conv.account_id)
+    transitioned = False
+    if yield_min < 0:
+        transitioned = conv.handoff_state != HandoffState.HUMAN_ACTIVE.value
+        conv.handoff_state = HandoffState.HUMAN_ACTIVE.value
+        conv.handoff_version = (conv.handoff_version or 1) + 1
+        conv.takeover_acked_at = utcnow()
+    else:
+        if yield_min > 0 and not is_likely_channel_auto_greeting(db, conv.id, echo_timestamp=echo_timestamp):
+            record_human_yield_window(db, conv.id, minutes=yield_min, now_utc=utcnow(), commit=False)
+        conv.handoff_version = (conv.handoff_version or 1) + 1
+
+    for pending_ai in (
+        db.query(Task)
+        .filter(
+            Task.conversation_id == conv.id,
+            Task.origin == TaskOrigin.AI.value,
+            Task.status.in_([TaskStatus.PENDING.value, TaskStatus.LEASED.value]),
+        )
+        .all()
+    ):
+        pending_ai.status = TaskStatus.CANCELLED_STALE.value
+        pending_ai.error_message = f"Cancelled by {source_reason} at handoff_v={conv.handoff_version}"[:240]
+    clear_conversation_ai_draft(db, conv.id, commit=False)
+    mark_conversation_read(db, conv.id, commit=False)
+    return transitioned
+
+
+def sync_meta_page_conversations_to_inbox(
+    db: Session,
+    *,
+    connection_id: str | None = None,
+    limit_conversations: int = 15,
+    limit_messages_per_conv: int = 15,
+    since_utc: datetime | None = None,
+    max_pages: int = 1,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """
+    Pull recent Messenger conversations & messages directly from a connected Meta Fanpage via Graph API
+    (`GET /{page_id}/conversations`) so Fanpage Inbox stays synced 2-way even without Pancake or if a webhook is missed.
+    When `since_utc` and `max_pages > 1` are supplied, follows Graph pagination cursors back to `since_utc`.
+    """
+    from app.autosale.closing_suite import capture_customer_phones_from_text
+    from app.autosale.inbox_pro import (
+        find_matching_recent_outbound_message,
+        mark_conversation_unread,
+        trigger_ai_for_inbound_conversation,
+    )
+
+    conn, creds, err = _resolve_meta_page_conn(db, connection_id)
+    if err or conn is None:
+        return {"ok": False, "error": err or "META_PAGE_NOT_FOUND"}
+    page_id = str(creds.get("page_id") or conn.external_id or "").strip()
+    page_token = str(creds.get("page_token") or "").strip()
+    if not page_id or not page_token:
+        return {"ok": False, "error": "Thiếu page_id hoặc page_token của Fanpage."}
+
+    acc_id = conn.account_id or _ensure_fanpage_account(db, page_id=page_id, page_name=conn.label or page_id).id
+    fields = (
+        f"id,updated_time,senders,messages.limit({max(1, min(50, int(limit_messages_per_conv)))})"
+        "{id,message,from,created_time,attachments{id,mime_type,name,file_url,image_data,video_data}}"
+    )
+    safe_pages = max(1, min(20, int(max_pages)))
+    cutoff_utc: datetime | None = None
+    if since_utc is not None:
+        cutoff_utc = since_utc.replace(tzinfo=UTC) if since_utc.tzinfo is None else since_utc.astimezone(UTC)
+
+    all_conv_rows: list[dict[str, Any]] = []
+    after_cursor: str | None = None
+    last_cursor_used: str | None = None
+    for page_idx in range(safe_pages):
+        q_params: dict[str, Any] = {
+            "platform": "messenger",
+            "fields": fields,
+            "limit": max(1, min(50, int(limit_conversations))),
+            "access_token": page_token,
+        }
+        if after_cursor:
+            q_params["after"] = after_cursor
+        res = _graph_get(f"{page_id}/conversations", q_params, client=client)
+        if res.get("error"):
+            if page_idx == 0:
+                return {"ok": False, "error": _explain_meta_error(res)}
+            break
+        page_rows = [r for r in (res.get("data") or []) if isinstance(r, dict)]
+        if not page_rows:
+            break
+        reached_cutoff = False
+        for c_row in page_rows:
+            if cutoff_utc is not None and c_row.get("updated_time"):
+                upd_dt, upd_ok = _parse_meta_created_time_utc(c_row.get("updated_time"))
+                if upd_ok and upd_dt < cutoff_utc:
+                    reached_cutoff = True
+                    continue
+            all_conv_rows.append(c_row)
+        raw_paging = res.get("paging")
+        paging = raw_paging if isinstance(raw_paging, dict) else {}
+        raw_cursors = paging.get("cursors")
+        cursors = raw_cursors if isinstance(raw_cursors, dict) else {}
+        next_after = str(cursors.get("after") or "").strip() if paging.get("next") else ""
+        if next_after:
+            last_cursor_used = next_after
+        if reached_cutoff or not next_after or next_after == after_cursor:
+            break
+        after_cursor = next_after
+
+    imported = 0
+    human_takeovers = 0
+    touched_convs: set[str] = set()
+    latest_customer_text_by_conv: dict[str, str] = {}
+    for c_row in all_conv_rows:
+        if not isinstance(c_row, dict):
+            continue
+        senders_list = (c_row.get("senders") or {}).get("data") if isinstance(c_row.get("senders"), dict) else []
+        customer_psid = ""
+        customer_name = ""
+        for s_obj in senders_list or []:
+            if isinstance(s_obj, dict) and str(s_obj.get("id") or "") != page_id:
+                customer_psid = str(s_obj.get("id") or "").strip()
+                customer_name = str(s_obj.get("name") or "").strip()
+                break
+        if not customer_psid:
+            continue
+
+        ext_thread = f"meta_msg:{page_id}:{customer_psid}"
+        conv = (
+            db.query(Conversation)
+            .filter(
+                Conversation.channel_type == ChannelType.FANPAGE.value,
+                Conversation.account_id == acc_id,
+                Conversation.external_thread_id == ext_thread,
+            )
+            .first()
+        )
+        if conv is None:
+            conv = Conversation(
+                id=f"conv_meta_{uuid.uuid4().hex[:10]}",
+                channel_type=ChannelType.FANPAGE.value,
+                account_id=acc_id,
+                external_thread_id=ext_thread,
+                customer_name=(customer_name or f"Khách Messenger {customer_psid[-6:]}")[:200],
+                source_tag=f"src:meta_messenger:{page_id}",
+                handoff_state=HandoffState.AI_DRAFT.value,
+                handoff_version=1,
+                context_version=1,
+                sync_state=SyncState.READY.value,
+                created_at=utcnow(),
+            )
+            db.add(conv)
+            db.flush()
+        elif customer_name and conv.customer_name and conv.customer_name.startswith("Khách Messenger "):
+            conv.customer_name = customer_name[:200]
+
+        raw_msgs = (c_row.get("messages") or {}).get("data") if isinstance(c_row.get("messages"), dict) else []
+        prepared_msgs: list[tuple[int, datetime, bool, dict[str, Any]]] = []
+        for orig_idx, m_obj in enumerate(reversed(raw_msgs or [])):
+            if not isinstance(m_obj, dict):
+                continue
+            parsed_ts, ts_ok = _parse_meta_created_time_utc(m_obj.get("created_time"))
+            prepared_msgs.append((orig_idx, parsed_ts, ts_ok, m_obj))
+        all_ts_valid = all(item[2] for item in prepared_msgs)
+        if all_ts_valid and len(prepared_msgs) > 1:
+            prepared_msgs.sort(key=lambda item: (item[1], item[0]))
+
+        saw_batch_attachment_or_sale = False
+        for _orig_idx, msg_ts, ts_ok, m_obj in prepared_msgs:
+            if cutoff_utc is not None and ts_ok and msg_ts < cutoff_utc:
+                continue
+            mid = str(m_obj.get("id") or "").strip()
+            raw_caption = str(m_obj.get("message") or "").strip()
+            norm_atts = _normalize_graph_message_attachments(m_obj)
+            text, has_text_caption, has_attachments = _format_meta_message_content(
+                {
+                    "text": raw_caption,
+                    "attachments": norm_atts,
+                    "sticker_id": m_obj.get("sticker_id"),
+                }
+            )
+            if not mid or not text:
+                continue
+            from_id = str((m_obj.get("from") or {}).get("id") or "").strip() if isinstance(m_obj.get("from"), dict) else ""
+            is_self = from_id == page_id
+
+            exists = (
+                db.query(Message)
+                .filter(
+                    Message.channel_type == ChannelType.FANPAGE.value,
+                    Message.account_id == acc_id,
+                    Message.external_msg_id == mid,
+                )
+                .first()
+            )
+            matched_own_echo: Message | None = None
+            if is_self:
+                matched_own_echo = exists or find_matching_recent_outbound_message(
+                    db,
+                    conversation_id=conv.id,
+                    content_text=text,
+                    remote_msg_id=mid,
+                )
+                if matched_own_echo is not None:
+                    if str(matched_own_echo.external_msg_id or "").startswith(("m_hum_ui_", "m_ai_", "meta_out_")):
+                        matched_own_echo.external_msg_id = mid[:128]
+                    exists = matched_own_echo
+
+            if is_self and exists is None and matched_own_echo is None:
+                # New external Sale reply observed via polling -> full HUMAN_ACTIVE takeover & cancel pending AI
+                if _apply_external_meta_takeover(db, conv, source_reason="external Meta polling takeover"):
+                    human_takeovers += 1
+                latest_customer_text_by_conv.pop(conv.id, None)
+                saw_batch_attachment_or_sale = True
+
+            if exists is None:
+                db.add(
+                    Message(
+                        id=f"msg_meta_{uuid.uuid4().hex[:10]}",
+                        conversation_id=conv.id,
+                        channel_type=ChannelType.FANPAGE.value,
+                        account_id=acc_id,
+                        external_msg_id=mid,
+                        sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if is_self else SenderOrigin.CUSTOMER.value,
+                        content_text=text,
+                        created_at=msg_ts,
+                    )
+                )
+                conv.context_version = (conv.context_version or 1) + 1
+                db.flush()
+                imported += 1
+                touched_convs.add(conv.id)
+                if not is_self:
+                    mark_conversation_unread(db, conv.id, increment=True, commit=False)
+                    if has_attachments:
+                        # Newer customer attachment -> do not auto-answer an older text from earlier in the batch
+                        latest_customer_text_by_conv.pop(conv.id, None)
+                        saw_batch_attachment_or_sale = True
+                    elif has_text_caption:
+                        latest_customer_text_by_conv[conv.id] = raw_caption
+                    if has_text_caption:
+                        capture_customer_phones_from_text(
+                            db,
+                            text=raw_caption,
+                            conversation_id=conv.id,
+                            channel_type=ChannelType.FANPAGE.value,
+                            customer_name=conv.customer_name or "",
+                            source_label=f"Meta Page {conn.label}",
+                            account_id=acc_id,
+                            commit=False,
+                        )
+            elif is_self:
+                # Already-known outgoing message chronologically after an earlier customer text -> do not reply to older text
+                latest_customer_text_by_conv.pop(conv.id, None)
+
+        if not all_ts_valid and saw_batch_attachment_or_sale:
+            latest_customer_text_by_conv.pop(conv.id, None)
+
+    for cid in touched_convs:
+        refresh_customer_profile(db, conversation_id=cid)
+    conn.last_synced_at = datetime.now(UTC)
+    db.commit()
+
+    for cid, cust_txt in latest_customer_text_by_conv.items():
+        try:
+            trigger_ai_for_inbound_conversation(db, conversation_id=cid, customer_text=cust_txt, commit=True)
+        except Exception:
+            pass
+
+    if client is None and settings.chatwoot_api_access_token.strip():
+        from app.transport.chatwoot import sync_single_conversation_to_chatwoot
+
+        for cid in touched_convs:
+            c_obj = db.get(Conversation, cid)
+            if c_obj is not None:
+                try:
+                    sync_single_conversation_to_chatwoot(db, c_obj)
+                except Exception:
+                    pass
+
+    if imported > 0:
+        from app.core.realtime_bus import publish_inbox_event
+
+        publish_inbox_event(source="meta_poll", imported=imported)
+
+    return {
+        "ok": True,
+        "connection_id": conn.id,
+        "page_id": page_id,
+        "imported_messages": imported,
+        "human_takeovers": human_takeovers,
+        "conversations_updated": len(touched_convs),
+        "last_cursor": last_cursor_used,
+    }
+
+
+def audit_meta_page_missed_messages(
+    db: Session,
+    *,
+    connection_id: str | None = None,
+    backfill: bool = False,
+    limit: int = 15,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """
+    Compare Meta Page Messenger inbox against local DB (Javis OS 0.711.0 #2229).
+    Detects missed customer messages and, when `backfill=True`, imports them safely
+    into Inbox WITHOUT triggering AI auto-replies on old messages.
+    """
+    from app.autosale.inbox_pro import mark_conversation_unread
+
+    conn, creds, err = _resolve_meta_page_conn(db, connection_id)
+    if err or conn is None:
+        return {"ok": False, "error": err}
+    page_id = str(creds.get("page_id") or conn.external_id or "")
+    page_token = str(creds.get("page_token") or "")
+    acc_id = conn.account_id or _ensure_fanpage_account(db, page_id=page_id, page_name=conn.label or page_id).id
+
+    res = _graph_get(
+        f"{page_id}/conversations",
+        {
+            "fields": "id,updated_time,participants,messages.limit(20){id,created_time,from,message,attachments,sticker_id}",
+            "limit": max(1, min(30, int(limit))),
+            "access_token": page_token,
+        },
+        client=client,
+    )
+    if res.get("error"):
+        return {"ok": False, "error": _explain_meta_error(res)}
+
+    raw_rows = res.get("data")
+    rows: list[Any] = raw_rows if isinstance(raw_rows, list) else []
+    missed: list[dict[str, Any]] = []
+    imported = 0
+
+    for c_row in rows:
+        if not isinstance(c_row, dict):
+            continue
+        participants = (c_row.get("participants") or {}).get("data") if isinstance(c_row.get("participants"), dict) else []
+        customer_psid = ""
+        customer_name = ""
+        for p in participants or []:
+            if isinstance(p, dict) and str(p.get("id") or "") != page_id:
+                customer_psid = str(p.get("id") or "").strip()
+                customer_name = str(p.get("name") or "").strip()
+                break
+        if not customer_psid:
+            continue
+
+        ext_thread = f"meta_msg:{page_id}:{customer_psid}"
+        conv = (
+            db.query(Conversation)
+            .filter(
+                Conversation.channel_type == ChannelType.FANPAGE.value,
+                Conversation.account_id == acc_id,
+                Conversation.external_thread_id == ext_thread,
+            )
+            .first()
+        )
+        raw_msgs = (c_row.get("messages") or {}).get("data") if isinstance(c_row.get("messages"), dict) else []
+        for m_obj in reversed(raw_msgs or []):
+            if not isinstance(m_obj, dict):
+                continue
+            mid = str(m_obj.get("id") or "").strip()
+            from_id = str((m_obj.get("from") or {}).get("id") or "").strip() if isinstance(m_obj.get("from"), dict) else ""
+            if not mid or from_id == page_id:
+                continue
+            exists = (
+                db.query(Message)
+                .filter(
+                    Message.channel_type == ChannelType.FANPAGE.value,
+                    Message.account_id == acc_id,
+                    Message.external_msg_id == mid,
+                )
+                .first()
+            )
+            if exists is not None:
+                continue
+
+            raw_caption = str(m_obj.get("message") or "").strip()
+            norm_atts = _normalize_graph_message_attachments(m_obj)
+            text, _ht, _ha = _format_meta_message_content(
+                {"text": raw_caption, "attachments": norm_atts, "sticker_id": m_obj.get("sticker_id")}
+            )
+            if not text:
+                continue
+            msg_ts, _ok_ts = _parse_meta_created_time_utc(m_obj.get("created_time"))
+            missed.append(
+                {
+                    "mid": mid,
+                    "customer_psid": customer_psid,
+                    "customer_name": customer_name or f"Khách Messenger {customer_psid[-6:]}",
+                    "preview": text[:120],
+                    "created_time": msg_ts.isoformat(),
+                }
+            )
+            if backfill:
+                if conv is None:
+                    conv = Conversation(
+                        id=f"conv_meta_{uuid.uuid4().hex[:10]}",
+                        channel_type=ChannelType.FANPAGE.value,
+                        account_id=acc_id,
+                        external_thread_id=ext_thread,
+                        customer_name=(customer_name or f"Khách Messenger {customer_psid[-6:]}")[:200],
+                        source_tag=f"src:meta_reconcile:{page_id}",
+                        handoff_state=HandoffState.AI_DRAFT.value,
+                        handoff_version=1,
+                        context_version=1,
+                        sync_state=SyncState.READY.value,
+                        created_at=utcnow(),
+                    )
+                    db.add(conv)
+                    db.flush()
+                db.add(
+                    Message(
+                        id=f"msg_meta_{uuid.uuid4().hex[:10]}",
+                        conversation_id=conv.id,
+                        channel_type=ChannelType.FANPAGE.value,
+                        account_id=acc_id,
+                        external_msg_id=mid,
+                        sender_origin=SenderOrigin.CUSTOMER.value,
+                        content_text=text,
+                        created_at=msg_ts,
+                    )
+                )
+                conv.context_version = (conv.context_version or 1) + 1
+                mark_conversation_unread(db, conv.id, increment=True, commit=False)
+                imported += 1
+
+    if backfill and imported > 0:
+        db.commit()
+    return {
+        "ok": True,
+        "connection_id": conn.id,
+        "page_id": page_id,
+        "missed_count": len(missed),
+        "backfilled_count": imported,
+        "missed": missed[:30],
+    }
 
 
 def _resolve_meta_ads_token(db: Session, connection_id: str | None = None) -> tuple[str | None, str | None, str]:
@@ -1181,15 +2046,181 @@ def meta_ads_read_insights(
 
 # ==================== Meta Webhook Ingestion -> CitiLap Inbox ====================
 
+_UNSAFE_URL_CHARS_RE = re.compile(r"[\s<>\"'`()\[\]\\]")
+_LOCAL_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
+_LOCAL_HOST_EXACT = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"})
+_ATTACHMENT_TYPE_LABELS: dict[str, str] = {
+    "video": "Video đính kèm",
+    "audio": "Âm thanh đính kèm",
+    "file": "Tệp đính kèm",
+}
 
-def ingest_meta_webhook_payload(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+
+def sanitize_safe_https_attachment_url(raw_url: str | None) -> str | None:
+    """Validate that an attachment URL is public HTTPS without private/local targets or unsafe characters."""
+    candidate = str(raw_url or "").strip()
+    if not candidate or len(candidate) > 2048 or _UNSAFE_URL_CHARS_RE.search(candidate):
+        return None
+    try:
+        parsed = urlsplit(candidate)
+    except Exception:
+        return None
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        return None
+    if parsed.username or parsed.password:
+        return None
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host in _LOCAL_HOST_EXACT or host.endswith(_LOCAL_HOST_SUFFIXES):
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if "." not in host:
+            return None
+    else:
+        if (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return None
+    return candidate
+
+
+_META_LIKE_STICKERS = frozenset({"369239263222822", "369239343222814", "369239383222810"})
+
+
+def extract_meta_referral_and_story_note(event: dict[str, Any]) -> str:
+    """
+    Ported from Javis OS `messenger_bot.referral_note` & `reply_to.story`:
+    Extract Click-to-Messenger Ad title, `m.me?ref=...`, Website Chat Plugin, or Story reply context.
+    """
+    raw_msg = event.get("message")
+    msg_obj: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else {}
+    raw_pb = event.get("postback")
+    pb_obj: dict[str, Any] = raw_pb if isinstance(raw_pb, dict) else {}
+    ref = (
+        msg_obj.get("referral")
+        or pb_obj.get("referral")
+        or event.get("referral")
+    )
+    notes: list[str] = []
+    if isinstance(ref, dict) and ref:
+        src = str(ref.get("source") or "").upper()
+        raw_ctx = ref.get("ads_context_data")
+        ctx: dict[str, Any] = raw_ctx if isinstance(raw_ctx, dict) else {}
+        ad_title = str(ctx.get("ad_title") or "").strip()[:120]
+        ref_tag = str(ref.get("ref") or "").strip()[:80]
+        if src == "ADS" or ref.get("ad_id"):
+            detail = f": {ad_title}" if ad_title else ""
+            if ref_tag:
+                detail += f" (ref {ref_tag})"
+            notes.append(f"[Khách nhắn từ quảng cáo{detail}]")
+        elif src == "CUSTOMER_CHAT_PLUGIN":
+            notes.append(f"[Khách nhắn từ khung chat Website{f' (ref {ref_tag})' if ref_tag else ''}]")
+        elif ref_tag:
+            notes.append(f"[Khách mở chat qua link m.me: {ref_tag}]")
+
+    raw_reply_to = msg_obj.get("reply_to")
+    reply_to: dict[str, Any] = raw_reply_to if isinstance(raw_reply_to, dict) else {}
+    raw_story = reply_to.get("story")
+    story: dict[str, Any] = raw_story if isinstance(raw_story, dict) else {}
+    if story:
+        safe_story_url = sanitize_safe_https_attachment_url(story.get("url"))
+        notes.append(
+            f"[Khách phản hồi Story của Fanpage]({safe_story_url})"
+            if safe_story_url
+            else "[Khách phản hồi Story của Fanpage]"
+        )
+    return "\n".join(notes).strip()
+
+
+def _format_meta_message_content(
+    msg_obj: dict[str, Any],
+    *,
+    cache_live_images: bool = False,
+) -> tuple[str, bool, bool]:
+    """Return `(content_text, has_text_caption, has_attachments)` from a Meta Messenger message object."""
+    raw_text = str(msg_obj.get("text") or "").strip()
+    attachments_raw = msg_obj.get("attachments")
+    attachments = attachments_raw if isinstance(attachments_raw, list) else []
+    att_lines: list[str] = []
+    sticker_top = str(msg_obj.get("sticker_id") or "").strip()
+    for att in attachments[:10]:
+        if not isinstance(att, dict):
+            continue
+        att_type = str(att.get("type") or "attachment").strip().lower()
+        raw_payload = att.get("payload")
+        payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
+        att_sticker = str(payload.get("sticker_id") or "").strip()
+        if att_sticker:
+            att_lines.append(
+                "[Khách thả nút Thích 👍]"
+                if att_sticker in _META_LIKE_STICKERS
+                else "[Sticker từ Messenger]"
+            )
+            continue
+        safe_url = sanitize_safe_https_attachment_url(payload.get("url"))
+        if att_type == "image":
+            if safe_url:
+                final_url = safe_url
+                if cache_live_images:
+                    from app.autosale.inbox_pro import cache_inbound_remote_image
+
+                    cached_path, _err = cache_inbound_remote_image(safe_url)
+                    if cached_path:
+                        final_url = cached_path
+                att_lines.append(f"[Ảnh đính kèm: Ảnh Messenger]({final_url})")
+            else:
+                att_lines.append("[Ảnh đính kèm từ Messenger (URL không hợp lệ hoặc bị ẩn)]")
+        elif att_type in _ATTACHMENT_TYPE_LABELS:
+            lbl = _ATTACHMENT_TYPE_LABELS[att_type]
+            if safe_url:
+                att_lines.append(f"[{lbl}]({safe_url})")
+            else:
+                att_lines.append(f"[{lbl} (chưa hỗ trợ xem trực tiếp)]")
+        else:
+            att_lines.append(f"[Đính kèm {att_type or 'khác'} (chưa hỗ trợ xem trực tiếp)]")
+
+    if not att_lines and not raw_text and sticker_top:
+        att_lines.append(
+            "[Khách thả nút Thích 👍]"
+            if sticker_top in _META_LIKE_STICKERS
+            else "[Sticker từ Messenger (chưa hỗ trợ xem trực tiếp)]"
+        )
+
+    parts = ([raw_text] if raw_text else []) + att_lines
+    return "\n".join(parts).strip(), bool(raw_text), bool(att_lines)
+
+
+def ingest_meta_webhook_payload(
+    db: Session,
+    payload: dict[str, Any],
+    *,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
     """
     Ingest Meta Page webhook events (Messenger messages, echoes, and Fanpage comments) directly
-    into CitiLap `Conversation` + `Message` + `CustomerProfile`.
+    into CitiLap `Conversation` + `Message` + `CustomerProfile` + Phone Shield (A1) & Customer 360 (A2).
     """
+    from app.autosale.closing_suite import capture_customer_phones_from_text
+    from app.autosale.inbox_pro import (
+        find_matching_recent_outbound_message,
+        mark_conversation_unread,
+        trigger_ai_for_inbound_conversation,
+    )
+    from app.core.models import AuditLog
+
     ingested_messages = 0
     ingested_comments = 0
     human_takeovers = 0
+    hidden_phone_comments = 0
+    touched_conv_ids: set[str] = set()
+    latest_webhook_customer_text: dict[str, str] = {}
 
     for entry in payload.get("entry") or []:
         if not isinstance(entry, dict):
@@ -1213,7 +2244,15 @@ def ingest_meta_webhook_payload(db: Session, payload: dict[str, Any]) -> dict[st
             msg_obj = event.get("message")
             if not isinstance(msg_obj, dict):
                 continue
-            text = str(msg_obj.get("text") or "").strip()
+            should_cache_img = client is None and settings.ai_provider_mode != "heuristic_fallback"
+            text, has_text_caption, has_attachments = _format_meta_message_content(
+                msg_obj,
+                cache_live_images=should_cache_img,
+            )
+            ref_note = extract_meta_referral_and_story_note(event)
+            if ref_note and not bool(msg_obj.get("is_echo")):
+                text = f"{ref_note}\n{text}".strip() if text else ref_note
+            raw_caption = str(msg_obj.get("text") or "").strip()
             mid = str(msg_obj.get("mid") or "").strip()
             if not mid or not text:
                 continue
@@ -1250,12 +2289,6 @@ def ingest_meta_webhook_payload(db: Session, payload: dict[str, Any]) -> dict[st
                 )
                 db.add(conv)
                 db.flush()
-            elif is_echo and conv.handoff_state != HandoffState.HUMAN_ACTIVE.value:
-                # Echo from Meta Business Suite / human Sale -> immediate HUMAN_ACTIVE takeover!
-                conv.handoff_state = HandoffState.HUMAN_ACTIVE.value
-                conv.handoff_version = (conv.handoff_version or 1) + 1
-                human_takeovers += 1
-
             exists = (
                 db.query(Message)
                 .filter(
@@ -1265,6 +2298,25 @@ def ingest_meta_webhook_payload(db: Session, payload: dict[str, Any]) -> dict[st
                 )
                 .first()
             )
+            matched_own_echo: Message | None = None
+            if is_echo:
+                matched_own_echo = exists or find_matching_recent_outbound_message(
+                    db,
+                    conversation_id=conv.id,
+                    content_text=text,
+                    remote_msg_id=mid,
+                )
+                if matched_own_echo is not None:
+                    if str(matched_own_echo.external_msg_id or "").startswith(("m_hum_ui_", "m_ai_", "meta_out_")):
+                        matched_own_echo.external_msg_id = mid[:128]
+                    exists = matched_own_echo
+
+            if is_echo and matched_own_echo is None:
+                # Echo from external Meta Business Suite / human Sale -> apply takeover or configured Javis yield cooldown
+                if _apply_external_meta_takeover(db, conv, source_reason="external Meta echo takeover"):
+                    human_takeovers += 1
+                latest_webhook_customer_text.pop(conv.id, None)
+
             if exists is None:
                 db.add(
                     Message(
@@ -1281,6 +2333,23 @@ def ingest_meta_webhook_payload(db: Session, payload: dict[str, Any]) -> dict[st
                 conv.context_version = (conv.context_version or 1) + 1
                 db.flush()
                 ingested_messages += 1
+                touched_conv_ids.add(conv.id)
+                if not is_echo:
+                    mark_conversation_unread(db, conv.id, increment=True, commit=False)
+                    # Do NOT auto-trigger AI on image/attachment messages or genuine hours-late redeliveries
+                    is_late_delivery = is_meta_event_late(event.get("timestamp"))
+                    if has_text_caption and not has_attachments and not is_late_delivery:
+                        latest_webhook_customer_text[conv.id] = raw_caption
+                    if has_text_caption:
+                        capture_customer_phones_from_text(
+                            db,
+                            text=raw_caption,
+                            conversation_id=conv.id,
+                            channel_type=ChannelType.FANPAGE.value,
+                            customer_name=conv.customer_name or "",
+                            source_label=f"Messenger Page {page_id}",
+                            account_id=acc_id,
+                        )
                 refresh_customer_profile(db, conversation_id=conv.id)
 
         # 2. Fanpage public comments (`field == "feed"`, `item == "comment"`)
@@ -1357,13 +2426,103 @@ def ingest_meta_webhook_payload(db: Session, payload: dict[str, Any]) -> dict[st
                     conv.context_version = (conv.context_version or 1) + 1
                     db.flush()
                     ingested_comments += 1
+                    touched_conv_ids.add(conv.id)
+                    if not is_page_self:
+                        found_phones = capture_customer_phones_from_text(
+                            db,
+                            text=cmt_text,
+                            conversation_id=conv.id,
+                            channel_type=ChannelType.FANPAGE.value,
+                            customer_name=author_name,
+                            source_label=f"Bình luận Fanpage {post_id[:24]}",
+                            account_id=acc_id,
+                        )
+                        # A1: Auto-hide Fanpage comment containing customer phone to prevent competitor scraping!
+                        if found_phones and _guard_meta_write(db, conn) is None:
+                            creds_cmt = decrypt_credentials_dict(conn.credentials_encrypted)
+                            ptok = str(creds_cmt.get("page_token") or "").strip()
+                            if ptok:
+                                hide_res = _graph_post(
+                                    cmt_id,
+                                    {"is_hidden": "true", "access_token": ptok},
+                                    client=client,
+                                )
+                                did_hide = not bool(hide_res.get("error"))
+                                if did_hide:
+                                    hidden_phone_comments += 1
+                                db.add(
+                                    AuditLog(
+                                        actor="phone_shield",
+                                        account_id=acc_id,
+                                        action="FANPAGE_COMMENT_PHONE_SHIELD",
+                                        result="HIDDEN" if did_hide else "ATTEMPTED",
+                                        details_json=json.dumps(
+                                            {
+                                                "comment_id": cmt_id,
+                                                "conversation_id": conv.id,
+                                                "phones_count": len(found_phones),
+                                            },
+                                            ensure_ascii=False,
+                                        ),
+                                        created_at=utcnow(),
+                                    )
+                                )
 
         conn.last_synced_at = datetime.now(UTC)
 
     db.commit()
+
+    ai_auto_account_ids: set[str] = set()
+    for cid, cust_txt in latest_webhook_customer_text.items():
+        try:
+            ai_res = trigger_ai_for_inbound_conversation(db, conversation_id=cid, customer_text=cust_txt, commit=True)
+            if ai_res.get("action") == "AI_AUTO_TASK_QUEUED":
+                c_ai = db.get(Conversation, cid)
+                if c_ai is not None:
+                    ai_auto_account_ids.add(c_ai.account_id)
+        except Exception:
+            pass
+
+    if client is None and ai_auto_account_ids and settings.ai_provider_mode != "heuristic_fallback":
+        import threading
+        import app.db as db_mod
+        from app.core.worker import worker_manager
+
+        def _dispatch_ai_replies(acc_ids: list[str]) -> None:
+            for aid in acc_ids:
+                try:
+                    with db_mod.SessionLocal() as s_bg:
+                        worker_manager.orchestrator.run_account_tick(s_bg, account_id=aid)
+                except Exception:
+                    pass
+
+        threading.Thread(
+            target=_dispatch_ai_replies,
+            args=(list(ai_auto_account_ids),),
+            daemon=True,
+        ).start()
+
+    if client is None and touched_conv_ids and settings.chatwoot_api_access_token.strip():
+        from app.transport.chatwoot import sync_single_conversation_to_chatwoot
+
+        for cid in touched_conv_ids:
+            c_obj = db.get(Conversation, cid)
+            if c_obj is not None:
+                try:
+                    sync_single_conversation_to_chatwoot(db, c_obj)
+                except Exception:
+                    pass
+    if ingested_messages > 0 or ingested_comments > 0:
+        from app.core.realtime_bus import publish_inbox_event
+
+        publish_inbox_event(
+            source="meta_webhook",
+            imported=ingested_messages + ingested_comments,
+        )
     return {
         "ok": True,
         "ingested_messages": ingested_messages,
         "ingested_comments": ingested_comments,
         "human_takeovers": human_takeovers,
+        "hidden_phone_comments": hidden_phone_comments,
     }

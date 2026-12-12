@@ -226,6 +226,43 @@ async def chatwoot_webhook_endpoint(
         chatwoot_message_id=payload.chatwoot_message_id,
         customer_name=payload.customer_name,
     )
+
+    # Real-time 2-way dispatch & AI Co-pilot inside Chatwoot (skipped in offline heuristic test mode)
+    if settings.ai_provider_mode != "heuristic_fallback":
+        acc = db.get(Account, payload.account_id)
+        if outcome.action == "HUMAN_DISPATCH_QUEUED" and acc is not None:
+            if acc.channel_type == "ZALO" or acc.id.startswith("acc_pancake_"):
+                try:
+                    from app.core.worker import worker_manager
+
+                    worker_manager.orchestrator.run_account_tick(db, account_id=acc.id)
+                except Exception:
+                    pass
+        elif outcome.action == "INGESTED_INBOUND" and outcome.conversation_id and acc is not None:
+            conv = db.get(Conversation, outcome.conversation_id)
+            if conv is not None and conv.handoff_state in (
+                HandoffState.AI_DRAFT.value,
+                HandoffState.AI_AUTO.value,
+            ):
+                try:
+                    consultant = MessengerAIConsultant(
+                        catalog_adapter=catalog_adapter,
+                        chatwoot_client=ChatwootClient(dry_run=not bool(settings.chatwoot_api_access_token.strip())),
+                    )
+                    consultant.handle_customer_turn(
+                        db,
+                        conversation_id=conv.id,
+                        customer_text=payload.content_text,
+                    )
+                    if conv.handoff_state == HandoffState.AI_AUTO.value and (
+                        acc.channel_type == "ZALO" or acc.id.startswith("acc_pancake_")
+                    ):
+                        from app.core.worker import worker_manager
+
+                        worker_manager.orchestrator.run_account_tick(db, account_id=acc.id)
+                except Exception:
+                    pass
+
     return {
         "status": "ok",
         "action": outcome.action,

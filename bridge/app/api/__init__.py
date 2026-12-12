@@ -24,13 +24,26 @@ from app.db import SessionLocal, get_db, init_db
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from app.core.realtime_bus import stop_realtime_bridge
+    from app.core.startup_sync import sync_coordinator
+    from app.core.worker import worker_manager
+
+    worker_manager.orchestrator.catalog_adapter = catalog_adapter
     init_db()
     with SessionLocal() as session:
         # On startup, transition any orphaned SENDING tasks to UNCERTAIN (05-data-and-contracts.md §1.3)
         mark_crashed_sending_tasks_uncertain(session)
         clear_stale_idle_account_locks(session, actor="app_startup")
         seed_initial_demo_data(session)
-    yield
+        worker_manager.restore_persisted_state(session)
+    worker_manager.start_omnichannel_sync_daemon()
+    sync_coordinator.start_background_7d_sync()
+    try:
+        yield
+    finally:
+        sync_coordinator.stop()
+        worker_manager.stop_omnichannel_sync_daemon()
+        stop_realtime_bridge()
 
 
 app = FastAPI(

@@ -42,6 +42,19 @@ from app.notify import notifier
 from app.supervisor import PlaywrightSupervisor, supervisor
 
 
+def _emit_lead_realtime_event(post: DiscoveredPost) -> None:
+    try:
+        from app.core.realtime_bus import publish_realtime_event
+
+        publish_realtime_event(
+            topic="leads",
+            event_type="lead_changed",
+            data={"post_id": post.id, "status": post.status, "group_id": post.group_id},
+        )
+    except Exception:
+        pass
+
+
 @dataclass
 class TransportDispatchResult:
     status: TaskStatus  # SUCCEEDED | FAILED | UNCERTAIN
@@ -264,6 +277,7 @@ class FacebookGroupPipeline:
             )
             session.add(post)
             session.commit()
+            _emit_lead_realtime_event(post)
             return post, None
 
         # IMP-02: Strict assignment & mode allowlist BEFORE AI / enqueue.
@@ -289,6 +303,7 @@ class FacebookGroupPipeline:
             )
             session.add(post)
             session.commit()
+            _emit_lead_realtime_event(post)
             return post, None
 
         if acc.group_mode not in (
@@ -311,9 +326,10 @@ class FacebookGroupPipeline:
             )
             session.add(post)
             session.commit()
+            _emit_lead_realtime_event(post)
             return post, None
 
-        use_ai_decision = settings.ai_provider_mode == "direct_9router" or ai_batch_decision is not None
+        use_ai_decision = settings.ai_provider_mode in ("direct_9router", "cloud_ai") or ai_batch_decision is not None
         decision = evaluate_hard_eligibility_filter(
             session,
             group=grp,
@@ -457,11 +473,12 @@ class FacebookGroupPipeline:
             )
             session.add(post)
             session.commit()
+            _emit_lead_realtime_event(post)
             return post, None
 
         # When in live AI mode, let AI decide whether the post is a real buyer (no keyword list)
         effective_ai_decision = ai_batch_decision
-        if effective_ai_decision is None and settings.ai_provider_mode == "direct_9router" and fb_post_id:
+        if effective_ai_decision is None and settings.ai_provider_mode in ("direct_9router", "cloud_ai") and fb_post_id:
             batch_res = self.ai.classify_posts_batch_with_ai(
                 session,
                 account_id=account_id,
@@ -491,6 +508,7 @@ class FacebookGroupPipeline:
             )
             session.add(post)
             session.commit()
+            _emit_lead_realtime_event(post)
             return post, None
 
         # F2: Early author-level cross-group dedup check when stable author_id is available.
@@ -543,6 +561,7 @@ class FacebookGroupPipeline:
             )
             session.add(post)
             session.commit()
+            _emit_lead_realtime_event(post)
             return post, None
 
         allowed_tpls = get_allowed_template_ids(session, persona_id=acc.persona_id, task_type="comment")
@@ -572,6 +591,7 @@ class FacebookGroupPipeline:
             )
             session.add(post)
             session.commit()
+            _emit_lead_realtime_event(post)
             return post, None
 
         if not render_res.passed:
@@ -591,6 +611,7 @@ class FacebookGroupPipeline:
             )
             session.add(post)
             session.commit()
+            _emit_lead_realtime_event(post)
             return post, None
 
         # F3: Alert Telegram if high lead score
@@ -626,6 +647,7 @@ class FacebookGroupPipeline:
             session.add(post)
             grp.last_seen_post_cursor = fb_post_id
             session.commit()
+            _emit_lead_realtime_event(post)
             return post, None
 
         # 1c: Strict AI_AUTO allowlist + STOP/Group/Assignment check before enqueuing any outbound task (IMP-02)
@@ -659,6 +681,7 @@ class FacebookGroupPipeline:
             )
             session.add(post)
             session.commit()
+            _emit_lead_realtime_event(post)
             return post, None
 
         # IMP-03: Missing/unstable author_id must NEVER auto-dispatch GROUP_COMMENT;
@@ -687,6 +710,7 @@ class FacebookGroupPipeline:
             session.add(post)
             grp.last_seen_post_cursor = fb_post_id
             session.commit()
+            _emit_lead_realtime_event(post)
             return post, None
 
         # AI_AUTO mode -> advisory F1 account rate-limit pre-check (authoritative check is at authorize_dispatch)
@@ -716,6 +740,7 @@ class FacebookGroupPipeline:
             )
             session.add(post)
             session.commit()
+            _emit_lead_realtime_event(post)
             return post, None
 
         post_id_pk = f"dp_{uuid.uuid4().hex[:10]}"
@@ -772,6 +797,7 @@ class FacebookGroupPipeline:
         session.add(task)
         grp.last_seen_post_cursor = fb_post_id
         session.commit()
+        _emit_lead_realtime_event(post)
         return post, task
 
 
@@ -797,6 +823,8 @@ class MetaPagesPublisher:
         catalog_adapter: CatalogAdapter,
         intro_template_id: str = "post_intro_featured",
         outro_template_id: str = "post_outro_standard",
+        attach_spec_card: bool = False,
+        extra_media_asset_ids: list[str] | None = None,
     ) -> tuple[PublishPlan, Task]:
         acc = session.get(Account, account_id)
         if not acc:
@@ -845,6 +873,28 @@ class MetaPagesPublisher:
 
         snap = catalog_adapter.get_snapshot()
         image_urls: list[str] = []
+        if attach_spec_card and skus:
+            first_it = snap.items_by_sku.get(skus[0])
+            if first_it is not None:
+                try:
+                    from app.autosale.spec_card import generate_spec_card_png
+
+                    card_path = generate_spec_card_png(
+                        first_it,
+                        persona_id=acc.persona_id or "sale_1",
+                    )
+                    image_urls.append(str(card_path))
+                except Exception:
+                    pass
+        if extra_media_asset_ids:
+            from app.autosale.inbox_pro import resolve_media_asset_path
+
+            for mid in extra_media_asset_ids[:4]:
+                try:
+                    _asset, fpath = resolve_media_asset_path(session, str(mid).strip())
+                    image_urls.append(str(fpath))
+                except Exception:
+                    continue
         for s in skus:
             it = snap.items_by_sku.get(s)
             if it and it.image_urls:
@@ -938,8 +988,50 @@ class MetaPagesPublisher:
             return False, reason
 
         plan = session.get(PublishPlan, task.publish_plan_id) if task.publish_plan_id else None
+        try:
+            payload_obj = json.loads(task.payload_json or "{}")
+        except Exception:
+            payload_obj = {}
+
         page_id = (self.page_id or "").strip()
         token = (self.access_token or "").strip()
+        is_env_configured = (
+            bool(page_id)
+            and page_id != "your_page_id"
+            and bool(token)
+            and token != "your_page_access_token"
+        )
+        target_id = str(payload_obj.get("target_id") or "").strip()
+        if (not is_env_configured) or (target_id and target_id not in ("fanpage_main", page_id)):
+            from app.connectors.secrets_store import decrypt_credentials_dict
+            from app.core.models import ExternalConnection
+
+            conns = (
+                session.query(ExternalConnection)
+                .filter(
+                    ExternalConnection.connector_type == "meta_page",
+                    ExternalConnection.enabled.is_(True),
+                )
+                .all()
+            )
+            matched_conn = next(
+                (c for c in conns if target_id and (c.external_id or "").strip() == target_id),
+                None,
+            ) or next(
+                (c for c in conns if c.account_id == task.account_id),
+                None,
+            )
+            if matched_conn is not None and matched_conn.credentials_encrypted:
+                try:
+                    creds = decrypt_credentials_dict(matched_conn.credentials_encrypted)
+                except Exception:
+                    creds = {}
+                ext_pid = str(creds.get("page_id") or matched_conn.external_id or "").strip()
+                ext_tok = str(creds.get("page_token") or creds.get("page_access_token") or "").strip()
+                if ext_pid and ext_tok:
+                    page_id = ext_pid
+                    token = ext_tok
+
         if (
             not page_id
             or page_id == "your_page_id"
@@ -960,10 +1052,6 @@ class MetaPagesPublisher:
             )
             return False, "MISSING_META_PAGE_CREDENTIALS"
 
-        try:
-            payload_obj = json.loads(task.payload_json or "{}")
-        except Exception:
-            payload_obj = {}
         message_text = str(payload_obj.get("text") or "").strip()
         if not message_text:
             complete_task_dispatch(
