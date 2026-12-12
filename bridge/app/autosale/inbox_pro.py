@@ -611,7 +611,8 @@ def get_conversation_crm_extras(
     )
     notes = (
         db.query(ConversationInternalNote)
-        .filter(ConversationInternalNote.conversation_id == conversation_id)
+        .filter(ConversationInternalNote.conversation_id == conversation_id,
+                ~ConversationInternalNote.id.startswith("pref_"))
         .order_by(ConversationInternalNote.created_at.desc())
         .limit(20)
         .all()
@@ -1172,7 +1173,8 @@ def _collect_folded_search_matched_conv_ids(
     if remaining:
         for cid, note_txt in (
             db.query(ConversationInternalNote.conversation_id, ConversationInternalNote.note_text)
-            .filter(ConversationInternalNote.conversation_id.in_(remaining))
+            .filter(ConversationInternalNote.conversation_id.in_(remaining),
+                    ~ConversationInternalNote.id.startswith("pref_"))
             .limit(1000)
             .all()
         ):
@@ -1594,6 +1596,7 @@ def query_inbox_conversations_window(
             exists().where(
                 and_(
                     ConversationInternalNote.conversation_id == Conversation.id,
+                    ~ConversationInternalNote.id.startswith("pref_"),
                     ConversationInternalNote.note_text.ilike(like_pat),
                 )
             ),
@@ -2510,16 +2513,9 @@ def get_customer_profile_for_inbox(db: Session, conversation_id: str) -> dict[st
 
 
 def customer_sales_facts(db: Session, conversation_id: str) -> dict[str, Any]:
-    """Rebuild across sessions from customer-authored messages only, without a second PII store."""
-    from app.brain.sales_brain import memory
+    from app.autosale.advisor_memory import recall
 
-    turns = db.execute(
-        select(Message.content_text)
-        .where(Message.conversation_id == conversation_id, Message.sender_origin == SenderOrigin.CUSTOMER.value)
-        .order_by(Message.created_at.desc(), Message.id.desc())
-        .limit(120)
-    ).scalars().all()
-    return memory([text or "" for text in reversed(turns)])
+    return recall(db, conversation_id)
 
 
 def hold_brain_draft(
@@ -2550,7 +2546,13 @@ def hold_brain_draft(
 def build_living_customer_memory(db: Session, conv: Conversation) -> dict[str, Any]:
     """Return full living conversation memory (`CustomerProfile` + metadata) for autonomous AI chat."""
     from app.brain.customer_profiles import get_customer_profile_context
+    from app.autosale.advisor_memory import boundary
 
+    marker = boundary(db, conv.id)
+    facts = customer_sales_facts(db, conv.id)
+    waiting = bool(marker and not db.query(Message.id).filter(
+        Message.conversation_id == conv.id, Message.sender_origin == "CUSTOMER",
+        Message.created_at > marker.created_at).first())
     return {
         "conversation_id": conv.id,
         "channel_type": conv.channel_type,
@@ -2558,8 +2560,9 @@ def build_living_customer_memory(db: Session, conv: Conversation) -> dict[str, A
         "source_tag": conv.source_tag or "",
         "lead_outcome": conv.lead_outcome or "OPEN",
         "order_code": conv.order_code or "",
-        "sales_facts": customer_sales_facts(db, conv.id),
-        "living_conversation_context": get_customer_profile_context(db, conv.id)[:4200],
+        "sales_facts": facts, "awaiting_new_turn": waiting,
+        "living_conversation_context": "" if marker or facts.get("fresh_start") else (
+            get_customer_profile_context(db, conv.id)[:4200]),
     }
 
 
@@ -2573,7 +2576,12 @@ def build_conversation_history_with_profile(
     and full chronological messages so returning customers are understood instantaneously.
     """
     turns: list[str] = []
-    prof = get_customer_profile_for_inbox(db, conversation_id)
+    from app.autosale.advisor_memory import after, boundary
+
+    marker = boundary(db, conversation_id)
+    if marker:
+        recent_msgs = [m for m in recent_msgs if after(m.created_at, marker.created_at)]
+    prof = {} if marker else get_customer_profile_for_inbox(db, conversation_id)
     prof_text = str(prof.get("profile_text") or "").strip()
     if prof_text:
         turns.append(f"[NGỮ CẢNH HỘI THOẠI & HỒ SƠ KHÁCH HÀNG A.I. ĐÃ GHI NHỚ]:\n{prof_text[:3600]}")

@@ -93,13 +93,12 @@ def engagement(rows: list[dict[str, Any]], now: Any) -> dict[str, Any]:
 def ranked(facts: dict[str, Any], text: str, stock: list[Any], outcome: str = "") -> tuple[dict[str, Any], list[Any]]:
     available = {i.sku: i for i in stock if i.status == "CON_HANG" and i.price_vnd > 0}
     guidance = plan(facts, text, [
-        dict(sku=i.sku, price_vnd=i.price_vnd, model=i.model_name, specs=i.specs_summary)
+        dict(sku=i.sku, price_vnd=i.price_vnd, model=i.model_name, specs=i.specs_summary,
+             battery=getattr(i, "battery_test", None))
         for i in available.values()
     ], outcome)
     choices = [available[row["sku"]] for row in guidance["shortlist"]]
-    if facts.get("needs") and not facts.get("models"):
-        choices = [i for i, row in zip(choices, guidance["shortlist"]) if row["fits"]]
-    if not any(facts.get(k) for k in ("models", "needs", "target", "ceiling")):
+    if not any(facts.get(k) for k in ("models", "needs", "target", "ceiling", "requirements")):
         choices = []
     if outcome in ("WON", "LOST") or guidance["intent_hint"] in ("stop", "service", "human", "pause"):
         choices = []

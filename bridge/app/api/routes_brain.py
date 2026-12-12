@@ -246,6 +246,24 @@ def sales_card_endpoint(
     return {"card": coach_card(db, conversation_id, catalog_adapter)}
 
 
+@router.post("/api/brain/sales/memory/{conversation_id}")
+def change_sales_memory(
+    request: Request, conversation_id: str, version: int = Form(...), action: str = Form(...),
+    correction: str = Form(""), source: str = Form(""), confirmed: bool = Form(False),
+    csrf_token: str | None = Form(None), _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.autosale.advisor_memory import replace
+
+    verify_admin_form_csrf(request, csrf_token)
+    try:
+        replace(db, conversation_id, version, action, correction, source, confirmed)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True}
+
+
 @router.post("/api/brain/sales/review")
 def review_sales_example(
     request: Request,

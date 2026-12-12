@@ -4289,7 +4289,7 @@
       }
     };
 
-    function renderSalesCoach(card, cid) {
+    function renderSalesCoach(card, cid, linked = []) {
       const panel = $("#pk-sales-coach");
       if (!panel) return;
       panel.replaceChildren();
@@ -4316,9 +4316,71 @@
       add("small", "TRỢ LÝ SALE", head);
       add("strong", card.stage, head);
       if (card.budget) add("b", (card.hard_limit ? "Tối đa " : "Khoảng ") + money(card.budget));
+      const prefs = [...(card.models || []).map(x => x.toUpperCase()), ...(card.needs || []),
+        ...(card.requirements || [])];
+      if (prefs.length) add("div", prefs.join(" · "));
+      if (card.rejected?.length) add("small", "Đã loại · " + card.rejected.join(", ").toUpperCase());
+      const memory = add("details", "");
+      add("summary", "Bộ nhớ tư vấn", memory);
+      add("p", "Thay đổi sẽ xóa nháp AI, hủy lịch chăm sóc bán hàng đang chờ và đợi tin khách mới. Lịch sử chat, hồ sơ gốc và yêu cầu dừng liên hệ vẫn được giữ.", memory);
+      const field = add("textarea", "", memory);
+      field.placeholder = "Nhập lại toàn bộ nhu cầu, VD Y7000 2024, tối đa 25tr, cần RAM 32GB, chơi game";
+      field.maxLength = 240;
+      field.setAttribute("aria-label", "Nhu cầu mới");
+      field.style.width = "100%";
+      const tools = add("footer", "", memory);
+      let pending = false;
+      const change = (label, mode, question, source = "") => {
+        const button = add("button", label, tools);
+        button.type = "button";
+        button.className = "btn btn-sm";
+        button.addEventListener("click", async () => {
+          if (pending || cid !== selectedConvId || !panel.contains(button)) return;
+          if (mode === "edit" && !field.value.trim()) { field.focus(); return; }
+          if (!window.confirm(question + "\nThao tác này xóa nháp AI và hủy lịch chăm sóc bán hàng đang chờ.")) return;
+          pending = true;
+          button.disabled = true;
+          const body = new FormData();
+          body.set("csrf_token", pkCsrf);
+          body.set("action", mode);
+          body.set("version", String(card.version));
+          if (mode === "edit") body.set("correction", field.value.trim());
+          if (mode === "import") { body.set("source", source); body.set("confirmed", "true"); }
+          try {
+            const response = await fetch("/api/brain/sales/memory/" + encodeURIComponent(cid),
+              { method: "POST", body, headers: { Accept: "application/json" } });
+            const result = await response.json();
+            if (cid !== selectedConvId) return;
+            if (response.ok && result.ok) {
+              aiSuggestGen += 1;
+              aiSuggestInFlightConv = null;
+              renderAiDraftBanner(cid, "");
+              renderAiActivityBar(null);
+              syncComposerControls();
+              showToast("Đã cập nhật bộ nhớ tư vấn.");
+              loadCrmExtrasForConv(cid);
+            } else showToast(typeof result.detail === "string" ? result.detail : "Không lưu được thay đổi.");
+          } catch (_) {
+            if (cid === selectedConvId) showToast("Chưa xác nhận được thay đổi. Hãy tải lại hội thoại.");
+          } finally { pending = false; button.disabled = false; }
+        });
+      };
+      change("Thay nhu cầu", "edit", "Thay toàn bộ nhu cầu đã nhớ bằng nội dung vừa nhập?");
+      change("Quên nhu cầu", "reset", "Bỏ các tiêu chí tư vấn cũ của khách này?");
+      for (const peer of linked.slice(0, 15)) {
+        const name = peer.channel_type + " · " + (peer.customer_name || peer.conversation_id);
+        change("Nhập từ " + name, "import", "Bạn đã xác minh " + name +
+          " là cùng khách? Chỉ bổ sung nhu cầu còn thiếu từ hội thoại này.", peer.conversation_id);
+      }
+      if (card.waiting) {
+        add("small", "Đã cập nhật bộ nhớ. Chờ khách nhắn lại để AI tiếp tục.");
+        return;
+      }
       if (card.concern && !card.blocked) add("small", "Khách từng lưu ý · " + card.concern);
       add("div", card.next);
       if (card.blocked) return;
+      if (card.move && card.move !== card.next) add("strong", card.move);
+      if (card.guidance?.length) add("small", card.guidance.slice(0, 2).join(" "));
       if (card.stale) add("small", "Chờ kho cập nhật để gợi ý máy.");
       else if (card.choices?.length) {
         add("small", "Chọn máy để soạn nháp và kiểm tra lại giá");
@@ -4328,9 +4390,21 @@
           btn.classList.add("coach-model");
           add("b", money(item.price), btn);
           add("small", item.sku + " · " + (item.specs || ""), btn);
+          if (item.verify?.length) add("small", "Cần kiểm tra · " + item.verify.join(", "), btn);
         }
       } else add("small", "Chưa đủ thông tin hoặc chưa có máy khớp trong kho.");
       const actions = add("footer", "");
+      const pair = card.comparison;
+      if (pair && !card.stale) {
+        const compare = add("details", "");
+        add("summary", pair.first + " và " + pair.second + " · Chênh " + money(Math.abs(pair.difference_vnd)), compare);
+        for (const [name, values] of Object.entries(pair.differences)) {
+          add("div", name + " · " + values.join(" / "), compare);
+        }
+        if (!Object.keys(pair.differences).length) add("small", "Chưa có thông số khác biệt được xác minh.", compare);
+        action(actions, "So sánh 2 máy", "Kiểm tra lại giá và so sánh SKU " + pair.first + " và " + pair.second +
+          " theo tác vụ khách cần. Chỉ dùng dữ kiện đã xác minh.");
+      }
       action(actions, "Nháp tư vấn", card.next);
       action(actions, "Gỡ băn khoăn", "Bám vào điều khách thực sự lo, đưa cách kiểm chứng. Không hứa giảm giá hay cam kết chưa xác minh.");
       if (card.follow) action(actions, "Nháp chăm sóc", "Viết tin chăm sóc ngắn theo cuộc trò chuyện. Gợi ý nếu phù hợp: " + card.follow);
@@ -4361,7 +4435,7 @@
             .then(r => r.ok ? r.json() : null)
             .catch(() => null)
             .then(result => {
-              if (myGen === crmExtrasGen && convId === selectedConvId) renderSalesCoach(result?.card, convId);
+              if (myGen === crmExtrasGen && convId === selectedConvId) renderSalesCoach(result?.card, convId, data.customer_360?.linked_conversations || []);
             });
         }
         renderNotesList(data.notes || []);

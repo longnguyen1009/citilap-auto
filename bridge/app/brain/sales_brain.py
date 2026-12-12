@@ -1,9 +1,12 @@
-"""Sales Brain V4.1. Pure, offline policy shared by inbox chat providers."""
+"""Sales Brain V4.4. Pure, offline policy shared by inbox chat providers."""
 from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterable
 from typing import Any
+
+from app.laptop_advisor import advice, hardware, satisfies, update_requirements
 
 Record = dict[str, Any]
 
@@ -55,6 +58,9 @@ INTENTS = (
     ("stock", r"\bcon (?:ko|khong|k|hang|may|chiec|ma)|san hang|co san|khi nao ve"),
 )
 NEEDS = {
+    "code": (r"lap trinh|viet code|docker|may ao|android studio", r"ryzen|[ir][579]|thinkpad|macbook|precision"),
+    "ml": (r"train ai|hoc may|deep learning|chay llm|cuda|machine learning", r"rtx|/[2345]0[56789]0"),
+    "video": (r"dung phim|dung video|premiere|after effects|davinci", r"rtx|/[2345]0[56789]0|macbook"),
     "gaming": (r"choi game|gaming|valorant|lien minh|pubg", r"\b(?:rtx|gtx|legion|rog|nitro|loq)"),
     "design": (r"do hoa|revit|autocad|photoshop|render|premiere", r"rtx|quadro|precision|zbook"),
     "portable": (r"mong nhe|di chuyen|mang di", r"carbon|ultra|xps|swift|gram"),
@@ -102,7 +108,14 @@ def remembers_stop(text: str) -> bool:
     ))
 
 
-def memory(turns: list[str], prior: Record | None = None) -> Record:
+def resets_preferences(raw: str) -> bool:
+    return bool(re.search(
+        r"\b(?:quen (?:het )?(?:nhu cau|thong tin|yeu cau) cu|bat dau lai|mua cho nguoi khac)\b",
+        fold(raw),
+    ))
+
+
+def memory(turns: Iterable[str], prior: Record | None = None) -> Record:
     """Reduce customer turns oldest first. Persist no raw conversation or contact data."""
     state = dict(prior or {})
     for raw in turns:
@@ -113,6 +126,15 @@ def memory(turns: list[str], prior: Record | None = None) -> Record:
             state["opt_out"] = True
         elif re.search(r"cho phep lien he lai|dong y nhan tin|tiep tuc tu van", t):
             state["opt_out"] = False
+        if resets_preferences(raw):
+            state = {key: state[key] for key in ("opt_out",) if key in state}
+            state["fresh_start"] = True
+        if re.search(r"\b(?:quen|bo|xoa) (?:muc )?ngan sach\b", t):
+            state.pop("target", None)
+            state.pop("ceiling", None)
+        if re.search(r"\b(?:quen|bo|xoa) (?:mau|ma) (?:may )?cu\b", t):
+            state.pop("models", None)
+        update_requirements(state, t)
         codes = products(t)
         # Bind negation to the corresponding clause, regardless of order.
         if codes and re.search(r"\b(?:(?:khong|ko|k) (?:lay|thich|chon|can|phai)|bo qua|doi sang|chuyen sang)\b", t):
@@ -266,6 +288,7 @@ def plan(state: Record, latest: str, stock: list[Record], outcome: str = "",
         intent = "consult"
     style = "technical" if state.get("technical") and not state.get("simple") else "simple"
     candidates = []
+    eligible = {}
     for item in stock:
         if item.get("status", "CON_HANG") != "CON_HANG":
             continue
@@ -274,12 +297,19 @@ def plan(state: Record, latest: str, stock: list[Record], outcome: str = "",
             continue
         if state.get("rejected") and compatible(state["rejected"], item["model"]):
             continue
+        if state.get("requirements") and not satisfies(state["requirements"], hardware(item)):
+            continue
+        eligible[item["sku"]] = item
         desc = fold(item["model"] + " " + str(item.get("specs") or ""))
         fit = [n for n in state.get("needs", []) if n in NEEDS and re.search(NEEDS[n][1], desc)]
+        if state.get("needs") and not fit and not state.get("models") and not state.get("requirements"):
+            continue
         target = state.get("target") or state.get("ceiling")
         gap = price - target if target else 0
         # Prioritize use-case fit then distance to target, penalizing overruns.
-        rank = (len(fit), -(abs(gap) + max(0, gap)), -price)
+        # Prefer matching machines within budget. For simple office work prefer lower cost.
+        office = state.get("needs") == ["office"]
+        rank = (len(fit), gap <= 0, -price if office else -abs(gap), -price)
         candidates.append((rank, {"sku": item["sku"], "fits": fit, "delta_vnd": gap if target else None}))
     candidates.sort(key=lambda pair: pair[0], reverse=True)
     stage = {
@@ -291,10 +321,18 @@ def plan(state: Record, latest: str, stock: list[Record], outcome: str = "",
     options = [item for _, item in candidates[:3]]
     if intent in ("stop", "human", "pause", "service") or outcome == "LOST":
         options = []
+    if intent == "compare" and len(state.get("models", [])) > 1 and options:
+        distinct = []
+        for model in state["models"]:
+            match = next((row for _, row in candidates if compatible([model], eligible[row["sku"]]["model"])), None)
+            if match and match not in distinct:
+                distinct.append(match)
+        options = distinct[:3]
     decision = strategy(state, intent, t, recent_shop(history or []), options)
+    advisor = advice(state, intent, [eligible[row["sku"]] for row in options], outcome)
     return {
         "stage": stage, "facts": state, "intent_hint": intent, "next_step": decision["action"],
-        "strategy": decision,
+        "strategy": decision, "advisor": advisor,
         "style": style, "brief": len(t.split()) <= 12,
         "shortlist": options,
     }
@@ -334,6 +372,8 @@ def review(context: Record, reply: str, items: list[Record], history: list[str] 
         reasons.append("Nên để khách chủ động nhắn lại")
     if intent in ("stop", "human", "close"):
         hard.append(PLAYBOOK[intent])
+    if facts.get("requirements") and any(not satisfies(facts["requirements"], hardware(i)) for i in items):
+        hard.append("Cấu hình không đáp ứng yêu cầu đã ghi nhận")
     names = [str(it.get("model_name") or it.get("model") or "") for it in items]
     if any(not compatible(facts.get("models", []), name) for name in names):
         hard.append("Mẫu hoặc đời máy khác yêu cầu")
@@ -354,7 +394,7 @@ def review(context: Record, reply: str, items: list[Record], history: list[str] 
         hard.append("Vượt mức tối đa khách xác nhận")
     if names or re.search(r"\b(?:rtx|gtx|[ir][3579][- ]?\d{4}|\d{2,3}\s*hz)", text):
         source = fold(" ".join(
-            f"{name} {it.get('specs_summary', '')}" for name, it in zip(names, items)
+            f"{name} {it.get('specs_summary') or it.get('specs') or ''}" for name, it in zip(names, items)
         ))
         spec_pattern = r"\b(?:(?:rtx|gtx)\s*\d{4}(?:\s*ti)?|(?:i[3579]|r[3579])[- ]?\d{4,5}[a-z]{0,3}|\d{2,3}\s*hz)\b"
         def normalize(token: str) -> str:
@@ -366,6 +406,18 @@ def review(context: Record, reply: str, items: list[Record], history: list[str] 
             verified.add("rtx" + gpu)
         if any(normalize(spec) not in verified for spec in re.findall(spec_pattern, text)):
             hard.append("Cấu hình không khớp SKU")
+    # Do not transfer evidence between SKUs when there is no unambiguous attribution.
+    for part in re.split(r"[\n;]|\.\s+|,\s+(?=(?:y7000|r7000|t14|thinkpad))", text):
+        claims = hardware({"specs": part})
+        codes = products(part)
+        linked = [hardware(it) for it, name in zip(items, names) if compatible(codes, name)]
+        for key in ("ram", "ssd", "tgp", "vram", "srgb", "kg", "gpu", "hz", "cpu", "panel"):
+            if key in claims and (not linked or any(e.get(key) != claims[key] for e in linked)):
+                hard.append("Thông số chưa xác minh cho đúng SKU")
+                break
+    if re.search(r"\b(?:\d+\s*fps|co mux|nang cap duoc|nang toi da|con khe trong)\b", text):
+        scores["product"] = 5
+        reasons.append("Sale cần kiểm tra hiệu năng hoặc khả năng nâng cấp")
     if re.search(r"\b(?:con hang|san hang|dang san|co san|dang con may|con san)\b", text) and (
         not items or any(it.get("status", "CON_HANG") != "CON_HANG" for it in items)
     ):

@@ -64,6 +64,15 @@ class ChatContract(unittest.TestCase):
         self.assertTrue(result["need_handoff"])
         self.provider.assert_called_once()
 
+    def test_manual_reset_does_not_replay_previous_message(self):
+        result = self.ai.execute_autonomous_chat_reply(
+            Mock(), account_id="fixture", entity_id="conversation", persona_id="sale_1",
+            customer_text="Y7000 2024", catalog_adapter=self.adapter,
+            customer_memory={"awaiting_new_turn": True},
+        )
+        self.assertFalse(result[0])
+        self.provider.assert_not_called()
+
     def test_same_answer_blocked(self):
         text = "Em sẽ kiểm tra đúng mẫu máy giúp mình nhé."
         ok, result, info = self.run_chat("vâng", text, ["[1] SALE CITILAP: " + text])

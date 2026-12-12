@@ -4,13 +4,17 @@ from collections import Counter, defaultdict
 from datetime import UTC, timedelta
 
 from app.brain.sales_coach import LESSONS, engagement, followup_copy, observed_patterns, outcomes, ranked
+from app.autosale.advisor_memory import boundary
+from app.laptop_advisor import LABELS, TASKS
 from app.core.models import Conversation, KBExample, Message, OutboundDispatch, Task, utcnow
 
 
 def latest_question(db, cid):
-    return (db.query(Message.content_text)
-            .filter(Message.conversation_id == cid, Message.sender_origin == "CUSTOMER")
-            .order_by(Message.created_at.desc(), Message.id.desc()).limit(1).scalar() or "")
+    marker = boundary(db, cid)
+    query = db.query(Message.content_text).filter(Message.conversation_id == cid, Message.sender_origin == "CUSTOMER")
+    if marker:
+        query = query.filter(Message.created_at > marker.created_at)
+    return query.order_by(Message.created_at.desc(), Message.id.desc()).limit(1).scalar() or ""
 
 
 def coach_card(db, cid, adapter):
@@ -28,17 +32,28 @@ def coach_card(db, cid, adapter):
     outcome = conv.lead_outcome
     g, choices = ranked(facts, latest, stock, outcome)
     closed = outcome in ("WON", "LOST")
-    blocked = closed or g["intent_hint"] in ("stop", "human")
+    waiting = not latest and boundary(db, cid) is not None
+    blocked = closed or waiting or g["intent_hint"] in ("stop", "human")
+    expert = g["advisor"]
+    details = {row["sku"]: row for row in expert["options"]}
+    comparison = expert.get("comparison")
+    if comparison and [x.sku for x in choices[:2]] != [comparison["first"], comparison["second"]]:
+        comparison = None
     return {
         "stage": {"WON": "Đã chốt", "LOST": "Không chốt"}.get(outcome, g["stage"]),
         "next": "Đã đóng cơ hội. Dừng chăm sóc bán hàng." if closed else g["next_step"],
+        "version": conv.context_version, "waiting": waiting,
+        "models": facts.get("models", []), "rejected": facts.get("rejected", []),
+        "needs": [TASKS[key][0] for key in facts.get("needs", []) if key in TASKS],
+        "requirements": [LABELS[k] + " " + v for k, v in facts.get("requirements", {}).items()],
+        "move": expert["move"], "guidance": expert["guidance"], "comparison": comparison,
         "budget": facts.get("ceiling") or facts.get("target"),
         "hard_limit": bool(facts.get("ceiling")),
         "concern": facts.get("last_concern"),
         "blocked": blocked, "stale": stale,
         "follow": "" if blocked or not latest else followup_copy(g, 1),
         "choices": [dict(sku=i.sku, model=i.model_name, price=i.price_vnd,
-                         specs=i.specs_summary) for i in choices],
+                         specs=i.specs_summary, verify=details[i.sku]["verify"]) for i in choices],
     }
 
 

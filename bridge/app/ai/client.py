@@ -1473,10 +1473,18 @@ class StatelessAIOrchestrator:
         if normalized_mode not in ("direct_9router", "cloud_ai"):
             return False, None, f"AUTONOMOUS_CHAT_UNSUPPORTED_MODE:{normalized_mode}"
 
-        from app.brain.sales_brain import memory, plan, review
+        from app.brain.sales_brain import memory, plan, resets_preferences, review
 
         prior = customer_memory or {}
+        if prior.get("awaiting_new_turn"):
+            return False, None, "BLOCKED_SALES_REVIEW:Chờ tin mới sau khi thay đổi bộ nhớ"
         facts = memory([customer_text], prior.get("sales_facts"))
+        if facts.get("fresh_start"):
+            # Keep only recent turns after the last reset. Never import an earlier summary.
+            turns = [h for h in (conversation_history or []) if not h.startswith("[NGỮ CẢNH")]
+            start = next((i for i in range(len(turns) - 1, -1, -1)
+                          if re.match(r"^\[\d+\] KHÁCH:", turns[i]) and resets_preferences(turns[i])), None)
+            conversation_history = turns[start:] if start is not None else ([] if resets_preferences(customer_text) else turns)
         if facts.get("opt_out"):
             return False, None, "BLOCKED_SALES_REVIEW:Khách yêu cầu dừng liên hệ"
         all_items = catalog_adapter.get_all_distinct_consultation_items(max_items=300)
@@ -1565,7 +1573,12 @@ class StatelessAIOrchestrator:
             '"handoff_reason": null}'
         )
         sys_prompt += (
-            "\nQuy tắc tư vấn CitiLap V4.1 ưu tiên cao hơn hướng dẫn phong cách phía trên. "
+            "\nQuy tắc tư vấn CitiLap V4.4 ưu tiên cao hơn hướng dẫn phong cách phía trên. "
+            "Dùng sales_plan.advisor để tư vấn theo tác vụ. Chỉ dùng verified của đúng SKU. "
+            "Trường verify là thông tin cần kiểm tra. Không đoán FPS, TGP, MUX, VRAM, pin hay khả năng nâng cấp. "
+            "Khi so sánh, nêu chênh lệch giá và một đánh đổi có căn cứ. Ưu tiên máy rẻ hơn nếu đã đáp ứng. "
+            "Tôn trọng requirements. Không lấy máy thiếu dữ kiện thay thế. Dùng move nếu phù hợp, "
+            "không thúc cọc, không báo đã giữ máy. Chỉ hỏi một chi tiết còn thiếu. "
             "Đọc sales_plan.strategy trước khi soạn. Dùng action để chọn bước tiếp theo, "
             "known để tránh hỏi lại và max_questions để giới hạn số câu hỏi. "
             "Không nêu nhãn tâm lý hay điểm đánh giá. Khi có nhầm lẫn, xác nhận mẫu khách chọn, "
