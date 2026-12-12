@@ -255,6 +255,17 @@ def test_autonomous_truth_guardrail_blocks_hallucinated_price_and_allows_no_sku_
         customer_context_text="tầm 25tr nhé, m thích mã Y7000 2024",
     )
     assert gap_res.passed is True, gap_res.failure_reason
+
+    # A valid budget gap cannot be relabelled as the laptop price.
+    for quote in ("Giá bán 3.160.000đ", "Giá máy là 25tr"):
+        blocked = validate_autonomous_chat_reply(
+            reply_text=quote,
+            referenced_skus=["2360"],
+            catalog_adapter=adapter,
+            customer_context_text="tầm 25tr nhé, m thích mã Y7000 2024",
+        )
+        assert not blocked.passed
+        assert "BLOCKED_HALLUCINATED_PRICE" in (blocked.failure_reason or "")
     assert set(gap_res.referenced_skus) == {"2360", "2136"}
 
 

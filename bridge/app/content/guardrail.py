@@ -1084,9 +1084,22 @@ def validate_autonomous_chat_reply(
     if ctx_budget and ctx_budget >= 1_000_000 and ctx_budget not in context_prices:
         context_prices.append(ctx_budget)
 
+    # A labelled selling price must belong to a referenced item, even if the
+    # amount also looks like a customer budget, deposit or arithmetic difference.
+    sale_prices = [
+        price
+        for label in re.finditer(
+            r"\b(?:giá(?: bán| máy| ưu đãi| hiện tại| chuẩn)?|bán)\s*(?:chỉ |là |còn )?[:=]?\s*(?=\d)",
+            clean_or_err,
+            re.IGNORECASE,
+        )
+        for price in _extract_quoted_laptop_prices_vnd(clean_or_err[label.end():])[:1]
+    ]
     if not clean_skus:
         for q_price, tol in quoted_prices:
-            if not any(abs(q_price - cp) <= max(tol, 150_000) for cp in context_prices):
+            if (q_price, tol) in sale_prices or not any(
+                abs(q_price - cp) <= max(tol, 150_000) for cp in context_prices
+            ):
                 return GuardrailRenderResult(
                     passed=False,
                     rendered_text=None,
@@ -1165,9 +1178,11 @@ def validate_autonomous_chat_reply(
                 snapshot_map[matched_other.sku] = matched_other.commercial_fingerprint()
                 verified_prices.append(int(matched_other.price_vnd))
             continue
-        if q_price < min_laptop_threshold:
+        if (q_price, tol) not in sale_prices and q_price < min_laptop_threshold:
             continue
-        if any(abs(q_price - aux) <= max(tol, 150_000) for aux in aux_allowed):
+        if (q_price, tol) not in sale_prices and any(
+            abs(q_price - aux) <= max(tol, 150_000) for aux in aux_allowed
+        ):
             continue
         return GuardrailRenderResult(
             passed=False,

@@ -19,7 +19,9 @@ from app.content.guardrail import (
     ContentTemplate,
     extract_verified_customer_budget_vnd,
     get_allowed_template_ids,
+    validate_autonomous_chat_reply,
 )
+from app.content.inbox_model import model_mismatch
 from app.core.models import AuditLog, DiscoveredPost, DiscoveredPostStatus, FacebookGroup, utcnow
 
 # PII Redaction Patterns (06-ai-and-chat-learning.md §1.1 & §3)
@@ -1746,6 +1748,47 @@ class StatelessAIOrchestrator:
                 elif cat_item.status == CatalogStatus.SAP_VE.value:
                     if sku_clean not in sap_ve_skus:
                         sap_ve_skus.append(sku_clean)
+
+            # Explicit handoff produces no outbound text. Check all other drafts before
+            # they can reach either the UI or a transport.
+            if not need_handoff:
+                failure = ""
+                known = set(con_hang_skus + sap_ve_skus)
+                if any(not isinstance(s, str) or s.strip() not in known for s in ref_skus):
+                    failure = "BLOCKED_UNKNOWN_SKU"
+                check = validate_autonomous_chat_reply(
+                    reply_text=reply_txt,
+                    referenced_skus=con_hang_skus,
+                    catalog_adapter=catalog_adapter,
+                    customer_context_text=customer_text,
+                    max_length=2000,
+                )
+                if not check.passed:
+                    failure = check.failure_reason or "BLOCKED_GUARDRAIL"
+                elif not failure:
+                    con_hang_skus = check.referenced_skus
+                    catalog_snapshot_map = check.catalog_snapshot_map
+                    offered = [str(item.get("model_name", "")) for item in catalog_snapshot_map.values()]
+                    if snap is not None:
+                        offered.extend(snap.items_by_sku[s].model_name for s in sap_ve_skus)
+                    if model_mismatch(customer_text, reply_txt, offered):
+                        failure = "BLOCKED_MODEL_MISMATCH"
+                if failure:
+                    att_ref["status"] = "guardrail_blocked"
+                    last_err = failure
+                    if round_idx == 1:
+                        messages = [
+                            *messages,
+                            {"role": "assistant", "content": content},
+                            {"role": "user", "content": (
+                                "Kiểm tra lại đúng mã máy, năm và giá theo SKU khách hỏi. "
+                                "Không tự thay máy. Không có dữ liệu xác thực thì chuyển Sale "
+                                "với need_handoff=true, không báo giá. Trả lại JSON."
+                            )},
+                        ]
+                        continue
+                    break
+                reply_txt = check.rendered_text or reply_txt
 
             raw_rid = raw_data.get("id")
             run_id = (

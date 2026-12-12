@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Hộp chat Omnichannel — CitiLap Auto{% endblock %}
 {% block page_title %}Hộp Chat Omnichannel{% endblock %}
-{% block page_subtitle %}Messenger · Pancake · Zalo · Gõ / chèn mẫu nhanh · Kho ảnh{% endblock %}
+{% block page_subtitle %}Messenger · Pancake · Zalo{% endblock %}
 {% block main_class %}is-viewport-locked{% endblock %}
 
 {% block content %}
@@ -126,7 +126,7 @@
                 </datalist>
               </div>
               <div class="inline-row" style="justify-content: space-between; margin-block-start: 4px;">
-                <a href="/inbox" class="btn btn-sm">Xóa lọc</a>
+                <a href="/inbox" id="pk-reset-filters" class="btn btn-sm">Xóa lọc</a>
                 <button type="submit" class="btn btn-primary btn-sm">Áp dụng</button>
               </div>
             </div>
@@ -290,6 +290,7 @@
           {% if not conv_cards or not conv_cards[0].conv.chatwoot_conversation_id %}hidden{% endif %}
         >Chatwoot ↗</a>
         <button type="button" id="pk-ai-suggest-btn" class="sr-only" hidden tabindex="-1">AI Gợi ý trả lời</button>
+        <button type="button" id="pk-find-toggle" class="btn btn-sm" aria-expanded="false" aria-controls="pk-find-panel" title="Tìm trong các tin đã tải">Tìm tin</button>
         <button type="button" id="pk-toggle-crm-btn" class="btn btn-sm" aria-pressed="true" title="Thu gọn hoặc mở cột Hồ sơ & Copilot (Ctrl+])">
           ◫ Hồ sơ
         </button>
@@ -302,6 +303,13 @@
       <span id="pk-who-status-sentence">{{ conv_cards[0].who_sentence if conv_cards else '' }}</span>
     </div>
 
+    <div id="pk-find-panel" hidden>
+      <input type="search" id="pk-find-query" aria-label="Tìm trong tin đã tải" placeholder="Tìm trong tin đã tải…">
+      <output id="pk-find-count" aria-live="polite"></output>
+      <button type="button" class="btn btn-sm" id="pk-find-prev" aria-label="Tin trước">↑</button>
+      <button type="button" class="btn btn-sm" id="pk-find-next" aria-label="Tin sau">↓</button>
+      <button type="button" class="btn btn-sm" id="pk-find-close" aria-label="Đóng tìm kiếm">×</button>
+    </div>
     <div class="pk-stream-stage">
       <div id="pk-live-messages" class="pk-messages-stream" role="log" aria-live="polite">
         {% if conv_cards %}
@@ -321,6 +329,7 @@
       <span class="pk-ai-error-icon" aria-hidden="true">⚠️</span>
       <span id="pk-ai-activity-text" class="pk-ai-activity-text"></span>
       <span class="pk-ai-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+      <button type="button" id="pk-stock-reply" class="btn btn-sm" hidden>Soạn tin kiểm tra kho</button>
       <a id="pk-ai-activity-fix-link" href="/settings" class="btn btn-sm pk-ai-fix-link" hidden>Kiểm tra kho ↗</a>
     </div>
 
@@ -404,7 +413,7 @@
         {% if not selected_conv_id %}disabled{% endif %}
       ></textarea>
       <div class="pk-composer-foot">
-        <span style="font-size: 11px; color: var(--muted);">Enter để gửi · Shift+Enter xuống dòng · Dán ảnh <code>Ctrl+V</code> hoặc kéo thả.</span>
+        <label class="pk-send-pref"><input type="checkbox" id="pk-safe-enter"> Dùng Ctrl+Enter để gửi</label>
         <div class="inline-row" style="gap: 6px; flex: none;">
           <button
             type="button"
@@ -425,6 +434,11 @@
 
   <!-- CỘT 3: CRM & Copilot gọn sạch (Có thể thu gọn để đọc tin/ảnh rộng toàn màn) -->
   <aside class="pk-crm-panel" aria-label="Thông tin khách hàng và công cụ chốt đơn">
+    <div id="pk-customer-facts" hidden>
+      <strong>Khách đã nhắc</strong>
+      <div id="pk-fact-values"></div>
+      <small>Trích từ tin khách đã tải · Bấm để xem ngữ cảnh</small>
+    </div>
     <div class="pk-crm-block">
       <div style="display: flex; flex-direction: column; gap: 4px;">
         <label for="pk-yield-minutes-select" style="font-size: 11.5px; font-weight: 700; color: var(--muted);">

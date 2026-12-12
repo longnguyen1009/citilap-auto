@@ -769,6 +769,8 @@ class AccountWorkerOrchestrator:
                 if not ok_auto or not auto_out:
                     from app.autosale.inbox_pro import humanize_ai_failure_reason
 
+                    if str(auto_info).startswith("BLOCKED_"):
+                        return _handoff_ai_failure(f"AI_HANDOFF_OR_FAIL:{auto_info}")
                     reason_stay = f"AI_RETRY_OR_FAIL:{auto_info}"[:240]
                     payload["_ai_paused_reason"] = humanize_ai_failure_reason(reason_stay)
                     task.payload_json = json.dumps(payload, ensure_ascii=False)

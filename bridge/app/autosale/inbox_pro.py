@@ -1653,11 +1653,16 @@ def humanize_ai_failure_reason(raw_error: str) -> str:
     """Translate internal AI failure/handoff codes into clear operator-facing Vietnamese status."""
     raw = (raw_error or "").strip()
     upper = raw.upper()
-    if "NO_SELLABLE_CATALOG_ITEMS" in upper or "CATALOG_STALE" in upper:
-        return (
-            "AI tạm dừng trả lời: Kho hàng đang trống (0 máy CON_HANG) hoặc chưa đồng bộ Sheet. "
-            "Hãy kiểm tra tab Google Sheet trong Cài đặt."
-        )
+    if "BLOCKED_HALLUCINATED_PRICE" in upper:
+        return "Chưa gửi · Không xác minh được giá AI nêu. Sale cần đối chiếu giá kho."
+    if "BLOCKED_MODEL_MISMATCH" in upper:
+        return "Chưa gửi · Mã máy hoặc năm sản xuất không khớp yêu cầu. Sale cần kiểm tra."
+    if "BLOCKED_UNKNOWN_SKU" in upper or "BLOCKED_SKU" in upper:
+        return "Chưa gửi · Chưa xác minh được mã hàng. Hãy kiểm tra lại kho."
+    if "CATALOG_STALE" in upper:
+        return "Dữ liệu kho đã cũ. Hãy đồng bộ lại trước khi báo giá."
+    if "NO_SELLABLE_CATALOG_ITEMS" in upper:
+        return "Chưa tìm thấy máy ở trạng thái CON_HANG. Kiểm tra bộ lọc và đồng bộ kho."
     if "STOP_ALL" in upper:
         return "AI đang tạm dừng do công tắc STOP_ALL đang bật."
     if "CIRCUIT_BREAKER" in upper:

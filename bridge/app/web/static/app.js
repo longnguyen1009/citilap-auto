@@ -2785,6 +2785,103 @@
     const convDrafts = new Map();
     const isConvReadyForSend = (convId) => Boolean(convId) && loadedConvId === convId;
 
+    const findPanel = $("#pk-find-panel");
+    const findQuery = $("#pk-find-query");
+    const facts = $("#pk-customer-facts");
+    const stockReply = $("#pk-stock-reply");
+    const safeEnter = $("#pk-safe-enter");
+    let matches = [];
+    let currentMatch = -1;
+    const foldText = text => String(text || "").normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/đ/g, "d");
+    const showMatch = (index, jump) => {
+      matches[currentMatch]?.classList.remove("pk-focus-hit");
+      currentMatch = matches.length ? (index + matches.length) % matches.length : -1;
+      $("#pk-find-count").textContent = (currentMatch + 1) + "/" + matches.length;
+      $("#pk-find-prev").disabled = $("#pk-find-next").disabled = !matches.length;
+      const hit = matches[currentMatch];
+      if (!hit) return;
+      hit.classList.add("pk-focus-hit");
+      if (jump) {
+        const rect = hit.getBoundingClientRect();
+        const stream = pkMsgsBox.getBoundingClientRect();
+        pkMsgsBox.scrollTop += rect.top - stream.top - Math.max(0, (stream.height - rect.height) / 2);
+      }
+    };
+    const searchStream = (jump = false) => {
+      if (!findPanel) return;
+      const id = matches[currentMatch]?.dataset.msgId;
+      for (const hit of matches) hit.classList.remove("pk-focus-hit");
+      const q = foldText(findQuery.value.trim());
+      const hits = new Set(q ? loadedMessages.filter(m => foldText(m.content_text).includes(q)).map(m => String(m.id)) : []);
+      matches = q ? $$(".pk-bubble", pkMsgsBox).filter(b => hits.has(b.dataset.msgId)) : [];
+      const retained = jump ? -1 : matches.findIndex(b => b.dataset.msgId === id);
+      showMatch(retained < 0 ? matches.length - 1 : retained, jump);
+    };
+    const toggleFind = open => {
+      if (!findPanel) return;
+      findPanel.hidden = !open;
+      $("#pk-find-toggle").setAttribute("aria-expanded", String(open));
+      if (open) findQuery.focus();
+      else findQuery.value = "";
+      searchStream();
+    };
+    if (findPanel) {
+      $("#pk-find-toggle").addEventListener("click", () => toggleFind(findPanel.hidden));
+      $("#pk-find-close").addEventListener("click", () => toggleFind(false));
+      $("#pk-find-prev").addEventListener("click", () => showMatch(currentMatch - 1, true));
+      $("#pk-find-next").addEventListener("click", () => showMatch(currentMatch + 1, true));
+      findQuery.addEventListener("input", () => searchStream(true));
+      findQuery.addEventListener("keydown", e => {
+        if (e.isComposing) return;
+        if (e.key === "Escape") { toggleFind(false); $("#pk-find-toggle").focus(); }
+        if (e.key === "Enter") { e.preventDefault(); showMatch(currentMatch + (e.shiftKey ? 1 : -1), true); }
+      });
+    }
+    const renderFacts = messages => {
+      if (!facts) return;
+      const values = $("#pk-fact-values");
+      values.replaceChildren();
+      const found = new Set();
+      for (const msg of [...messages].reverse()) {
+        if (msg.sender_origin !== "CUSTOMER") continue;
+        const raw = String(msg.content_text || "");
+        const terms = raw.match(/\b(?:[yr][ -]?[79]000p?|thinkpad\s+[a-z]\d{1,2}|legion\s+[57])(?:\s+20\d\d)?\b|\b\d{1,3}(?:[.,]\d{1,2})?\s*(?:triệu|trieu|tr\d{0,2}|củ)(?![\p{L}\d])/giu) || [];
+        for (const term of terms) {
+          if (found.has(foldText(term)) || found.size >= 4) continue;
+          found.add(foldText(term));
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.textContent = term;
+          chip.addEventListener("click", () => {
+            toggleFind(true);
+            findQuery.value = term;
+            searchStream(true);
+            const idx = matches.findIndex(b => b.dataset.msgId === String(msg.id));
+            if (idx >= 0) showMatch(idx, true);
+          });
+          values.appendChild(chip);
+        }
+        if (found.size >= 4) break;
+      }
+      facts.hidden = !found.size;
+    };
+    if (safeEnter) {
+      try { safeEnter.checked = localStorage.getItem("citilap_safe_enter") === "1"; } catch (_) {}
+      safeEnter.addEventListener("change", () => {
+        try { localStorage.setItem("citilap_safe_enter", safeEnter.checked ? "1" : "0"); } catch (_) {}
+      });
+    }
+    stockReply?.addEventListener("click", () => {
+      if (!isConvReadyForSend(selectedConvId) || pkReplyInput.disabled) return;
+      if (pkReplyInput.value.trim()) {
+        showToast("Đã có bản nháp. Hãy xóa nội dung nếu muốn dùng mẫu.");
+        return;
+      }
+      pkReplyInput.value = "Dạ, em sẽ kiểm tra lại đúng mẫu máy anh chị hỏi và báo giá sau khi xác nhận với kho ạ.";
+      pkReplyInput.dispatchEvent(new Event("input", { bubbles: true }));
+      pkReplyInput.focus();
+    });
     const applyCrmCollapsedState = (collapsed) => {
       pkRoot.classList.toggle("is-crm-collapsed", Boolean(collapsed));
       if (pkToggleCrmBtn) {
@@ -2892,6 +2989,7 @@
     }
 
     const renderAiActivityBar = (activity) => {
+      if (stockReply) stockReply.hidden = true;
       if (!pkAiActivityBar) return;
       if (!activity || !activity.label) {
         pkAiActivityBar.hidden = true;
@@ -2904,7 +3002,13 @@
       pkAiActivityBar.hidden = false;
       pkAiActivityBar.classList.toggle("is-working", !isErr);
       pkAiActivityBar.classList.toggle("is-error", isErr);
-      if (pkAiActivityText) pkAiActivityText.textContent = String(activity.label || "");
+      const reason = String(activity.detail || "") + " " + activity.label;
+      const price = /BLOCKED_HALLUCINATED_PRICE/i.test(reason);
+      const model = /BLOCKED_MODEL_MISMATCH/i.test(reason);
+      if (stockReply) stockReply.hidden = !(isErr && (price || model || /CATALOG|NO_SELLABLE/.test(reason)));
+      if (pkAiActivityText) pkAiActivityText.textContent = isErr && (price || model)
+        ? (price ? "Chưa gửi · Giá AI nêu chưa được xác minh. Hãy đối chiếu kho." : "Chưa gửi · Mẫu máy hoặc đời máy chưa khớp. Sale cần kiểm tra.")
+        : String(activity.label || "");
       if (pkAiActivityFixLink) {
         const hay = `${activity.detail || ""} ${activity.label || ""}`.toUpperCase();
         pkAiActivityFixLink.hidden = !(isErr && (hay.includes("NO_SELLABLE_CATALOG_ITEMS") || hay.includes("CON_HANG") || hay.includes("CATALOG")));
@@ -3170,7 +3274,7 @@
       if (!pkMsgsBox) return;
       const list = Array.isArray(msgs) ? msgs : [];
       const sig = `${loadedHasMore ? "1" : "0"}:${loadedOldestCursor}:${isLoadingOlder ? "1" : "0"}|` + list
-        .map((m) => `${m.id}:${m.sender_name || ""}:${m.delivery_status || ""}:${m.delivery_error || ""}:${(m.content_text || "").length}`)
+        .map((m) => `${m.id}:${m.sender_name || ""}:${m.delivery_status || ""}:${m.delivery_error || ""}:${m.content_text || ""}`)
         .join("|");
       if (!forceScroll && !preserveScrollOnPrepend && sig === lastRenderedMsgSig) return;
       lastRenderedMsgSig = sig;
@@ -3265,6 +3369,7 @@
 
         const bubble = document.createElement("div");
         const baseCls = `pk-bubble ${origin === "CUSTOMER" ? "is-customer" : origin === "AI" ? "is-ai" : "is-sale"}`;
+        bubble.setAttribute("data-msg-id", String(m.id));
         bubble.className = isGroupedPrev ? `${baseCls} is-grouped-prev` : baseCls;
         const metaText = `${who}${ts ? " · " + ts : ""}${dLabel ? " · " + dLabel : ""}`;
         bubble.setAttribute("title", metaText);
@@ -3300,6 +3405,8 @@
       } else if (forceScroll || wasNearBottom) {
         pkMsgsBox.scrollTop = pkMsgsBox.scrollHeight || 0;
       }
+      renderFacts(list);
+      if (findPanel && !findPanel.hidden) searchStream();
       syncJumpLatestUi();
     };
 
@@ -3388,7 +3495,7 @@
         }
         const c = data.conversation;
         const retId = c.id !== undefined && c.id !== null ? String(c.id) : "";
-        if (retId && retId !== convId) return;
+        if (retId !== convId) return;
         const isFirstLoad = loadedConvId !== convId;
         loadedConvId = convId;
         loadedConvMeta = c;
@@ -3903,6 +4010,14 @@
       const isSwitching = prevConvId !== convId;
       if (isSwitching && prevConvId) {
         saveCurrentDraft(prevConvId);
+      }
+      if (isSwitching) {
+        toggleFind(false);
+        if (facts) {
+          facts.hidden = true;
+          $("#pk-fact-values").replaceChildren();
+        }
+        renderAiActivityBar(null);
       }
       selectedConvId = convId;
       markReadGen += 1;
@@ -4717,7 +4832,9 @@
           }
         }
         if (e.key === "Enter" && !e.shiftKey) {
+          if (safeEnter?.checked && !e.ctrlKey && !e.metaKey) return;
           e.preventDefault();
+          if (e.repeat) return;
           if (commentReplyMode === "private_reply") {
             submitExtendedHumanReply({ replyMode: "private_reply", clearComposerOnSuccess: true });
             return;
@@ -5548,6 +5665,18 @@
 
     if (pkConvSearch) {
       let searchDebounceTimer = null;
+      $("#pk-reset-filters")?.addEventListener("click", e => {
+        e.preventDefault();
+        if (searchDebounceTimer !== null) clearTimeout(searchDebounceTimer);
+        for (const field of [pkConvSearch, pkFilterAccountSel, pkFilterHandoffSel, pkFilterOutcomeSel]) {
+          if (field) field.value = "";
+        }
+        for (const key of ["channel-filter", "account-filter", "who-filter", "handoff-filter", "outcome-filter", "search-query"]) {
+          pkRoot.setAttribute("data-" + key, "");
+        }
+        $("#pk-adv-filter-popover").open = false;
+        runLiveSearchFilter();
+      });
       const runLiveSearchFilter = () => {
         pkRoot.setAttribute("data-search-query", (pkConvSearch.value || "").trim());
         inboxListLimit = 60;

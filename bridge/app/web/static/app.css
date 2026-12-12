@@ -4004,3 +4004,83 @@ dialog::backdrop {
 
 
 
+
+/* Inbox: fluid columns and clear visual grouping on laptop displays. */
+@media (min-width:1141px) {
+  .pancake-workspace {
+    grid-template-columns:clamp(296px,21vw,368px) minmax(0,1fr) clamp(294px,23vw,420px);
+  }
+  .pancake-workspace.is-profile-wide:not(.is-crm-collapsed) {
+    grid-template-columns:clamp(272px,20vw,320px) minmax(0,1fr) min(33vw,530px);
+  }
+  .pancake-workspace.is-crm-collapsed {grid-template-columns:clamp(296px,23vw,368px) minmax(0,1fr)}
+}
+.pancake-workspace .pk-conv-item.is-active {
+  background:var(--brand-soft);
+  box-shadow:inset 3px 0 var(--brand);
+}
+.pk-conv-item .pk-conv-snippet {line-height:1.45}
+.pk-chat-main .pk-chat-header {gap:8px;padding:10px 14px}
+.pk-chat-header .pk-chat-header-actions {flex-wrap:wrap; margin-inline-start:auto}
+.pk-chat-header-actions .btn,.pk-composer-tools .pk-tool-btn {min-block-size:30px;padding:5px 9px}
+.pk-chat-main .pk-bubble {
+  border-style:solid; line-height:1.55; font-size:14px; padding:10px 14px;
+  overflow-wrap:anywhere; border-radius:16px; flex-shrink:0;
+}
+.pk-chat-main .pk-bubble.is-ai {
+  background:color-mix(in srgb,#9083ff 12%,var(--surface));
+  border-color:color-mix(in srgb,#9083ff 28%,var(--border));
+}
+.pk-chat-main .pk-bubble.is-customer {border-start-start-radius:4px}
+.pk-chat-main .pk-bubble:not(.is-customer) {border-start-end-radius:4px}
+.pk-chat-main .pk-bubble-meta {font-size:11.5px; margin-bottom:5px}
+.pk-bubble.pk-focus-hit {outline:2px solid var(--brand); outline-offset:2px}
+#pk-find-panel:not([hidden]) {
+  display:flex; align-items:center; gap:6px; padding:6px 12px;
+  background:var(--surface); border-block-end:1px solid var(--border);
+}
+#pk-find-query {min-width:0;flex:1;padding:6px 10px}
+#pk-find-count {font-size:12px; color:var(--muted);font-variant-numeric:tabular-nums}
+#pk-find-panel button {min-height:30px;padding:4px 9px}
+#pk-customer-facts {
+  border:1px solid var(--border);background:var(--surface-subtle);
+  padding:12px;border-radius:12px;font-size:13px;
+}
+#pk-fact-values {display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+#pk-fact-values button {
+  border:1px solid transparent;border-radius:8px;cursor:pointer;
+  color:var(--text);background:var(--brand-soft);font-weight:650;padding:6px 9px;
+}
+#pk-fact-values button:hover {border-color:var(--brand)}
+#pk-customer-facts small,.pk-composer .pk-send-pref {color:var(--muted);font-size:11.5px}
+.pk-composer .pk-send-pref {display:flex;gap:6px;align-items:center;margin:0;cursor:pointer}
+.pk-send-pref input {width:auto;accent-color:var(--brand)}
+.pk-chat-main .pk-composer {padding:10px 14px;gap:8px}
+.pk-composer #pk-live-reply-input {resize:vertical;max-height:22dvh;line-height:1.45;font-size:14px}
+.pk-composer:focus-within {border-block-start-color:var(--brand)}
+.pk-chat-main .pk-composer-foot {flex-wrap:wrap;gap:6px}
+.pk-chat-main .pk-ai-activity-text {overflow-wrap:anywhere;min-inline-size:min(200px,100%)}
+.pk-chat-main .pk-stream-stage {min-height:138px}
+.pk-chat-main {overflow-y:auto}
+.pk-chat-main > :not(.pk-stream-stage) {flex-shrink:0}
+@media (max-height:820px) {
+  .pk-chat-main .pk-chat-header,.pk-chat-main .pk-composer {padding:6px 10px;gap:5px}
+  .pk-chat-main .pk-who-status-bar {padding-block:4px}
+  .pk-chat-main #pk-live-reply-input {min-height:48px;padding:6px 9px}
+  .pk-crm-panel .pk-customer-profile-textarea {min-height:130px;height:24dvh}
+}
+@media (max-width:1140px) {
+  .pancake-workspace.is-profile-wide {grid-template-columns:280px minmax(0,1fr)}
+  .pancake-workspace.is-crm-collapsed .pk-crm-panel {display:none}
+  .pk-conv-sidebar,.pk-chat-main {block-size:max(610px,85dvh)}
+}
+@media (max-width:760px) {
+  .pancake-workspace,.pancake-workspace.is-profile-wide,.pancake-workspace.is-crm-collapsed {grid-template-columns:minmax(0,1fr)}
+  .pk-conv-sidebar {block-size:clamp(330px,46dvh,460px)}
+  .pk-chat-main {block-size:max(620px,92dvh)}
+  .pk-chat-main .pk-bubble {max-inline-size:92%}
+  .pk-chat-main .pk-chat-header-actions {margin:0}
+  .pk-chat-main .pk-javis-mode-seg {max-inline-size:100%;flex-wrap:wrap}
+  .pk-chat-main .pk-javis-mode-btn {padding-inline:6px}
+  .pk-composer #pk-live-reply-input {font-size:16px}
+}

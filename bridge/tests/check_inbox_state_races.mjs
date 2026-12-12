@@ -24,6 +24,8 @@ function makeEl(tag = 'div', attrs = {}) {
     disabled: false,
     href: '',
     src: '',
+    get dataset() {return {msgId: this.getAttribute('data-msg-id')};},
+    getBoundingClientRect() {return {top: 0, height: 100};},
     scrollTop: 0,
     scrollHeight: 100,
     style: {},
@@ -88,6 +90,9 @@ function buildHarness() {
   const tagVip = makeEl('button', {'data-pk-toggle-tag': 'vip'});
 
   const byId = {
+    ...Object.fromEntries(['find-panel','find-query','find-toggle','find-count','find-next',
+      'find-prev','find-close','customer-facts','fact-values','safe-enter','stock-reply']
+      .map(id => ['#pk-' + id, makeEl('div')])),
     '#pancake-inbox-root': makeEl('section', {'data-csrf': 'csrf_test', 'data-selected-conv': 'A'}),
     '#pk-conv-list': makeEl('div'),
     '#pk-active-name': makeEl('strong'),
@@ -145,7 +150,7 @@ function buildHarness() {
   const windowStub = {location: {href: ''}};
   const ctx = {
     $: (sel) => byId[sel] || null,
-    $$: (sel) => lists[sel] || [],
+    $$: (sel, root) => sel === '.pk-bubble' ? root.children.filter(n => String(n.className).includes('pk-bubble ')) : lists[sel] || [],
     document: documentStub,
     window: windowStub,
     localStorage: {getItem() {return '';}, setItem() {}},
@@ -191,6 +196,34 @@ async function check(name, run) {
   try {await run(); console.log('PASS', name);}
   catch (e) {failures.push(name); console.error('FAIL', name, e.message);}
 }
+
+await check('Find Vietnamese text and isolate customer facts and send preferences', async () => {
+  const h = buildHarness();
+  const el = id => h.byId['#pk-' + id];
+  h.findReq('/api/chat/A/messages').resolve(okJson({
+    ok: true, conversation: {id:'A', handoff_state:'HUMAN_ACTIVE'},
+    messages: [
+      {id:'1', sender_origin:'AI', content_text:'R7000P 2021 giá 18tr'},
+      {id:'2', sender_origin:'CUSTOMER', content_text:'Tầm 25tr nhé, Y7000 2024'},
+    ],
+  }));
+  h.findReq('/api/chat/A/crm-extras').resolve(okJson({ok:true,tags:[],notes:[]}));
+  await h.flushMicrotasks();
+  assert.deepEqual(el('fact-values').children.map(n => n.textContent), ['25tr','Y7000 2024']);
+  await el('fact-values').children[1].dispatch('click');
+  assert.equal(el('find-query').value, 'Y7000 2024');
+  assert.equal(el('find-count').textContent, '1/1');
+  el('find-query').value = 'tam 25tr';
+  await el('find-query').dispatch('input');
+  assert.equal(el('find-count').textContent, '1/1');
+  el('safe-enter').checked = true;
+  let prevented = false;
+  await el('live-reply-input').dispatch('keydown',{key:'Enter',preventDefault(){ prevented=true; }});
+  assert.equal(prevented, false);
+  h.btnSelectB.onclick();
+  assert.equal(el('find-query').value, '');
+  assert.equal(el('fact-values').children.length, 0);
+});
 
 await check('Switch A -> B saves draft A, clears composer for B, restores A on switch back', async () => {
   const h = buildHarness();
