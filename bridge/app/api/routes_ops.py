@@ -2622,6 +2622,7 @@ def suggest_ai_reply_for_conversation_endpoint(
     if settings.ai_provider_mode in ("direct_9router", "cloud_ai"):
         from app.brain.customer_profiles import record_ai_consultation_thought
 
+        original_versions = (conv.context_version, conv.handoff_version)
         ok_auto, auto_out, auto_info = ai.execute_autonomous_chat_reply(
             db,
             account_id=conv.account_id,
@@ -2633,6 +2634,9 @@ def suggest_ai_reply_for_conversation_endpoint(
             customer_memory=build_living_customer_memory(db, conv),
             sale_instruction=clean_inst,
         )
+        db.refresh(conv, with_for_update=True)
+        if (conv.context_version, conv.handoff_version) != original_versions:
+            return {"ok": False, "error": "Hội thoại vừa thay đổi. Hãy đọc tin mới trước khi soạn lại."}
         if not ok_auto or not auto_out:
             err_hint = f"AI chưa thể gợi ý câu trả lời ({auto_info})."
             try:
@@ -2645,6 +2649,8 @@ def suggest_ai_reply_for_conversation_endpoint(
             except Exception:
                 pass
             return {"ok": False, "error": err_hint}
+        if auto_out.get("need_handoff"):
+            return {"ok": False, "error": auto_out.get("handoff_reason") or "Sale cần trực tiếp hỗ trợ."}
         auto_reply_txt = str(auto_out["reply_text"])
         deep_thought_txt = str(auto_out.get("deep_thinking") or auto_out.get("ai_thought_summary") or "").strip()
         updated_ctx_txt = str(auto_out.get("updated_customer_context") or "").strip()
@@ -2685,6 +2691,7 @@ def suggest_ai_reply_for_conversation_endpoint(
             "deep_thinking": deep_thought_txt,
             "ai_thought_summary": deep_thought_txt,
             "updated_customer_context": updated_ctx_txt,
+            "quality": auto_out.get("quality"),
             "autonomous_ai": True,
         }
 

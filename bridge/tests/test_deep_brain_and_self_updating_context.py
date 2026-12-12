@@ -118,7 +118,7 @@ def test_multi_turn_autonomous_thinking_and_self_updating_living_context(
     assert len(turn1_ctx) > 650
 
     turn2_ctx = (
-        "Khách tên Long Nguyễn, đã CHỐT phương án 1: Legion 5 2024 Y7000 (SKU 2360, 28.160.000đ).\n"
+        "Khách tên Long Nguyễn, đang hỏi ship phương án 1: Legion 5 2024 Y7000 (SKU 2360, 28.160.000đ).\n"
         "Hình thức nhận: Ship COD đồng kiểm về Hải Phòng, cần quay video test ngoại hình & pin thực tế trước khi đóng gói."
     )
 
@@ -143,7 +143,7 @@ def test_multi_turn_autonomous_thinking_and_self_updating_living_context(
             payload = {
                 "deep_thinking": "Khách quay lại nhắn rất ngắn nhưng nhờ ngữ cảnh sống mình hiểu ngay phương án 1 là SKU 2360 ship Hải Phòng.",
                 "updated_customer_context": turn2_ctx,
-                "reply_text": "Dạ vâng anh Long! Em giữ ngay chiếc Legion 5 2024 Y7000 (phương án 1) cho anh và quay video test kỹ trước khi ship COD đồng kiểm về Hải Phòng nhé ạ!",
+                "reply_text": "Dạ vâng anh Long! Em kiểm tra lại chiếc Legion 5 2024 Y7000 (phương án 1) cho anh và quay video test kỹ trước khi ship COD đồng kiểm về Hải Phòng nhé ạ!",
                 "referenced_skus": ["2360"],
                 "need_handoff": False,
                 "handoff_reason": None,
@@ -205,7 +205,7 @@ def test_multi_turn_autonomous_thinking_and_self_updating_living_context(
             channel_type=ChannelType.FANPAGE.value,
             external_msg_id="ext_deep_1",
             sender_origin=SenderOrigin.CUSTOMER.value,
-            content_text="Tầm 25tr anh thích Y7000 2024, làm CAD với game có ổn ko em?",
+            content_text="Tầm 25tr anh thích Y7000 2024, so sánh với Y7000P 2022 giúp anh để làm CAD và chơi game.",
             created_at=now,
         )
     )
@@ -230,7 +230,7 @@ def test_multi_turn_autonomous_thinking_and_self_updating_living_context(
         expected_handoff_v=conv.handoff_version,
         expected_context_v=conv.context_version,
         expected_policy_v=adapter.policy_version,
-        payload_json=json.dumps({"customer_text": "Tầm 25tr anh thích Y7000 2024, làm CAD với game có ổn ko em?"}, ensure_ascii=False),
+        payload_json=json.dumps({"customer_text": "Tầm 25tr anh thích Y7000 2024, so sánh với Y7000P 2022 giúp anh để làm CAD và chơi game."}, ensure_ascii=False),
         created_at=now,
     )
     db_session.add(t1)
@@ -267,7 +267,7 @@ def test_multi_turn_autonomous_thinking_and_self_updating_living_context(
             channel_type=ChannelType.FANPAGE.value,
             external_msg_id="ext_deep_2",
             sender_origin=SenderOrigin.CUSTOMER.value,
-            content_text="thế chốt phương án 1 ship về Hải Phòng giúp anh",
+            content_text="phương án 1 ship về Hải Phòng được không em",
             created_at=now + timedelta(hours=2),
         )
     )
@@ -283,7 +283,7 @@ def test_multi_turn_autonomous_thinking_and_self_updating_living_context(
         expected_handoff_v=conv.handoff_version,
         expected_context_v=conv.context_version,
         expected_policy_v=adapter.policy_version,
-        payload_json=json.dumps({"customer_text": "thế chốt phương án 1 ship về Hải Phòng giúp anh"}, ensure_ascii=False),
+        payload_json=json.dumps({"customer_text": "phương án 1 ship về Hải Phòng được không em"}, ensure_ascii=False),
         created_at=now + timedelta(hours=2),
     )
     db_session.add(t2)
@@ -301,7 +301,7 @@ def test_multi_turn_autonomous_thinking_and_self_updating_living_context(
     # Turn 2 evolved living context into Turn 2's updated_customer_context while still keeping owner note
     prof_after_t2 = get_customer_profile_context(db_session, conv.id)
     assert "Khách VIP giới thiệu từ anh Minh Hà Nội." in prof_after_t2
-    assert "đã CHỐT phương án 1" in prof_after_t2
+    assert "đang hỏi ship phương án 1" in prof_after_t2
 
 
 def test_messenger_ai_consultant_uses_autonomous_brain_and_updates_context(
@@ -324,7 +324,7 @@ def test_messenger_ai_consultant_uses_autonomous_brain_and_updates_context(
                                 {
                                     "deep_thinking": "Khách hỏi ThinkPad X1 sắp về nên báo đúng thông số SAP_VE để giữ khách.",
                                     "updated_customer_context": "Khách quan tâm ThinkPad X1 Carbon Gen 11 (SAP_VE SKU 3100).",
-                                    "reply_text": "Dạ mẫu ThinkPad X1 Carbon Gen 11 bên em đang về lô mới giá dự kiến 21.500.000đ ạ!",
+                                    "reply_text": "Dạ mẫu ThinkPad X1 Carbon Gen 11 bên em đang về lô mới, em sẽ xác nhận lại giá khi có hàng ạ!",
                                     "referenced_skus": ["3100"],
                                     "need_handoff": False,
                                     "handoff_reason": None,
@@ -378,3 +378,36 @@ def test_messenger_ai_consultant_uses_autonomous_brain_and_updates_context(
     prof_txt = get_customer_profile_context(db_session, conv.id)
     assert "Khách quan tâm ThinkPad X1 Carbon Gen 11 (SAP_VE SKU 3100)." in prof_txt
     assert "báo đúng thông số SAP_VE để giữ khách" in prof_txt
+
+@pytest.mark.parametrize(
+    ("request_text", "reply", "skus", "route"),
+    [
+        ("Y7000 2024", "Y7000 2024 hoặc Y7000P 2022", ["2360", "2136"], "blocked"),
+        ("Chốt phương án 1", "Em giữ ngay chiếc Y7000 2024", ["2360"], "blocked"),
+        ("Shop có X1 Carbon Gen 11 sắp về ko?", "Giá dự kiến 21.500.000đ", ["3100"], "blocked"),
+        ("Tầm 25tr", "Ngân sách anh bao nhiêu?", [], "draft"),
+        ("Còn không?", "Dạ có sẵn Y7000 2024 giá 28.160.000đ", ["2360"], "auto"),
+    ],
+)
+def test_v35_provider_routing(db_session, tmp_path, monkeypatch, request_text, reply, skus, route):
+    """A provider cannot approve its own incorrect offer or purchase commitment."""
+    adapter = _build_catalog(tmp_path)
+    monkeypatch.setattr(settings, "ai_provider_mode", "direct_9router")
+    monkeypatch.setattr(settings, "ninerouter_api_key", "nr_test_key")
+    monkeypatch.setattr(settings, "ninerouter_select_model", "citilap-pool")
+    data = json.dumps({"reply_text": reply, "referenced_skus": skus, "need_handoff": False})
+
+    def provider(req):
+        return httpx.Response(200, json={"id": "qa", "choices": [{"message": {"content": data}}]})
+
+    monkeypatch.setattr(StatelessAIOrchestrator, "_make_http_client",
+                        lambda self: httpx.Client(transport=httpx.MockTransport(provider)))
+    ok, output, reason = StatelessAIOrchestrator().execute_autonomous_chat_reply(
+        db_session, account_id="acc_sale_1", entity_id="qa", persona_id="sale_1",
+        customer_text=request_text, catalog_adapter=adapter,
+    )
+    if route == "blocked":
+        assert not ok and output is None and reason.startswith("BLOCKED_")
+    else:
+        assert ok and output["quality"]["route"] == route
+        assert output["draft_only"] is (route == "draft")

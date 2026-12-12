@@ -114,6 +114,11 @@ def schedule_followups_for_conversation(
     if conv.lead_outcome in ("WON", "LOST"):
         db.rollback()
         return []
+    from app.autosale.inbox_pro import customer_sales_facts
+
+    if customer_sales_facts(db, conv.id).get("opt_out"):
+        db.rollback()
+        return []
     if (conv.external_thread_id or "").startswith(("draft_post:", "proactive_")):
         db.rollback()
         return []
@@ -367,6 +372,11 @@ def process_due_followups(
                 )
                 .scalar_one_or_none()
             )
+            from app.autosale.inbox_pro import customer_sales_facts
+
+            if conv is not None and customer_sales_facts(db, conv.id).get("opt_out"):
+                cancel_followups_for_conversation(db, conversation_id=conv.id, reason="CUSTOMER_OPT_OUT")
+                continue
             if catalog_stale and conv is not None and conv.lead_outcome not in ("WON", "LOST"):
                 db.rollback()
                 blocked.append(

@@ -1653,6 +1653,10 @@ def humanize_ai_failure_reason(raw_error: str) -> str:
     """Translate internal AI failure/handoff codes into clear operator-facing Vietnamese status."""
     raw = (raw_error or "").strip()
     upper = raw.upper()
+    if "BLOCKED_SALES_REVIEW:" in upper:
+        return "Cần Sale xử lý · " + raw.split("BLOCKED_SALES_REVIEW:", 1)[-1][:160]
+    if "BRAIN_DRAFT_REVIEW" in upper:
+        return "AI đã lưu nháp. Sale cần kiểm tra trước khi gửi."
     if "BLOCKED_HALLUCINATED_PRICE" in upper:
         return "Chưa gửi · Không xác minh được giá AI nêu. Sale cần đối chiếu giá kho."
     if "BLOCKED_MODEL_MISMATCH" in upper:
@@ -1884,6 +1888,22 @@ def trigger_ai_for_inbound_conversation(
     clean_text = (customer_text or "").strip()
     if not clean_text:
         return {"ok": False, "action": "SKIPPED_EMPTY_TEXT"}
+
+    from app.brain.sales_brain import remembers_stop
+
+    if remembers_stop(clean_text):
+        from app.autosale.followups import cancel_followups_for_conversation
+
+        cancel_followups_for_conversation(db, conversation_id=conv.id, reason="CUSTOMER_OPT_OUT", commit=False)
+        if conv.handoff_state in (HandoffState.AI_AUTO.value, HandoffState.AI_DRAFT.value):
+            conv.handoff_state = HandoffState.WAITING_HUMAN.value
+            conv.handoff_version = (conv.handoff_version or 0) + 1
+            clear_conversation_ai_draft(db, conv.id, commit=False)
+        if commit:
+            db.commit()
+        else:
+            db.flush()
+        return {"ok": False, "action": "SKIPPED_CUSTOMER_OPT_OUT"}
 
     if conv.handoff_state == HandoffState.AI_AUTO.value:
         if is_conversation_human_yielding(db, conv.id):
@@ -2489,6 +2509,44 @@ def get_customer_profile_for_inbox(db: Session, conversation_id: str) -> dict[st
     }
 
 
+def customer_sales_facts(db: Session, conversation_id: str) -> dict[str, Any]:
+    """Rebuild across sessions from customer-authored messages only, without a second PII store."""
+    from app.brain.sales_brain import memory
+
+    turns = db.execute(
+        select(Message.content_text)
+        .where(Message.conversation_id == conversation_id, Message.sender_origin == SenderOrigin.CUSTOMER.value)
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .limit(120)
+    ).scalars().all()
+    return memory([text or "" for text in reversed(turns)])
+
+
+def hold_brain_draft(
+    db: Session, conv: Conversation, result: dict[str, Any],
+    expected_cv: int | None, expected_hv: int | None,
+) -> bool:
+    """Lock and verify context after generation. Never send or overwrite a human takeover."""
+    current = db.execute(
+        select(Conversation).where(Conversation.id == conv.id).with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if (current is None or current.handoff_state != HandoffState.AI_AUTO.value
+            or current.context_version != expected_cv or current.handoff_version != expected_hv):
+        return False
+    current.handoff_state = HandoffState.WAITING_HUMAN.value
+    current.handoff_version = (current.handoff_version or 0) + 1
+    save_conversation_ai_draft(db, current.id, draft_text=result["reply_text"], context_version=expected_cv)
+    mark_conversation_unread(db, current.id, increment=False, manual=True)
+    from app.brain.customer_profiles import record_ai_consultation_thought
+
+    record_ai_consultation_thought(
+        db, conversation_id=current.id, paused_reason=result["quality"]["summary"],
+        thought_summary=result["quality"]["summary"], commit=False,
+    )
+    return True
+
+
 def build_living_customer_memory(db: Session, conv: Conversation) -> dict[str, Any]:
     """Return full living conversation memory (`CustomerProfile` + metadata) for autonomous AI chat."""
     from app.brain.customer_profiles import get_customer_profile_context
@@ -2500,6 +2558,7 @@ def build_living_customer_memory(db: Session, conv: Conversation) -> dict[str, A
         "source_tag": conv.source_tag or "",
         "lead_outcome": conv.lead_outcome or "OPEN",
         "order_code": conv.order_code or "",
+        "sales_facts": customer_sales_facts(db, conv.id),
         "living_conversation_context": get_customer_profile_context(db, conv.id)[:4200],
     }
 

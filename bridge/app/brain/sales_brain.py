@@ -1,0 +1,305 @@
+"""Sales Brain V3.1–3.5. Pure, offline policy shared by inbox chat providers."""
+from __future__ import annotations
+
+import re
+import unicodedata
+from typing import Any
+
+Record = dict[str, Any]
+
+
+def fold(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFD", text.lower().replace("đ", "d"))
+                   if not unicodedata.combining(c))
+
+
+PRODUCT = re.compile(
+    r"(?<!\w)(?:[yr][ -]?[79]000p?|(?:thinkpad\s+)?(?:x1\s+carbon|[txple]\d{2,3}s?)"
+    r"|legion\s+(?:slim\s+)?[57](?:\s+pro)?|(?:rog\s+)?(?:zephyrus|strix)\s+[gm]\d{2}"
+    r"|nitro\s+[5v]|latitude\s+\d{4}|precision\s+\d{4}|xps\s+\d{2}|loq\s+\d{2})(?!\w)"
+    r"(?:[ /(-]+(20[12]\d|gen\s*\d{1,2})\b)?"
+)
+MONEY = re.compile(
+    r"(?<![\w.,])(\d{1,3})(?:[.,](\d{1,3}))?\s*(?:trieu|tr|cu)(\d{1,2})?(?!\w)"
+    r"|(?<![\d.,])([1-9]\d{0,2}(?:[.,]\d{3}){2}|[1-9]\d{6,8})\s*(?:vnd|d|dong)?(?!\w)"
+)
+STOP = r"\b(?:dung|khong|ko|k|ngung|thoi) (?:can )?(?:nhan|goi|lien he|tu van|lam phien|gui tin)(?: lai| nua| them)?\b|huy nhan tin"
+PLAYBOOK = {
+    "stop": "Ngừng liên hệ. Không gửi tin bán hàng.",
+    "human": "Để nhân viên tiếp nhận, không tự trả lời.",
+    "service": "Ưu tiên hỗ trợ sau mua. Hỏi triệu chứng hoặc mã đơn nếu còn thiếu, không bán thêm.",
+    "close": "Xác nhận đúng máy và cách nhận. Để Sale xác nhận cọc, tài khoản và giữ hàng.",
+    "visit": "Trả lời địa chỉ hoặc giờ mở cửa từ chính sách rồi hỏi thời gian khách thuận tiện.",
+    "compare": "So sánh cùng cấu hình và tình trạng. Chỉ ra một đánh đổi gắn với tác vụ khách nêu.",
+    "trust": "Đưa bằng chứng cụ thể. Không khẳng định zin, pin hay lịch sử sửa khi chưa kiểm tra.",
+    "price_objection": "Ghi nhận chênh lệch, so cùng cấu hình và bảo hành. Không tự hứa giảm giá.",
+    "pause": "Tôn trọng thời gian cân nhắc. Không thúc cọc, tạo khan hiếm hay ép trả lời.",
+    "delivery": "Giải đáp giao nhận từ chính sách. Chỉ hỏi khu vực nếu cần.",
+    "finance": "Dùng công cụ trả góp. Không tự tính tiền hàng tháng hoặc tự hứa duyệt hồ sơ.",
+    "price": "Trả lời giá đúng SKU trước. Không vòng vo hoặc hỏi lại ngân sách.",
+    "stock": "Xác minh đúng mã và đời trước. Phân biệt còn, sắp về và chưa xác minh.",
+    "consult": "Đáp ý chính trước, hỏi tối đa một điều còn thiếu có thể thay đổi lựa chọn.",
+}
+INTENTS = (
+    ("stop", STOP), ("human", r"gap (?:nguoi that|quan ly|nhan vien)|noi chuyen voi sale"),
+    ("service", r"bao hanh may da mua|may (?:bi|loi)|doi tra|khieu nai|da mua"),
+    ("pause", r"suy nghi|can nhac|de (?:minh|anh|em) xem|chua chot|chua mua"),
+    ("close", r"\b(?:chot (?:nhe|don|luon|phuong an|con|may)|gui (?:stk|qr)|muon coc|dat coc luon|lay con nay)\b"),
+    ("trust", r"\b(?:zin|sua main|sua chua|chai pin|thay man|test may|may dung|video|anh that)\b"),
+    ("price_objection", r"mac qua|dat qua|gia (?:hoi )?cao|re hon|bot (?:di|duoc)|fix|giam gia|ben khac"),
+    ("compare", r"so sanh|khac nhau|nen chon|hon con"),
+    ("visit", r"dia chi|qua (?:shop|xem|test)|may gio|mo cua"),
+    ("finance", r"tra gop|tra truoc"), ("delivery", r"\b(?:ship|cod|giao hang)\b"),
+    ("price", r"\bgia\b|bao nhieu|bao tien|nhieu tien"),
+    ("stock", r"\bcon (?:ko|khong|k|hang|may|chiec|ma)|san hang|co san|khi nao ve"),
+)
+NEEDS = {
+    "gaming": (r"choi game|gaming|valorant|lien minh|pubg", r"\b(?:rtx|gtx|legion|rog|nitro|loq)"),
+    "design": (r"do hoa|revit|autocad|photoshop|render|premiere", r"rtx|quadro|precision|zbook"),
+    "portable": (r"mong nhe|di chuyen|mang di", r"carbon|ultra|xps|swift|gram"),
+    "office": (r"van phong|excel|ke toan|hoc tap", r"thinkpad|latitude|elitebook|vivobook"),
+}
+
+
+def money_hits(text: str) -> list[tuple[int, int]]:
+    result = []
+    for match in MONEY.finditer(text):
+        whole, decimal, tail, full = match.groups()
+        amount = int(re.sub(r"\D", "", full)) if full else (
+            int(whole) * 1_000_000 + int((decimal or tail or "").ljust(6, "0"))
+        )
+        if 1_000_000 <= amount <= 300_000_000:
+            result.append((match.start(), amount))
+    return result
+
+
+def products(text: str) -> list[str]:
+    found = []
+    for m in PRODUCT.finditer(text):
+        code = re.sub(r"^thinkpad\s+", "", m[0])
+        code = re.sub(r"^([ry])[ -]", r"\1", code)
+        before = re.search(r"\b(20[12]\d)[ (/-]+$", text[:m.start()])
+        if before and not m[1]:
+            code += " " + before[1]
+        found.append(re.sub(r"[ (/\-]+", " ", code).replace("gen ", "gen"))
+    # The specific Legion code has priority over the family printed before it.
+    if any(re.match(r"[ry][79]000", code) for code in found):
+        found = [code for code in found if not code.startswith("legion ")]
+    return list(dict.fromkeys(found))
+
+
+def remembers_stop(text: str) -> bool:
+    return bool(re.search(STOP, fold(text)))
+
+
+def memory(turns: list[str], prior: Record | None = None) -> Record:
+    """Reduce customer turns oldest first. Persist no raw conversation or contact data."""
+    state = dict(prior or {})
+    for raw in turns:
+        t = fold(raw).strip()
+        if not t:
+            continue
+        if remembers_stop(raw):
+            state["opt_out"] = True
+        elif re.search(r"cho phep lien he lai|dong y nhan tin|tiep tuc tu van", t):
+            state["opt_out"] = False
+        codes = products(t)
+        if re.search(r"khong (?:lay|thich|chon|can)|bo qua", t) and codes:
+            rejected = products(re.split(r"[,;]|(?:doi|chuyen) sang|thay vao do", t)[0])
+            state["rejected"] = list(dict.fromkeys(rejected + state.get("rejected", [])))[:8]
+        if re.search(r"ben khac|gia (?:hoi )?cao|re hon|mac qua|dat qua", t):
+            state["last_concern"] = "Giá hoặc so sánh nơi bán"
+        elif re.search(r"zin|chai pin|sua chua|sua main|video test", t):
+            state["last_concern"] = "Cần bằng chứng về tình trạng"
+        if re.search(r"gui (?:anh|video)|xem (?:anh|video)|quay (?:may|video)", t):
+            state["last_request"] = "Ảnh hoặc video thực tế"
+        if re.search(r"da (?:nhan|xem) (?:anh|video)", t):
+            state.pop("last_request", None)
+        if codes and re.search(r"khong (?:lay|thich|chon|can)|bo qua|doi sang|chuyen sang", t):
+            clauses = re.split(r"[,;]|(?:doi|chuyen) sang|thay vao do", t)
+            codes = products(clauses[-1]) if len(clauses) > 1 else []
+            state.pop("models", None)
+        if re.search(r"mau khac|may khac|con khac|khong can dung ma", t):
+            state.pop("models", None)
+        elif codes:
+            old = state.get("models", [])
+            if len(old) == len(codes) == 1 and old[0].startswith(codes[0] + " "):
+                codes = old
+            state["models"] = codes[:3]
+            if "rejected" in state:
+                state["rejected"] = [code for code in state["rejected"] if code not in codes]
+        elif (edition := re.search(r"\b(?:doi|ban|nam) (20[12]\d)\b", t)) and len(state.get("models", [])) == 1:
+            state["models"] = [re.sub(r" 20[12]\d$", "", state["models"][0]) + " " + edition[1]]
+        if re.search(r"khong (?:con )?gioi han|bo gioi han|thoai mai ngan sach", t):
+            state.pop("ceiling", None)
+        for pos, amount in money_hits(t):
+            prefix = re.split(r"[,;!?]|\bnhung\b", t[:pos])[-1].strip()
+            if re.search(r"ben khac|shop khac|bao gia|gia ban|tra truoc|dat coc|giam|chenh|ban lai|thu cu", prefix):
+                continue
+            strict = re.search(r"toi da|khong (?:qua|vuot)|kich tran|cao nhat|duoi|het muc|chi co", prefix)
+            if strict:
+                state["ceiling"] = amount - (1 if prefix.endswith("duoi") else 0)
+                if state.get("target", 0) > state["ceiling"]:
+                    state.pop("target", None)
+            elif (not prefix and not re.search(r"\?|duoc khong|duoc ko|fix", t)) or re.search(
+                r"\b(?:tam|khoang|ngan sach|co the len|nang len|du tinh|quanh|budget|co the chi)\b", prefix
+            ):
+                state["target"] = amount
+                if amount > state.get("ceiling", amount) and re.search(r"nang len|co the len", prefix):
+                    state.pop("ceiling", None)
+        needs = [name for name, (pattern, _) in NEEDS.items() if re.search(pattern, t)]
+        if needs:
+            state["needs"] = needs
+        if re.search(r"khong (?:can )?choi game", t):
+            state["needs"] = [n for n in state.get("needs", []) if n != "gaming"]
+        if re.search(r"\b(?:tgp|tdp|cuda|srgb|dci-p3|fps|vram)\b", t):
+            state["technical"] = True
+    return state
+
+
+def compatible(wanted: list[str], name: str) -> bool:
+    if not wanted:
+        return True
+    actual = products(fold(name))
+    return any(a == w or a.startswith(w + " ") for a in actual for w in wanted)
+
+
+def plan(state: Record, latest: str, stock: list[Record], outcome: str = "") -> Record:
+    t = fold(latest)
+    intent = next((i for i, pat in INTENTS if re.search(pat, t)), "consult")
+    if state.get("opt_out"):
+        intent = "stop"
+    elif outcome == "WON" and intent == "consult":
+        intent = "service"
+    if intent == "consult" and state.get("models") and re.search(r"con (?:do|nay|hom truoc)|con ko", t):
+        intent = "stock"
+    style = "technical" if state.get("technical") else "simple"
+    candidates = []
+    for item in stock:
+        price = int(item.get("price_vnd") or 0)
+        if not price or price > state.get("ceiling", price) or not compatible(state.get("models", []), item["model"]):
+            continue
+        if state.get("rejected") and compatible(state["rejected"], item["model"]):
+            continue
+        desc = fold(item["model"] + " " + str(item.get("specs") or ""))
+        fit = [n for n in state.get("needs", []) if n in NEEDS and re.search(NEEDS[n][1], desc)]
+        target = state.get("target") or state.get("ceiling")
+        gap = price - target if target else 0
+        # Prioritize use-case fit then distance to target, penalizing overruns.
+        rank = (len(fit), -(abs(gap) + max(0, gap)), -price)
+        candidates.append((rank, {"sku": item["sku"], "fits": fit, "delta_vnd": gap if target else None}))
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    stage = {
+        "stop": "Dừng liên hệ", "human": "Chuyển Sale", "close": "Xác nhận mua",
+        "visit": "Hẹn xem", "service": "Hỗ trợ sau mua", "price_objection": "Gỡ vướng giá",
+        "pause": "Cân nhắc", "trust": "Xác minh chất lượng", "compare": "So sánh",
+        "price": "Báo giá", "stock": "Kiểm tra hàng",
+    }.get(intent, "Tư vấn mẫu đã chọn" if state.get("models") else "Khảo sát nhu cầu")
+    return {
+        "stage": stage, "facts": state, "intent_hint": intent, "next_step": PLAYBOOK[intent],
+        "style": style, "brief": len(t.split()) <= 12,
+        "shortlist": [item for _, item in candidates[:3]],
+    }
+
+
+def review(context: Record, reply: str, items: list[Record]) -> Record:
+    """Deterministic quality checks. Never override the catalog or dispatch gates."""
+    facts, intent = context["facts"], context["intent_hint"]
+    text = fold(reply)
+    hard = []
+    scores = dict(intent=20, product=20, price=20, memory=15, style=10, concern=10, next_step=5)
+    reasons = []
+    if intent in ("stop", "human", "close"):
+        hard.append(PLAYBOOK[intent])
+    names = [str(it.get("model_name") or it.get("model") or "") for it in items]
+    if any(not compatible(facts.get("models", []), name) for name in names):
+        hard.append("Mẫu hoặc đời máy khác yêu cầu")
+    if facts.get("rejected") and any(compatible(facts["rejected"], name) for name in names):
+        hard.append("Khách đã từ chối mẫu này")
+    if names and any(not any(compatible([model], name) for name in names) for model in products(text)):
+        hard.append("Mã máy trong câu trả lời khác SKU")
+    if not names and facts.get("models") and any(
+        not any(compatible([code], wanted) or compatible([wanted], code) for wanted in facts["models"])
+        for code in products(text)
+    ):
+        hard.append("Nhắc sai mẫu khách hỏi")
+    if any(int(it.get("price_vnd") or 0) > facts.get("ceiling", 10**12) for it in items):
+        hard.append("Vượt mức tối đa khách xác nhận")
+    if names or re.search(r"\b(?:rtx|gtx|[ir][3579][- ]?\d{4}|\d{2,3}\s*hz)", text):
+        source = fold(" ".join(
+            f"{name} {it.get('specs_summary', '')}" for name, it in zip(names, items)
+        ))
+        spec_pattern = r"\b(?:(?:rtx|gtx)\s*\d{4}(?:\s*ti)?|(?:i[3579]|r[3579])[- ]?\d{4,5}[a-z]{0,3}|\d{2,3}\s*hz)\b"
+        def normalize(token: str) -> str:
+            return re.sub(r"[ -]", "", token)
+
+        verified = {normalize(spec) for spec in re.findall(spec_pattern, source)}
+        # CitiLap CSV shorthand, e.g. i7-13650HX/24/512/4060/FHD 144Hz.
+        for gpu in re.findall(r"(?:^|/)\s*([2345]0[56789]0(?:ti)?)\s*(?=/|$)", source):
+            verified.add("rtx" + gpu)
+        if any(normalize(spec) not in verified for spec in re.findall(spec_pattern, text)):
+            hard.append("Cấu hình không khớp SKU")
+    if re.search(r"\b(?:con hang|san hang|dang san|co san|dang con may|con san)\b", text) and (
+        not items or any(it.get("status", "CON_HANG") != "CON_HANG" for it in items)
+    ):
+        hard.append("Không có SKU xác nhận tồn kho")
+    if re.search(r"\b(?:zin\s*100(?=\s*%)|100%\s*zin|nguyen zin|chua (?:tung )?sua|chua qua sua|bao zin|cam ket zin|bao hanh tron doi)\b", text):
+        hard.append("Cần Sale xác minh tình trạng hoặc cam kết")
+    if re.search(r"\b(?:stk|chuyen khoan vao|chuyen coc|gui coc|giu ngay|da giu may)\b", text):
+        hard.append("Cần Sale xác nhận thanh toán")
+    if re.search(r"\b(?:chac chan duyet|dam bao duyet|chi con duy nhat|sap het hang)\b", text):
+        hard.append("Cam kết hoặc khan hiếm chưa xác minh")
+    if re.search(r"\b(?:bao hanh|bao test)\s+\d+\s*(?:ngay|thang|nam)", text):
+        policy = " ".join(fold(str(it.get("warranty_note", ""))) for it in items)
+        claims = re.findall(r"\b(?:bao hanh|bao test)\s+(\d+\s*(?:ngay|thang|nam))", text)
+        if any(not re.search(r"\b" + re.escape(claim) + r"\b", policy) for claim in claims):
+            hard.append("Thời hạn bảo hành chưa xác nhận")
+    for hours in re.findall(r"\bpin.{0,20}?(\d+(?:[.,]\d+)?)\s*(?:gio|tieng|h)\b", text):
+        evidence = r"(?<![\d.,])" + re.escape(hours) + r"\s*(?:gio|tieng|h)\b"
+        if not items or not all(re.search(evidence, fold(str(it.get("battery_test") or ""))) for it in items):
+            hard.append("Chưa có kết quả test pin phù hợp")
+    if intent == "stock" and not items and re.search(r"het hang|khong con|het may", text):
+        hard.append("Không suy ra hết hàng khi chưa xác minh kho")
+    if len(items) == 1 and intent == "price":
+        quoted = [v for _, v in money_hits(text)]
+        if quoted and int(items[0].get("price_vnd") or 0) not in quoted:
+            hard.append("Giá báo chưa trùng giá SKU")
+    if intent == "price" and not items and money_hits(text):
+        hard.append("Chưa có SKU xác nhận báo giá")
+    if intent == "price" and not money_hits(text):
+        scores["intent"] = 0
+        reasons.append("Chưa trả lời giá")
+    if (facts.get("target") or facts.get("ceiling")) and re.search(
+        r"(?:ngan sach|tam tien|du tinh|tam gia|chi khoang).{0,28}(?:bao nhieu|may tr|nhieu tien)", text
+    ):
+        scores["memory"] = 0
+        reasons.append("Hỏi lại ngân sách đã biết")
+    if (context["brief"] and len(reply) > 360) or len(reply) > 680 or reply.count("?") > 1:
+        scores["style"] = 0
+        reasons.append("Dài hoặc nhiều câu hỏi")
+    if len(items) > 3:
+        scores["product"] = 5
+        reasons.append("Quá nhiều lựa chọn")
+    if intent == "trust" and not re.search(r"kiem tra|video|test|anh thuc|xac minh|ky thuat", text):
+        scores["concern"] = 0
+        reasons.append("Chưa nêu cách kiểm chứng")
+    if intent == "pause" and re.search(r"chot|dat coc|giu may|mua ngay", text):
+        scores["concern"] = 0
+        scores["next_step"] = 0
+        reasons.append("Đang thúc mua khi khách muốn cân nhắc")
+    if intent == "price_objection" and re.search(r"giam cho|bot cho|fix con|tang them", text):
+        hard.append("Ưu đãi chưa được xác nhận")
+    if intent in ("visit", "delivery") and not re.search(
+        r"dia chi|duong|pho|quan|shop|ship|giao|cod|showroom|cua hang", text
+    ):
+        scores["intent"] = 0
+        reasons.append("Chưa giải đáp địa chỉ hoặc giao nhận")
+    if intent in ("service", "finance", "trust") and not hard:
+        scores["product"] = min(scores["product"], 5)
+        reasons.append("Sale kiểm tra trước khi gửi")
+    if hard:
+        scores = {key: 0 for key in scores}
+    score = sum(scores.values())
+    route = "handoff" if score < 75 else "draft" if score < 90 else "auto"
+    summary = f"{score}/100 · {context['stage']} · " + " · ".join(hard or reasons or [context["next_step"]])
+    return {"score": score, "route": route, "criteria": scores, "summary": summary}

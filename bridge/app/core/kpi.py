@@ -416,6 +416,7 @@ class MessengerAIConsultant:
         snap_map: dict[str, dict[str, Any]] = {}
 
         if ai_mode in ("direct_9router", "cloud_ai") and hasattr(self.ai, "execute_autonomous_chat_reply"):
+            original_versions = (conv.context_version, conv.handoff_version)
             ok_auto, auto_out, auto_info = self.ai.execute_autonomous_chat_reply(
                 session,
                 account_id=acc.id,
@@ -426,6 +427,10 @@ class MessengerAIConsultant:
                 conversation_history=history_turns,
                 customer_memory=customer_mem,
             )
+            session.refresh(conv, with_for_update=True)
+            if ((conv.context_version, conv.handoff_version) != original_versions
+                    or conv.handoff_state in (HandoffState.HUMAN_ACTIVE.value, HandoffState.WAITING_HUMAN.value)):
+                return {"action": "STALE_CONTEXT", "task_id": None}
             if not ok_auto or not auto_out:
                 try:
                     record_ai_consultation_thought(
@@ -476,6 +481,14 @@ class MessengerAIConsultant:
                     "reason": auto_out.get("handoff_reason"),
                     "task_id": None,
                 }
+
+            if (auto_out.get("draft_only") and conv.handoff_state == HandoffState.AI_AUTO.value
+                    and acc.messenger_mode == MessengerMode.AI_AUTO.value):
+                from app.autosale.inbox_pro import hold_brain_draft
+
+                held = hold_brain_draft(session, conv, auto_out, *original_versions)
+                session.commit()
+                return {"action": "BRAIN_DRAFT_REVIEW" if held else "STALE_CONTEXT", "task_id": None}
 
             rendered_text = str(auto_out["reply_text"])
             ref_skus = list(auto_out.get("referenced_skus") or [])

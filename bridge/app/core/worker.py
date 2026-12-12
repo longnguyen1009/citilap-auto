@@ -756,6 +756,16 @@ class AccountWorkerOrchestrator:
                 except Exception as exc:
                     ok_auto, auto_out, auto_info = False, None, f"PROVIDER_EXCEPTION:{type(exc).__name__}"
 
+                if ok_auto and auto_out and auto_out.get("draft_only"):
+                    from app.autosale.inbox_pro import hold_brain_draft
+
+                    held = conv is not None and hold_brain_draft(
+                        session, conv, auto_out, task.expected_context_v, task.expected_handoff_v
+                    )
+                    task.status = TaskStatus.CANCELLED_STALE.value
+                    task.error_message = "BRAIN_DRAFT_REVIEW" if held else "HANDOFF_NO_LONGER_AI_AUTO"
+                    session.commit()
+                    return False, task.error_message
                 if ok_auto and auto_out and auto_out.get("need_handoff") is True:
                     handoff_txt = str(auto_out.get("handoff_reason") or "").strip() or "AI đề xuất Sale trực tiếp hỗ trợ khách"
                     payload["_ai_thought_summary"] = str(auto_out.get("deep_thinking") or auto_out.get("ai_thought_summary") or "").strip()

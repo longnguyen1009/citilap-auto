@@ -35,7 +35,6 @@ _HIDDEN_RE = re.compile("[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _MD_FENCE_RE = re.compile(r"^\s*```[a-zA-Z]*\s*\n|\n\s*```\s*$")
 _NO_CHANGE_RE = re.compile(r"^\W*" + NO_CHANGE + r"\W*$", re.I)
-_BUDGET_RE = re.compile(r"(\d{1,2}(?:[.,]\d)?)\s*(?:tr|triệu|trieu|củ|cu)\b", re.IGNORECASE)
 
 
 def clean_profile_text(text: str | None, limit: int = MAX_PROFILE_CHARS) -> str:
@@ -171,8 +170,9 @@ def _extract_deterministic_profile(
                 if sku not in quoted_skus:
                     quoted_skus.append(sku)
 
-    budgets = _BUDGET_RE.findall(combined)
-    budget_str = f"tầm {budgets[-1]} triệu (khách nêu)" if budgets else ""
+    from app.brain.sales_brain import memory
+
+    facts = memory([m.content_text or "" for m in cust_msgs])
 
     concern_rules: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("Quan tâm thời lượng pin", ("pin", "chai", "mấy tiếng")),
@@ -198,8 +198,14 @@ def _extract_deterministic_profile(
         lines.append(f"Nhu cầu quan tâm: {', '.join(needs)}")
     if brands:
         lines.append(f"Dòng máy nhắc tới: {', '.join(brands)}")
-    if budget_str:
-        lines.append(f"Ngân sách dự kiến: {budget_str}")
+    if facts.get("models"):
+        lines.append("Mẫu khách nhắc gần đây: " + ", ".join(facts["models"]).upper())
+    if facts.get("target"):
+        lines.append(f"Ngân sách dự kiến: {facts['target'] / 1_000_000:g} triệu (khách nêu)")
+    if facts.get("ceiling"):
+        lines.append("Giới hạn ngân sách: " + f"{facts['ceiling']:,}đ".replace(",", "."))
+    if facts.get("opt_out"):
+        lines.append("Khách yêu cầu ngừng liên hệ.")
     if quoted_skus:
         lines.append(f"Mã SKU đã giới thiệu: {', '.join(quoted_skus[:5])}")
     if concerns:
@@ -301,10 +307,11 @@ def refresh_customer_profile(db: Session, *, conversation_id: str) -> dict[str, 
     messages = (
         db.query(Message)
         .filter(Message.conversation_id == conv.id)
-        .order_by(Message.created_at.asc())
+        .order_by(Message.created_at.desc(), Message.id.desc())
         .limit(80)
         .all()
     )
+    messages.reverse()
     if not messages:
         return {"ok": True, "status": "skipped:no_messages", "conversation_id": conv.id}
 
@@ -503,11 +510,12 @@ def record_ai_consultation_thought(
         recent_msgs = (
             db.query(Message)
             .filter(Message.conversation_id == conv.id)
-            .order_by(Message.created_at.asc())
+            .order_by(Message.created_at.desc(), Message.id.desc())
             .limit(40)
             .all()
         )
         if recent_msgs:
+            recent_msgs.reverse()
             base_summary = _extract_deterministic_profile(conv, recent_msgs, "")
 
     vn_now = datetime.now(timezone(timedelta(hours=7)))
@@ -551,7 +559,7 @@ def record_ai_consultation_thought(
         resolved_last_msg_id = (
             db.query(Message.id)
             .filter(Message.conversation_id == conv.id)
-            .order_by(Message.created_at.desc())
+            .order_by(Message.created_at.desc(), Message.id.desc())
             .limit(1)
             .scalar()
         )

@@ -2244,6 +2244,25 @@ class PersonalMessengerAdapter:
                     conversation_history=history_turns or None,
                     customer_memory=cust_mem or None,
                 )
+                if conv is not None:
+                    session.refresh(conv, with_for_update=True)
+                    if (conv.handoff_state != HandoffState.AI_AUTO.value
+                            or (task.expected_context_v is not None and conv.context_version != task.expected_context_v)
+                            or (task.expected_handoff_v is not None and conv.handoff_version != task.expected_handoff_v)):
+                        task.status = TaskStatus.CANCELLED_STALE.value
+                        task.error_message = "STALE_CONTEXT_AFTER_AI"
+                        session.commit()
+                        return False, "STALE_CONTEXT_AFTER_AI"
+                if ok_auto and auto_out and auto_out.get("draft_only"):
+                    from app.autosale.inbox_pro import hold_brain_draft
+
+                    held = conv is not None and hold_brain_draft(
+                        session, conv, auto_out, task.expected_context_v, task.expected_handoff_v
+                    )
+                    task.status = TaskStatus.CANCELLED_STALE.value
+                    task.error_message = "BRAIN_DRAFT_REVIEW" if held else "HANDOFF_NO_LONGER_AI_AUTO"
+                    session.commit()
+                    return False, task.error_message
                 if not ok_auto or not auto_out or auto_out.get("need_handoff") is True:
                     reason_tag = (
                         f"HANDOFF:{auto_out.get('handoff_reason')}"
