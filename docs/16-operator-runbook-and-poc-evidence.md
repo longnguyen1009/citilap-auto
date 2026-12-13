@@ -1,5 +1,7 @@
 # 16 - Sổ Vận Hành Khung (Operator Runbook) & Ma trận Trạng thái Kiểm chứng
 
+> **Cập nhật 13/12/2026** · Đọc [kiểm chứng bản hiện hành](57-upgrade-verification.md) cùng [quyền Inbox](56-inbox-upgrade.md) và [chuyển khách Group](hunting-v4-5.md). Các bằng chứng S0–S8 dưới đây được giữ theo thời điểm kiểm tra. Không dùng chúng để xác nhận V4.5/V5.0 đã qua thử thật.
+
 - **Phiên bản:** v1.1 (Cập nhật tính trung thực bằng chứng theo IMP-05)
 - **Trạng thái:** **In Progress — Offline Prototype Only (Chưa đạt cổng PoC live / Pilot)**
 - **Ngày cập nhật:** 2026-11-21

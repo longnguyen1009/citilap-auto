@@ -1,5 +1,11 @@
 # CitiLap Auto — kế hoạch cải tiến liên tục
 
+## Cập nhật ngày 13/12/2026
+
+Hai phiên Hộp chat và Săn khách đã có mã tới Inbox V5.0 và Săn khách V4.5. Xem [đối chiếu từng mục CI-01–CI-12](55-citilap-auto-roadmap.md), [biên bản kiểm thử](57-upgrade-verification.md) và [lịch sử thực hiện](39-continuous-improvement-progress.md). Các mốc 531 ca đạt, nghiệm thu trước đây và quy tắc điều phối bên dưới thuộc đợt 10/12.
+
+## Kế hoạch gốc
+
 Ngày: 2026-12-10 (UTC+7). Chủ dự án giao Codex lập kế hoạch, giao Antigravity từng việc, chờ hoàn thành, review độc lập rồi giao tiếp. Không cần xác nhận thường lệ.
 
 ## Quy tắc điều phối

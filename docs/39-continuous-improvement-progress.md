@@ -1,5 +1,11 @@
 # Nhật ký phối hợp Codex — Antigravity
 
+## 13/12/2026 · Hai phiên cải tiến trên codex/inbox-upgrade
+
+- [Hộp chat](56-inbox-upgrade.md) có tám commit từ cải tiến tìm kiếm, tư vấn và kiểm tra báo giá đến kiểm soát AI V5.0 theo tài khoản.
+- [Săn khách](55-citilap-auto-roadmap.md) có năm đợt từ V2.0 đến V4.5. [Đợt cuối](hunting-v4-5.md) bổ sung lịch sử nhiều lượt, tư vấn theo kho, chuyển Inbox có xác minh và quản lý cơ hội. Không cần migration mới sau 0016.
+- [Đối chiếu ngoại tuyến](57-upgrade-verification.md) trên cùng môi trường Linux cho kết quả 826 → 836 ca đạt, cùng 15 ID lỗi và 12 ca bỏ qua. 262 ca trọng tâm đạt. Chưa nghiệm thu live hoặc triển khai production. Giữ bằng chứng đợt cũ phía dưới để so sánh theo thời điểm.
+
 ## ACCEPTED CI-04E + bắt đầu CI-04F — Codex
 
 - Review diff với ci04e-baseline: chỉ extended handler app.js + harness send-races; normal submit byte-unchanged, 5 checks cũ giữ nguyên. Whitelist/JSON guard, blocked/failed giữ nháp/banner/media, recorded_only/ignored toast thật, không retry.

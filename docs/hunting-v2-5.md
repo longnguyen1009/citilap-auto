@@ -1,5 +1,7 @@
 # Săn khách V2.0–V2.5
 
+> Tài liệu theo mốc phát triển. Xem [toàn bộ kế hoạch](55-citilap-auto-roadmap.md) và [bản Săn khách V4.5](hunting-v4-5.md) để biết hành vi hiện tại.
+
 ## Bật thử cho một sale
 
 1. Sao lưu dữ liệu rồi nâng cấp Bridge. Nếu quản lý cơ sở dữ liệu bằng Alembic, chạy `uv run alembic upgrade head` trong `bridge`. Bản 0013 tạo bảng `hunt_progress` riêng cho từng cặp tài khoản và nhóm. Khi khởi động, `init_db` cũng tạo bảng này nếu còn thiếu.

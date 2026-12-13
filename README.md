@@ -1,8 +1,17 @@
 # CitiLap Auto — Hệ thống Tìm khách Group, Điều phối 5 Sale & Hộp chat chung
 
+## Bản cập nhật ngày 13/12/2026
+
+**[Kế hoạch và tiến độ CitiLap Auto](docs/55-citilap-auto-roadmap.md)** · Nhánh `codex/inbox-upgrade`
+
+| Phân hệ | Tài liệu hiện hành |
+| --- | --- |
+| Hộp chat V5.0 | [Tư vấn theo kho, quản lý ngữ cảnh và kiểm soát AI từng tài khoản](docs/56-inbox-upgrade.md) |
+| Săn khách V4.5 | [Từ phản hồi Group đến Inbox và phễu CRM](docs/hunting-v4-5.md) |
+| Kiểm thử và triển khai | [Kết quả so với V3.9, các lỗi còn mở và kế hoạch thử thật](docs/57-upgrade-verification.md) |
+
 > [!WARNING]
-> **Trạng thái hiện tại: Offline Prototype — Đang qua rà soát Codex (`docs/17`), CHƯA đạt cổng PoC live / Pilot.**
-> Mã nguồn trong `bridge/` và `infra/` hiện mới dừng ở mức lõi nghiệp vụ + kiểm thử cục bộ trên SQLite/fixture/Fake Transport. Chưa chạy PoC live (72h Group, 48h Messenger/E2EE, 9Router/Chatwoot/Meta thật, tải 5 profile Chrome, hoặc Pilot 30 ngày) và chưa kiểm chứng tranh chấp đồng thời trên PostgreSQL thật. Xem bảng đối chiếu trung thực S0..S8 tại [docs/16-operator-runbook-and-poc-evidence.md](docs/16-operator-runbook-and-poc-evidence.md).
+> Mã đã có trên nhánh phát triển. Chưa xác minh triển khai production. 262 kiểm thử trọng tâm đạt, toàn bộ dự án còn 15 ca lỗi và 12 ca bỏ qua trên Linux. Các số liệu S0–S8 phía dưới mô tả các đợt trước. Xem [runbook](docs/16-operator-runbook-and-poc-evidence.md) trước khi vận hành.
 
 ---
 
@@ -10,7 +19,7 @@
 
 ```text
 citilap-auto/
-├── docs/                                  # Tài liệu thiết kế (00..15), runbook & trạng thái (16), review Codex (17)
+├── docs/                                  # Thiết kế, vận hành, QA, kế hoạch và hồ sơ hai phiên (00–57, hunting-v*)
 ├── infra/
 │   ├── docker-compose.yml                 # PostgreSQL 16 (pgvector), Redis 7, Chatwoot v3.14.0, Cloudflared, Dify v1.0.0
 │   ├── init-db.sql                        # Khởi tạo tách biệt DB/User: chatwoot (cw), dify (df), bridge (br)

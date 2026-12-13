@@ -1,5 +1,7 @@
 # Săn khách · Giai đoạn 3 (V3.0–V3.5)
 
+> Tài liệu theo mốc phát triển. Xem [toàn bộ kế hoạch](55-citilap-auto-roadmap.md) và [bản Săn khách V4.5](hunting-v4-5.md) để biết hành vi hiện tại.
+
 ## Cách vận hành
 
 | Phiên bản | Hành vi |

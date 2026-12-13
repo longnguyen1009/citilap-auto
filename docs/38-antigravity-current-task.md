@@ -1,4 +1,10 @@
-# Task hiện hành — CI-04F
+# Công việc cần xác minh sau hai phiên cải tiến
+
+**13/12/2026** · [Kế hoạch tổng hợp](55-citilap-auto-roadmap.md) · [Kiểm thử và các lỗi còn mở](57-upgrade-verification.md)
+
+Việc ưu tiên tiếp theo là tái hiện bốn ca lỗi CI-04F trong môi trường cách ly. Kiểm tra tham số của hàm khóa và quyền HTTP trước khi đánh giá khả năng định tuyến. Giữ nguyên các rào chắn gửi, không dùng tin thật làm phép thử. Tiếp đó đối chiếu các lỗi còn lại và kiểm tra PostgreSQL trước khi mở rộng. Đây là danh sách đề xuất, chưa có biên nhận đang triển khai.
+
+## Lịch sử giao việc CI-04F
 
 CI04E đã nghiệm thu: root send-races8/state9/R7/polling/draft recovery/JS syntax PASS, normal submit byte-unchanged. Chỉ triển khai docs/52-ci04f-connector-thread-routing.md sau 3 root regressions đỏ. Giữ các UI/backend/root fixes đã nghiệm thu; scope worker + routes_ops + test gọn. Ghi RECEIVED/READY_FOR_REVIEW CI04F docs/39 rồi dừng, không tự nhận direct HTTP guards hay full suite.
 

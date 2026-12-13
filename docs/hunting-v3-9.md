@@ -1,5 +1,7 @@
 # Săn khách V3.6–V3.9 · Chăm sóc sau bình luận
 
+> Tài liệu theo mốc phát triển. Xem [toàn bộ kế hoạch](55-citilap-auto-roadmap.md) và [bản Săn khách V4.5](hunting-v4-5.md) để biết hành vi hiện tại.
+
 | Bản | Thay đổi |
 | --- | --- |
 | V3.6 | Sau khi xác nhận bình luận có ID số trên bài có ID số, tạo ba lượt đọc sau 15 phút, 2 giờ và 24 giờ. Lịch lưu cùng giao dịch hoàn thành tác vụ. |

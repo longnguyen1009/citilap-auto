@@ -1,5 +1,7 @@
 # Săn khách V2.6–V2.9
 
+> Tài liệu theo mốc phát triển. Xem [toàn bộ kế hoạch](55-citilap-auto-roadmap.md) và [bản Săn khách V4.5](hunting-v4-5.md) để biết hành vi hiện tại.
+
 ## Bật thử
 
 Dùng một tài khoản được phép truy cập group, đặt Group ở `SHADOW`, Messenger ở `HUMAN_ONLY` và kiểm tra hàng đợi có sẵn trước khi bật Worker. Xem [hướng dẫn ca làm việc](hunting-v2-5.md). Nếu dùng Alembic, chạy `uv run alembic upgrade head` trong thư mục `bridge`. Bản 0014 tạo bảng `hunt_contexts` theo nhóm và ID bài viết.
