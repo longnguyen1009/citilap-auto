@@ -1288,6 +1288,15 @@ def authorize_dispatch(
         session.rollback()
         return False, "TASK_SCHEDULE_MISSING"
 
+    if task.type == TaskType.GROUP_REPLY_CHECK.value:
+        from app.hunting.care import visit_allowed
+
+        if not visit_allowed(session, task):
+            task.status = TaskStatus.CANCELLED_STALE.value
+            task.error_message = "HUNT_VISIT_OBSOLETE"
+            session.commit()
+            return False, "HUNT_VISIT_OBSOLETE"
+
     # 4. Conversation-scoped AI gate (R3-01, R4-03)
     if task.conversation_id:
         if not conv:
@@ -1526,6 +1535,13 @@ def authorize_dispatch(
         if stable_author_id is None:
             session.rollback()
             return False, "MISSING_STABLE_AUTHOR_ID"
+        from app.hunting.care import stopped
+
+        if stopped(session, stable_author_id):
+            task.status = TaskStatus.CANCELLED_STALE.value
+            task.error_message = "HUNT_DO_NOT_CONTACT"
+            session.commit()
+            return False, "HUNT_DO_NOT_CONTACT"
         _ensure_author_lead_row_exists(
             session,
             author_id=stable_author_id,
@@ -1772,6 +1788,9 @@ def complete_task_dispatch(
         elif post and outcome == TaskStatus.SUCCEEDED and external_msg_id and external_msg_id.isdecimal():
             post.status = "COMMENTED"
             post.external_comment_id = external_msg_id
+            from app.hunting.care import schedule
+
+            schedule(session, post, task.account_id, now)
     session.flush()
 
     if acc and task.type in QUOTA_GOVERNED_TASK_TYPES:
@@ -1830,6 +1849,10 @@ def check_author_dedup(
     stable_id = normalize_stable_author_id(author_id)
     if stable_id is None:
         return False, "MISSING_STABLE_AUTHOR_ID"
+    from app.hunting.care import stopped
+
+    if stopped(session, stable_id):
+        return False, "HUNT_DO_NOT_CONTACT"
     days = cooldown_days if cooldown_days is not None else settings.author_cooldown_days
     now_utc = _as_utc(now) or utcnow()
     lead = session.execute(

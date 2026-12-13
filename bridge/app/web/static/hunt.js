@@ -9,6 +9,46 @@
     let current;
     dialog.querySelector("[data-close-context]").onclick = () => dialog.close();
     dialog.addEventListener("close", () => current?.abort());
+    let postId;
+    async function openPost(id) {
+      postId = id;
+      current?.abort();
+      const req = current = new AbortController();
+      output.textContent = "Đang tải…";
+      if (!dialog.open) dialog.showModal();
+      try {
+        const res = await fetch("/api/leads/context/" + encodeURIComponent(id),
+          {signal:req.signal, cache:"no-store", redirect:"error"});
+        if (!res.ok) throw new Error();
+        const html = await res.text();
+        if (current === req) output.innerHTML = html;
+      } catch {
+        if (!req.signal.aborted) output.textContent = "Không tải được dữ liệu. Vui lòng thử lại.";
+      }
+    }
+    document.addEventListener("click", async event => {
+      const link = event.target.closest("[data-care-post]");
+      if (link) {
+        event.stopPropagation();
+        await openPost(link.dataset.carePost);
+        return;
+      }
+      const action = event.target.closest("[data-action-care]");
+      if (!action || !output.contains(action)) return;
+      const group = action.closest("[data-reply]");
+      group.querySelectorAll("button").forEach(el => el.disabled = true);
+      try {
+        const res = await fetch("/api/leads/replies/" + encodeURIComponent(group.dataset.reply) + "/action", {
+          method:"POST", redirect:"error",
+          body:new URLSearchParams({action:action.dataset.actionCare, csrf_token:dialog.dataset.csrf})
+        });
+        if (!res.ok) throw new Error();
+        if (dialog.open && output.contains(group)) await openPost(postId);
+        refresh();
+      } catch {
+        group.textContent = "Chưa lưu được. Mở lại phản hồi để kiểm tra.";
+      }
+    }, true);
     function attach(row) {
       const cell = row.querySelector(".leads-content-col");
       if (!cell || cell.querySelector("[data-open-context]")) return;
@@ -16,23 +56,8 @@
       button.type = "button";
       button.className = "btn btn-sm";
       button.dataset.openContext = "1";
-      button.textContent = "Tư vấn · Ảnh và bình luận";
-      button.onclick = async event => {
-        event.stopPropagation();
-        current?.abort();
-        const req = current = new AbortController();
-        output.textContent = "Đang tải…";
-        dialog.showModal();
-        try {
-          const res = await fetch("/api/leads/context/" + encodeURIComponent(row.dataset.leadRow),
-            {signal: req.signal, cache: "no-store", redirect: "error"});
-          if (!res.ok) throw new Error();
-          const html = await res.text();
-          if (current === req) output.innerHTML = html;
-        } catch {
-          if (!req.signal.aborted) output.textContent = "Không tải được dữ liệu. Vui lòng thử lại.";
-        }
-      };
+      button.textContent = "Chăm sóc · Tư vấn · Ảnh và bình luận";
+      button.dataset.carePost = row.dataset.leadRow;
       cell.appendChild(button);
     }
     const rows = document.querySelector("[data-lead-row]")?.parentElement ||

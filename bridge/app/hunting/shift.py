@@ -102,11 +102,15 @@ def finish(db: Session, row: HuntProgress, result: dict[str, Any]) -> None:
 
 
 def board(db: Session, supervisor: Any, running: bool) -> list[dict[str, Any]]:
+    from app.core.models import TaskSchedule
+    from app.hunting import care
+
     stopped = is_stop_all_enabled(db)
     queue = dict(
         db.query(Task.account_id, func.count(Task.id))
         .filter(
             Task.status == TaskStatus.PENDING.value,
+            ~Task.id.in_(db.query(TaskSchedule.task_id).filter(TaskSchedule.due_at > utcnow())),
         )
         .group_by(Task.account_id)
         .all()
@@ -167,6 +171,7 @@ def board(db: Session, supervisor: Any, running: bool) -> list[dict[str, Any]]:
         rows.append(
             dict(
                 priorities=ranked(db, sale.id),
+                replies=care.queue(db, sale.id),
                 name=sale.name or sale.id,
                 browser=browser,
                 hours=hours,

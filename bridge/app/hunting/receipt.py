@@ -62,7 +62,18 @@ COMPOSER = r"""(box, pid) => {
 }"""
 
 REPLIES = r"""([pid,parent]) => {
+ const here = new URL(location.href);
+ if (here.protocol!=="https:" || !/(^|\.)facebook\.com$/.test(here.hostname) ||
+    (here.pathname.match(/\/(?:posts|permalink)\/(\d+)\/?$/)?.[1] || here.searchParams.get("story_fbid"))!==pid) return null;
  const replies=[];
+ let visible = false;
+ for (const a of document.querySelectorAll('a[href*="comment_id="]')) {
+   const url=new URL(a.href);
+   if (url.searchParams.get("comment_id")===parent && a.getClientRects().length &&
+       (url.pathname.match(/\/(?:posts|permalink)\/(\d+)\/?$/)?.[1]||url.searchParams.get("story_fbid"))===pid) {
+      visible=true; break;
+   }
+ }
  for(const link of document.querySelectorAll('a[href*="reply_comment_id="]')){
     const u=new URL(link.href);
     const post=u.pathname.match(/\/(?:posts|permalink)\/(\d+)\/?$/)?.[1]||u.searchParams.get('story_fbid');
@@ -73,8 +84,9 @@ REPLIES = r"""([pid,parent]) => {
     const author=article.dataset.authorId || owned("a[href]").map(a=>new URL(a.href))
       .filter(u=>/(^|\.)facebook\.com$/.test(u.hostname)).map(u=>u.pathname==='/profile.php' ?
       u.searchParams.get('id') : u.pathname.match(/(?:\/user|^)\/(\d+)\/?$/)?.[1]).find(Boolean);
-    const text=owned('div[dir=auto]').filter(n=>!n.closest('a,[contenteditable=true]')).map(n=>n.innerText).find(Boolean);
-    if (author && text) replies.push({author_id:author,parent,text});
+    const text=owned('[data-ad-preview=message],div[dir=auto]').filter(n=>!n.closest('a,button,[role=button],[contenteditable=true]'))
+      .map(n=>n.innerText.trim()).filter(Boolean).sort((a,b)=>b.length-a.length)[0];
+    if (author && text) replies.push({author_id:author,parent,text,id:u.searchParams.get("reply_comment_id")});
  }
- return replies.slice(0,80);
+ return visible ? replies.slice(0,80) : null;
 }"""

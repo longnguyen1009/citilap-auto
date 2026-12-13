@@ -1,3 +1,34 @@
+{% if care %}
+  {% if care.url %}<a class="btn btn-sm" href="{{ care.url|e }}" target="_blank" rel="noopener noreferrer">Mở bình luận trên Facebook ↗</a>{% endif %}
+  {% if care.next %}<p>Lượt kiểm tra tiếp theo · {{ care.next }} (UTC+7)</p>{% endif %}
+  {% if care.previous %}
+    <details style="margin:10px 0">
+      <summary style="cursor:pointer">Các nhu cầu trước của khách</summary>
+      {% for item in care.previous %}
+        <p><button type="button" class="btn btn-sm" data-care-post="{{ item.id|e }}">{{ item.time }}</button> {{ item.text|e }}</p>
+      {% endfor %}
+    </details>
+  {% endif %}
+  {% if care.events %}
+    <h3>Lịch sử phản hồi · {{ post.author_name|default("Khách Facebook", true)|e }}</h3>
+    {% for r in care.events %}
+      <article style="padding:12px 0;border-top:1px solid var(--border)">
+        <strong>{{ r.kind|e }}</strong> · {{ r.at }} · {{ r.state }}
+        {% if r.post_id != post.id %}<button type="button" class="btn btn-sm" data-care-post="{{ r.post_id|e }}">Xem bài khác</button>{% endif %}
+        <p>{{ r.body|e }}</p>
+        {% if r.active and r.post_id == post.id %}
+          <small>{{ 'Quá hạn' if r.overdue else 'Xử lý trước' }} · {{ r.due }} (UTC+7)</small>
+          <p><strong>Gợi ý trả lời</strong><br>{{ r.draft|e }}</p>
+          <div class="inline-row" data-reply="{{ r.id|e }}">
+            <button type="button" class="btn btn-sm btn-primary" data-action-care="done">Đã xử lý</button>
+            <button type="button" class="btn btn-sm" data-action-care="later">Nhắc sau 2 giờ</button>
+          </div>
+          <small>Chỉ cập nhật việc nội bộ. Không gửi tin cho khách.</small>
+        {% endif %}
+      </article>
+    {% endfor %}
+  {% endif %}
+{% endif %}
 {% if case %}
   <h3>{{ case.kind }} · {{ post.lead_score }}/100 · {{ case.level }}</h3>
   <p>{% for name, value in case.points.items() if value %}{{ name }} +{{ value }}{% if not loop.last %} · {% endif %}{% endfor %}</p>
@@ -7,7 +38,7 @@
 {% if post.external_comment_id %}<p>Mã bình luận · {{ post.external_comment_id|e }}</p>
 {% elif post.status == "UNCERTAIN" %}<p>Chưa xác minh được bình luận. Kiểm tra trên Facebook trước khi thao tác tiếp.</p>{% endif %}
 {% if not note %}
-  <p>Chưa có dữ liệu ảnh hoặc bình luận cho bài này.</p>
+  {% if not care or not care.events %}<p>Chưa có dữ liệu ảnh hoặc bình luận cho bài này.</p>{% endif %}
 {% else %}
   <p><strong>{{ note.understood }}/{{ note.total }} ảnh có thông số hoặc giá</strong> · {{ note.comments|length }} bình luận</p>
   {% for warning in note.warnings %}<div class="alert alert-warn">{{ warning }}</div>{% endfor %}

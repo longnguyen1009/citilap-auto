@@ -547,12 +547,30 @@ def hunt_context(
         raise HTTPException(status_code=404, detail="Bài viết không tồn tại")
     row = db.get(HuntContext, (post.group_id, post.fb_post_id)) if post.fb_post_id else None
     from app.core.models import HuntCase
+    from app.hunting.care import history
     case = db.get(HuntCase, post.fb_post_id) if post.fb_post_id else None
     html = jinja_env.get_template("hunt_context.html").render(
         note=json.loads(row.notes_json) if row else None, post=post,
-        case=json.loads(case.details_json) if case else None,
+        case=json.loads(case.details_json) if case else None, care=history(db, post),
     )
     return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/api/leads/replies/{reply_id}/action")
+def update_hunt_reply(
+    reply_id: str,
+    request: Request,
+    action: str = Form(...),
+    csrf_token: str | None = Form(None),
+    db: Session = Depends(get_db),
+    _auth: str = Depends(require_admin_read),
+) -> dict[str, bool]:
+    from app.hunting.care import resolve
+
+    verify_admin_form_csrf(request, csrf_token)
+    if not resolve(db, reply_id, action):
+        raise HTTPException(status_code=409, detail="Phản hồi đã đóng hoặc thao tác không hợp lệ")
+    return {"ok": True}
 
 
 @router.get("/api/leads/shift-board", response_class=HTMLResponse)

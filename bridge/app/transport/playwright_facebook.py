@@ -858,27 +858,31 @@ class GroupPlaywrightDriver:
         if not post:
             return False
 
-        for rep in observed_replies:
-            replier_id = rep.get("author_id")
-            reply_text = str(rep.get("text") or "").strip()
-            if not reply_text:
-                continue
-            if (post.external_comment_id or rep.get("parent")) and rep.get("parent") != post.external_comment_id:
-                continue
-            if post.author_id and replier_id == post.author_id:
-                post.has_customer_reply = True
-                session.commit()
-                notifier.send_alert(
-                    title=f"Khách Reply Comment Group ({post.group_id})",
-                    body=(
-                        f"Khách `{post.author_name or post.author_id}` vừa trả lời comment của `{post.assigned_account_id}`:\n"
-                        f"💬 \"{reply_text}\"\n"
-                        f"Mã cơ hội: `{post.opportunity_id}`"
-                    ),
-                    link=post.post_url or f"https://www.facebook.com/{post.fb_post_id}",
-                )
-                return True
-        return False
+        if not post.external_comment_id:
+            # Legacy posts lack a verified parent. Never add them to customer history.
+            if post.has_customer_reply or not post.author_id or not any(
+                not r.get("parent") and r.get("author_id") == post.author_id and r.get("text", "").strip()
+                for r in observed_replies
+            ):
+                return False
+            post.has_customer_reply = True
+            session.commit()
+            return True
+
+        from app.hunting.care import LABELS, link, observe
+
+        new = observe(session, post, observed_replies)
+        session.commit()
+        if not new:
+            return False
+        active = [r for r in new if r.state == "OPEN"]
+        if active:
+            notifier.send_alert(
+                title=f"Khách phản hồi · {post.assigned_account_id}",
+                body="\n".join(f"{LABELS[r.kind]} · {r.body[:160]}" for r in active[:3]),
+                link=link(session, post) or "https://www.facebook.com/",
+            )
+        return True
 
     def update_publish_plan_approval_state(
         self,
@@ -2087,47 +2091,44 @@ class GroupPlaywrightDriver:
             )
             return False, "HALTED_CHECKPOINT_BEFORE_REPLY_CHECK"
 
+        from app.hunting.receipt import REPLIES
+        from app.hunting.shift import valid_reader
+
         observed_replies: list[dict[str, str]] = []
         extract_fn = getattr(page, "extract_comments", None)
-        if callable(extract_fn):
-            raw_comments = extract_fn() or []
-            for item in raw_comments:
-                if isinstance(item, dict):
-                    observed_replies.append(
-                        {
+        target = session.get(DiscoveredPost, discovered_post_id) if discovered_post_id else None
+        try:
+            if not target or target.assigned_account_id != task.account_id:
+                raise ValueError("WRONG_OWNER")
+            if callable(extract_fn):
+                for item in (extract_fn() or [])[:80]:
+                    if isinstance(item, dict):
+                        observed_replies.append({
                             "author_id": str(item.get("author_id") or ""),
                             "parent": str(item.get("parent") or item.get("parent_id") or ""),
+                            "id": str(item.get("id") or item.get("reply_comment_id") or ""),
                             "text": str(item.get("text") or ""),
-                        }
-                    )
-        elif discovered_post_id and callable(getattr(page, "evaluate", None)):
-            from app.hunting.receipt import REPLIES
-
-            target = session.get(DiscoveredPost, discovered_post_id)
-            if target and target.external_comment_id:
-                observed_replies = page.evaluate(REPLIES, [target.fb_post_id, target.external_comment_id])
-        else:
-            qsa_fn = getattr(page, "query_selector_all", None)
-            if callable(qsa_fn):
-                for el in qsa_fn("div[role='article']") or []:
-                    if isinstance(el, dict):
-                        observed_replies.append(
-                            {
-                                "author_id": str(el.get("author_id") or ""),
-                                "text": str(el.get("text") or ""),
-                            }
-                        )
-                    else:
-                        get_attr = getattr(el, "get_attribute", None)
-                        inner_txt = getattr(el, "inner_text", None)
-                        observed_replies.append(
-                            {
-                                "author_id": str(get_attr("data-author-id") or "")
-                                if callable(get_attr)
-                                else "",
-                                "text": str(inner_txt() or "") if callable(inner_txt) else "",
-                            }
-                        )
+                        })
+            elif target.external_comment_id and callable(getattr(page, "evaluate", None)):
+                for _ in range(4):
+                    _safe_wait_ms(page, 650)
+                    observed_replies = page.evaluate(REPLIES, [target.fb_post_id, target.external_comment_id])
+                    if observed_replies:
+                        break
+                if not isinstance(observed_replies, list):
+                    raise ValueError("WRONG_PAGE")
+            else:
+                raise ValueError("NO_READER")
+            if (self.supervisor.is_fenced(task.account_id, worker_id, account_lock_generation)
+                    or not valid_reader(session, task.account_id, worker_id, account_lock_generation)):
+                raise ValueError("FENCED")
+        except Exception as exc:
+            complete_task_dispatch(
+                session, task_id=task_id, outcome=TaskStatus.FAILED, worker_id=worker_id,
+                task_lease_generation=task_lease_generation, account_lock_generation=account_lock_generation,
+                error_message=f"REPLY_READ_FAILED:{type(exc).__name__}",
+            )
+            return False, "REPLY_READ_FAILED"
 
         replied = False
         if discovered_post_id:

@@ -145,6 +145,7 @@ class ExtensionMessengerObservePayload(BaseModel):
 
 
 class ExtensionCommentReplyItem(BaseModel):
+    replyCommentId: str | None = None
     parentCommentId: str | None = None
     author: str | None = None
     authorId: str | None = None
@@ -539,7 +540,10 @@ def extension_poll_next_bridge_task(
         return {"ok": True, "task": None, "reason": "ACCOUNT_LOCK_BUSY"}
     lock_gen = acquired_lock.lock_generation
 
-    leased = lease_next_task(db, account_id=account_id, worker_id=worker_id)
+    leased = lease_next_task(
+        db, account_id=account_id, worker_id=worker_id,
+        allowed_types=[kind.value for kind in TaskType if kind != TaskType.GROUP_REPLY_CHECK],
+    )
     if leased is None:
         return {"ok": True, "task": None}
 
@@ -810,7 +814,7 @@ def extension_detect_comment_replies_endpoint(
                     .first()
                 )
 
-    if post is None:
+    if post is None or post.assigned_account_id != payload.accountId:
         return {
             "ok": True,
             "matched_replies": 0,
@@ -838,7 +842,10 @@ def extension_detect_comment_replies_endpoint(
             slug = re.sub(r"[^a-z0-9]+", "_", c.author.lower()).strip("_")
             if slug:
                 aid = f"fb_author_{slug[:36]}"
-        observed_replies.append({"author_id": aid or "", "text": text_val, "parent": c.parentCommentId or ""})
+        observed_replies.append({
+            "author_id": aid or "", "text": text_val,
+            "parent": c.parentCommentId or "", "id": c.replyCommentId or "",
+        })
 
     driver = GroupPlaywrightDriver()
     matched = driver.detect_customer_reply_on_comment(

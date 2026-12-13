@@ -44,14 +44,14 @@
       <small style="color:var(--muted)">Giờ nhật ký UTC+7 · Số bài theo từng lượt, có thể trùng giữa các lượt.</small>
     </div>
   </details>
-  <dialog id="hunt-context" aria-labelledby="hunt-title" style="width:min(580px,92vw);max-height:80vh;overflow:auto;overflow-wrap:anywhere;border:1px solid var(--border);border-radius:16px;color:inherit;background:var(--surface)">
+  <dialog id="hunt-context" data-csrf="{{ csrf_token|e }}" aria-labelledby="hunt-title" style="width:min(580px,92vw);max-height:80vh;overflow:auto;overflow-wrap:anywhere;border:1px solid var(--border);border-radius:16px;color:inherit;background:var(--surface)">
     <div class="inline-row" style="justify-content:space-between">
-      <h2 id="hunt-title">Tư vấn · Ảnh và bình luận</h2>
+      <h2 id="hunt-title">Chăm sóc · Tư vấn · Ảnh và bình luận</h2>
       <button type="button" class="btn btn-sm" data-close-context>Đóng</button>
     </div>
     <div data-evidence aria-live="polite"></div>
   </dialog>
-  <script src="/static/hunt.js?v=35" defer></script>
+  <script src="/static/hunt.js?v=39" defer></script>
 
   <!-- 1. Thanh điều khiển đơn (Command Bar): Trạng thái Quét + Chế độ + KPI + Nick Sale -->
   <section

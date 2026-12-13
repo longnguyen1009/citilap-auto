@@ -14,6 +14,18 @@
     <div style="margin:8px 0">{{ sale.plan }}</div>
     <small style="color:var(--muted)">{{ sale.hours }}{% if sale.auto %} · Tự mở Chrome{% endif %} · {{ sale.saved }} nhóm có mốc đọc</small>
     {% if sale.group %}<div style="margin-top:8px">{{ sale.group }}</div>{% endif %}
+    {% if sale.replies %}
+      <section style="margin:12px 0">
+        <strong>Khách đã phản hồi</strong>
+        {% for r in sale.replies %}
+          <button type="button" class="btn btn-sm" data-care-post="{{ r.post_id|e }}"
+                  style="display:block;text-align:left;width:100%;white-space:normal;margin-top:6px">
+            <strong>{{ r.name|e }}</strong> · {{ r.kind|e }}<br>
+            <small style="color:{{ 'var(--danger)' if r.overdue else 'var(--muted)' }}">{{ 'Quá hạn' if r.overdue else r.state }} · {{ r.due }}</small>
+          </button>
+        {% endfor %}
+      </section>
+    {% endif %}
     {% if sale.priorities %}
       <details data-hunt-log="priority-{{ loop.index }}" style="margin:8px 0">
         <summary style="cursor:pointer;color:var(--brand)">Khách ưu tiên · {{ sale.priorities|length }}</summary>
