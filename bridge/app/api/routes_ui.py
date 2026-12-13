@@ -548,12 +548,38 @@ def hunt_context(
     row = db.get(HuntContext, (post.group_id, post.fb_post_id)) if post.fb_post_id else None
     from app.core.models import HuntCase
     from app.hunting.care import history
+    from app.hunting.journey import panel
     case = db.get(HuntCase, post.fb_post_id) if post.fb_post_id else None
     html = jinja_env.get_template("hunt_context.html").render(
         note=json.loads(row.notes_json) if row else None, post=post,
         case=json.loads(case.details_json) if case else None, care=history(db, post),
+        journey=panel(db, post, catalog_adapter),
     )
     return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/api/leads/journey/{post_id}")
+def hunt_journey_action(
+    post_id: str, request: Request, action: str = Form(...), latest: str = Form(...),
+    conversation_id: str = Form(""), text: str = Form(""), stage: str = Form(""),
+    expected_stage: str = Form(""), sku: str = Form(""), price: int = Form(0),
+    csrf_token: str | None = Form(None), db: Session = Depends(get_db),
+    _auth: str = Depends(require_admin_read),
+) -> dict[str, bool]:
+    from sqlalchemy.exc import IntegrityError
+    from app.hunting.journey import apply
+
+    verify_admin_form_csrf(request, csrf_token)
+    try:
+        apply(db, post_id, action, latest=latest, conversation_id=conversation_id, text=text,
+              stage=stage, expected_stage=expected_stage, sku=sku, price=price, catalog=catalog_adapter)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Cơ hội vừa thay đổi. Mở lại để kiểm tra.") from exc
+    return {"ok": True}
 
 
 @router.post("/api/leads/replies/{reply_id}/action")
@@ -722,6 +748,7 @@ def inbox_chatwoot_hub_page(
     handoff: str = "",
     outcome: str = "",
     who: str = "",
+    focus: str = "",
     db: Session = Depends(get_db),
 ) -> Response:
     redir = _authorize_html_or_redirect(request)
@@ -777,6 +804,15 @@ def inbox_chatwoot_hub_page(
     active_inbox_accounts = list_active_inbox_accounts(db)
     has_more_convs = len(raw_conversations) > page_limit
     conversations = raw_conversations[:page_limit]
+    if focus:
+        from app.autosale.inbox_pro import _apply_active_connection_filter
+
+        target = _apply_active_connection_filter(db, db.query(Conversation)).filter_by(
+            id=focus, account_id=clean_account_id,
+        ).first()
+        if not target:
+            raise HTTPException(status_code=404, detail="Không tìm thấy hội thoại của sale này.")
+        conversations = [target, *(c for c in conversations if c.id != target.id)][:page_limit]
     waiting_human_count = sum(1 for c in conversations if c.handoff_state == HandoffState.WAITING_HUMAN.value)
 
     ensure_inbox_pro_defaults(db)
@@ -867,9 +903,11 @@ def inbox_chatwoot_hub_page(
         ),
         reverse=True,
     )
+    if focus:
+        conv_cards.sort(key=lambda item: item["conv"].id != focus)
     conv_cards = conv_cards[:page_limit]
     who_counts = summarize_who_counts(conv_cards)
-    clean_who = who.strip().lower()
+    clean_who = "" if focus else who.strip().lower()
     if clean_who in ("you", "ai", "owner", "log"):
         conv_cards = [item for item in conv_cards if item.get("who") == clean_who]
     else:

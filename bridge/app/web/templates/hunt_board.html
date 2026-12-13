@@ -14,6 +14,11 @@
     <div style="margin:8px 0">{{ sale.plan }}</div>
     <small style="color:var(--muted)">{{ sale.hours }}{% if sale.auto %} · Tự mở Chrome{% endif %} · {{ sale.saved }} nhóm có mốc đọc</small>
     {% if sale.group %}<div style="margin-top:8px">{{ sale.group }}</div>{% endif %}
+    {% if sale.deals and (sale.deals.active or sale.deals.won) %}
+      <p style="margin:8px 0"><a href="/leads?tab=pipeline">{{ sale.deals.active }} cơ hội Group</a> · {{ sale.deals.linked }} đã nối Inbox · {{ sale.deals.won }} đã chốt
+        {% if sale.deals.stuck %}<br><span class="badge badge-warn">{{ sale.deals.stuck }} chưa đổi giai đoạn sau 24 giờ</span>{% endif %}
+      </p>
+    {% endif %}
     {% if sale.replies %}
       <section style="margin:12px 0">
         <strong>Khách đã phản hồi</strong>

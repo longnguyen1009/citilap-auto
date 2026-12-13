@@ -1,6 +1,7 @@
 {% if care %}
   {% if care.url %}<a class="btn btn-sm" href="{{ care.url|e }}" target="_blank" rel="noopener noreferrer">Mở bình luận trên Facebook ↗</a>{% endif %}
   {% if care.next %}<p>Lượt kiểm tra tiếp theo · {{ care.next }} (UTC+7)</p>{% endif %}
+  {% if journey %}{% include "hunt_journey.html" %}{% endif %}
   {% if care.previous %}
     <details style="margin:10px 0">
       <summary style="cursor:pointer">Các nhu cầu trước của khách</summary>
@@ -16,9 +17,9 @@
         <strong>{{ r.kind|e }}</strong> · {{ r.at }} · {{ r.state }}
         {% if r.post_id != post.id %}<button type="button" class="btn btn-sm" data-care-post="{{ r.post_id|e }}">Xem bài khác</button>{% endif %}
         <p>{{ r.body|e }}</p>
-        {% if r.active and r.post_id == post.id %}
+        {% if r.active and r.post_id == post.id and not (journey and journey.ended) %}
           <small>{{ 'Quá hạn' if r.overdue else 'Xử lý trước' }} · {{ r.due }} (UTC+7)</small>
-          <p><strong>Gợi ý trả lời</strong><br>{{ r.draft|e }}</p>
+          {% if not journey %}<p><strong>Gợi ý trả lời</strong><br>{{ r.draft|e }}</p>{% endif %}
           <div class="inline-row" data-reply="{{ r.id|e }}">
             <button type="button" class="btn btn-sm btn-primary" data-action-care="done">Đã xử lý</button>
             <button type="button" class="btn btn-sm" data-action-care="later">Nhắc sau 2 giờ</button>

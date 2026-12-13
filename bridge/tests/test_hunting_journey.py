@@ -1,0 +1,245 @@
+from datetime import timedelta
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.api.auth import CSRF_COOKIE_NAME, issue_csrf_token
+from app.api.routes_ui import router
+from app.autosale import pipeline
+from app.config import settings
+from app.core.models import (
+    Conversation,
+    ConversationInternalNote,
+    DealPipelineItem,
+    DealPipelineActivity,
+    DiscoveredPost,
+    Message,
+    Task,
+    utcnow,
+)
+from app.db import get_db
+from app.hunting import care, journey
+
+SALE = "acc_sale_1"
+AUTHOR = "798123456"
+
+
+@pytest.fixture
+def lead(db_session):
+    p = DiscoveredPost(
+        id="dp45",
+        group_id="grp_sv",
+        fb_post_id="111222333",
+        assigned_account_id=SALE,
+        status="COMMENTED",
+        intent="BUY_LAPTOP",
+        external_comment_id="987654321",
+        author_name="An <b>",
+        author_id=AUTHOR,
+        content_text="Cần tìm laptop văn phòng 10tr",
+        customer_budget_vnd=10000000,
+    )
+    db_session.add(p)
+    db_session.commit()
+    add(db_session, p, "Ngân sách tối đa 12tr, còn hàng không?", "12")
+    return p
+
+
+def add(db, p, text, rid):
+    row = care.observe(db, p, [dict(id=rid, parent=p.external_comment_id, author_id=AUTHOR, text=text)])[0]
+    db.commit()
+    return row
+
+
+def inbox(db, thread=AUTHOR, account=SALE, inbound=True):
+    c = Conversation(
+        id="in45",
+        external_thread_id=thread,
+        customer_name="An <b>",
+        account_id=account,
+        channel_type="PERSONAL",
+        handoff_state="AI_AUTO",
+    )
+    db.add(c)
+    db.flush()
+    db.add(
+        Message(
+            id="m45",
+            conversation_id=c.id,
+            channel_type="PERSONAL",
+            account_id=account,
+            external_msg_id="ext45",
+            sender_origin="CUSTOMER" if inbound else "AI",
+            content_text="Mình cần xem máy 0901234567",
+        )
+    )
+    db.commit()
+    return c
+
+
+def act(db, p, catalog, action, **kw):
+    kw.setdefault("latest", journey.replies(db, p)[-1].id)
+    journey.apply(db, p.id, action, catalog=catalog, **kw)
+
+
+def test_context_budget_and_recheck(db_session, lead, catalog_fixture):
+    db = db_session
+    db.autoflush = False
+    cat = catalog_fixture
+    view = journey.panel(db, lead, cat)
+    assert view["consult"]["budget"] == "12.000.000đ"
+    offer = view["consult"]["offer"]
+    assert offer and offer["price"] in view["consult"]["draft"]
+    act(db, lead, cat, "create")
+    act(db, lead, cat, "create")
+    assert db.query(DealPipelineItem).count() == 1
+    args = dict(expected_stage="CONSULTING", stage="QUOTED_SPECCARD", sku=offer["sku"], price=offer["value"])
+    with pytest.raises(ValueError):
+        act(db, lead, cat, "stage", **(args | dict(price=1)))
+    act(db, lead, cat, "stage", **args)
+    db.expire_all()
+    assert journey.card(db, lead).deal_value_vnd == offer["value"]
+    add(db, lead, "Chỉ có 8tr thôi", "13")
+    assert not journey.panel(db, lead, cat)["consult"]["offer"]
+    with pytest.raises(ValueError):
+        act(db, lead, cat, "turn", latest=view["latest"], text="outdated")
+
+
+@pytest.mark.parametrize("params", [dict(thread="12345678"), dict(account="acc_sale_2"), dict(inbound=False)])
+def test_no_wrong_thread(db_session, lead, catalog_fixture, params):
+    c = inbox(db_session, **params)
+    assert not journey.candidate(db_session, lead)
+    with pytest.raises(ValueError):
+        act(db_session, lead, catalog_fixture, "handoff", conversation_id=c.id)
+    assert c.handoff_state == "AI_AUTO" and not db_session.query(ConversationInternalNote).count()
+
+
+def test_handoff_once_and_no_duplicate_crm_sync(db_session, lead, catalog_fixture):
+    db = db_session
+    c = inbox(db)
+    t = Task(
+        id="old",
+        account_id=SALE,
+        conversation_id=c.id,
+        type="MESSENGER_SEND",
+        origin="AI",
+        idempotency_key="pending_old",
+        status="PENDING",
+    )
+    db.add(t)
+    db.commit()
+    for _ in range(2):
+        act(db, lead, catalog_fixture, "handoff", conversation_id=c.id)
+    db.refresh(t)
+    assert t.status == "CANCELLED_STALE" and c.handoff_state == "HUMAN_ACTIVE" and c.handoff_version == 2
+    assert db.query(ConversationInternalNote).count() == 1
+    assert db.query(Task).count() == 1
+    pipeline.bootstrap_pipeline_from_existing_leads(db, catalog_adapter=catalog_fixture)
+    assert db.query(DealPipelineItem).count() == 1
+    view = journey.panel(db, lead, catalog_fixture)
+    assert view["linked"] and "focus=in45" in view["inbox"]
+    assert "0901234567" not in str(view["turns"])
+    assert any(t["who"] == "Khách · Inbox" for t in view["turns"])
+    assert journey.summary(db, SALE)["linked"] == 1
+
+
+def test_turn_idempotency_and_closing(db_session, lead, catalog_fixture):
+    db = db_session
+    care.schedule(db, lead, SALE, utcnow())
+    act(db, lead, catalog_fixture, "create")
+    for _ in range(2):
+        act(db, lead, catalog_fixture, "turn", text="Đã gửi ảnh thật 0901234567")
+    assert db.query(DealPipelineActivity).filter_by(action="SALE_TURN").count() == 1
+    assert not care.queue(db, SALE)
+    add(db, lead, "Cho mình xin địa chỉ", "44")
+    d = journey.card(db, lead)
+    d.stage_entered_at = utcnow() - timedelta(hours=25)
+    db.commit()
+    assert journey.summary(db, SALE)["stuck"] == 1
+    act(db, lead, catalog_fixture, "stage", expected_stage="CONSULTING", stage="LOST")
+    assert not care.queue(db, SALE) and not db.query(Task).filter_by(status="PENDING").count()
+    assert journey.panel(db, lead, catalog_fixture)["ended"]
+    with pytest.raises(ValueError):
+        act(db, lead, catalog_fixture, "turn", text="late")
+
+
+@pytest.fixture
+def client(db_session, monkeypatch, catalog_fixture):
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_db] = lambda: db_session
+    monkeypatch.setattr(settings, "admin_api_token", "journey-test")
+    monkeypatch.setattr("app.api.routes_ui.catalog_adapter", catalog_fixture)
+    with TestClient(app) as client:
+        yield client
+
+
+def test_http_csrf_and_escaped_context(db_session, lead, client):
+    latest = add(db_session, lead, "<script>alert(1)</script>", "59").id
+    path = "/api/leads/journey/" + lead.id
+    data = {"action": "create", "latest": latest}
+    assert client.post(path, data=data).status_code in (401, 403)
+    client.headers.update({"X-Admin-Token": "journey-test"})
+    assert client.post(path, data=data).status_code == 403
+    token = issue_csrf_token("journey-test")
+    client.cookies.set(CSRF_COOKIE_NAME, token)
+    data.update(csrf_token=token)
+    assert client.post(path, data=data).status_code == 200
+    html = client.get("/api/leads/context/" + lead.id).text
+    assert "&lt;script&gt;" in html and "<script>" not in html and "Lưu giai đoạn" in html
+    assert (
+        client.post(path, data=data | {"action": "handoff", "conversation_id": "unknown"}).status_code == 409
+    )
+
+
+def test_inbox_updates_cap_only_after_verified_link(db_session, lead, catalog_fixture):
+    c = inbox(db_session)
+    msg = db_session.get(Message, "m45")
+    msg.content_text = "Mình chỉ có 8tr, shop còn máy không?"
+    db_session.commit()
+    assert journey.panel(db_session, lead, catalog_fixture)["consult"]["offer"]
+    act(db_session, lead, catalog_fixture, "handoff", conversation_id=c.id)
+    panel = journey.panel(db_session, lead, catalog_fixture)
+    assert not panel["consult"]["offer"] and panel["consult"]["budget"] == "8.000.000đ"
+    assert not db_session.query(Task).count()
+
+
+def test_focus_respects_account_and_reaches_old_conversations(db_session, client):
+    c = inbox(db_session)
+    db_session.add_all(
+        [
+            Conversation(
+                id=f"new{i}", account_id=SALE, channel_type="PERSONAL", external_thread_id=f"thread{i}"
+            )
+            for i in range(65)
+        ]
+    )
+    db_session.commit()
+    client.headers.update({"X-Admin-Token": "journey-test"})
+    assert client.get("/inbox?focus=in45&account_id=acc_sale_2").status_code == 404
+    response = client.get(f"/inbox?focus={c.id}&account_id={SALE}")
+    assert response.status_code == 200 and 'data-selected-conv="in45"' in response.text
+
+
+def test_stale_quote_and_stopped_customer(db_session, lead, catalog_fixture, monkeypatch):
+    db = db_session
+    cat = catalog_fixture
+    offer = journey.panel(db, lead, cat)["consult"]["offer"]
+    act(db, lead, cat, "create")
+    monkeypatch.setattr(cat, "is_stale", lambda *a, **kw: True)
+    with pytest.raises(ValueError):
+        act(
+            db,
+            lead,
+            cat,
+            "stage",
+            expected_stage="CONSULTING",
+            stage="QUOTED_SPECCARD",
+            sku=offer["sku"],
+            price=offer["value"],
+        )
+    add(db, lead, "Đừng liên hệ nữa", "101")
+    assert journey.panel(db, lead, cat)["ended"]
+    with pytest.raises(ValueError):
+        act(db, lead, cat, "turn", text="late")

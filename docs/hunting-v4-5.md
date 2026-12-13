@@ -1,0 +1,34 @@
+# Săn khách V4.0–V4.5 · Từ phản hồi Group đến cơ hội CRM
+
+[Tiến độ dự án](55-citilap-auto-roadmap.md) · [Theo dõi bình luận V3.9](hunting-v3-9.md) · [Quyền gửi Inbox V5.0](56-inbox-upgrade.md)
+
+**Điểm vào** — Mở **Săn khách → Ca làm việc → Khách đã phản hồi**, hoặc **Chăm sóc** trên dòng bài. Bảng mới cần bài `COMMENTED` có mã bình luận và phản hồi của đúng tác giả, đúng sale. Bài chỉ được quét, bài chưa xác minh kết quả gửi và bài chưa có phản hồi vẫn dùng màn hình trước.
+
+## Sáu phần đã triển khai
+
+| Mốc | Sale làm gì | Dữ liệu và giới hạn |
+| --- | --- | --- |
+| V4.0 | Mở **Hội thoại** để đọc lại các lượt trao đổi | Hiện bài gốc, bình luận đầu, tối đa 20 phản hồi Group, 12 lượt sale tự ghi và 12 tin Inbox từ khi phát hiện bài sau khi liên kết. Sắp theo thời gian, hiển thị UTC+7. |
+| V4.1 | Kiểm tra mục đích, thông số và ngân sách mới | Dùng lời khách, ưu tiên cập nhật có dấu hiệu ngân sách rõ. Không lấy giá sale từng nói làm ngân sách. Không nhập lịch sử từ cuộc trò chuyện chỉ trùng tên. |
+| V4.2 | Xem máy đề xuất và câu gợi ý | Chỉ xét kho còn hàng, lọc theo yêu cầu, kiểm tra giá và SKU qua guardrail. Với lượt tư vấn này, giá không vượt ngân sách đã nhận diện. Khi dữ liệu cũ hoặc yêu cầu mâu thuẫn, hỏi lại trước khi báo giá. |
+| V4.3 | Chọn **Tiếp quản Inbox** | Chỉ nối hội thoại cá nhân đã đồng bộ, cùng tài khoản, mã luồng số khớp ID tác giả và có tin đến từ khách. Ghi tóm tắt nội bộ, chuyển sang người thật, mở đúng hội thoại kể cả khi nằm ngoài 60 mục đầu. |
+| V4.4 | Tạo cơ hội, ghi nhận câu đã trả lời và lưu giai đoạn | Dùng thẻ CRM hiện có và nhật ký thay đổi. Lưu câu đã trả lời chỉ ghi nội bộ và hoàn tất lượt Group mới nhất. Bước báo giá trong hộp Chăm sóc kiểm tra lại SKU và giá ngay khi lưu. |
+| V4.5 | Xem số cơ hội theo sale, theo dõi các thẻ đứng lâu | Bảng ca đếm cơ hội Group đang mở, số đã nối Inbox trong nhóm đang mở, số quá 24 giờ ở cùng giai đoạn và tổng số đã chốt. Đóng WON hoặc LOST kết thúc nhắc việc và hủy lượt đọc Group còn chờ của bài. |
+
+## Ví dụ nghiệm thu tại shop
+
+1. Khách đăng tìm laptop văn phòng 10 triệu rồi trả lời “Ngân sách tối đa 12tr, còn hàng không?”. Kiểm tra ngân sách mới là 12 triệu. Chỉ sử dụng giá hiện có trong kho.
+2. Nếu khách chưa nhắn riêng, chọn **Tạo cơ hội CRM**. Không tự tạo hội thoại giả. Khi khách nhắn, kiểm tra danh tính và sale trước khi bấm **Tiếp quản Inbox**. Không dựa vào tên hoặc số điện thoại. Nếu Facebook cấp mã luồng khác ID tác giả, hệ thống không tự ghép.
+3. Sau khi liên kết, khách đổi ngân sách xuống 8 triệu trong Inbox. Mở lại bài và xác minh máy trên 8 triệu không còn được đề xuất. Nếu sale báo giá tại Facebook, ghi lại câu đã gửi, rồi chuyển sang **Đã báo giá / Spec-Card** khi đúng SKU và giá. Nếu kho thay đổi, mở lại cửa sổ trước khi lưu.
+4. Khi có hẹn, chọn **Hẹn qua shop / Cọc**. Chỉ chọn **Đã chốt** khi có kết quả thật. Hệ thống không suy ra đã thu tiền từ một lời hẹn. Thẻ chưa lưu báo giá có thể vẫn có giá trị 0. Không dùng giá trị thẻ thay số liệu kế toán.
+5. Xem **Săn khách → Phễu CRM** tại `/leads?tab=pipeline`. Bấm **Xem khách Group** để quay lại. Khi đóng thẻ đã liên kết, CRM cập nhật kết quả hội thoại. WON còn dùng lịch hậu mãi hiện có của CRM, tách biệt với các lượt đọc Group.
+
+## Phạm vi và xử lý ngoại lệ
+
+- Gợi ý là bản nháp. Tạo cơ hội, lưu câu đã trả lời và tiếp quản không tự đăng bình luận hoặc gửi Messenger. Sale vẫn gửi từ kênh tương ứng. Không cam kết nhận diện mọi cách viết ngân sách, phiên bản máy hoặc yêu cầu từ chối.
+- Tiếp quản dùng khóa hội thoại và hủy tác vụ AI `PENDING` hoặc `LEASED`. Không thể thu hồi tác vụ đã bắt đầu gửi. Với `UNCERTAIN`, đối chiếu trên kênh gốc trước khi hành động.
+- Nếu hai thẻ CRM cũ đã tách riêng cho bài và Inbox, hoặc khác người phụ trách, kiểm tra trong phễu. Không tự gộp hay xóa lịch sử. Hệ thống tránh tạo thêm thẻ cho cặp đã liên kết khi đồng bộ lại.
+- Khi có phản hồi mới hoặc sale khác đổi giai đoạn, máy chủ có thể trả 409. Mở lại bài và kiểm tra trước khi lưu. API nội bộ `POST /api/leads/journey/{post_id}` yêu cầu quyền quản trị và CSRF.
+- Dùng lại bảng của V3.9 và CRM. Không có migration riêng cho V4.5. Nếu nâng từ bản cũ, sao lưu rồi chạy `uv run alembic upgrade head` trong `bridge`. Kiểm tra `0016_hunt_replies` và khởi động lại ứng dụng.
+
+**Mã và kiểm thử** · [Luồng tư vấn](../bridge/app/hunting/journey.py) · [Phễu CRM](../bridge/app/autosale/pipeline.py) · [Giao diện](../bridge/app/web/templates/hunt_journey.html) · [Kiểm thử V4.5](../bridge/tests/test_hunting_journey.py).

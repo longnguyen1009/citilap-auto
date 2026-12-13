@@ -127,6 +127,7 @@ def create_deal_item(
     idempotency_key: str | None = None,
     actor: str = "owner_ui",
     catalog_adapter: CatalogAdapter | None = None,
+    commit: bool = True,
 ) -> tuple[DealPipelineItem, bool]:
     """
     Create a CRM pipeline deal card idempotently.
@@ -186,7 +187,8 @@ def create_deal_item(
         detail={"sku": clean_sku, "deal_value_vnd": resolved_value},
         now=now,
     )
-    db.commit()
+    if commit:
+        db.commit()
     return item, True
 
 
@@ -199,7 +201,7 @@ def move_deal_stage(
     note: str | None = None,
 ) -> DealPipelineItem:
     """Move a deal card to a new stage atomically and record `DealPipelineActivity`."""
-    item = db.get(DealPipelineItem, deal_id)
+    item = db.get(DealPipelineItem, deal_id, with_for_update=True)
     if item is None:
         raise ValueError(f"Deal {deal_id} not found")
     target = normalize_stage_key(to_stage)
@@ -214,6 +216,11 @@ def move_deal_stage(
             existing_notes = (item.notes or "").strip()
             item.notes = f"{existing_notes}\n{note.strip()}".strip()[:2000] if existing_notes else note.strip()[:2000]
         item.updated_at = now
+
+        if item.discovered_post_id and target in CLOSED_STAGE_KEYS:
+            from app.hunting.journey import close_work
+
+            close_work(db, item.discovered_post_id)
 
         # Sync linked Conversation.lead_outcome when moving to WON / LOST
         if item.conversation_id and target in CLOSED_STAGE_KEYS:
@@ -391,7 +398,12 @@ def bootstrap_pipeline_from_existing_leads(
     """Idempotently sync recent open Conversations & BUY_LAPTOP DiscoveredPosts into the Kanban board."""
     created_count = 0
     convs = db.query(Conversation).order_by(Conversation.created_at.desc()).limit(limit).all()
+    linked_convs = {v for (v,) in db.query(DealPipelineItem.conversation_id).filter(
+        DealPipelineItem.conversation_id.in_([c.id for c in convs])
+    )}
     for c in convs:
+        if c.id in linked_convs:
+            continue
         stage = "WON" if c.lead_outcome == "WON" else ("LOST" if c.lead_outcome == "LOST" else "CONSULTING")
         _item, created = create_deal_item(
             db,
@@ -413,7 +425,12 @@ def bootstrap_pipeline_from_existing_leads(
         .limit(limit)
         .all()
     )
+    linked_posts = {v for (v,) in db.query(DealPipelineItem.discovered_post_id).filter(
+        DealPipelineItem.discovered_post_id.in_([p.id for p in posts])
+    )}
     for p in posts:
+        if p.id in linked_posts:
+            continue
         _item, created = create_deal_item(
             db,
             customer_name=p.author_name or f"Khách Group {p.group_id}",

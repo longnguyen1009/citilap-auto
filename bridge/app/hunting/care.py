@@ -162,7 +162,9 @@ def visit_allowed(db: Session, task: Task) -> bool:
         or data.get("discovered_post_id") != p.id
     ):
         return False
-    if db.query(HuntReply.id).filter_by(post_id=p.id, state="CLOSED").first():
+    from app.hunting.journey import closed as deal_closed
+
+    if deal_closed(db, p.id) or db.query(HuntReply.id).filter_by(post_id=p.id, state="CLOSED").first():
         return False
     # When a worker resumes after a long break, skip superseded visits.
     return (
@@ -180,6 +182,8 @@ def visit_allowed(db: Session, task: Task) -> bool:
 
 
 def observe(db: Session, p: DiscoveredPost, replies: list[dict[str, str]]) -> list[HuntReply]:
+    from app.hunting.journey import closed as deal_closed
+
     db.refresh(p, with_for_update=True)
     author = normalize_stable_author_id(p.author_id)
     if (
@@ -192,13 +196,14 @@ def observe(db: Session, p: DiscoveredPost, replies: list[dict[str, str]]) -> li
         return []
     if (
         p.status != "COMMENTED"
+        or deal_closed(db, p.id)
         or stopped(db, author)
         or db.query(HuntReply.id).filter_by(post_id=p.id, state="CLOSED").first()
     ):
         return []
     insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
     now = utcnow()
-    added = []
+    added: list[str] = []
     batch = sorted(replies[:80], key=lambda item: classify(str(item.get("text") or "")) in ("stop", "closed"))
     for reply in batch:
         raw = " ".join(str(reply.get("text") or "").split())[:1500]
@@ -230,7 +235,7 @@ def observe(db: Session, p: DiscoveredPost, replies: list[dict[str, str]]) -> li
                 kind=kind,
                 state="CLOSED" if closed else "OPEN",
                 due_at=now + timedelta(minutes=5 if kind in ("visit", "inbox") else 15),
-                created_at=now,
+                created_at=now + timedelta(microseconds=len(added)),
                 updated_at=now,
             )
             .on_conflict_do_nothing()

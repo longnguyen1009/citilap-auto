@@ -33,6 +33,36 @@
         await openPost(link.dataset.carePost);
         return;
       }
+      const step = event.target.closest("[data-step]");
+      if (step && output.contains(step)) {
+        const box = step.closest("[data-journey]");
+        const err = box.querySelector("[data-journey-error]");
+        const data = new URLSearchParams({
+          action:step.dataset.step, latest:box.dataset.latest, csrf_token:dialog.dataset.csrf,
+          conversation_id:step.dataset.conversation || "",
+          text:step.dataset.step === "turn" ? box.querySelector("[data-turn]").value : "",
+          stage:box.querySelector("[data-stage]")?.value || "", expected_stage:step.dataset.current || "",
+          sku:step.dataset.sku || "", price:step.dataset.price || "0"
+        });
+        if (data.get("action") === "stage" && ["WON","LOST"].includes(data.get("stage"))
+            && !confirm("Đóng cơ hội và dừng nhắc việc cho bài này?")) return;
+        box.querySelectorAll("[data-step]").forEach(b => b.disabled = true);
+        try {
+          const res = await fetch("/api/leads/journey/" + encodeURIComponent(postId), {
+            method:"POST", redirect:"error", body:data
+          });
+          if (!res.ok) {
+            const info = await res.json();
+            throw new Error(typeof info.detail === "string" ? info.detail : "Không thể lưu thay đổi.");
+          }
+          if (dialog.open && output.contains(box)) await openPost(postId);
+          refresh();
+        } catch (e) {
+          err.textContent = e.message;
+          box.querySelectorAll("[data-step]").forEach(b => b.disabled = false);
+        }
+        return;
+      }
       const action = event.target.closest("[data-action-care]");
       if (!action || !output.contains(action)) return;
       const group = action.closest("[data-reply]");

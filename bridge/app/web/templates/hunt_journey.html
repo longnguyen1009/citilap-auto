@@ -1,0 +1,63 @@
+{% if journey.error %}
+  <p class="alert alert-warn">{{ journey.error|e }}</p>
+{% else %}
+<section data-journey data-latest="{{ journey.latest|e }}" style="margin:14px 0">
+  <div class="inline-row" style="justify-content:space-between">
+    <strong>{{ post.author_name|default("Khách Facebook", true)|e }}</strong>
+    {% if journey.stage %}<a href="/leads?tab=pipeline#{{ journey.deal_id|e }}" class="badge badge-info">{{ journey.stage|e }}</a>{% endif %}
+  </div>
+  {% if journey.ended %}
+    <p>Đã dừng chăm sóc cơ hội này.</p>
+  {% else %}
+    {% set c = journey.consult %}
+    <p>{{ c.use|e }} · Ngân sách <strong>{{ c.budget }}</strong>
+      {% if c.features %}<br><small>{{ c.features|e }}</small>{% endif %}</p>
+    {% if c.offer %}
+      <p><strong>{{ c.offer.model|e }}</strong> · {{ c.offer.price }} <small>({{ c.offer.sku|e }})</small></p>
+    {% else %}<p>{{ c.reason|e }}</p>{% endif %}
+    {% if c.draft %}<div style="border-left:3px solid var(--brand);padding:4px 12px;margin-bottom:12px">
+      <small>Gợi ý cho lượt mới nhất · kiểm tra trước khi gửi</small>
+      <p style="margin:6px 0">{{ c.draft|e }}</p>
+    </div>{% endif %}
+  {% endif %}
+  <details style="margin-bottom:12px">
+    <summary style="cursor:pointer">Hội thoại · {{ journey.turns|length }} lượt gần đây</summary>
+    <p><strong>Bài gốc</strong> · {{ journey.original|e }}</p>
+    {% if post.rendered_comment_text %}<p><strong>Bình luận ban đầu</strong> · {{ post.rendered_comment_text|e }}</p>{% endif %}
+    {% for t in journey.turns %}
+      <div style="border-top:1px solid var(--border);padding:8px 0"><small>{{ t.who|e }} · {{ t.time }}</small><br>{{ t.text|e }}</div>
+    {% endfor %}
+  </details>
+  {% if journey.linked %}
+    <a class="btn btn-primary btn-sm" href="{{ journey.inbox|e }}">Mở đúng hội thoại Inbox ↗</a>
+  {% elif not journey.ended and journey.candidate %}
+    <p>Inbox · {{ journey.customer|default("Khách Facebook", true)|e }}<br>
+      <small>Chuyển cho người thật xử lý và lưu ghi chú nội bộ. Không nhắn khách.</small></p>
+    <button type="button" class="btn btn-sm btn-primary" data-step="handoff" data-conversation="{{ journey.candidate|e }}">Tiếp quản Inbox</button>
+  {% elif not journey.ended %}
+    <p><small>Chưa xác minh được Inbox cùng sale. Chờ tin nhắn đến từ khách.</small></p>
+  {% endif %}
+  {% if not journey.ended %}
+    {% if not journey.deal_id %}
+      <button type="button" class="btn btn-sm" data-step="create">Tạo cơ hội CRM</button>
+    {% else %}
+      <div class="inline-row" style="margin:12px 0">
+        <select data-stage aria-label="Giai đoạn bán hàng" style="max-width:100%">
+          {% for s in journey.stages %}
+            <option value="{{ s.key }}" {% if s.key == journey.stage_key %}selected{% endif %}
+              {% if s.key == "QUOTED_SPECCARD" and not c.offer %}disabled{% endif %}>{{ s.label|e }}</option>
+          {% endfor %}
+        </select>
+        <button type="button" class="btn btn-sm" data-step="stage" data-current="{{ journey.stage_key|e }}"
+          {% if c.offer %}data-sku="{{ c.offer.sku|e }}" data-price="{{ c.offer.value }}"{% endif %}>Lưu giai đoạn</button>
+      </div>
+      <details>
+        <summary style="cursor:pointer">Ghi nhận câu sale đã trả lời trên Group</summary>
+        <textarea rows="3" maxlength="800" data-turn aria-label="Nội dung sale đã trả lời" style="width:100%;margin:8px 0"></textarea>
+        <button class="btn btn-sm" data-step="turn" type="button">Lưu nội bộ và hoàn tất lượt mới nhất</button>
+      </details>
+    {% endif %}
+    <p data-journey-error role="alert"></p>
+  {% endif %}
+</section>
+{% endif %}

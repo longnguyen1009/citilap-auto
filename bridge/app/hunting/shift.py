@@ -103,7 +103,7 @@ def finish(db: Session, row: HuntProgress, result: dict[str, Any]) -> None:
 
 def board(db: Session, supervisor: Any, running: bool) -> list[dict[str, Any]]:
     from app.core.models import TaskSchedule
-    from app.hunting import care
+    from app.hunting import care, journey
 
     stopped = is_stop_all_enabled(db)
     queue = dict(
@@ -172,6 +172,7 @@ def board(db: Session, supervisor: Any, running: bool) -> list[dict[str, Any]]:
             dict(
                 priorities=ranked(db, sale.id),
                 replies=care.queue(db, sale.id),
+                deals=journey.summary(db, sale.id),
                 name=sale.name or sale.id,
                 browser=browser,
                 hours=hours,
