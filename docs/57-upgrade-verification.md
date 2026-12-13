@@ -2,9 +2,25 @@
 
 [Tiến độ dự án](55-citilap-auto-roadmap.md) · [Hộp chat](56-inbox-upgrade.md) · [Săn khách](hunting-v4-5.md)
 
-**Ngày 13/12/2026 · Chưa đủ điều kiện mở rộng tự động trên tài khoản thật.** Bản kiểm tra dùng Linux, Python 3.12, môi trường theo `uv.lock`, SQLite và dữ liệu mô phỏng. Không dùng tài khoản khách hàng thật và không gửi ra Facebook. PostgreSQL và các dịch vụ thật chưa được kiểm tra lại trong đợt này.
+## Kết quả trên main ngày 13/12/2026
 
-## So sánh cùng môi trường
+[Bản sửa 429f326](https://github.com/longnguyen1009/citilap-auto/commit/429f326b510f8ecdcc9af67029a7e41955ce62f7) sau khi nhập nhánh Inbox tại 1aef080. **15 ca tồn đọng đã đạt khi chạy lại trên Windows, Python 3.15.** Chưa thử Facebook thật, chưa xác nhận đơn thanh toán thật và chưa mở rộng tự gửi.
+
+| Phạm vi | Kết quả |
+| --- | --- |
+| Kiểm thử Python | Chạy 98 tệp thành 6 nhóm có bật PostgreSQL. 864 đạt, 1 lỗi so sánh CSS do CRLF, 0 bỏ qua. Sau chuẩn hóa xuống dòng và bổ sung ca mới, 63 ca trọng tâm đạt, gồm lỗi CSS và các nhóm tồn đọng. Ca LOST bổ sung sau đó đạt riêng. Bản cuối thu thập 871 ca. Các lượt có giao nhau, chưa chạy lại toàn bộ 871 ca trong một lượt. |
+| Cách ly và định tuyến | Đặt lại đường dẫn CSV sau ca kho rỗng, xóa biến proxy trong từng test, giữ chặn HTTP ra ngoài. Kiểm tra với ALL_PROXY dạng SOCKS. CI-04F dùng worker_id, CSRF có chữ ký và lượt nhắn mới sau thời gian nhường người thật. |
+| Tư vấn | Hàng SAP_VE được nhắc đúng trạng thái, báo giá dự kiến bị chặn. Phân biệt yêu cầu gặp người thật với lý do chuyển tiếp do AI đưa ra. Kiểm tra nháp khi giá vượt mức dự tính mà chưa giải thích, so sánh hai máy và cập nhật ngữ cảnh. |
+| PostgreSQL 16 | Container pgvector riêng. Alembic nâng tới 0016_hunt_replies, hạ tới 0003 rồi nâng lại. Hai sale đồng thời tranh cùng bài hoặc hai bài cùng tác giả chỉ tạo một GROUP_COMMENT. Kiểm tra cả khóa, tiếp quản, STOP_ALL và hủy lịch. |
+| Luồng nghiệp vụ | [Ca xuyên suốt](../bridge/tests/test_hunting_journey.py) chạy trên SQLite và [PostgreSQL](../bridge/tests/test_postgres_concurrency.py). Nhận bài, kiểm tra quyền gửi và kho, mô phỏng biên nhận Facebook, nhận ngân sách mới, lưu báo giá, ghép Inbox đúng sale, tiếp quản, hẹn và chốt WON. CRM hủy nhắc bán hàng trong giao dịch đóng thẻ. LOST hủy tác vụ chờ, giữ UNCERTAIN, không tạo hậu mãi. |
+| Khôi phục | Chạy thêm luồng WON trên schema bridge do Alembic tạo. Dùng pg_dump và pg_restore sang DB thử khác. Đối chiếu trùng phiên bản, WON trên cả thẻ và hội thoại, SKU thử CL-DL-5420-01, giá 10.500.000đ từ kho thử, hai lịch hậu mãi, CANCELLED_OUTCOME và STOP_ALL bật. Đã dọn container thử. |
+| Kiểm tra tĩnh | Ruff, Mypy trên Windows và với --platform linux, cú pháp app.js và hunt.js, bốn bộ Node đều đạt. Còn cảnh báo Starlette TestClient dùng httpx. |
+
+Để chạy các ca PostgreSQL, đặt `CITILAP_RUN_POSTGRES_TESTS=1` và `CITILAP_TEST_POSTGRES_URL` trỏ đến DB PostgreSQL thử riêng có tên bắt đầu bằng `citilap_test_`. Chạy `uv run pytest -q -rs` từ bridge. Bước tiếp theo là thử có giám sát trên một hồ sơ được phép, Group SHADOW và Messenger HUMAN_ONLY.
+
+**Số liệu lịch sử trước bản sửa.** Bản kiểm tra dùng Linux, Python 3.12, môi trường theo `uv.lock`, SQLite và dữ liệu mô phỏng. Không dùng tài khoản khách hàng thật và không gửi ra Facebook. PostgreSQL và các dịch vụ thật chưa được kiểm tra lại trong đợt này.
+
+## Mốc Linux trước khi sửa
 
 | Phạm vi | Đạt | Lỗi | Bỏ qua |
 | --- | ---: | ---: | ---: |
@@ -22,7 +38,7 @@ Các hàng có giao nhau, không cộng dồn. Hai lần chạy toàn bộ có c
 | Chromium 143, khung 390 × 800, HTML và API mô phỏng | Thực hiện được tạo thẻ → lưu báo giá → tiếp quản → hiện liên kết Inbox. Không kiểm chứng DOM Facebook hoặc quyền của tài khoản thật. |
 | Mypy toàn app | Cùng 7 lỗi trên cả hai bản. Ba lỗi kiểu ở `laptop_advisor.py:128`, `brain/sales_brain.py:454`, `autosale/followups.py:379`. Bốn lỗi thuộc API khóa Windows tại `brain/git_brain.py:316,345` khi kiểm tra trên Linux. |
 
-## Sổ lỗi đối chiếu
+## Sổ lỗi trước khi sửa
 
 Đây là biểu hiện khi chạy kiểm thử. Xác nhận nguyên nhân trước khi sửa mã hoặc đổi kỳ vọng. Không hạ điều kiện an toàn để làm xanh bộ kiểm thử.
 
@@ -38,7 +54,7 @@ Các hàng có giao nhau, không cộng dồn. Hai lần chạy toàn bộ có c
 
 ## Chạy lại trong thư mục bridge
 
-Dùng DB thử riêng và cấu hình kiểm thử mặc định. Không trỏ vào dữ liệu shop. Lệnh chạy toàn bộ vẫn có thể trả mã lỗi theo bảng trên.
+Dùng DB thử riêng và cấu hình kiểm thử mặc định. Không trỏ vào dữ liệu shop.
 
 ```bash
 uv sync --frozen

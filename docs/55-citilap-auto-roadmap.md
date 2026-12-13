@@ -1,12 +1,12 @@
 # CitiLap Auto · Kế hoạch và tiến độ hai phân hệ
 
-**Chốt ngày 13/12/2026 · Nhánh [codex/inbox-upgrade](https://github.com/longnguyen1009/citilap-auto/tree/codex/inbox-upgrade)**
+**Chốt ngày 13/12/2026 · Nhánh [main](https://github.com/longnguyen1009/citilap-auto/tree/main)**
 
 | Phân hệ | Mốc có mã | Tài liệu dùng tại shop |
 | --- | --- | --- |
 | Hộp chat | [V5.0](https://github.com/longnguyen1009/citilap-auto/commit/3d828b320331409f64b3c6551c93b40dcdf6d920) · 8 commit | [Từng đợt nâng cấp, cách duyệt và quyền AI](56-inbox-upgrade.md) |
 | Săn khách | [V4.5](https://github.com/longnguyen1009/citilap-auto/commit/fda317687830bf4c3e8d8d24e015b3e685a427fd) · 5 commit | [Bàn giao Group → Inbox → CRM](hunting-v4-5.md) |
-| Kiểm chứng chung | 262 kiểm thử trọng tâm đạt. Toàn bộ dự án còn 15 lỗi và 12 ca bỏ qua trong môi trường kiểm tra này. | [So sánh trước và sau, lệnh chạy, điều kiện chạy thử](57-upgrade-verification.md) |
+| Kiểm chứng chung | Đã xử lý 15 ca lỗi. Luồng Group đến WON đạt trên SQLite và PostgreSQL 16 với dữ liệu thử. Chưa mở rộng tự gửi. | [So sánh trước và sau, lệnh chạy, điều kiện chạy thử](57-upgrade-verification.md) |
 
 Số phiên bản thuộc từng phân hệ. Ví dụ, V4.5 của Hộp chat nói về chất lượng câu trả lời, còn V4.5 của Săn khách nói về theo dõi cơ hội. “Có mã” nghĩa là tìm thấy thay đổi trên nhánh. Chưa có bằng chứng hai phiên bản này cùng chạy trên hệ thống thật của shop.
 
@@ -39,16 +39,16 @@ Bảng này nối hai phiên với [kế hoạch gốc](37-continuous-improvemen
 
 | Mục | Đã có bằng chứng | Còn phải xác minh |
 | --- | --- | --- |
-| CI-01 · kiểm thử | Đợt cũ đã rà cách ly DB và phục hồi nháp. Đợt này chạy lại cả hai phiên bản mã. | Xử lý lỗi còn tái hiện, giữ nguyên phạm vi và báo riêng ca bỏ qua. |
+| CI-01 · kiểm thử | Cách ly CSV và proxy, chạy lại 15 ca trên Windows. | Kiểm tra lại toàn bộ trên Linux. |
 | CI-02 · an toàn gửi | Đã có các đợt Zalo, Director, Pancake. V3.4 xác minh bình luận, V5.0 kiểm tra lại trước gửi. | Kiểm tra các đường HTTP trực tiếp và trường hợp mất kết nối sau gửi. |
-| CI-03 · schema | Săn khách thêm bốn migration 0013–0016. V4.5 không đổi schema. | Chạy lại nâng, hạ và tranh chấp đồng thời trên PostgreSQL riêng cho bản hiện tại. |
-| CI-04 · Inbox | Đã có QA gửi, nhận, nháp và thay đổi giao diện. [CI-04F](52-ci04f-connector-thread-routing.md) còn 4 ca lỗi ở bản kiểm tra. | Kiểm tra fixture khóa và quyền trước khi kết luận về định tuyến. |
-| CI-05 · phối hợp | Một chủ cơ hội, ghi chú, chuyển sang người thật và mở đúng hội thoại. | Hai sale thao tác đồng thời, ca đổi chủ và dữ liệu CRM cũ tách thành hai thẻ. |
-| CI-06 · tư vấn | Xác minh model, cấu hình, giá, tồn kho, sửa nhu cầu và kiểm tra câu AI. | Xử lý các ca AI còn lỗi và kiểm tra nhà cung cấp thật khi được phép. |
+| CI-03 · schema | Săn khách thêm bốn migration 0013–0016. V4.5 không đổi schema. | Đã thử nâng, hạ và khôi phục trên PostgreSQL 16 riêng. Cần diễn tập với bản sao dữ liệu shop đã ẩn danh. |
+| CI-04 · Inbox | Đã có QA gửi, nhận, nháp và thay đổi giao diện. [CI-04F](52-ci04f-connector-thread-routing.md) đã đạt sau sửa dữ liệu thử về khóa, CSRF và tin khách mới. | Kiểm tra trên kênh nội bộ được phép. |
+| CI-05 · phối hợp | Một chủ cơ hội, ghi chú, chuyển sang người thật và mở đúng hội thoại. | Đã thử hai sale tranh cùng khách trên PostgreSQL. Còn ca đổi chủ và dữ liệu CRM cũ tách thành hai thẻ. |
+| CI-06 · tư vấn | Xác minh model, cấu hình, giá, tồn kho, sửa nhu cầu và kiểm tra câu AI. | Kiểm tra nhà cung cấp thật khi được phép. |
 | CI-07 · CRM | Gắn bài với hội thoại, ghi lại báo giá, lịch sử và kết quả. | Đối chiếu giá trị thực thu, mã đơn và quy trình sau bán. |
 | CI-08 · chăm sóc | Có các đợt kiểm soát quyền, hủy việc và đối soát kết quả. Phân biệt lịch đọc Group với lịch nhắn lại Inbox và hậu mãi. | Thử khách từ chối ở từng kênh, đổi ca, mất phiên và hủy khi sát giờ gửi. |
 | CI-09 · Director | Có cơ chế quyền và nhật ký từ các đợt trước. Hai phiên chưa nghiệm thu lại toàn bộ công cụ. | Rà từng công cụ có tác động ra ngoài và giới hạn tự động. |
-| CI-10 · Săn khách | Có đọc nhóm, lọc khách, ghép kho, chống trùng và theo dõi phản hồi. | Đo độ phủ bài, ảnh và tỷ lệ xác minh ID trên nhóm thử. Làm rõ kiểm thử cũ về nhiều sale cùng bài. |
+| CI-10 · Săn khách | Có đọc nhóm, lọc khách, ghép kho, chống trùng và theo dõi phản hồi. | Đo độ phủ bài, ảnh và tỷ lệ xác minh ID trên nhóm thử. Giữ một chủ cơ hội khi nhiều sale cùng đọc bài. |
 | CI-11 · báo cáo | Có báo cáo tư vấn 30 ngày, ưu tiên và cơ hội đứng lâu theo sale. | Chốt mẫu số KPI, kiểm tra thiếu dữ liệu và đối chiếu đơn thật. |
 | CI-12 · trải nghiệm | Có năm thẻ Inbox, bảng ca và hộp Chăm sóc. Đã thử một luồng Chromium mô phỏng. | Chạy đủ thiết bị, bàn phím, lỗi mạng và quy trình khôi phục. |
 
