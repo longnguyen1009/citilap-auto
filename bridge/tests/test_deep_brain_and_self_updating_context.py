@@ -134,7 +134,7 @@ def test_multi_turn_autonomous_thinking_and_self_updating_living_context(
             payload = {
                 "deep_thinking": "Khách nhắm Y7000 2024 dù tầm tiền ban đầu 25tr -> giải thích lợi ích RTX 4060 kèm phương án 2 trong tầm tiền.",
                 "updated_customer_context": turn1_ctx,
-                "reply_text": "Dạ em gửi anh Long cả 2 lựa chọn để anh dễ chọn: phương án 1 Y7000 2024 (28.160.000đ) hoặc phương án 2 Y7000P 2022 (20.510.000đ) ạ!",
+                "reply_text": "Dạ em gửi anh Long cả 2 lựa chọn để anh dễ chọn: phương án 1 Y7000 2024 (28.160.000đ) cao hơn ngân sách, trong khi phương án 2 Y7000P 2022 (20.510.000đ) phù hợp hơn ạ!",
                 "referenced_skus": ["2360", "2136"],
                 "need_handoff": False,
                 "handoff_reason": None,
@@ -143,7 +143,7 @@ def test_multi_turn_autonomous_thinking_and_self_updating_living_context(
             payload = {
                 "deep_thinking": "Khách quay lại nhắn rất ngắn nhưng nhờ ngữ cảnh sống mình hiểu ngay phương án 1 là SKU 2360 ship Hải Phòng.",
                 "updated_customer_context": turn2_ctx,
-                "reply_text": "Dạ vâng anh Long! Em kiểm tra lại chiếc Legion 5 2024 Y7000 (phương án 1) cho anh và quay video test kỹ trước khi ship COD đồng kiểm về Hải Phòng nhé ạ!",
+                "reply_text": "Dạ vâng anh Long! Em kiểm tra lại chiếc Legion 5 2024 Y7000 (phương án 1) cho anh giá cao hơn mức anh dự tính. Em sẽ quay video test kỹ trước khi ship COD đồng kiểm về Hải Phòng nhé ạ!",
                 "referenced_skus": ["2360"],
                 "need_handoff": False,
                 "handoff_reason": None,
@@ -238,7 +238,7 @@ def test_multi_turn_autonomous_thinking_and_self_updating_living_context(
 
     orch = AccountWorkerOrchestrator(catalog_adapter=adapter)
     r1 = orch.run_account_tick(db_session, account_id=acc.id)
-    assert r1["ok"] is True
+    assert r1["ok"] is True, str(r1)
 
     # Turn 1 received deep brain context (>5000 chars) and NO regex steering field
     assert "detected_customer_budget_vnd" not in captured_payloads[0]
@@ -290,7 +290,7 @@ def test_multi_turn_autonomous_thinking_and_self_updating_living_context(
     db_session.commit()
 
     r2 = orch.run_account_tick(db_session, account_id=acc.id)
-    assert r2["ok"] is True
+    assert r2["ok"] is True, str(r2)
 
     # Turn 2 received the FULL living_conversation_context (not clipped at 600 chars!)
     living_ctx_in_t2 = captured_payloads[1]["customer_memory"]["living_conversation_context"]
@@ -385,6 +385,7 @@ def test_messenger_ai_consultant_uses_autonomous_brain_and_updates_context(
         ("Y7000 2024", "Y7000 2024 hoặc Y7000P 2022", ["2360", "2136"], "blocked"),
         ("Chốt phương án 1", "Em giữ ngay chiếc Y7000 2024", ["2360"], "blocked"),
         ("Shop có X1 Carbon Gen 11 sắp về ko?", "Giá dự kiến 21.500.000đ", ["3100"], "blocked"),
+        ("Tầm 25tr thích Y7000 2024", "Y7000 2024 giá 28.160.000đ", ["2360"], "draft"),
         ("Tầm 25tr", "Ngân sách anh bao nhiêu?", [], "draft"),
         ("Còn không?", "Dạ có sẵn Y7000 2024 giá 28.160.000đ", ["2360"], "auto"),
     ],

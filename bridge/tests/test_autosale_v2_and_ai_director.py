@@ -469,7 +469,7 @@ def test_brand_policy_and_multi_sale_concurrent_post_fan_out(v2_client, monkeypa
             assert auth_ok is True, f"Multi-sale dispatch blocked unexpectedly: {reason}"
 
 
-def test_independent_parallel_sales_scanning_shared_group_follow_own_settings(v2_client) -> None:
+def test_independent_parallel_sales_scanning_shared_group_keep_one_owner(v2_client) -> None:
     from app.core.engine import acquire_account_lock, authorize_dispatch, lease_next_task, set_stop_all
     from app.core.models import Account, GroupMode
     from app.transport import FacebookGroupPipeline
@@ -517,11 +517,10 @@ def test_independent_parallel_sales_scanning_shared_group_follow_own_settings(v2
         p1, t1 = pipeline.process_scanned_post(s, account_id="acc_sale_1", **post_kwargs)
         assert t1 is not None and t1.account_id == "acc_sale_1"
 
-        # 2. Sale 2 scans the SAME post -> automatically creates Sale 2's own task (no special toggle needed!)
+        # 2. Sale 2 scans the SAME post -> keeps the first owner
         p2, t2 = pipeline.process_scanned_post(s, account_id="acc_sale_2", **post_kwargs)
         assert p2.id == p1.id
-        assert t2 is not None and t2.account_id == "acc_sale_2"
-        assert t2.id != t1.id
+        assert t2 is None and p2.assigned_account_id == "acc_sale_1"
 
         # 3. Sale 2 scans AGAIN -> idempotent, NO duplicate task
         _, t2_dup = pipeline.process_scanned_post(s, account_id="acc_sale_2", **post_kwargs)
@@ -531,12 +530,15 @@ def test_independent_parallel_sales_scanning_shared_group_follow_own_settings(v2
         _, t3 = pipeline.process_scanned_post(s, account_id="acc_sale_3", **post_kwargs)
         assert t3 is None
 
-        # 5. Both Sale 1 & Sale 2 authorize_dispatch cleanly on the shared group without blocking each other
+        # 5. Only the owner can lease and dispatch this opportunity
         for acc_id in ("acc_sale_1", "acc_sale_2"):
             lk = acquire_account_lock(s, account_id=acc_id, worker_id=f"w_{acc_id}")
             assert lk is not None
             leased = lease_next_task(s, account_id=acc_id, worker_id=f"w_{acc_id}")
-            assert leased is not None
+            if acc_id == "acc_sale_2":
+                assert leased is None
+                continue
+            assert leased is not None and leased.task_id == t1.id
             ok, reason = authorize_dispatch(
                 s,
                 task_id=leased.task_id,

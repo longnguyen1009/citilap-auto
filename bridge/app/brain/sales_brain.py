@@ -451,8 +451,8 @@ def review(context: Record, reply: str, items: list[Record], history: list[str] 
         hard.append("Cam kết hoặc khan hiếm chưa xác minh")
     if re.search(r"\b(?:bao hanh|bao test)\s+\d+\s*(?:ngay|thang|nam)", text):
         policy = " ".join(fold(str(it.get("warranty_note", ""))) for it in items)
-        claims = re.findall(r"\b(?:bao hanh|bao test)\s+(\d+\s*(?:ngay|thang|nam))", text)
-        if any(not re.search(r"\b" + re.escape(claim) + r"\b", policy) for claim in claims):
+        warranty_claims = re.findall(r"\b(?:bao hanh|bao test)\s+(\d+\s*(?:ngay|thang|nam))", text)
+        if any(not re.search(r"\b" + re.escape(claim) + r"\b", policy) for claim in warranty_claims):
             hard.append("Thời hạn bảo hành chưa xác nhận")
     for hours in re.findall(r"\bpin.{0,20}?(\d+(?:[.,]\d+)?)\s*(?:gio|tieng|h)\b", text):
         evidence = r"(?<![\d.,])" + re.escape(hours) + r"\s*(?:gio|tieng|h)\b"

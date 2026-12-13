@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -309,7 +310,7 @@ class BrainLock:
         deadline = time.time() + self.timeout
         while True:
             try:
-                if os.name == "nt":
+                if sys.platform == "win32":
                     import msvcrt
 
                     self._fh.seek(0)
@@ -338,7 +339,7 @@ class BrainLock:
             return
         try:
             if self._locked:
-                if os.name == "nt":
+                if sys.platform == "win32":
                     import msvcrt
 
                     self._fh.seek(0)

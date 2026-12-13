@@ -60,7 +60,9 @@ def _build_mixed_catalog(tmp_path: Path) -> CatalogAdapter:
     return CatalogAdapter(source_mode="csv", csv_path=csv_path)
 
 
-def test_consultation_catalog_includes_incoming_sap_ve_and_dispatches_freely(
+@pytest.mark.parametrize("quote", ["", "giá dự kiến tầm 21.500.000đ "])
+def test_consultation_catalog_includes_incoming_sap_ve_without_unverified_price(
+    quote: str,
     db_session: Session,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -91,11 +93,11 @@ def test_consultation_catalog_includes_incoming_sap_ve_and_dispatches_freely(
                                 {
                                     "reply_text": (
                                         "Dạ mẫu ThinkPad X1 Carbon Gen 11 (i7-1365U/16/512) bên em ĐANG VỀ lô mới, "
-                                        "giá dự kiến tầm 21.500.000đ anh nhé! Anh muốn em giữ suất ưu tiên báo ngay "
+                                        f"{quote}chưa về kho. Anh muốn em báo ngay "
                                         "khi máy cập bến không ạ?"
                                     ),
                                     "referenced_skus": ["3100"],
-                                    "ai_thought_summary": "Khách hỏi X1 Carbon Gen 11 đang về kho; chủ động báo thông số + giá dự kiến 21.5tr để giữ khách.",
+                                    "ai_thought_summary": "Khách hỏi X1 Carbon Gen 11 đang về kho; hỏi khách có muốn nhận tin khi hàng về.",
                                     "need_handoff": False,
                                     "handoff_reason": None,
                                 },
@@ -187,10 +189,14 @@ def test_consultation_catalog_includes_incoming_sap_ve_and_dispatches_freely(
 
     orch = AccountWorkerOrchestrator(catalog_adapter=adapter)
     res = orch.run_account_tick(db_session, account_id=acc.id)
-    assert res["ok"] is True
+    if quote:
+        assert not res["ok"] and "BLOCKED_HALLUCINATED_PRICE" in res["detail"]
+        assert not sent_texts and conv.handoff_state == HandoffState.WAITING_HUMAN.value
+        return
+    assert res["ok"] is True, str(res)
     assert res["action"] == "EXECUTED_CONNECTOR_REPLY"
     assert len(sent_texts) == 1
-    assert "ĐANG VỀ" in sent_texts[0]
+    assert "ĐANG VỀ" in sent_texts[0] and "21.500.000" not in sent_texts[0]
 
     # Prompt exposed both CON_HANG and SAP_VE catalogs without rigid pre-filtering
     assert captured_payloads[0]["catalog_con_hang_total"] == 1
@@ -211,7 +217,9 @@ def test_consultation_catalog_includes_incoming_sap_ve_and_dispatches_freely(
     assert extract_paused_reason_from_profile(prof_ctx) == ""
 
 
+@pytest.mark.parametrize("explicit_request", [True, False])
 def test_ai_pause_reason_persisted_across_profile_refresh_and_cleared_on_resume(
+    explicit_request: bool,
     db_session: Session,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -223,6 +231,7 @@ def test_ai_pause_reason_persisted_across_profile_refresh_and_cleared_on_resume(
     monkeypatch.setattr(settings, "ninerouter_select_model", "citilap-pool")
 
     now = utcnow()
+    question = "Cho anh gặp quản lý bảo hành" if explicit_request else "Màn hình bị sọc có bảo hành không em?"
     page_id = "pg_pause_trace"
     acc = Account(
         id=f"acc_meta_{page_id}",
@@ -261,7 +270,7 @@ def test_ai_pause_reason_persisted_across_profile_refresh_and_cleared_on_resume(
             channel_type=ChannelType.FANPAGE.value,
             external_msg_id="ext_pt_1",
             sender_origin=SenderOrigin.CUSTOMER.value,
-            content_text="Máy cũ bên shop có hỗ trợ bảo hành màn hình bị sọc không em? Cho anh gặp quản lý nhé",
+            content_text=question,
             created_at=now,
         )
     )
@@ -307,7 +316,7 @@ def test_ai_pause_reason_persisted_across_profile_refresh_and_cleared_on_resume(
         expected_handoff_v=conv.handoff_version,
         expected_context_v=conv.context_version,
         expected_policy_v=adapter.policy_version,
-        payload_json=json.dumps({"customer_text": "Cho anh gặp quản lý bảo hành"}, ensure_ascii=False),
+        payload_json=json.dumps({"customer_text": question}, ensure_ascii=False),
         created_at=now,
     )
     db_session.add(t_handoff)
@@ -318,6 +327,10 @@ def test_ai_pause_reason_persisted_across_profile_refresh_and_cleared_on_resume(
     assert res_ho["ok"] is False
 
     prof_info = get_customer_profile_for_inbox(db_session, conv.id)
+    assert conv.handoff_state == HandoffState.WAITING_HUMAN.value
+    if explicit_request:
+        assert "Khách muốn gặp nhân viên" in prof_info["paused_reason"]
+        return
     assert "Khách yêu cầu gặp quản lý kiểm tra ca bảo hành màn hình bị sọc." in prof_info["paused_reason"]
     assert AI_PAUSE_PREFIX in prof_info["profile_text"]
     assert "Khách hỏi lỗi màn hình sọc sau mua" in prof_info["profile_text"]
@@ -398,7 +411,7 @@ def test_ai_pause_reason_persisted_across_profile_refresh_and_cleared_on_resume(
     db_session.commit()
 
     res_ok = orch.run_account_tick(db_session, account_id=acc.id)
-    assert res_ok["ok"] is True
+    assert res_ok["ok"] is True, str(res_ok)
     prof_after = get_customer_profile_for_inbox(db_session, conv.id)
     assert prof_after["paused_reason"] == ""
     assert "Khách chốt lịch mang máy qua Tạ Quang Bửu." in prof_after["profile_text"]
@@ -428,7 +441,7 @@ def test_inbox_renders_expanded_ai_profile_and_pause_callout(
 
     assert resp.status_code == 200
     html = resp.text
-    assert "Hồ sơ khách &amp; Suy nghĩ A.I." in html
+    assert "Hồ sơ &amp; nhận định tư vấn" in html
     assert 'id="pk-ai-pause-reason-box"' in html
     assert 'id="pk-expand-profile-btn"' in html
     assert 'id="pk-customer-profile-input"' in html

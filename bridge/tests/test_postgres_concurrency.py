@@ -741,3 +741,53 @@ def test_postgres_care_cancel_and_force_serialize(pg_session_factory):
     _engine, factory = pg_session_factory
     with factory() as session:
         check(session)
+
+
+def test_pg_hunt_to_won(pg_session_factory, catalog_fixture):
+    from test_hunting_journey import check_hunt_to_won
+
+    with pg_session_factory[1]() as db:
+        check_hunt_to_won(db, "grp_pg_1", catalog_fixture)
+
+
+@pytest.mark.parametrize("same_post", [True, False])
+def test_pg_shared_opportunity_has_one_owner(pg_session_factory, catalog_fixture, monkeypatch, same_post):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.content.guardrail import seed_default_templates
+    from app.hunting import cases
+    from app.transport import FacebookGroupPipeline
+
+    factory = pg_session_factory[1]
+    with factory() as db:
+        seed_default_templates(db)
+        db.get(FacebookGroup, "grp_pg_1").assigned_account_id = None
+        db.commit()
+
+    barrier = threading.Barrier(2, timeout=10)
+    claim = cases.claim
+
+    def simultaneous_claim(*args, **kwargs):
+        barrier.wait()
+        return claim(*args, **kwargs)
+
+    monkeypatch.setattr(cases, "claim", simultaneous_claim)
+
+    def scan(sale):
+        with factory() as db:
+            FacebookGroupPipeline(catalog_adapter=catalog_fixture).process_scanned_post(
+                db, group_id="grp_pg_1", account_id=f"acc_sale_{sale}",
+                fb_post_id="111222333" if same_post else f"11122233{sale}",
+                author_id="798123456", author_name="An",
+                content_text="Cần mua laptop văn phòng tầm 11 triệu học kế toán",
+                created_timestamp=int(utcnow().timestamp()) - 120,
+            )
+
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(scan, [1, 2]))
+    with factory() as db:
+        task = db.query(Task).filter_by(type="GROUP_COMMENT").one()
+        posts = db.query(DiscoveredPost).all()
+        assert len(posts) == (1 if same_post else 2)
+        assert {p.assigned_account_id for p in posts} == {task.account_id}
+        assert [p.id for p in posts if p.status == "NEW"] == [task.discovered_post_id]

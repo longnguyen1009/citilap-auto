@@ -243,3 +243,73 @@ def test_stale_quote_and_stopped_customer(db_session, lead, catalog_fixture, mon
     assert journey.panel(db, lead, cat)["ended"]
     with pytest.raises(ValueError):
         act(db, lead, cat, "turn", text="late")
+
+
+def check_hunt_to_won(db, group_id, catalog):
+    from app.content.guardrail import seed_default_templates
+    from app.core.engine import acquire_account_lock, authorize_dispatch, complete_task_dispatch, lease_next_task
+    from app.core.models import FollowUpSchedule, PostPurchaseCareSchedule, TaskStatus
+    from app.transport import FacebookGroupPipeline
+
+    seed_default_templates(db)
+    post, task = FacebookGroupPipeline(catalog_adapter=catalog).process_scanned_post(
+        db, group_id=group_id, account_id=SALE, fb_post_id="111222333", author_id=AUTHOR,
+        author_name="An", content_text="Cần mua laptop văn phòng tầm 11 triệu học kế toán",
+        created_timestamp=int(utcnow().timestamp()) - 120,
+    )
+    assert task and post.assigned_account_id == SALE, (post.intent, post.status)
+    lock = acquire_account_lock(db, SALE, "journey")
+    lease = lease_next_task(db, SALE, "journey")
+    assert lock and lease and lease.task_id == task.id
+    fence = dict(worker_id="journey", task_lease_generation=lease.lease_generation,
+                 account_lock_generation=lock.lock_generation)
+    ok, reason = authorize_dispatch(db, task.id, pre_send_catalog_validator=catalog.make_task_validator(), **fence)
+    assert ok, reason
+    # Simulate the external receipt without contacting Facebook.
+    complete_task_dispatch(db, task.id, TaskStatus.SUCCEEDED, external_msg_id="987654321", **fence)
+    assert post.status == "COMMENTED"
+    add(db, post, "Ngân sách tối đa 12tr, còn hàng không?", "12")
+    offer = journey.panel(db, post, catalog)["consult"]["offer"]
+    assert 0 < offer["value"] <= 12_000_000
+    act(db, post, catalog, "create")
+    act(db, post, catalog, "stage", expected_stage="CONSULTING", stage="QUOTED_SPECCARD",
+        sku=offer["sku"], price=offer["value"])
+    conv = inbox(db)
+    act(db, post, catalog, "handoff", conversation_id=conv.id)
+    assert conv.handoff_state == "HUMAN_ACTIVE"
+    db.add(FollowUpSchedule(id="before-won", conversation_id=conv.id, account_id=SALE, due_at=utcnow()))
+    db.commit()
+    act(db, post, catalog, "stage", expected_stage="QUOTED_SPECCARD", stage="DEPOSIT_BOOKED")
+    act(db, post, catalog, "stage", expected_stage="DEPOSIT_BOOKED", stage="WON")
+    db.expire_all()
+    deal = db.query(DealPipelineItem).filter_by(discovered_post_id=post.id).one()
+    assert deal.conversation_id == conv.id and deal.stage_key == conv.lead_outcome == "WON"
+    assert deal.sku == offer["sku"] and deal.deal_value_vnd == offer["value"]
+    assert db.get(FollowUpSchedule, "before-won").status == "CANCELLED_OUTCOME"
+    assert db.query(PostPurchaseCareSchedule).filter_by(conversation_id=conv.id, sku=deal.sku).count() == 2
+    assert not care.queue(db, SALE) and not db.query(Task).filter_by(status="PENDING").count()
+    assert journey.summary(db, SALE)["won"] == 1
+
+
+def test_hunt_to_won(db_session, catalog_fixture):
+    check_hunt_to_won(db_session, "grp_sv", catalog_fixture)
+
+
+def test_lost_cancels_queued_followup_preserving_uncertain(db_session, lead, catalog_fixture):
+    from app.core.models import FollowUpSchedule, PostPurchaseCareSchedule
+
+    db = db_session
+    conv = inbox(db)
+    act(db, lead, catalog_fixture, "handoff", conversation_id=conv.id)
+    for status in ("PENDING", "UNCERTAIN"):
+        db.add(FollowUpSchedule(id=status, conversation_id=conv.id, account_id=SALE,
+                                due_at=utcnow(), status="QUEUED"))
+        db.add(Task(id=status, account_id=SALE, conversation_id=conv.id, origin="AI",
+                    type="MESSENGER_SEND", idempotency_key=f"followup:{status}", status=status))
+    db.commit()
+    act(db, lead, catalog_fixture, "stage", expected_stage="CONSULTING", stage="LOST")
+    db.expire_all()
+    assert conv.lead_outcome == "LOST"
+    assert db.get(Task, "PENDING").status == "CANCELLED_STALE"
+    assert db.get(Task, "UNCERTAIN").status == "UNCERTAIN"
+    assert not db.query(PostPurchaseCareSchedule).filter_by(conversation_id=conv.id).count()

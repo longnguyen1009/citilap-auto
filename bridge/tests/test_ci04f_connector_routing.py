@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from app.api.auth import CSRF_COOKIE_NAME, issue_csrf_token
 from app.core.engine import set_stop_all
 from app.core.models import Account, Conversation, Task
 from app.core.worker import AccountWorkerOrchestrator
@@ -120,7 +121,7 @@ def test_unknown_direct_connector_target_fails_closed_without_calling_pancake(db
         return {"ok": True, "message_id": "should_never_happen"}
 
     monkeypatch.setattr(pancake_chat, "pancake_reply_conversation", _forbidden_pancake)
-    lock = acquire_account_lock(db_session, account_id=account.id, owner="w_ci04f")
+    lock = acquire_account_lock(db_session, account_id=account.id, worker_id="w_ci04f")
     leased = lease_next_task(db_session, account_id=account.id, worker_id="w_ci04f")
     assert leased is not None
     ok, detail = AccountWorkerOrchestrator()._execute_connector_outbound_task(
@@ -195,25 +196,34 @@ def test_routes_ops_human_reply_and_ai_handoff_tick_custom_canonical_account(db_
     try:
         client = TestClient(fastapi_app)
         headers = {"Authorization": "Bearer ci04f-token", "Accept": "application/json"}
-        client.cookies.set("citilap_csrf", "csrf_ci04f")
+        csrf = issue_csrf_token(settings.admin_api_token)
+        client.cookies.set(CSRF_COOKIE_NAME, csrf)
 
         # 1. Human reply on custom account + canonical meta_msg thread queues Task and triggers immediate tick
         r_hr = client.post(
             f"/api/chat/{conv.id}/human-reply",
-            data={"csrf_token": "csrf_ci04f", "reply_text": "Chao anh, em tu van ngay!"},
+            data={"csrf_token": csrf, "reply_text": "Chao anh, em tu van ngay!"},
             headers=headers,
         )
         assert r_hr.status_code == 200 and r_hr.json()["ok"] is True
         assert ticked_accounts == [account.id]
 
         # 2. Handoff switch to AI_AUTO on same custom canonical account triggers background tick
+        from app.autosale.inbox_pro import clear_conversation_yield_window
+
         ticked_accounts.clear()
+        clear_conversation_yield_window(db_session, conv.id)
+        db_session.add(Message(
+            id="ci04f-return", conversation_id=conv.id, channel_type="FANPAGE", account_id=account.id,
+            external_msg_id="m_return", sender_origin=SenderOrigin.CUSTOMER.value, content_text="Còn máy nào?",
+        ))
+        db_session.commit()
         r_ho = client.post(
             f"/api/chat/{conv.id}/set-handoff",
-            data={"csrf_token": "csrf_ci04f", "handoff_state": "AI_AUTO"},
+            data={"csrf_token": csrf, "handoff_state": "AI_AUTO"},
             headers=headers,
         )
         assert r_ho.status_code == 200 and r_ho.json()["ok"] is True
-        assert ticked_accounts == [account.id]
+        assert ticked_accounts == [account.id], r_ho.text
     finally:
         fastapi_app.dependency_overrides.pop(get_db, None)

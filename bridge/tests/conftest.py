@@ -173,6 +173,9 @@ def _isolate_offline_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
 
     import app.api.state as api_state
 
+    sample = Path(__file__).resolve().parents[2] / "data" / "sample_catalog.csv"
+    monkeypatch.setattr(settings, "catalog_local_csv_path", str(sample))
+    monkeypatch.setattr(api_state.catalog_adapter, "csv_path", sample)
     monkeypatch.setattr(api_state.catalog_adapter, "source_mode", "csv")
     monkeypatch.setattr(api_state.catalog_adapter, "spreadsheet_id", "")
     monkeypatch.setattr(api_state.catalog_adapter, "import_price_markup_vnd", 0)
@@ -190,6 +193,9 @@ def _isolate_offline_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     async def _block_real_async_http(self, request):
         raise RuntimeError(f"REAL_NETWORK_BLOCKED_IN_TESTS:{request.method}:{request.url}")
 
+    for key in ("ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY"):
+        monkeypatch.delenv(key, raising=False)
+        monkeypatch.delenv(key.lower(), raising=False)
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _block_real_http)
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _block_real_async_http)
 

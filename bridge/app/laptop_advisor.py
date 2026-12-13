@@ -120,7 +120,7 @@ def advice(state: Record, intent: str, rows: list[Record], outcome: str) -> Reco
             move = "Giải thích lựa chọn phù hợp nhất, đề nghị xem máy nếu khách muốn"
         else:
             move = "Hỏi mục đích sử dụng trước khi đề xuất"
-    result = dict(move=move, applications=[t[0] for t in tasks], guidance=[t[1] for t in tasks], options=table)
+    result: Record = dict(move=move, applications=[t[0] for t in tasks], guidance=[t[1] for t in tasks], options=table)
     if intent == "compare" and len(table) < 2:
         result["move"] = "Xác minh đủ hai máy trước khi so sánh"
     if len(table) >= 2:

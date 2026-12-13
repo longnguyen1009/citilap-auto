@@ -376,7 +376,7 @@ def process_due_followups(
 
             facts = customer_sales_facts(db, conv.id) if conv is not None else {}
             if facts.get("opt_out"):
-                cancel_followups_for_conversation(db, conversation_id=conv.id, reason="CUSTOMER_OPT_OUT")
+                cancel_followups_for_conversation(db, conversation_id=conv_id, reason="CUSTOMER_OPT_OUT")
                 continue
             if catalog_stale and conv is not None and conv.lead_outcome not in ("WON", "LOST"):
                 db.rollback()

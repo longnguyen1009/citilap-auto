@@ -224,9 +224,12 @@ def move_deal_stage(
 
         # Sync linked Conversation.lead_outcome when moving to WON / LOST
         if item.conversation_id and target in CLOSED_STAGE_KEYS:
-            conv = db.get(Conversation, item.conversation_id)
+            conv = db.get(Conversation, item.conversation_id, with_for_update=True)
             if conv is not None:
+                from app.autosale.followups import cancel_followups_for_conversation
+
                 conv.lead_outcome = target
+                cancel_followups_for_conversation(db, conversation_id=conv.id, reason=target, commit=False)
 
         _record_activity(
             db,

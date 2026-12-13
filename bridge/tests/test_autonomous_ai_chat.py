@@ -320,7 +320,7 @@ def test_autonomous_self_correction_retry_and_ai_auto_retention_on_error(
         else:
             content = json.dumps(
                 {
-                    "reply_text": "Dạ em gửi lại thông tin mẫu Legion 5 2024 Y7000 giá 28.160.000đ ạ!",
+                    "reply_text": "Dạ em gửi lại thông tin mẫu Legion 5 2024 Y7000 giá 28.160.000đ, cao hơn mức anh dự tính ạ!",
                     "referenced_skus": ["2360"],
                     "ai_thought_summary": "Khách thích Y7000 2024 tầm 25tr, báo giá chuẩn + giữ suất.",
                     "need_handoff": False,
@@ -392,7 +392,7 @@ def test_autonomous_self_correction_retry_and_ai_auto_retention_on_error(
 
     orch = AccountWorkerOrchestrator(catalog_adapter=adapter)
     r1 = orch.run_account_tick(db_session, account_id=acc.id)
-    assert r1["ok"] is True
+    assert r1["ok"] is True, str(r1)
     assert calls == 2
     assert "28.160.000đ" in sent_texts[0]
 

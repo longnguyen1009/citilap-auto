@@ -1113,7 +1113,7 @@ def test_accounts_needs_human_auth_resume_and_hidden_css_rule(isolated_client) -
 
     r_css = client.get("/static/app.css")
     assert r_css.status_code == 200
-    assert "[hidden] {\n  display: none !important;\n}" in r_css.text
+    assert "[hidden] {\n  display: none !important;\n}" in r_css.text.replace("\r\n", "\n")
 
     r_resume = client.post(
         "/api/accounts/acc_sale_1/toggle-stop",
