@@ -100,8 +100,6 @@ def publish_client(
             yield client, {"Authorization": "Bearer tok_loop3_pub_qa"}
     finally:
         api_mod.app.dependency_overrides.pop(get_db, None)
-        monkeypatch.undo()
-        api_state.catalog_adapter.get_snapshot(force_refresh=True)
 
 
 def test_loop3_publish_studio_layout_and_dynamic_fanpages(

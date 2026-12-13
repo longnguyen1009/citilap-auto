@@ -1568,6 +1568,7 @@ def sync_meta_page_conversations_to_inbox(
     limit_messages_per_conv: int = 15,
     since_utc: datetime | None = None,
     max_pages: int = 1,
+    only_thread: str | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """
@@ -1600,6 +1601,12 @@ def sync_meta_page_conversations_to_inbox(
     if since_utc is not None:
         cutoff_utc = since_utc.replace(tzinfo=UTC) if since_utc.tzinfo is None else since_utc.astimezone(UTC)
 
+    if only_thread is not None:
+        user_id = only_thread.removeprefix(f"meta_msg:{page_id}:")
+        if (not user_id.isdecimal() or only_thread != f"meta_msg:{page_id}:{user_id}"
+                or user_id == page_id or cutoff_utc is None or client is None):
+            raise ValueError("Invalid Meta trial scope")
+
     all_conv_rows: list[dict[str, Any]] = []
     after_cursor: str | None = None
     last_cursor_used: str | None = None
@@ -1610,6 +1617,8 @@ def sync_meta_page_conversations_to_inbox(
             "limit": max(1, min(50, int(limit_conversations))),
             "access_token": page_token,
         }
+        if only_thread is not None:
+            q_params["user_id"] = user_id
         if after_cursor:
             q_params["after"] = after_cursor
         res = _graph_get(f"{page_id}/conversations", q_params, client=client)
@@ -1658,6 +1667,10 @@ def sync_meta_page_conversations_to_inbox(
             continue
 
         ext_thread = f"meta_msg:{page_id}:{customer_psid}"
+        if only_thread is not None and (
+            ext_thread != only_thread or any(s.get("id") not in (page_id, user_id) for s in senders_list or [])
+        ):
+            continue
         conv = (
             db.query(Conversation)
             .filter(
@@ -1667,6 +1680,8 @@ def sync_meta_page_conversations_to_inbox(
             )
             .first()
         )
+        if conv is None and only_thread is not None:
+            continue
         if conv is None:
             conv = Conversation(
                 id=f"conv_meta_{uuid.uuid4().hex[:10]}",
@@ -1693,6 +1708,11 @@ def sync_meta_page_conversations_to_inbox(
                 continue
             parsed_ts, ts_ok = _parse_meta_created_time_utc(m_obj.get("created_time"))
             prepared_msgs.append((orig_idx, parsed_ts, ts_ok, m_obj))
+        if only_thread is not None and any(
+            not valid or (msg.get("from") or {}).get("id") not in (page_id, user_id)
+            for _, _, valid, msg in prepared_msgs
+        ):
+            continue
         all_ts_valid = all(item[2] for item in prepared_msgs)
         if all_ts_valid and len(prepared_msgs) > 1:
             prepared_msgs.sort(key=lambda item: (item[1], item[0]))
@@ -1788,16 +1808,26 @@ def sync_meta_page_conversations_to_inbox(
         if not all_ts_valid and saw_batch_attachment_or_sale:
             latest_customer_text_by_conv.pop(conv.id, None)
 
-    for cid in touched_convs:
-        refresh_customer_profile(db, conversation_id=cid)
-    conn.last_synced_at = datetime.now(UTC)
+    if only_thread is None:
+        for cid in touched_convs:
+            refresh_customer_profile(db, conversation_id=cid, on_sync=True)
+        conn.last_synced_at = datetime.now(UTC)
     db.commit()
 
+    queued = None
     for cid, cust_txt in latest_customer_text_by_conv.items():
         try:
-            trigger_ai_for_inbound_conversation(db, conversation_id=cid, customer_text=cust_txt, commit=True)
+            # A trial attaches its recipient and expiry guards before making the task visible.
+            result = trigger_ai_for_inbound_conversation(
+                db, conversation_id=cid, customer_text=cust_txt, commit=only_thread is None,
+            )
+            if only_thread is not None and result.get("action") == "AI_AUTO_TASK_QUEUED":
+                queued = result["task_id"]
+            elif only_thread is not None:
+                db.commit()
         except Exception:
-            pass
+            if only_thread is not None:
+                raise
 
     if client is None and settings.chatwoot_api_access_token.strip():
         from app.transport.chatwoot import sync_single_conversation_to_chatwoot
@@ -1821,6 +1851,7 @@ def sync_meta_page_conversations_to_inbox(
         "page_id": page_id,
         "imported_messages": imported,
         "human_takeovers": human_takeovers,
+        **({"task_id": queued} if only_thread is not None else {}),
         "conversations_updated": len(touched_convs),
         "last_cursor": last_cursor_used,
     }
@@ -2350,7 +2381,7 @@ def ingest_meta_webhook_payload(
                             source_label=f"Messenger Page {page_id}",
                             account_id=acc_id,
                         )
-                refresh_customer_profile(db, conversation_id=conv.id)
+                refresh_customer_profile(db, conversation_id=conv.id, on_sync=True)
 
         # 2. Fanpage public comments (`field == "feed"`, `item == "comment"`)
         if conn.comment_mode != "off":

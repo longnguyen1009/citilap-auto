@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     ninerouter_select_model: str = "gpt-4o-mini"
     ninerouter_fallback_model: str = "deepseek-chat"
     ai_timeout_seconds: float = 25.0
+    ai_chat_timeout_seconds: float = Field(default=90.0, gt=0, le=180)
 
     # Cloud AI Multi-Provider Gateway (adapted from Javis OS provider_presets & model_routing)
     gemini_api_key: str = ""

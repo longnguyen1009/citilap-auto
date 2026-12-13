@@ -4,7 +4,7 @@ from datetime import timedelta
 import pytest
 from fastapi.testclient import TestClient
 
-from app.autosale.inbox_control import configure, dispatch_block, mode_for, panel, restrict_reply
+from app.autosale.inbox_control import configure, dispatch_block, mode_for, panel
 from app.config import settings
 from app.core.models import Account, AuditLog, Conversation, Message, SystemFlag, Task, utcnow
 
@@ -64,19 +64,19 @@ def test_pilot_requires_versions_latest_customer_and_stock(db_session):
     db.flush()
     task.payload_json = '{"text":"test","customer_text":"Còn máy không?"}'
     assert dispatch_block(db, task, conv) == "INBOX_V5_STOCK"
+    task.referenced_skus_json = '["A"]'
+    for snapshot in ('{"A":{"sku":"B","status":"CON_HANG"}}', '{"A":{"sku":"A","status":"SAP_VE"}}'):
+        task.catalog_snapshot_json = snapshot
+        assert dispatch_block(db, task, conv) == "INBOX_V5_STOCK"
+    task.catalog_snapshot_json = '{"A":{"sku":"A","status":"CON_HANG"}}'
+    assert dispatch_block(db, task, conv) is None
+    task.payload_json = '{"text":"test","customer_text":"Khác"}'
+    assert dispatch_block(db, task, conv) == "INBOX_V5_CONTEXT"
     task.idempotency_key = "followup:abc"
     assert dispatch_block(db, task, conv) == "INBOX_V5_FOLLOWUP"
 
 
-@pytest.mark.parametrize(("score", "intent", "status", "expected"), [
-    (95, "stock", "CON_HANG", "auto"), (94, "price", "CON_HANG", "draft"),
-    (100, "close", "CON_HANG", "draft"), (100, "price", "SAP_VE", "draft"),
-])
-def test_pilot_boundary(score, intent, status, expected):
-    quality = dict(route="auto", score=score, summary="")
-    restrict_reply("pilot", dict(shortlist=[dict(sku="A")], intent_hint=intent),
-                   quality, [dict(sku="A", status=status)], "OPEN")
-    assert quality["route"] == expected
-    quality["route"] = "handoff"
-    restrict_reply("review", {}, quality, [], "OPEN")
-    assert quality["route"] == "handoff"
+def test_review_never_auto_sends(db_session):
+    configure(db_session, "acc_sale_2", "review", "default")
+    task = Task(account_id="acc_sale_2", created_at=utcnow() + timedelta(seconds=1))
+    assert dispatch_block(db_session, task, None) == "INBOX_V5_REVIEW"

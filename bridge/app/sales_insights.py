@@ -94,9 +94,10 @@ def performance(logs):
         if not isinstance(last, dict):
             continue
         route, score = last.get("sales_route"), last.get("sales_score")
-        if route in ("auto", "draft", "handoff") and type(score) is int and 0 <= score <= 100:
+        if route in ("auto", "draft", "handoff"):
             routes[route] += 1
-            scores.append(score)
+            if type(score) is int and 0 <= score <= 100:
+                scores.append(score)
     return dict(runs=len(logs), failures=failures, retries=retries, graded=len(scores),
                 score=round(sum(scores)/len(scores), 1) if scores else None,
                 auto=routes["auto"], draft=routes["draft"], handoff=routes["handoff"],

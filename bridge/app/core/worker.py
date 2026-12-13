@@ -136,6 +136,7 @@ class AccountWorkerOrchestrator:
         max_post_age_hours: float | None = None,
         page_selector: Callable[[bool], Any] | None = None,
         start_browser: bool = False,
+        only_task_id: str | None = None,
     ) -> dict[str, Any]:
         if is_stop_all_enabled(session):
             return {"ok": True, "account_id": account_id, "action": "SKIPPED_STOP_ALL"}
@@ -157,8 +158,14 @@ class AccountWorkerOrchestrator:
 
         wid = worker_id or f"pw_worker_{account_id}_{uuid.uuid4().hex[:12]}"
         cb = fence_callback if fence_callback is not None else self.supervisor.fence_callback
+        # Full-catalog chat permits two rounds, each with a fallback, before dispatch.
+        ttl = 30
+        if (acc.channel_type in ("FANPAGE", "ZALO") and acc.messenger_mode == "AI_AUTO"
+                and settings.ai_provider_mode == "direct_9router"):
+            ttl = int(4 * settings.ai_chat_timeout_seconds) + 45
         lock = acquire_account_lock(
             session,
+            ttl_seconds=ttl,
             account_id=account_id,
             worker_id=wid,
             fence_callback=cb,
@@ -194,6 +201,8 @@ class AccountWorkerOrchestrator:
                 account_id=account_id,
                 wid=wid,
                 lock=lock,
+                only_task_id=only_task_id,
+                ttl=ttl,
                 page_selector=page_selector,
                 page=page,
                 http_client=http_client,
@@ -226,22 +235,29 @@ class AccountWorkerOrchestrator:
         account_id: str,
         wid: str,
         lock: Any,
+        only_task_id: str | None = None,
+        ttl: int = 30,
         page_selector: Callable[[bool], Any] | None = None,
         page: Any | None = None,
         http_client: Any | None = None,
         max_post_age_hours: float | None = None,
     ) -> dict[str, Any]:
 
-        allowed_types = self.scheduler.choose_allowed_task_types(session, account_id)
+        allowed_types = ([TaskType.MESSENGER_SEND.value] if only_task_id is not None
+                         else self.scheduler.choose_allowed_task_types(session, account_id))
         leased = lease_next_task(
             session,
             account_id=account_id,
             worker_id=wid,
             allowed_types=allowed_types,
+            only_task_id=only_task_id,
+            lease_seconds=ttl,
         )
         t0 = time.perf_counter()
 
         if leased is None:
+            if only_task_id is not None:
+                return {"ok": False, "account_id": account_id, "action": "TASK_NOT_LEASED"}
             if page_selector:
                 # Pending but not-yet-due tasks must not suppress either lane.
                 # Reserve a group turn even when the worker interval exceeds the inbox poll interval.
@@ -667,17 +683,20 @@ class AccountWorkerOrchestrator:
                     )
                 except Exception:
                     pass
-            elif any(tok in upper_d for tok in ("HANDOFF_NO_LONGER_AI_AUTO", "HUMAN_ACTIVE")):
+            elif any(tok in upper_d for tok in ("HANDOFF_NO_LONGER_AI_AUTO", "HUMAN_ACTIVE", "META_TRIAL_STALE", "BRAIN_DRAFT_REVIEW")):
                 clear_conversation_ai_activity(conv_id_for_ai, emit_event=True)
             else:
                 human_err = paused_after or humanize_ai_failure_reason(str(detail or ""))
-                set_conversation_ai_activity(
-                    conv_id_for_ai,
-                    phase="blocked",
-                    level="error",
-                    label=human_err,
-                    detail=str(detail or "")[:240],
-                )
+                if upper_d.startswith("AI_EXPLICIT_HANDOFF:"):
+                    clear_conversation_ai_activity(conv_id_for_ai, emit_event=True)
+                else:
+                    set_conversation_ai_activity(
+                        conv_id_for_ai,
+                        phase="blocked",
+                        level="error",
+                        label=human_err,
+                        detail=str(detail or "")[:240],
+                    )
                 try:
                     record_ai_consultation_thought(
                         session,
@@ -725,7 +744,7 @@ class AccountWorkerOrchestrator:
 
             from app.core.models import HandoffState, Message
 
-            def _handoff_ai_failure(reason_str: str) -> tuple[bool, str]:
+            def _handoff_ai_failure(reason_str: str, *, opt_out: bool = False) -> tuple[bool, str]:
                 task.status = TaskStatus.CANCELLED_STALE.value
                 task.error_message = reason_str[:240]
                 if task.conversation_id:
@@ -751,6 +770,10 @@ class AccountWorkerOrchestrator:
                         ):
                             from app.autosale.inbox_pro import clear_conversation_ai_draft, mark_conversation_unread
 
+                            if opt_out:
+                                from app.autosale.inbox_pro import record_customer_opt_out
+
+                                record_customer_opt_out(session, fresh_conv.id)
                             fresh_conv.handoff_state = HandoffState.WAITING_HUMAN.value
                             fresh_conv.handoff_version = (fresh_conv.handoff_version or 1) + 1
                             clear_conversation_ai_draft(session, fresh_conv.id, commit=False)
@@ -772,11 +795,6 @@ class AccountWorkerOrchestrator:
 
             persona_id = acc.persona_id or "sale_1"
             src_customer_text = str(payload.get("customer_text") or "").strip()
-            chat_tpls = get_allowed_template_ids(session, persona_id=persona_id, task_type="chat")
-            eff_type = "chat" if chat_tpls else "comment"
-            allowed_tpls = (
-                chat_tpls if eff_type == "chat" else get_allowed_template_ids(session, persona_id=persona_id, task_type="comment")
-            )
             history_turns: list[str] = []
             living_cust_mem: dict[str, Any] | None = None
             if conv is not None:
@@ -829,7 +847,7 @@ class AccountWorkerOrchestrator:
                         dict.fromkeys([*(auto_out.get("referenced_skus") or []), *(auto_out.get("sap_ve_skus") or [])])
                     )
                     task.payload_json = json.dumps(payload, ensure_ascii=False)
-                    return _handoff_ai_failure(f"AI_EXPLICIT_HANDOFF:{handoff_txt}")
+                    return _handoff_ai_failure(f"AI_EXPLICIT_HANDOFF:{handoff_txt}", opt_out=bool(auto_out.get("opt_out")))
                 if not ok_auto or not auto_out:
                     from app.autosale.inbox_pro import humanize_ai_failure_reason
 
@@ -856,6 +874,11 @@ class AccountWorkerOrchestrator:
                 task.catalog_snapshot_json = json.dumps(snap_auto) if skus_auto else None
                 session.flush()
             else:
+                chat_tpls = get_allowed_template_ids(session, persona_id=persona_id, task_type="chat")
+                eff_type = "chat" if chat_tpls else "comment"
+                allowed_tpls = (
+                    chat_tpls if eff_type == "chat" else get_allowed_template_ids(session, persona_id=persona_id, task_type="comment")
+                )
                 try:
                     ok_ai, ai_out, ai_info = ai_orch.execute_stateless_workflow(
                         session,
@@ -916,6 +939,16 @@ class AccountWorkerOrchestrator:
                     task.referenced_skus_json = json.dumps(render_res.referenced_skus)
                     task.catalog_snapshot_json = json.dumps(render_res.catalog_snapshot_map)
                     session.flush()
+
+        if "_trial_mid" in payload:
+            from app.connectors.meta_trial import still_current
+
+            if not still_current(session, task, ext_thread, payload):
+                session.query(Task).filter_by(
+                    id=task.id, status="LEASED", lease_owner=worker_id, lease_generation=task_lease_generation,
+                ).update({"status": "CANCELLED_STALE", "error_message": "META_TRIAL_STALE"})
+                session.commit()
+                return False, "META_TRIAL_STALE"
 
         validator = self.catalog_adapter.make_task_validator()
         authorized, reason = authorize_dispatch(
@@ -1326,8 +1359,8 @@ class AccountWorkerOrchestrator:
 
             # Extract any attached Media Library images `[Ảnh đính kèm: ...](/api/media/files/<id>)`
             img_pat = _re.compile(r"\[Ảnh đính kèm:[^\]]*\]\(/api/media/files/([A-Za-z0-9_-]+)\)")
-            media_ids = img_pat.findall(msg_text)[:4]
-            clean_text = img_pat.sub("", msg_text).strip()
+            media_ids = img_pat.findall(msg_text)[:4] if "_trial_mid" not in payload else []
+            clean_text = img_pat.sub("", msg_text).strip() if media_ids else msg_text
 
             if ext_thread.startswith("meta_cmt:"):
                 cmt_parts = ext_thread.split(":", 2)

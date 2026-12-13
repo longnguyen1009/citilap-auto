@@ -979,6 +979,8 @@ def lease_next_task(
     lease_seconds: int = 30,
     allowed_types: list[str] | None = None,
     now: datetime | None = None,
+    *,
+    only_task_id: str | None = None,
 ) -> LeasedTask | None:
     """
     Atomically claim the highest-priority PENDING task for account_id using SKIP LOCKED.
@@ -991,8 +993,9 @@ def lease_next_task(
     if isinstance(lease_seconds, bool) or not isinstance(lease_seconds, int) or lease_seconds <= 0:
         raise ValueError("Positive integer lease_seconds is required to lease task")
 
-    expire_overdue_tasks(session)
-    reclaim_expired_task_leases(session)
+    if only_task_id is None:
+        expire_overdue_tasks(session)
+        reclaim_expired_task_leases(session)
 
     if is_stop_all_enabled(session, for_share=True):
         return None
@@ -1018,6 +1021,8 @@ def lease_next_task(
         conditions.append(~Task.id.in_(not_due_subq))
     if allowed_types:
         conditions.append(Task.type.in_(allowed_types))
+    if only_task_id is not None:
+        conditions.append(Task.id == only_task_id)
 
     stmt = (
         select(Task)

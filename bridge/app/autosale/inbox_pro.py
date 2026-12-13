@@ -1678,6 +1678,10 @@ def humanize_ai_failure_reason(raw_error: str) -> str:
         return "AI đang tạm nghỉ chống spam cho hội thoại này."
     if "HUMAN_YIELD" in upper:
         return "AI đang tạm nhường vì Sale vừa nhắn tay."
+    if "NINEROUTER_TIMEOUT" in upper:
+        return f"9Router chưa trả lời trong {settings.ai_chat_timeout_seconds:g} giây mỗi model. Chưa gửi tin."
+    if "NINEROUTER_HTTP_ERROR:" in upper:
+        return "9Router trả về HTTP " + upper.split("NINEROUTER_HTTP_ERROR:", 1)[1][:3] + ". Chưa gửi tin."
     if any(tok in upper for tok in ("TIMEOUT", "502", "503", "429", "CONNECTION", "PROVIDER_EXCEPTION")):
         return "AI gặp lỗi kết nối/quá tải nhà cung cấp LLM. Bấm 'AI soạn' hoặc thử lại sau vài giây."
     if "GUARDRAIL" in upper:
@@ -1721,6 +1725,9 @@ def _compute_ai_activity_from_task(
         if not err_msg:
             return None
         upper_err = err_msg.upper()
+        # Draft and handoff decisions already have dedicated Inbox states, not delivery errors.
+        if upper_err.startswith(("AI_EXPLICIT_HANDOFF:", "BRAIN_DRAFT_REVIEW")):
+            return None
         # Ignore intentional cancellation caused by human takeover or obsolete context
         if any(
             skip in upper_err
@@ -1847,6 +1854,26 @@ def get_effective_ai_activities_map(
     return result
 
 
+def record_customer_opt_out(db: Session, conversation_id: str) -> None:
+    """Persist the model's decision and stop scheduled contact in the current transaction."""
+    from app.autosale.followups import cancel_followups_for_conversation
+
+    cancel_followups_for_conversation(db, conversation_id=conversation_id, reason="CUSTOMER_OPT_OUT", commit=False)
+    clear_conversation_ai_draft(db, conversation_id)
+    if not customer_opted_out(db, conversation_id):
+        db.add(ConversationTagAssignment(
+            id=f"tag_{uuid.uuid4().hex}", conversation_id=conversation_id, tag_key="opt-out",
+            tag_label="Dừng liên hệ", tag_color="#dc2626",
+        ))
+        db.flush()
+
+
+def customer_opted_out(db: Session, conversation_id: str) -> bool:
+    return db.query(ConversationTagAssignment.id).filter_by(
+        conversation_id=conversation_id, tag_key="opt-out",
+    ).first() is not None
+
+
 def trigger_ai_for_inbound_conversation(
     db: Session,
     *,
@@ -1896,7 +1923,9 @@ def trigger_ai_for_inbound_conversation(
 
     from app.brain.sales_brain import remembers_stop
 
-    if remembers_stop(clean_text):
+    if customer_opted_out(db, conv.id) or (
+        settings.ai_provider_mode not in ("direct_9router", "cloud_ai") and remembers_stop(clean_text)
+    ):
         from app.autosale.followups import cancel_followups_for_conversation
 
         cancel_followups_for_conversation(db, conversation_id=conv.id, reason="CUSTOMER_OPT_OUT", commit=False)
@@ -1984,7 +2013,7 @@ def trigger_ai_for_inbound_conversation(
             fresh_c = db.get(Conversation, conv.id)
             if fresh_c is None:
                 return False
-            db.refresh(fresh_c)
+            db.refresh(fresh_c, with_for_update=True)
             return (
                 fresh_c.handoff_state == HandoffState.AI_DRAFT.value
                 and fresh_c.handoff_version == expected_hv
@@ -2020,17 +2049,6 @@ def trigger_ai_for_inbound_conversation(
         from app.content.guardrail import get_allowed_template_ids, render_and_validate_ai_output
 
         persona_id = (acc.persona_id or "sale_1")
-        allowed_tpls = get_allowed_template_ids(db, persona_id=persona_id, task_type="chat")
-        eff_type = "chat"
-        if not allowed_tpls:
-            allowed_tpls = get_allowed_template_ids(db, persona_id="sale_1", task_type="chat")
-        if not allowed_tpls:
-            eff_type = "comment"
-            allowed_tpls = (
-                get_allowed_template_ids(db, persona_id=persona_id, task_type="comment")
-                or get_allowed_template_ids(db, persona_id="sale_1", task_type="comment")
-            )
-
         recent_msgs = (
             db.query(Message)
             .filter(Message.conversation_id == conv.id)
@@ -2069,8 +2087,15 @@ def trigger_ai_for_inbound_conversation(
                     f"AI_DRAFT_FAILED:PROVIDER_EXCEPTION:{type(exc).__name__}",
                     err_msg,
                 )
+            if not _is_draft_conv_still_current():
+                return {"ok": False, "action": "AI_DRAFT_STALE_CONTEXT"}
             if not ok_auto or not auto_out or auto_out.get("need_handoff") is True:
                 from app.brain.customer_profiles import record_ai_consultation_thought
+
+                if ok_auto and auto_out and auto_out.get("opt_out"):
+                    record_customer_opt_out(db, conv.id)
+                    conv.handoff_state = HandoffState.WAITING_HUMAN.value
+                    conv.handoff_version += 1
 
                 handoff_why = (
                     str(auto_out.get("handoff_reason") or "").strip()
@@ -2103,8 +2128,6 @@ def trigger_ai_for_inbound_conversation(
                 except Exception:
                     pass
                 return _fail_ai_draft(f"AI_DRAFT_FAILED:{auto_info}", pause_label)
-            if not _is_draft_conv_still_current():
-                return {"ok": False, "action": "AI_DRAFT_STALE_CONTEXT"}
             auto_draft = str(auto_out["reply_text"])
             save_conversation_ai_draft(
                 db,
@@ -2134,6 +2157,17 @@ def trigger_ai_for_inbound_conversation(
                 pass
             clear_conversation_ai_activity(conv.id, emit_event=True)
             return {"ok": True, "action": "AI_DRAFT_GENERATED", "draft_text": auto_draft}
+
+        allowed_tpls = get_allowed_template_ids(db, persona_id=persona_id, task_type="chat")
+        eff_type = "chat"
+        if not allowed_tpls:
+            allowed_tpls = get_allowed_template_ids(db, persona_id="sale_1", task_type="chat")
+        if not allowed_tpls:
+            eff_type = "comment"
+            allowed_tpls = (
+                get_allowed_template_ids(db, persona_id=persona_id, task_type="comment")
+                or get_allowed_template_ids(db, persona_id="sale_1", task_type="comment")
+            )
 
         try:
             ok_ai, ai_out, ai_info = ai.execute_stateless_workflow(
@@ -2415,7 +2449,7 @@ def compute_conversation_who_state(
             "who": "you",
             "who_code": "draft_ready",
             "who_label": "Cần bạn",
-            "who_sentence": "A.I. đã soạn sẵn bản nháp chuẩn giá kho — chờ bạn duyệt gửi.",
+            "who_sentence": "AI đã soạn nháp, chờ bạn duyệt gửi.",
         }
     if ho == HandoffState.HUMAN_ACTIVE.value:
         if is_unread:
@@ -2458,13 +2492,13 @@ def compute_conversation_who_state(
             "who": "ai",
             "who_code": "draft_mode",
             "who_label": "A.I. soạn nháp",
-            "who_sentence": "Khách nhắn tới A.I. sẽ tự soạn nháp chuẩn giá kho (không tự gửi).",
+            "who_sentence": "AI tự soạn nháp khi có tin mới. Bạn duyệt trước khi gửi.",
         }
     return {
         "who": "ai",
         "who_code": "ai",
         "who_label": "A.I. tự trả lời",
-        "who_sentence": "A.I. đang tự động trả lời theo chuẩn giá kho CatalogAdapter.",
+        "who_sentence": "AI tự đọc hội thoại, đối chiếu kho và trả lời khách.",
     }
 
 
@@ -2540,20 +2574,19 @@ def hold_brain_draft(
 
     record_ai_consultation_thought(
         db, conversation_id=current.id, paused_reason=result["quality"]["summary"],
-        thought_summary=result["quality"]["summary"], commit=False,
+        thought_summary=result["quality"]["summary"],
+        updated_context=result.get("updated_customer_context", ""), commit=False,
     )
     return True
 
 
 def build_living_customer_memory(db: Session, conv: Conversation) -> dict[str, Any]:
     """Return full living conversation memory (`CustomerProfile` + metadata) for autonomous AI chat."""
-    from app.brain.customer_profiles import get_customer_profile_context
     from app.autosale.advisor_memory import boundary
-
     from app.autosale.inbox_control import mode_for
+    from app.brain.customer_profiles import get_customer_profile_context
 
     marker = boundary(db, conv.id)
-    facts = customer_sales_facts(db, conv.id)
     waiting = bool(marker and not db.query(Message.id).filter(
         Message.conversation_id == conv.id, Message.sender_origin == "CUSTOMER",
         Message.created_at > marker.created_at).first())
@@ -2564,10 +2597,12 @@ def build_living_customer_memory(db: Session, conv: Conversation) -> dict[str, A
         "source_tag": conv.source_tag or "",
         "lead_outcome": conv.lead_outcome or "OPEN",
         "order_code": conv.order_code or "",
-        "sales_facts": facts, "awaiting_new_turn": waiting,
+        "handoff_state": conv.handoff_state,
+        "owner_preferences": marker.note_text if marker else "", "awaiting_new_turn": waiting,
         "v5_mode": mode_for(db, conv.account_id),
-        "living_conversation_context": "" if marker or facts.get("fresh_start") else (
-            get_customer_profile_context(db, conv.id)[:4200]),
+        "living_conversation_context": get_customer_profile_context(
+            db, conv.id, since=marker.created_at if marker else None,
+        )[:4200],
     }
 
 

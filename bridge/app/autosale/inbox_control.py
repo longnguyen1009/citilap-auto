@@ -4,7 +4,6 @@ from datetime import UTC
 from hashlib import sha256
 from uuid import uuid4
 
-from app.brain.sales_brain import plan, review
 from app.core.models import Account, AuditLog, Message, SystemFlag, utcnow
 
 MODES = {"inherit": "Theo cấu hình hiện tại", "review": "Sale duyệt", "pilot": "Tự động có điều kiện"}
@@ -62,33 +61,13 @@ def panel(db):
     return dict(rows=rows, modes=MODES, stopped=is_stop_all_enabled(db))
 
 
-def eligible(guidance, quality, items):
-    allowed = {row["sku"] for row in guidance["shortlist"]}
-    return (
-        quality["route"] == "auto" and quality["score"] >= 95
-        and guidance["intent_hint"] in {"price", "stock", "consult", "compare"}
-        and bool(items)
-        and all(it["status"] == "CON_HANG" and it["sku"] in allowed for it in items)
-    )
-
-
-def restrict_reply(mode, guidance, quality, items, outcome):
-    if mode == "inherit" or quality["route"] != "auto":
-        return
-    if mode == "pilot" and outcome in {"OPEN", "QUALIFIED"} and eligible(guidance, quality, items):
-        return
-    quality["route"] = "draft"
-    note = "Sale duyệt" if mode == "review" else "Chưa đủ điều kiện tự gửi"
-    quality["summary"] = note + " · " + quality["summary"]
-
-
 def _utc(dt):
     return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
 def dispatch_block(db, task, conv):
     """Recheck after generation under dispatch locks. The live catalog validator still runs next."""
-    from app.autosale.advisor_memory import recall
+    from app.autosale.inbox_pro import customer_opted_out
 
     flag = db.get(SystemFlag, _key(task.account_id), populate_existing=True)
     mode = _mode(flag)
@@ -98,15 +77,18 @@ def dispatch_block(db, task, conv):
         return "INBOX_V5_REVIEW"
     if conv is None or conv.account_id != task.account_id:
         return "INBOX_V5_CONTEXT" if mode == "pilot" or conv else None
+    if customer_opted_out(db, conv.id):
+        return "INBOX_V5_STOP"
     followup = (task.idempotency_key or "").startswith("followup:")
     if followup and (mode == "pilot" or conv.lead_outcome in {"WON", "LOST"}):
         return "INBOX_V5_FOLLOWUP"
-    if mode == "inherit" and not followup:
-        return None
-    facts = recall(db, conv.id)
-    if facts.get("opt_out"):
-        return "INBOX_V5_STOP"
     if mode == "inherit":
+        if followup:
+            from app.autosale.advisor_memory import recall
+            from app.config import settings
+
+            if settings.ai_provider_mode not in ("direct_9router", "cloud_ai") and recall(db, conv.id).get("opt_out"):
+                return "INBOX_V5_STOP"
         return None
     if (conv.lead_outcome or "OPEN") not in {"OPEN", "QUALIFIED"} or None in (
         task.expected_context_v, task.expected_handoff_v, task.expected_policy_v
@@ -126,10 +108,8 @@ def dispatch_block(db, task, conv):
         items = [snapshot[s] for s in skus]
         if any(snapshot[s]["sku"] != s for s in skus):
             return "INBOX_V5_STOCK"
-        stock = [dict(it, model=it["model_name"], specs=it["specs_summary"]) for it in items]
-        guidance = plan(facts, latest.content_text, stock, conv.lead_outcome)
-        if not eligible(guidance, review(guidance, data["text"], items), items):
-            return "INBOX_V5_QUALITY"
+        if any(item["status"] != "CON_HANG" for item in items):
+            return "INBOX_V5_STOCK"
     except (KeyError, TypeError, ValueError, AttributeError):
         return "INBOX_V5_INVALID"
     return None

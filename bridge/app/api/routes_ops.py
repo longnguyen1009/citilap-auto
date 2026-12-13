@@ -2580,7 +2580,7 @@ def suggest_ai_reply_for_conversation_endpoint(
         .order_by(Message.created_at.desc())
         .first()
     )
-    if last_inbound is None:
+    if last_inbound is None and settings.ai_provider_mode not in ("direct_9router", "cloud_ai"):
         last_inbound = (
             db.query(Message)
             .filter(Message.conversation_id == conv.id)
@@ -2588,25 +2588,8 @@ def suggest_ai_reply_for_conversation_endpoint(
             .first()
         )
     base_customer_text = (last_inbound.content_text if last_inbound else "").strip()
-    if clean_inst and base_customer_text:
-        customer_text = f"{base_customer_text}\n[Chỉ dẫn của Sale cho câu trả lời này: {clean_inst}]"
-    elif clean_inst:
-        customer_text = clean_inst
-    else:
-        customer_text = base_customer_text or "Khách cần tư vấn laptop văn phòng / sinh viên còn hàng."
-
     acc = db.get(Account, conv.account_id)
     persona_id = (acc.persona_id if acc and acc.persona_id else None) or "sale_1"
-    allowed_tpls = get_allowed_template_ids(db, persona_id=persona_id, task_type="chat")
-    effective_task_type = "chat"
-    if not allowed_tpls:
-        allowed_tpls = get_allowed_template_ids(db, persona_id="sale_1", task_type="chat")
-    if not allowed_tpls:
-        effective_task_type = "comment"
-        allowed_tpls = get_allowed_template_ids(db, persona_id=persona_id, task_type="comment") or get_allowed_template_ids(
-            db, persona_id="sale_1", task_type="comment"
-        )
-
     recent_msgs = (
         db.query(Message)
         .filter(Message.conversation_id == conv.id)
@@ -2615,8 +2598,6 @@ def suggest_ai_reply_for_conversation_endpoint(
         .all()
     )
     history_turns = build_conversation_history_with_profile(db, conv.id, recent_msgs)
-    if clean_inst:
-        history_turns.append(f"SALE_INSTRUCTION: {clean_inst}")
 
     ai = StatelessAIOrchestrator()
     if settings.ai_provider_mode in ("direct_9router", "cloud_ai"):
@@ -2628,7 +2609,7 @@ def suggest_ai_reply_for_conversation_endpoint(
             account_id=conv.account_id,
             entity_id=conv.id,
             persona_id=persona_id,
-            customer_text=base_customer_text or customer_text,
+            customer_text=base_customer_text,
             catalog_adapter=catalog_adapter,
             conversation_history=history_turns,
             customer_memory=build_living_customer_memory(db, conv),
@@ -2650,7 +2631,17 @@ def suggest_ai_reply_for_conversation_endpoint(
                 pass
             return {"ok": False, "error": err_hint}
         if auto_out.get("need_handoff"):
-            return {"ok": False, "error": auto_out.get("handoff_reason") or "Sale cần trực tiếp hỗ trợ."}
+            if auto_out.get("opt_out"):
+                from app.autosale.inbox_pro import record_customer_opt_out
+
+                record_customer_opt_out(db, conv.id)
+            reason = auto_out.get("handoff_reason") or "Sale cần trực tiếp hỗ trợ."
+            record_ai_consultation_thought(
+                db, conversation_id=conv.id, paused_reason=reason,
+                thought_summary=auto_out.get("ai_thought_summary", ""),
+                updated_context=auto_out.get("updated_customer_context", ""), commit=True,
+            )
+            return {"ok": False, "error": reason}
         auto_reply_txt = str(auto_out["reply_text"])
         deep_thought_txt = str(auto_out.get("deep_thinking") or auto_out.get("ai_thought_summary") or "").strip()
         updated_ctx_txt = str(auto_out.get("updated_customer_context") or "").strip()
@@ -2694,6 +2685,25 @@ def suggest_ai_reply_for_conversation_endpoint(
             "quality": auto_out.get("quality"),
             "autonomous_ai": True,
         }
+
+    if clean_inst and base_customer_text:
+        customer_text = f"{base_customer_text}\n[Chỉ dẫn của Sale cho câu trả lời này: {clean_inst}]"
+    elif clean_inst:
+        customer_text = clean_inst
+    else:
+        customer_text = base_customer_text or "Khách cần tư vấn laptop văn phòng / sinh viên còn hàng."
+
+    if clean_inst:
+        history_turns.append(f"SALE_INSTRUCTION: {clean_inst}")
+    allowed_tpls = get_allowed_template_ids(db, persona_id=persona_id, task_type="chat")
+    effective_task_type = "chat"
+    if not allowed_tpls:
+        allowed_tpls = get_allowed_template_ids(db, persona_id="sale_1", task_type="chat")
+    if not allowed_tpls:
+        effective_task_type = "comment"
+        allowed_tpls = get_allowed_template_ids(db, persona_id=persona_id, task_type="comment") or get_allowed_template_ids(
+            db, persona_id="sale_1", task_type="comment"
+        )
 
     ok, ai_output, info = ai.execute_stateless_workflow(
         db,

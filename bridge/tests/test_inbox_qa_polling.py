@@ -300,3 +300,115 @@ def test_polling_newer_attachment_suppresses_old_text_ai_while_plain_text_still_
     ai_tasks = db_session.query(Task).filter(Task.conversation_id == conv2.id, Task.origin == TaskOrigin.AI.value).all()
     assert len(ai_tasks) == 1
     assert ai_tasks[0].status == TaskStatus.PENDING.value
+
+def test_meta_trial_only_answers_new_verified_turn(db_session, catalog_fixture, monkeypatch):
+    from datetime import timedelta
+
+    from app.ai.client import StatelessAIOrchestrator
+    from app.config import settings
+    from app.connectors import meta_graph, meta_trial
+    from app.core.worker import AccountWorkerOrchestrator
+
+    db = db_session
+    account, conn = _seed_meta_page_env(db, page_id="1122")
+    conv = Conversation(id="trial", account_id=account.id, channel_type="FANPAGE",
+                        external_thread_id="meta_msg:1122:3344", handoff_state="AI_AUTO", sync_state="READY")
+    db.add(conv)
+    old = Task(id="old", account_id=account.id, type="MESSENGER_SEND", origin="HUMAN",
+               idempotency_key="old", priority=0, status="PENDING", deadline_at=utcnow() - timedelta(days=1))
+    db.add(old)
+    db.commit()
+    start = utcnow() - timedelta(seconds=3)
+    end = start + timedelta(minutes=5)
+    worker = AccountWorkerOrchestrator(catalog_adapter=catalog_fixture)
+    monkeypatch.setattr(settings, "ai_provider_mode", "direct_9router")
+    monkeypatch.setattr(StatelessAIOrchestrator, "execute_autonomous_chat_reply",
+                        lambda *a, **kw: (True, {"reply_text": "Anh cần máy dùng việc gì ạ?"}, "ok"))
+    sent = []
+
+    def send(db, *, page_ref, recipient_psid, message):
+        sent.append((page_ref, recipient_psid))
+        return {"ok": True, "message_id": "out"}
+
+    monkeypatch.setattr(meta_graph, "fb_page_send_messenger_reply", send)
+    msg = {"id": "first", "from": {"id": "3344"}, "message": "Tư vấn laptop",
+           "created_time": utcnow().isoformat()}
+    row = {"senders": {"data": [{"id": "3344"}]}, "messages": {"data": [msg]}}
+    newest = {"data": [row]}
+    monkeypatch.setattr(meta_trial, "_graph_get", lambda *a, **kw: newest)
+
+    def tick():
+        def respond(req):
+            assert req.url.params["user_id"] == "3344"
+            return httpx.Response(200, json={"data": [row]})
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            return meta_trial.poll(db, client, worker, conn.id, conv.id, conv.external_thread_id, start, end)
+
+    row["senders"]["data"][0]["id"] = "5566"
+    assert tick() == "IDLE"
+    row["senders"]["data"][0]["id"] = "3344"
+    msg["from"]["id"] = "5555"
+    assert tick() == "IDLE"
+    msg["from"]["id"] = "3344"
+    for stamp in ("bad", (start - timedelta(seconds=5)).isoformat()):
+        msg["created_time"] = stamp
+        assert tick() == "IDLE"
+    assert not db.query(Message).count()
+    msg["created_time"] = utcnow().isoformat()
+    assert tick() == "SENT"
+    assert "trial_task" not in db.info
+    assert tick() == "IDLE"
+    msg.update(id="next", created_time=(utcnow() + timedelta(seconds=1)).isoformat())
+    newest = {"data": []}
+    assert tick() == "CANCELLED_STALE"
+    assert sent == [("1122", "3344")]
+    db.refresh(old)
+    assert old.status == "PENDING"
+    conv.handoff_state = "HUMAN_ACTIVE"
+    db.commit()
+    assert tick() == "STOPPED"
+
+
+def test_model_opt_out_stops_contact_without_heuristics(db_session, catalog_fixture, monkeypatch):
+    from app.ai.client import StatelessAIOrchestrator
+    from app.autosale.followups import schedule_followups_for_conversation
+    from app.autosale.inbox_pro import customer_opted_out, trigger_ai_for_inbound_conversation
+    from app.brain.customer_profiles import get_customer_profile_context, refresh_customer_profile
+    from app.config import settings
+    from app.core.worker import AccountWorkerOrchestrator
+
+    db = db_session
+    account, _ = _seed_meta_page_env(db, page_id="1144")
+    conv = Conversation(id="declined", account_id=account.id, channel_type="FANPAGE",
+                        external_thread_id="meta_msg:1144:8877", handoff_state="AI_AUTO", sync_state="READY")
+    db.add(conv)
+    db.commit()
+    scheduled = schedule_followups_for_conversation(db, conversation_id=conv.id)
+    assert len(scheduled) == 2
+    monkeypatch.setattr(settings, "ai_provider_mode", "direct_9router")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unexpected preprocessing")
+
+    monkeypatch.setattr("app.brain.sales_brain.remembers_stop", forbidden)
+    monkeypatch.setattr("app.autosale.advisor_memory.recall", forbidden)
+    monkeypatch.setattr("app.brain.customer_profiles._summarize_profile_via_9router", forbidden)
+    monkeypatch.setattr("app.content.guardrail.get_allowed_template_ids", forbidden)
+    text = "Thôi, như lần trước mình đã thống nhất nha"
+    db.add(Message(id="turn", account_id=account.id, channel_type="FANPAGE", sender_origin="CUSTOMER",
+                   conversation_id=conv.id, external_msg_id="inbound", content_text=text))
+    db.commit()
+    assert refresh_customer_profile(db, conversation_id=conv.id, on_sync=True)["status"] == "unchanged"
+    decision = {"need_handoff": True, "opt_out": True, "updated_customer_context": "Khách từ chối liên hệ."}
+    monkeypatch.setattr(StatelessAIOrchestrator, "execute_autonomous_chat_reply",
+                        lambda *a, **kw: (True, decision, "ok"))
+    queued = trigger_ai_for_inbound_conversation(db, conversation_id=conv.id, customer_text=text, commit=True)
+    worker = AccountWorkerOrchestrator(catalog_adapter=catalog_fixture)
+    result = worker.run_account_tick(db, account_id=account.id, only_task_id=queued["task_id"])
+    assert not result["ok"] and "AI_EXPLICIT_HANDOFF" in result["detail"]
+    db.expire_all()
+    assert conv.handoff_state == "WAITING_HUMAN" and customer_opted_out(db, conv.id)
+    assert all(f.cancel_reason == "CUSTOMER_OPT_OUT" for f in scheduled)
+    assert not schedule_followups_for_conversation(db, conversation_id=conv.id)
+    assert "Khách từ chối liên hệ." in get_customer_profile_context(db, conv.id)
+    assert not db.query(Message).filter_by(sender_origin="AI").count()

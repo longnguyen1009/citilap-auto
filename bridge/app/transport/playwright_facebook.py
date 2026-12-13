@@ -2370,13 +2370,6 @@ class PersonalMessengerAdapter:
             persona_id = (acc_row.persona_id if acc_row else None) or "sale_1"
             src_customer_text = str(payload.get("customer_text") or "").strip()
 
-            chat_tpls = get_allowed_template_ids(session, persona_id=persona_id, task_type="chat")
-            eff_task_type = "chat" if chat_tpls else "comment"
-            allowed_tpls = (
-                chat_tpls
-                if eff_task_type == "chat"
-                else get_allowed_template_ids(session, persona_id=persona_id, task_type="comment")
-            )
             cust_mem: dict[str, Any] = {}
             history_turns: list[str] = []
             if conv is not None:
@@ -2436,6 +2429,10 @@ class PersonalMessengerAdapter:
                         else f"AI_SYNTHESIS_FAILED:{auto_info}"
                     )
                     if conv is not None:
+                        if auto_out and auto_out.get("opt_out"):
+                            from app.autosale.inbox_pro import record_customer_opt_out
+
+                            record_customer_opt_out(session, conv.id)
                         try:
                             record_ai_consultation_thought(
                                 session,
@@ -2485,6 +2482,13 @@ class PersonalMessengerAdapter:
                         pass
                 session.flush()
             else:
+                chat_tpls = get_allowed_template_ids(session, persona_id=persona_id, task_type="chat")
+                eff_task_type = "chat" if chat_tpls else "comment"
+                allowed_tpls = (
+                    chat_tpls
+                    if eff_task_type == "chat"
+                    else get_allowed_template_ids(session, persona_id=persona_id, task_type="comment")
+                )
                 ok_ai, ai_out, ai_info = ai_orch.execute_stateless_workflow(
                     session,
                     account_id=task.account_id,

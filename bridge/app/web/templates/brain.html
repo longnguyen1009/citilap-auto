@@ -95,7 +95,7 @@
       </summary>
       <p>Chế độ này chỉ giới hạn quyền gửi hiện có. Chọn “Theo cấu hình hiện tại” để gỡ giới hạn bổ sung.</p>
       <p><strong>Sale duyệt</strong> giữ lại câu trả lời để kiểm tra.
-        <strong>Tự động có điều kiện</strong> yêu cầu ít nhất 95/100 điểm, đúng mẫu còn hàng và ngữ cảnh mới nhất.
+        <strong>Tự động có điều kiện</strong> chỉ gửi khi AI chọn trả lời, có SKU còn hàng và ngữ cảnh vẫn khớp.
         Cả hai chế độ đều yêu cầu Sale duyệt tin chăm sóc lại.</p>
       <p>Đổi chế độ sẽ chặn tin AI đang chờ từ cấu hình cũ. Tin đã bắt đầu gửi không thể thu hồi.</p>
       <div class="sales-grid">
@@ -137,8 +137,8 @@
       <article class="sales-tile">
         <strong>Điểm trung bình sau kiểm tra</strong>
         <b>{{ (ai.score|string ~ '/100') if ai.graded else '—' }}</b>
-        <small>{{ ai.graded }} / {{ ai.runs }} lượt có điểm cuối · {{ ai.retries }} lượt yêu cầu viết lại</small>
-        <small>{{ ai.auto }} đủ điểm · {{ ai.draft }} giữ nháp · {{ ai.handoff }} chuyển Sale</small>
+        <small>{{ ai.graded }} / {{ ai.runs }} lượt có điểm cũ · {{ ai.retries }} lượt yêu cầu viết lại</small>
+        <small>{{ ai.auto }} AI chọn trả lời · {{ ai.draft }} giữ nháp · {{ ai.handoff }} chuyển Sale</small>
       </article>
     </div>
     <p>AI chat tự chủ · {{ ai.failures }} lượt lỗi hoặc bị chặn · Thời gian trung bình {{ (ai.latency|string ~ ' ms') if ai.latency is not none else '—' }}. Điểm đạt chưa xác nhận tin đã gửi.</p>

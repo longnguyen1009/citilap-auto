@@ -59,9 +59,11 @@ class Insights(unittest.TestCase):
             {"sales_route": "draft", "sales_score": 80, "status": "quality_retry"},
             {"sales_route": "auto", "sales_score": 100}]}), 2000),
             log(json.dumps({"attempts": [{"sales_route": "handoff", "sales_score": 0}]}), 1000, "FAILED:x"),
+            log(json.dumps({"attempts": [{"sales_route": "draft"}]}), None),
             log("bad data", None)]
         result = performance(runs)
-        self.assertEqual(result["runs"], 3)
+        self.assertEqual(result["runs"], 4)
+        self.assertEqual(result["draft"], 1)
         self.assertEqual(result["retries"], 1)
         self.assertEqual(result["graded"], 2)
         self.assertEqual(result["score"], 50)

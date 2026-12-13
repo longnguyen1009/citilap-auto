@@ -183,6 +183,7 @@ def test_autonomous_chat_sends_unfiltered_catalog_and_dispatches_natural_reply(
     # Full unfiltered distinct catalog was passed to 9Router (all 4 items, no keyword pre-filter!)
     assert len(captured_payloads) == 1
     assert captured_payloads[0]["catalog_con_hang_total"] == 4
+    assert all(item["catalog_image_count"] == 0 for item in captured_payloads[0]["catalog_con_hang"])
     sent_skus = {item["sku"] for item in captured_payloads[0]["catalog_con_hang"]}
     assert sent_skus == {"1972", "2332", "2360", "2275"}
     assert "Sale 3" in captured_payloads[0]["second_brain_context"]

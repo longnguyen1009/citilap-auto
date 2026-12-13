@@ -1967,7 +1967,7 @@ def sync_zalo_messages_to_inbox(
             latest_customer_text_by_conv.pop(conv.id, None)
 
     for conv_id in touched_convs:
-        refresh_customer_profile(db, conversation_id=conv_id)
+        refresh_customer_profile(db, conversation_id=conv_id, on_sync=True)
 
     conn.last_synced_at = utcnow()
     db.commit()

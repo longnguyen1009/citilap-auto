@@ -2,7 +2,14 @@
 
 [Tiến độ dự án](55-citilap-auto-roadmap.md) · [Hộp chat](56-inbox-upgrade.md) · [Săn khách](hunting-v4-5.md)
 
-## Kết quả trên main ngày 13/12/2026
+## Kiểm tra chat qua 9Router ngày 13/12/2026
+
+- Chạy 98 tệp trong sáu nhóm với PostgreSQL 16.16 riêng. 869 ca đạt, không bỏ qua. Đã sửa lỗi dọn dữ liệu trong `publish_client` từng gỡ chặn mạng sớm và gọi Google Sheets khi kết thúc kiểm thử. Sau khi thêm ca bộ nhớ và cập nhật mô tả quyền AI, thu thập 870 ca, chạy lại 40 ca trọng tâm đều đạt. Ruff, Mypy và sáu bộ kiểm thử Node đạt.
+- Luồng săn khách, tư vấn, ghép Inbox và chốt WON đã đạt trên DB thử với biên nhận mô phỏng. PostgreSQL của Studio đủ 44 bảng ORM và các cột tương ứng, nhưng Alembic vẫn ghi `0009_retention_and_qa_coach` so với `0016_hunt_replies` trong mã. Chưa sửa phiên bản hoặc nâng schema của shop.
+- Thử Messenger thật trong một hội thoại được chủ shop chỉ định. Meta xác nhận đúng ID và nội dung hai phản hồi. Giá và cấu hình tham chiếu khớp kho. Model tự chuyển Sale khi khách xin ảnh máy. Sau khi Sale nhận việc, model vẫn xem việc cũ là lý do chuyển tiếp cho câu hỏi mới. Đã bổ sung ngữ cảnh về việc Sale đã nhận, phân biệt hồ sơ với tin đã gửi và mô tả rõ tác dụng của các cờ trả lời. Kiểm tra lại tin chưa gửi sau khi chủ shop bật lại AI. Không trả lời lặp câu xin ảnh.
+- Chưa thử chốt đơn thật hoặc tự nhắn trên nhiều tài khoản. Cấu hình thử chỉ hiệu lực trong phiên, dừng khi đóng Studio, khi chuyển Sale hoặc sau hai giờ. Chỉ chạy một phiên cho hội thoại đã được phép. Xem [quyền gửi](56-inbox-upgrade.md).
+
+## Kết quả trên main trước khi thử Messenger ngày 13/12/2026
 
 [Bản sửa 429f326](https://github.com/longnguyen1009/citilap-auto/commit/429f326b510f8ecdcc9af67029a7e41955ce62f7) sau khi nhập nhánh Inbox tại 1aef080. **15 ca tồn đọng đã đạt khi chạy lại trên Windows, Python 3.15.** Chưa thử Facebook thật, chưa xác nhận đơn thanh toán thật và chưa mở rộng tự gửi.
 

@@ -58,3 +58,41 @@ class MemoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             store.replace(self.db, "chat", 7, "edit", correction="chưa biết")
         self.db.commit.assert_not_called()
+
+
+def test_model_memory_resumes_after_operator_correction(db_session, monkeypatch):
+    from datetime import timedelta
+
+    from app.autosale.inbox_pro import build_conversation_history_with_profile, build_living_customer_memory
+    from app.brain.customer_profiles import record_ai_consultation_thought
+    from app.config import settings
+    from app.core.models import Conversation, Message, utcnow
+
+    db = db_session
+    monkeypatch.setattr(settings, "ai_provider_mode", "direct_9router")
+    monkeypatch.setattr(store, "recall", MagicMock(side_effect=AssertionError("heuristic memory")))
+    monkeypatch.setattr(store, "memory", MagicMock(side_effect=AssertionError("heuristic edit")))
+    conv = Conversation(id="ctx", account_id="acc_sale_1", channel_type="PERSONAL", external_thread_id="chat")
+    db.add(conv)
+    db.flush()
+
+    def add_turn(mid, content, timestamp):
+        msg = Message(id=mid, account_id=conv.account_id, channel_type=conv.channel_type, conversation_id=conv.id,
+                      sender_origin="CUSTOMER", external_msg_id=mid, content_text=content, created_at=timestamp)
+        db.add(msg)
+        db.commit()
+        return msg
+
+    old = add_turn("old", "Y7000", utcnow() - timedelta(minutes=1))
+    record_ai_consultation_thought(db, conversation_id=conv.id, updated_context="Y7000", thought_summary="Y7000")
+    note = "Khách chuyển sang máy cho mẹ, cần bàn phím dễ đọc."
+    store.replace(db, conv.id, conv.context_version, "edit", correction=note)
+    prior = build_living_customer_memory(db, conv)
+    assert prior["awaiting_new_turn"] and not prior["living_conversation_context"]
+    assert json.loads(prior["owner_preferences"]) == {"owner_note": note}
+    new = add_turn("new", "Có mẫu nào sáng phím không?", utcnow() + timedelta(seconds=1))
+    record_ai_consultation_thought(db, conversation_id=conv.id, updated_context="Ưu tiên đèn bàn phím.")
+    current = build_living_customer_memory(db, conv)
+    assert not current["awaiting_new_turn"]
+    assert current["living_conversation_context"] == "Ưu tiên đèn bàn phím."
+    assert build_conversation_history_with_profile(db, conv.id, [new, old]) == ["[1] KHÁCH: " + new.content_text]

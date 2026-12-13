@@ -1453,7 +1453,7 @@ def sync_pancake_to_inbox_and_kb(
     cw_mirrored = 0
     for cid in touched_conv_ids:
         try:
-            refresh_customer_profile(db, conversation_id=cid)
+            refresh_customer_profile(db, conversation_id=cid, on_sync=True)
         except Exception:
             pass
         if client is None and settings.chatwoot_api_access_token.strip():
@@ -1681,7 +1681,7 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
                 pass
 
     try:
-        refresh_customer_profile(db, conversation_id=local_conv.id)
+        refresh_customer_profile(db, conversation_id=local_conv.id, on_sync=True)
     except Exception:
         pass
 

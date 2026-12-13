@@ -298,11 +298,16 @@ def _summarize_profile_via_9router(
         return None
 
 
-def refresh_customer_profile(db: Session, *, conversation_id: str) -> dict[str, Any]:
+def refresh_customer_profile(db: Session, *, conversation_id: str, on_sync: bool = False) -> dict[str, Any]:
     """Update one conversation's distilled CustomerProfile from its message history."""
     conv = db.get(Conversation, conversation_id)
     if conv is None:
         return {"ok": False, "error": f"CONVERSATION_NOT_FOUND:{conversation_id}"}
+
+    # A live consultation updates its own profile together with its reply.
+    if (on_sync and settings.ai_provider_mode in ("direct_9router", "cloud_ai")
+            and conv.handoff_state in ("AI_AUTO", "AI_DRAFT")):
+        return {"ok": True, "status": "unchanged", "conversation_id": conv.id}
 
     messages = (
         db.query(Message)
@@ -331,6 +336,8 @@ def refresh_customer_profile(db: Session, *, conversation_id: str) -> dict[str, 
         }
 
     new_auto = _summarize_profile_via_9router(conv, messages, base_profile_for_ai)
+    if new_auto is None and settings.ai_provider_mode in ("direct_9router", "cloud_ai"):
+        return {"ok": True, "status": "unchanged", "conversation_id": conv.id, "profile_text": existing_text}
     if new_auto is None:
         new_auto = _extract_deterministic_profile(conv, messages, base_profile_for_ai)
     new_text = _merge_owner_note_with_auto_summary(owner_pinned, new_auto or "", existing_thoughts)
@@ -440,13 +447,20 @@ def refresh_all_recent_customer_profiles(db: Session, *, limit: int = 15) -> dic
     return {"ok": True, "total_checked": len(convs), "updated": updated, "unchanged": unchanged, "skipped": skipped}
 
 
-def get_customer_profile_context(db: Session, conversation_id: str) -> str:
+def get_customer_profile_context(db: Session, conversation_id: str, *, since: datetime | None = None) -> str:
     """Pure read-only helper to inject distilled customer memory into AI consultant prompts."""
     if not inspect(db.connection()).has_table(CustomerProfile.__tablename__):
         return ""
     row = db.get(CustomerProfile, conversation_id)
     if row is None or not (row.profile_text or "").strip():
         return ""
+    if since is not None:
+        if not row.last_message_id or not db.query(Message.id).filter(
+            Message.id == row.last_message_id, Message.conversation_id == conversation_id, Message.created_at > since,
+        ).first():
+            return ""
+        # Keep pre-reset notes and activity visible to Sale, outside the new conversation context.
+        return _strip_ai_thought_block(row.profile_text).split(AUTO_SUMMARY_HEADER)[-1].strip()
     return row.profile_text.strip()
 
 
@@ -504,9 +518,11 @@ def record_ai_consultation_thought(
     else:
         clean_updated_ctx = ""
 
-    if clean_updated_ctx and not secret_hits(clean_updated_ctx):
+    if secret_hits(clean_updated_ctx):
+        clean_updated_ctx = ""
+    if clean_updated_ctx:
         base_summary = clean_updated_ctx
-    elif not base_summary:
+    elif not base_summary and settings.ai_provider_mode not in ("direct_9router", "cloud_ai"):
         recent_msgs = (
             db.query(Message)
             .filter(Message.conversation_id == conv.id)

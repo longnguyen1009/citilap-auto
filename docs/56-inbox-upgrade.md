@@ -4,7 +4,15 @@
 
 **Phạm vi** · Tám commit của phiên Hộp chat trên `codex/inbox-upgrade`. Commit đầu không ghi số phiên bản. Những mốc đi chung một commit được giữ cùng nhau để có thể kiểm tra chính xác. V5.0 là phiên bản tính năng của Inbox, không phải phiên bản toàn bộ CitiLap Auto.
 
-## Kế hoạch và phần đã thực hiện
+## Chat qua 9Router và Cloud AI
+
+Mỗi lượt, model đọc tin khách, lịch sử gần nhất, ngữ cảnh đã lưu, ghi chú của Sale, tri thức đã học và dữ liệu từ `CatalogAdapter`. Model tự nhận diện yêu cầu, chọn máy, đối chiếu giá và cấu hình, viết câu trả lời và cập nhật trí nhớ. Hàng đang về có trạng thái riêng và không kèm giá bán. Không có danh sách máy lọc theo ngân sách, điểm tối thiểu hay bước viết lại theo từ khóa trong luồng chat này.
+
+Model chọn trả lời, giữ nháp hoặc chuyển Sale. Khi model trả `opt_out`, hệ thống lưu thẻ **Dừng liên hệ**, xóa nháp và hủy lịch nhắn tiếp. Ứng dụng kiểm tra quyền, định dạng, mã SKU và đối chiếu bản ghi kho trước khi gửi. Model chịu trách nhiệm về nội dung câu chữ, kể cả giá và thông số. Kiểm tra mã SKU không đảm bảo từng chi tiết trong lời tư vấn đều đúng.
+
+Thời gian chờ mặc định của 9Router là 90 giây mỗi model cho chat, cấu hình bằng `AI_CHAT_TIMEOUT_SECONDS`. Khi hết thời gian chờ cả hai model, kiểm tra trạng thái trong Inbox trước khi nhắn tiếp. Ứng dụng không thay lời AI bằng mẫu trả lời khi kết nối lỗi.
+
+## Lịch sử triển khai
 
 | Mốc | Việc đã có trong mã | Cách đối chiếu |
 | --- | --- | --- |
@@ -23,7 +31,7 @@ Trong **Hộp chat** (`/inbox`), chọn đúng tài khoản và hội thoại. D
 
 - **Bộ nhớ** lưu các thông tin có căn cứ. Kiểm tra nguồn trước khi nhập từ hồ sơ khác. Khi khách đính chính, sửa hoặc đặt lại thông tin. Việc sửa sở thích không thay đổi quyền liên hệ.
 - **Báo hàng về** cần yêu cầu rõ của khách. Luồng này xét tin khách gần nhất trong 30 ngày và kiểm tra lại khi sale thao tác. Sale tạo bản nháp, không ghi đè bản nháp đang có. Không xem hàng sắp về là hàng sẵn có.
-- **Hiệu quả Sale** tại `/brain?tab=sales` tổng hợp 30 ngày gần nhất. Tỷ lệ chốt chỉ tính hội thoại đã có kết quả. Ví dụ học từ ca WON cần QA ít nhất 80, lọc nội dung nhạy cảm và người duyệt. Điểm QA của ca học khác với điểm cho phép tự gửi. So sánh các nhóm hội thoại không tự chứng minh AI làm tăng doanh số.
+- **Hiệu quả Sale** tại `/brain?tab=sales` tổng hợp 30 ngày gần nhất. Tỷ lệ chốt chỉ tính hội thoại đã có kết quả. Ví dụ học từ ca WON cần QA ít nhất 80, lọc nội dung nhạy cảm và người duyệt. Điểm QA chỉ phục vụ duyệt ví dụ học. So sánh các nhóm hội thoại không tự chứng minh AI làm tăng doanh số.
 
 ## Quyền gửi V5.0
 
@@ -33,7 +41,7 @@ Vào **Hiệu quả Sale → Kiểm soát AI Sale**. Chọn riêng cho mỗi tà
 | --- | --- | --- |
 | Theo cấu hình hiện tại · `inherit` | Dùng quyền và kiểm tra sẵn có. Đây là mặc định khi chưa cấu hình. | Vẫn chịu kiểm tra kết quả và yêu cầu ngừng liên hệ. |
 | Sale duyệt · `review` | Giữ câu AI ở nháp, chặn tự gửi. | Chờ sale duyệt. |
-| Tự động có điều kiện · `pilot` | Chỉ xét ca OPEN hoặc QUALIFIED, câu đạt tuyến tự động và ít nhất 95/100, ý định hỏi giá, tồn kho, tư vấn hoặc so sánh, có SKU còn hàng trong danh sách phù hợp. | Chờ sale duyệt. |
+| Tự động có điều kiện · `pilot` | AI chọn trả lời, cơ hội OPEN hoặc QUALIFIED, có SKU còn hàng, không kèm SKU đang về và tin khách mới nhất vẫn khớp. | Chờ sale duyệt. |
 
 Trước khi gửi, worker đối chiếu phiên bản chính sách, quyền tiếp quản, ngữ cảnh, tin cuối của khách, SKU và ảnh chụp dữ liệu kho. Đổi chế độ chặn tác vụ cũ ngay cả khi đổi ngược trở lại. Không thu hồi được tác vụ đã bắt đầu gửi. Nếu khách cần người thật, dùng tiếp quản và đối chiếu trạng thái `HUMAN_ACTIVE`. Không gửi lại kết quả `UNCERTAIN` khi chưa xác minh.
 

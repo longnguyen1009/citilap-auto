@@ -43,7 +43,8 @@ def peers(db, cid):
 
 def replace(db, cid, version, action, correction="", source="", confirmed=False):
     from app.autosale.followups import cancel_followups_for_conversation
-    from app.autosale.inbox_pro import clear_conversation_ai_draft
+    from app.autosale.inbox_pro import clear_conversation_ai_draft, customer_opted_out
+    from app.config import settings
     from app.laptop_advisor import preference_snapshot
 
     # Conditional write also serializes editors on SQLite, where FOR UPDATE is ignored.
@@ -52,16 +53,32 @@ def replace(db, cid, version, action, correction="", source="", confirmed=False)
     ).update({Conversation.context_version: Conversation.context_version + 1}, synchronize_session=False)
     if claimed != 1:
         raise ValueError("Hội thoại đã thay đổi. Hãy tải lại trước khi sửa.")
-    current = recall(db, cid)
+    live = settings.ai_provider_mode in ("direct_9router", "cloud_ai")
+    current = {"opt_out": customer_opted_out(db, cid)} if live else recall(db, cid)
     if action == "reset":
         updated = {}
     elif action == "edit":
         if not correction.strip() or len(correction) > 240:
             raise ValueError("Nhập yêu cầu ngắn gọn trong 240 ký tự.")
-        updated = preference_snapshot(memory([correction]))
-        if not updated:
-            raise ValueError("Chưa nhận ra mẫu, cấu hình, ngân sách hoặc nhu cầu.")
+        if live:
+            from app.ai.client import redact_pii
+            from app.brain.customer_profiles import clean_profile_text
+            from app.brain.learner import secret_hits
+
+            note = clean_profile_text(redact_pii(correction), 240)
+            if not note or secret_hits(note):
+                raise ValueError("Ghi chú trống hoặc chứa dữ liệu nhạy cảm.")
+            updated = {"owner_note": note}
+        else:
+            updated = preference_snapshot(memory([correction]))
+            if not updated:
+                raise ValueError("Chưa nhận ra mẫu, cấu hình, ngân sách hoặc nhu cầu.")
     elif action == "import" and confirmed and any(c.id == source for c in peers(db, cid)):
+        if live and (current.get("opt_out") or customer_opted_out(db, source)):
+            raise ValueError("Khách đã yêu cầu ngừng liên hệ.")
+        # An operator-confirmed import may copy only structured preferences, never private notes.
+        if live:
+            current = recall(db, cid)
         origin = recall(db, source)
         if origin.get("opt_out") or current.get("opt_out"):
             raise ValueError("Khách đã yêu cầu ngừng liên hệ.")

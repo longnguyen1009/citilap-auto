@@ -382,21 +382,22 @@ def test_messenger_ai_consultant_uses_autonomous_brain_and_updates_context(
 @pytest.mark.parametrize(
     ("request_text", "reply", "skus", "route"),
     [
-        ("Y7000 2024", "Y7000 2024 hoặc Y7000P 2022", ["2360", "2136"], "blocked"),
-        ("Chốt phương án 1", "Em giữ ngay chiếc Y7000 2024", ["2360"], "blocked"),
-        ("Shop có X1 Carbon Gen 11 sắp về ko?", "Giá dự kiến 21.500.000đ", ["3100"], "blocked"),
+        ("Y7000 2024", "Anh muốn so với Y7000P 2022 không?", ["2360", "2136"], "auto"),
+        ("Chốt phương án 1", "", [], "handoff"),
+        ("Shop có X1 Carbon Gen 11 sắp về ko?", "Em xác nhận khi hàng về nhé", ["3100"], "auto"),
         ("Tầm 25tr thích Y7000 2024", "Y7000 2024 giá 28.160.000đ", ["2360"], "draft"),
-        ("Tầm 25tr", "Ngân sách anh bao nhiêu?", [], "draft"),
-        ("Còn không?", "Dạ có sẵn Y7000 2024 giá 28.160.000đ", ["2360"], "auto"),
+        ("Tầm 25tr", "Anh dùng máy cho công việc gì?", [], "auto"),
+        ("Còn không?", "Để em kiểm tra", ["unknown"], "blocked"),
     ],
 )
 def test_v35_provider_routing(db_session, tmp_path, monkeypatch, request_text, reply, skus, route):
-    """A provider cannot approve its own incorrect offer or purchase commitment."""
+    """The model chooses the route. References must come from the supplied catalog."""
     adapter = _build_catalog(tmp_path)
     monkeypatch.setattr(settings, "ai_provider_mode", "direct_9router")
     monkeypatch.setattr(settings, "ninerouter_api_key", "nr_test_key")
     monkeypatch.setattr(settings, "ninerouter_select_model", "citilap-pool")
-    data = json.dumps({"reply_text": reply, "referenced_skus": skus, "need_handoff": False})
+    data = json.dumps({"reply_text": reply, "referenced_skus": skus, "draft_only": route == "draft",
+                       "need_handoff": route == "handoff"})
 
     def provider(req):
         return httpx.Response(200, json={"id": "qa", "choices": [{"message": {"content": data}}]})
@@ -408,7 +409,11 @@ def test_v35_provider_routing(db_session, tmp_path, monkeypatch, request_text, r
         customer_text=request_text, catalog_adapter=adapter,
     )
     if route == "blocked":
-        assert not ok and output is None and reason.startswith("BLOCKED_")
+        assert not ok and output is None and reason == "BLOCKED_UNKNOWN_SKU"
     else:
         assert ok and output["quality"]["route"] == route
         assert output["draft_only"] is (route == "draft")
+        assert output["reply_text"] == reply
+        assert set(output["referenced_skus"] + output["sap_ve_skus"]) == set(skus)
+        for sku, fingerprint in output["catalog_snapshot_map"].items():
+            assert fingerprint == adapter.get_snapshot().items_by_sku[sku].commercial_fingerprint()

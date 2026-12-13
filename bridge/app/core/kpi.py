@@ -407,9 +407,6 @@ class MessengerAIConsultant:
         if customer_mem.get("living_conversation_context"):
             customer_mem["distilled_profile"] = str(customer_mem["living_conversation_context"])[:3600]
 
-        chat_tpls = get_allowed_template_ids(session, persona_id=acc.persona_id, task_type="chat")
-        effective_task_type = "chat" if chat_tpls else "comment"
-
         ai_mode = str(getattr(self.ai, "mode", "") or "").strip()
         rendered_text = ""
         ref_skus: list[str] = []
@@ -453,6 +450,10 @@ class MessengerAIConsultant:
             )
 
             if auto_out.get("need_handoff") is True:
+                if auto_out.get("opt_out"):
+                    from app.autosale.inbox_pro import record_customer_opt_out
+
+                    record_customer_opt_out(session, conv.id)
                 h_reason = str(auto_out.get("handoff_reason") or "").strip() or "AI đề xuất Sale trực tiếp hỗ trợ khách"
                 try:
                     record_ai_consultation_thought(
@@ -507,6 +508,9 @@ class MessengerAIConsultant:
                 pass
         else:
             # Fallback for heuristic_fallback / non-autonomous test orchestrators
+            chat_tpls = get_allowed_template_ids(session, persona_id=acc.persona_id, task_type="chat")
+            effective_task_type = "chat" if chat_tpls else "comment"
+
             ok, ai_output, info = self.ai.execute_stateless_workflow(
                 session,
                 account_id=acc.id,

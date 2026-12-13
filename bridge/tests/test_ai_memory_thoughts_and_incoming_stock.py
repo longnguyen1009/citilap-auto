@@ -60,9 +60,9 @@ def _build_mixed_catalog(tmp_path: Path) -> CatalogAdapter:
     return CatalogAdapter(source_mode="csv", csv_path=csv_path)
 
 
-@pytest.mark.parametrize("quote", ["", "giá dự kiến tầm 21.500.000đ "])
+@pytest.mark.parametrize("handoff", [False, True])
 def test_consultation_catalog_includes_incoming_sap_ve_without_unverified_price(
-    quote: str,
+    handoff: bool,
     db_session: Session,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -93,13 +93,13 @@ def test_consultation_catalog_includes_incoming_sap_ve_without_unverified_price(
                                 {
                                     "reply_text": (
                                         "Dạ mẫu ThinkPad X1 Carbon Gen 11 (i7-1365U/16/512) bên em ĐANG VỀ lô mới, "
-                                        f"{quote}chưa về kho. Anh muốn em báo ngay "
+                                        "chưa về kho. Anh muốn em báo ngay "
                                         "khi máy cập bến không ạ?"
                                     ),
                                     "referenced_skus": ["3100"],
                                     "ai_thought_summary": "Khách hỏi X1 Carbon Gen 11 đang về kho; hỏi khách có muốn nhận tin khi hàng về.",
-                                    "need_handoff": False,
-                                    "handoff_reason": None,
+                                    "need_handoff": handoff,
+                                    "handoff_reason": "Cần Sale xác nhận khi hàng về" if handoff else None,
                                 },
                                 ensure_ascii=False,
                             )
@@ -189,8 +189,9 @@ def test_consultation_catalog_includes_incoming_sap_ve_without_unverified_price(
 
     orch = AccountWorkerOrchestrator(catalog_adapter=adapter)
     res = orch.run_account_tick(db_session, account_id=acc.id)
-    if quote:
-        assert not res["ok"] and "BLOCKED_HALLUCINATED_PRICE" in res["detail"]
+    assert all(item["price_vnd"] is None for item in captured_payloads[0]["catalog_sap_ve"])
+    if handoff:
+        assert not res["ok"] and "AI_EXPLICIT_HANDOFF" in res["detail"]
         assert not sent_texts and conv.handoff_state == HandoffState.WAITING_HUMAN.value
         return
     assert res["ok"] is True, str(res)
@@ -328,9 +329,9 @@ def test_ai_pause_reason_persisted_across_profile_refresh_and_cleared_on_resume(
 
     prof_info = get_customer_profile_for_inbox(db_session, conv.id)
     assert conv.handoff_state == HandoffState.WAITING_HUMAN.value
-    if explicit_request:
-        assert "Khách muốn gặp nhân viên" in prof_info["paused_reason"]
-        return
+    from app.autosale.inbox_pro import get_effective_conversation_ai_activity
+
+    assert get_effective_conversation_ai_activity(db_session, conv.id) is None
     assert "Khách yêu cầu gặp quản lý kiểm tra ca bảo hành màn hình bị sọc." in prof_info["paused_reason"]
     assert AI_PAUSE_PREFIX in prof_info["profile_text"]
     assert "Khách hỏi lỗi màn hình sọc sau mua" in prof_info["profile_text"]
