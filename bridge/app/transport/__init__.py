@@ -237,6 +237,11 @@ class FacebookGroupPipeline:
         if not acc:
             raise ValueError(f"Account {account_id} not found")
 
+        # An existing opportunity must not generate another sale's comment on a shared group.
+        if fb_post_id:
+            prior = session.query(DiscoveredPost).filter_by(fb_post_id=fb_post_id).first()
+            if prior:
+                return prior, None
         effective_age_hours = post_age_hours
         if (
             effective_age_hours is None
@@ -331,9 +336,11 @@ class FacebookGroupPipeline:
             return post, None
 
         from app.hunting.context import prompt
+        from app.hunting import advisor, cases
 
         evidence = hunt_note or {}
         summary = prompt(content_text, evidence)
+        need = advisor.understand(content_text, evidence)
         if evidence.get("review") and fb_post_id:
             previous = session.query(DiscoveredPost).filter_by(fb_post_id=fb_post_id).first()
             if previous:
@@ -352,6 +359,11 @@ class FacebookGroupPipeline:
                 _emit_lead_realtime_event(post)
                 return post, None
         use_ai_decision = settings.ai_provider_mode in ("direct_9router", "cloud_ai") or ai_batch_decision is not None
+        laptop_context = bool(need.features or need.use != "general" or "laptop" in content_text.lower())
+        consult = laptop_context and (
+            need.direct or need.kind in ("trade", "compare", "price")
+            or bool(advisor.ADVICE.search(advisor.fold(content_text)))
+        )
         decision = evaluate_hard_eligibility_filter(
             session,
             group=grp,
@@ -359,7 +371,7 @@ class FacebookGroupPipeline:
             content_text=content_text,
             post_age_hours=effective_age_hours,
             existing_sales_comments_count=existing_sales_comments_count,
-            bypass_keyword_filter=use_ai_decision,
+            bypass_keyword_filter=use_ai_decision or consult,
         )
 
         if not decision.eligible:
@@ -370,103 +382,6 @@ class FacebookGroupPipeline:
                     .first()
                 )
                 if existing_post:
-                    # Independent per-Sale parallel commenting: if another Sale already discovered
-                    # this BUY_LAPTOP post in a shared group (or multi-sale mode) and THIS Sale
-                    # is in AI_AUTO and hasn't queued/commented on it yet, create THIS Sale's own
-                    # persona comment + unique Spec-Card PNG task!
-                    can_this_sale_comment = (
-                        existing_post.intent == "BUY_LAPTOP"
-                        and acc.group_mode == GroupMode.AI_AUTO.value
-                        and not acc.stop_flag
-                        and acc.status == AccountStatus.ACTIVE.value
-                        and not is_stop_all_enabled(session)
-                        and grp.allow_comment
-                        and (
-                            grp.assigned_account_id is None
-                            or grp.assigned_account_id == account_id
-                            or bool(settings.multi_sale_comment_mode)
-                        )
-                    )
-                    if can_this_sale_comment:
-                        idem_acc = f"comment:{fb_post_id}:{account_id}"
-                        already_has_task = (
-                            session.query(Task)
-                            .filter(
-                                Task.account_id == account_id,
-                                Task.discovered_post_id == existing_post.id,
-                                Task.type == TaskType.GROUP_COMMENT.value,
-                            )
-                            .first()
-                            is not None
-                            or session.query(Task).filter(Task.idempotency_key == idem_acc).first() is not None
-                        )
-                        if not already_has_task:
-                            rate_ok, _ = check_account_rate_limit(
-                                session, account_id=account_id, task_type=TaskType.GROUP_COMMENT.value
-                            )
-                            if rate_ok:
-                                ok_ai, ai_out, _ = self.ai.execute_stateless_workflow(
-                                    session,
-                                    account_id=account_id,
-                                    entity_id=f"{fb_post_id}:{account_id}",
-                                    task_type="comment",
-                                    persona_id=acc.persona_id,
-                                    customer_text=existing_post.content_text or content_text,
-                                    catalog_adapter=self.catalog_adapter,
-                                )
-                                if ok_ai and ai_out:
-                                    tpls = get_allowed_template_ids(
-                                        session, persona_id=acc.persona_id, task_type="comment"
-                                    )
-                                    r_res = render_and_validate_ai_output(
-                                        ai_output=ai_out,
-                                        allowed_templates=tpls,
-                                        catalog_adapter=self.catalog_adapter,
-                                        customer_source_text=existing_post.content_text or content_text,
-                                    )
-                                    if r_res.passed and r_res.rendered_text:
-                                        from app.autosale.spec_card import generate_spec_card_png
-
-                                        img_path_str: str | None = None
-                                        snap = self.catalog_adapter.get_snapshot()
-                                        if r_res.referenced_skus:
-                                            top_it = snap.items_by_sku.get(r_res.referenced_skus[0])
-                                            if top_it is not None and top_it.status == "CON_HANG":
-                                                img_path_str = str(
-                                                    generate_spec_card_png(top_it, persona_id=acc.persona_id)
-                                                )
-                                        st_author = (
-                                            normalize_stable_author_id(existing_post.author_id or author_id)
-                                            or f"fb_post_{existing_post.id}"
-                                        )
-                                        new_task = Task(
-                                            id=f"tsk_cmt_{uuid.uuid4().hex[:10]}",
-                                            account_id=account_id,
-                                            discovered_post_id=existing_post.id,
-                                            origin=TaskOrigin.AI.value,
-                                            type=TaskType.GROUP_COMMENT.value,
-                                            priority=10,
-                                            idempotency_key=idem_acc,
-                                            status=TaskStatus.PENDING.value,
-                                            payload_json=json.dumps(
-                                                {
-                                                    "fb_post_id": fb_post_id,
-                                                    "group_id": group_id,
-                                                    "author_id": st_author,
-                                                    "post_url": existing_post.post_url or post_url,
-                                                    "text": r_res.rendered_text,
-                                                    "image_path": img_path_str,
-                                                },
-                                                ensure_ascii=False,
-                                            ),
-                                            referenced_skus_json=json.dumps(r_res.referenced_skus),
-                                            catalog_snapshot_json=json.dumps(r_res.catalog_snapshot_map),
-                                            expected_policy_v=self.catalog_adapter.policy_version,
-                                            created_at=utcnow(),
-                                        )
-                                        session.add(new_task)
-                                        session.commit()
-                                        return existing_post, new_task
                     return existing_post, None
 
             status_val = (
@@ -508,6 +423,10 @@ class FacebookGroupPipeline:
             )
             effective_ai_decision = batch_res.get(fb_post_id)
 
+        if need.kind in ("seller", "support", "closed") and (
+            effective_ai_decision is None or effective_ai_decision.get("is_buyer")
+        ):
+            effective_ai_decision = {"is_buyer": False, "reason": advisor.LABELS[need.kind], "lead_score": 0}
         if effective_ai_decision is not None and not bool(effective_ai_decision.get("is_buyer")):
             ai_reason = str(
                 effective_ai_decision.get("reason")
@@ -557,6 +476,23 @@ class FacebookGroupPipeline:
                 session.commit()
                 return post, None
 
+        # Hard constraints precede ranking. Never offer a different model or exceed a stated cap.
+        stock = self.catalog_adapter.get_sellable_items(limit=10000)
+        choices = advisor.matches(need, stock)
+        review_only = need.kind in ("price", "trade", "compare") or need.ambiguous or bool(evidence.get("review"))
+        if not choices or need.kind in ("price", "trade") or need.ambiguous:
+            ask = need.kind if need.kind in ("trade", "price", "compare") else "clarify"
+            question = get_allowed_template_ids(session, persona_id=acc.persona_id, task_type="comment").get("hunt_ask_"+ask)
+            factors = advisor.points(need, False, effective_age_hours, 0)
+            post = DiscoveredPost(
+                id=f"dp_{uuid.uuid4().hex[:10]}", fb_post_id=fb_post_id, group_id=group_id,
+                author_id=stable_author_id, author_name=author_name, content_text=content_text, post_url=post_url,
+                assigned_account_id=account_id, status=DiscoveredPostStatus.SHADOW_LOGGED.value,
+                intent="REVIEW:"+need.kind, lead_score=sum(factors.values()), customer_budget_vnd=need.budget,
+                recommended_skus_json="[]", rendered_comment_text=question.text_template if question else None,
+                opportunity_id=f"OPP-{uuid.uuid4().hex[:6].upper()}",created_at=utcnow())
+            return cases.record(session, post, need, factors, [], True, acc.group_mode, _emit_lead_realtime_event), None
+
         # Run AI classification & template selection
         ok, ai_output, _info = self.ai.execute_stateless_workflow(
             session,
@@ -587,16 +523,32 @@ class FacebookGroupPipeline:
             return post, None
 
         allowed_tpls = get_allowed_template_ids(session, persona_id=acc.persona_id, task_type="comment")
+        source = next(
+            (c["text"] for c in reversed(evidence.get("comments", []))
+             if c.get("owner") and need.budget and advisor.extract_verified_customer_budget_vnd(c["text"]) == need.budget),
+            content_text,
+        )
         render_res = render_and_validate_ai_output(
             ai_output=ai_output,
             allowed_templates=allowed_tpls,
             catalog_adapter=self.catalog_adapter,
-            customer_source_text=content_text,
+            customer_source_text=source,
         )
 
-        lead_score = int(ai_output.get("lead_score") or 0)
+        factors = advisor.points(need, True, effective_age_hours, int(ai_output.get("lead_score") or 0))
+        lead_score = sum(factors.values())
+        review_only = review_only or bool(ai_output.get("need_handoff")) or lead_score < 50
+        if render_res.passed:
+            # Validate the original AI contract first, then re-render the constrained selection.
+            ai_output = dict(ai_output, recommended_skus=[c.sku for c in choices],
+                             customer_budget_vnd=need.budget, intro_template_id="hunt_intro",
+                             outro_template_id="hunt_ask_"+need.question)
+            render_res = render_and_validate_ai_output(
+                ai_output=ai_output, allowed_templates=allowed_tpls, catalog_adapter=self.catalog_adapter,
+                customer_source_text=source,
+            )
         # Decision table rule (IMP-06/S3): old post > 6h (or unknown age None) requires lead_score >= 70
-        if (effective_age_hours is None or effective_age_hours > 6.0) and lead_score < 70:
+        if (effective_age_hours is None or effective_age_hours > 6.0) and lead_score < 70 and not review_only:
             post = DiscoveredPost(
                 id=f"dp_{uuid.uuid4().hex[:10]}",
                 fb_post_id=fb_post_id,
@@ -636,160 +588,29 @@ class FacebookGroupPipeline:
             _emit_lead_realtime_event(post)
             return post, None
 
-        # F3: Alert Telegram if high lead score
-        if lead_score >= settings.telegram_alert_min_lead_score:
-            notifier.send_alert(
-                title=f"Lead Group Điểm Cao ({lead_score}/100) — {grp.name or group_id}",
-                body=f"Khách: {author_name or author_id}\nNội dung: {content_text[:200]}",
-                link=post_url or f"https://facebook.com/{fb_post_id}",
-            )
-
-        # 1b: Shadow / Draft Mode support (D-08)
-        if evidence.get("review") or acc.group_mode in (GroupMode.SHADOW.value, GroupMode.AI_DRAFT.value):
-            post = DiscoveredPost(
-                id=f"dp_{uuid.uuid4().hex[:10]}",
-                fb_post_id=fb_post_id,
-                group_id=group_id,
-                author_id=author_id,
-                author_name=author_name,
-                content_text=content_text,
-                post_url=post_url,
-                status=DiscoveredPostStatus.SHADOW_LOGGED.value,
-                assigned_account_id=account_id,
-                intent=str(ai_output.get("intent")),
-                lead_score=lead_score,
-                customer_budget_vnd=ai_output.get("customer_budget_vnd"),
-                recommended_skus_json=json.dumps(render_res.referenced_skus),
-                intro_template_id=str(ai_output.get("intro_template_id")),
-                outro_template_id=str(ai_output.get("outro_template_id")),
-                rendered_comment_text=render_res.rendered_text,
-                opportunity_id=f"OPP-{uuid.uuid4().hex[:6].upper()}",
-                created_at=utcnow(),
-            )
-            session.add(post)
-            grp.last_seen_post_cursor = fb_post_id
-            session.commit()
-            _emit_lead_realtime_event(post)
-            return post, None
-
-        # 1c: Strict AI_AUTO allowlist + STOP/Group/Assignment check before enqueuing any outbound task (IMP-02)
-        if (
-            acc.group_mode != GroupMode.AI_AUTO.value
-            or acc.stop_flag
-            or acc.status != AccountStatus.ACTIVE.value
-            or is_stop_all_enabled(session)
-            or not grp.allow_comment
-            or (grp.assigned_account_id is not None and grp.assigned_account_id != account_id)
-        ):
-            post = DiscoveredPost(
-                id=f"dp_{uuid.uuid4().hex[:10]}",
-                fb_post_id=fb_post_id,
-                group_id=group_id,
-                author_id=author_id,
-                author_name=author_name,
-                content_text=content_text,
-                post_url=post_url,
-                status=DiscoveredPostStatus.SKIPPED.value,
-                assigned_account_id=account_id,
-                intent=str(ai_output.get("intent")),
-                lead_score=lead_score,
-                customer_budget_vnd=ai_output.get("customer_budget_vnd"),
-                recommended_skus_json=json.dumps(render_res.referenced_skus),
-                intro_template_id=str(ai_output.get("intro_template_id")),
-                outro_template_id=str(ai_output.get("outro_template_id")),
-                rendered_comment_text=render_res.rendered_text,
-                opportunity_id=f"OPP-{uuid.uuid4().hex[:6].upper()}",
-                created_at=utcnow(),
-            )
-            session.add(post)
-            session.commit()
-            _emit_lead_realtime_event(post)
-            return post, None
-
-        # IMP-03: Missing/unstable author_id must NEVER auto-dispatch GROUP_COMMENT;
-        # keep rendered comment in SHADOW_LOGGED for manual review without reserving AuthorLead.
-        if stable_author_id is None:
-            post = DiscoveredPost(
-                id=f"dp_{uuid.uuid4().hex[:10]}",
-                fb_post_id=fb_post_id,
-                group_id=group_id,
-                author_id=None,
-                author_name=author_name,
-                content_text=content_text,
-                post_url=post_url,
-                status=DiscoveredPostStatus.SHADOW_LOGGED.value,
-                assigned_account_id=account_id,
-                intent=str(ai_output.get("intent")),
-                lead_score=lead_score,
-                customer_budget_vnd=ai_output.get("customer_budget_vnd"),
-                recommended_skus_json=json.dumps(render_res.referenced_skus),
-                intro_template_id=str(ai_output.get("intro_template_id")),
-                outro_template_id=str(ai_output.get("outro_template_id")),
-                rendered_comment_text=render_res.rendered_text,
-                opportunity_id=f"OPP-{uuid.uuid4().hex[:6].upper()}",
-                created_at=utcnow(),
-            )
-            session.add(post)
-            grp.last_seen_post_cursor = fb_post_id
-            session.commit()
-            _emit_lead_realtime_event(post)
-            return post, None
-
-        # AI_AUTO mode -> advisory F1 account rate-limit pre-check (authoritative check is at authorize_dispatch)
-        rate_ok, _rate_reason = check_account_rate_limit(
-            session, account_id=account_id, task_type=TaskType.GROUP_COMMENT.value
-        )
-        if not rate_ok:
-            post = DiscoveredPost(
-                id=f"dp_{uuid.uuid4().hex[:10]}",
-                fb_post_id=fb_post_id,
-                group_id=group_id,
-                author_id=stable_author_id,
-                author_name=author_name,
-                content_text=content_text,
-                post_url=post_url,
-                status=DiscoveredPostStatus.SHADOW_LOGGED.value,
-                assigned_account_id=account_id,
-                intent=str(ai_output.get("intent")),
-                lead_score=lead_score,
-                customer_budget_vnd=ai_output.get("customer_budget_vnd"),
-                recommended_skus_json=json.dumps(render_res.referenced_skus),
-                intro_template_id=str(ai_output.get("intro_template_id")),
-                outro_template_id=str(ai_output.get("outro_template_id")),
-                rendered_comment_text=render_res.rendered_text,
-                opportunity_id=f"OPP-{uuid.uuid4().hex[:6].upper()}",
-                created_at=utcnow(),
-            )
-            session.add(post)
-            session.commit()
-            _emit_lead_realtime_event(post)
-            return post, None
-
-        post_id_pk = f"dp_{uuid.uuid4().hex[:10]}"
-        opp_id = f"OPP-{uuid.uuid4().hex[:6].upper()}"
+        # Only the winning active opportunity can enter the outbound queue.
+        can_queue = (not review_only and acc.group_mode == GroupMode.AI_AUTO.value and stable_author_id
+                     and not acc.stop_flag and acc.status == AccountStatus.ACTIVE.value
+                     and not is_stop_all_enabled(session) and grp.allow_comment
+                     and grp.assigned_account_id in (None, account_id)
+                     and check_account_rate_limit(session, account_id=account_id,
+                                                  task_type=TaskType.GROUP_COMMENT.value)[0])
         post = DiscoveredPost(
-            id=post_id_pk,
-            fb_post_id=fb_post_id,
-            group_id=group_id,
-            author_id=stable_author_id,
-            author_name=author_name,
-            content_text=content_text,
-            post_url=post_url,
-            status=DiscoveredPostStatus.NEW.value,
-            assigned_account_id=account_id,
-            intent=str(ai_output.get("intent")),
-            lead_score=lead_score,
-            customer_budget_vnd=ai_output.get("customer_budget_vnd"),
+            id=f"dp_{uuid.uuid4().hex[:10]}", fb_post_id=fb_post_id, group_id=group_id,
+            author_id=stable_author_id, author_name=author_name, content_text=content_text,
+            post_url=post_url, assigned_account_id=account_id, intent="BUY_LAPTOP",
+            status=DiscoveredPostStatus.NEW.value if can_queue else DiscoveredPostStatus.SHADOW_LOGGED.value,
+            lead_score=lead_score, customer_budget_vnd=need.budget,
             recommended_skus_json=json.dumps(render_res.referenced_skus),
-            intro_template_id=str(ai_output.get("intro_template_id")),
-            outro_template_id=str(ai_output.get("outro_template_id")),
-            rendered_comment_text=render_res.rendered_text,
-            opportunity_id=opp_id,
+            intro_template_id=ai_output["intro_template_id"], outro_template_id=ai_output["outro_template_id"],
+            rendered_comment_text=render_res.rendered_text, opportunity_id=f"OPP-{uuid.uuid4().hex[:6].upper()}",
             created_at=utcnow(),
         )
-        session.add(post)
-        session.flush()
-
+        grp.last_seen_post_cursor = fb_post_id
+        winner = cases.record(session, post, need, factors, render_res.referenced_skus,
+                              not can_queue, acc.group_mode, _emit_lead_realtime_event)
+        if winner is not post or not can_queue or post.status != DiscoveredPostStatus.NEW.value:
+            return winner, None
         # Global idempotency key `comment:{fb_post_id}` prevents 2 accounts from ever commenting on the same post.
         # Author reservation is intentionally deferred to `authorize_dispatch` (IMP-03).
         task = Task(
@@ -798,7 +619,7 @@ class FacebookGroupPipeline:
             discovered_post_id=post.id,
             origin=TaskOrigin.AI.value,
             type=TaskType.GROUP_COMMENT.value,
-            priority=10,
+            priority=7 if lead_score>=85 else 9 if lead_score>=70 else 10,
             idempotency_key=f"comment:{fb_post_id}",
             status=TaskStatus.PENDING.value,
             payload_json=json.dumps(
@@ -820,6 +641,10 @@ class FacebookGroupPipeline:
         grp.last_seen_post_cursor = fb_post_id
         session.commit()
         _emit_lead_realtime_event(post)
+        if lead_score >= settings.telegram_alert_min_lead_score:
+            notifier.send_alert(title=f"Lead Group Điểm Cao ({lead_score}/100) - {grp.name or group_id}",
+                                body=f"Khách: {author_name or author_id}\nNội dung: {content_text[:200]}",
+                                link=post_url or f"https://facebook.com/{fb_post_id}")
         return post, task
 
 

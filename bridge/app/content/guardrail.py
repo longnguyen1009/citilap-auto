@@ -480,7 +480,16 @@ def seed_default_templates(session: Session) -> int:
     """Seed the default approved template library into the database if not present."""
     added = 0
     changed = 0
-    for item in DEFAULT_APPROVED_TEMPLATES:
+    from app.hunting.advisor import QUESTIONS
+
+    consult = [
+        dict(id=f"hunt_ask_{key}", persona_id="ALL", task_type="comment", slot_type="OUTRO",
+             need_tag="battery_untested", text_template=question)
+        for key, question in QUESTIONS.items()
+    ]
+    consult.append(dict(id="hunt_intro", persona_id="ALL", task_type="comment", slot_type="INTRO",
+                        need_tag="consultation", text_template="Mình ở CitiLap. Bạn tham khảo cấu hình bên mình đang có nhé."))
+    for item in [*DEFAULT_APPROVED_TEMPLATES, *consult]:
         existing = session.get(ContentTemplate, item["id"])
         if existing is None:
             tpl = ContentTemplate(

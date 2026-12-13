@@ -14,6 +14,18 @@
     <div style="margin:8px 0">{{ sale.plan }}</div>
     <small style="color:var(--muted)">{{ sale.hours }}{% if sale.auto %} · Tự mở Chrome{% endif %} · {{ sale.saved }} nhóm có mốc đọc</small>
     {% if sale.group %}<div style="margin-top:8px">{{ sale.group }}</div>{% endif %}
+    {% if sale.priorities %}
+      <details data-hunt-log="priority-{{ loop.index }}" style="margin:8px 0">
+        <summary style="cursor:pointer;color:var(--brand)">Khách ưu tiên · {{ sale.priorities|length }}</summary>
+        <ol style="padding-left:20px">
+          {% for lead in sale.priorities %}
+            <li style="margin:6px 0"><strong>{{ lead.score }}/100 · {{ lead.name|e }}</strong><br>
+              {{ lead.kind }} · {{ lead.level }}{% if lead.review %} · Cần duyệt{% endif %}
+            </li>
+          {% endfor %}
+        </ol>
+      </details>
+    {% endif %}
     {% if sale.events %}
       {% set last = sale.events[0] %}
       <p style="margin:6px 0;font-size:13px">Lượt trước · {{ last.read }} bài phân tích · {{ last.expanded }} mở rộng · {{ last.partial }} chưa đủ nội dung</p>

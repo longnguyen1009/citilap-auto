@@ -30,7 +30,6 @@ from app.core.models import (
     AuditLog,
     Conversation,
     DiscoveredPost,
-    DiscoveredPostStatus,
     FacebookGroup,
     HandoffState,
     Message,
@@ -146,6 +145,7 @@ class ExtensionMessengerObservePayload(BaseModel):
 
 
 class ExtensionCommentReplyItem(BaseModel):
+    parentCommentId: str | None = None
     author: str | None = None
     authorId: str | None = None
     authorUrl: str | None = None
@@ -654,6 +654,14 @@ def extension_report_bridge_task_result(
     outcome = TaskStatus.SUCCEEDED if is_ok else TaskStatus.UNCERTAIN
     err_msg = None if is_ok else str(res.get("error") or res.get("remaining") or "EXTENSION_EXECUTION_UNCERTAIN")
     ext_exec_id = str(res.get("external_id") or f"ext_exec_{task.id}")
+    if task.type == TaskType.GROUP_COMMENT.value:
+        post = db.get(DiscoveredPost, task.discovered_post_id) if task.discovered_post_id else None
+        if (not is_ok or not post or not ext_exec_id.isascii() or not ext_exec_id.isdecimal()
+                or ext_exec_id == post.fb_post_id or res.get("pending")):
+            is_ok = False
+            outcome = TaskStatus.UNCERTAIN
+            err_msg = err_msg or "COMMENT_ID_UNVERIFIED"
+            ext_exec_id = ""
 
     try:
         complete_task_dispatch(
@@ -670,13 +678,7 @@ def extension_report_bridge_task_result(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     if outcome == TaskStatus.SUCCEEDED:
-        if task.type == TaskType.GROUP_COMMENT.value and task.discovered_post_id:
-            dp = db.get(DiscoveredPost, task.discovered_post_id)
-            if dp is not None:
-                dp.status = DiscoveredPostStatus.COMMENTED.value
-                dp.external_comment_id = ext_exec_id
-                db.commit()
-        elif task.type in (TaskType.GROUP_POST.value, TaskType.PAGE_POST.value) and task.publish_plan_id:
+        if task.type in (TaskType.GROUP_POST.value, TaskType.PAGE_POST.value) and task.publish_plan_id:
             pp = db.get(PublishPlan, task.publish_plan_id)
             if pp is not None:
                 pp.status = PublishPlanStatus.SUBMITTED.value
@@ -830,13 +832,13 @@ def extension_detect_comment_replies_endpoint(
                 m_slug = re.search(r"facebook\.com/([A-Za-z0-9._-]{3,64})", c.authorUrl)
                 if m_slug and m_slug.group(1) not in {"groups", "profile.php", "people", "posts", "permalink.php"}:
                     aid = f"fb_user_{m_slug.group(1)}"
-        if not aid and c.author and post.author_name and c.author.strip().lower() == post.author_name.strip().lower():
+        if not post.external_comment_id and not aid and c.author and post.author_name and c.author.strip().lower() == post.author_name.strip().lower():
             aid = post.author_id
         if not aid and c.author:
             slug = re.sub(r"[^a-z0-9]+", "_", c.author.lower()).strip("_")
             if slug:
                 aid = f"fb_author_{slug[:36]}"
-        observed_replies.append({"author_id": aid or "", "text": text_val})
+        observed_replies.append({"author_id": aid or "", "text": text_val, "parent": c.parentCommentId or ""})
 
     driver = GroupPlaywrightDriver()
     matched = driver.detect_customer_reply_on_comment(

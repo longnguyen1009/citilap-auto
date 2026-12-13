@@ -65,6 +65,9 @@ def fan_out_post_to_multiple_sales(
     if not post.fb_post_id:
         return {"ok": False, "error": "POST_MISSING_FB_POST_ID", "tasks_created_count": 0, "tasks_created": []}
 
+    from app.core.models import HuntCase
+    if db.get(HuntCase, post.fb_post_id) is not None:
+        return {"ok": False, "error": "HUNT_SINGLE_OWNER", "tasks_created_count": 0, "tasks_created": []}
     stable_author_id = normalize_stable_author_id(post.author_id)
     if not stable_author_id:
         return {

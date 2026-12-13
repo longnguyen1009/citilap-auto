@@ -163,8 +163,10 @@ def board(db: Session, supervisor: Any, running: bool) -> list[dict[str, Any]]:
         events = [dict(e, group=name) for p, name in entries for e in json.loads(p.events_json)]
         events.sort(key=lambda e: e["ts"], reverse=True)
         auto = sale.id in {a.strip() for a in options.hunting_auto_open_accounts.split(",")}
+        from app.hunting.cases import ranked
         rows.append(
             dict(
+                priorities=ranked(db, sale.id),
                 name=sale.name or sale.id,
                 browser=browser,
                 hours=hours,

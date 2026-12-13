@@ -252,11 +252,12 @@ def test_extension_bridge_endpoints_and_ui(db_session: Session, monkeypatch: obj
                 "result": {"ok": True, "sent": True},
             },
         )
+        # A successful click without a Facebook comment ID is unresolved.
         assert r_res.status_code == 200
-        assert r_res.json()["status"] == TaskStatus.SUCCEEDED.value
+        assert r_res.json()["status"] == TaskStatus.UNCERTAIN.value
         db_session.expire_all()
         t_db = db_session.get(Task, first_task_id)
-        assert t_db is not None and t_db.status == TaskStatus.SUCCEEDED.value
+        assert t_db is not None and t_db.status == TaskStatus.UNCERTAIN.value
 
         # 6. GET /extension Dark UI page
         r_ui = client.get("/extension", headers=_admin_headers())
@@ -363,7 +364,7 @@ def test_shadow_approval_inbox_handoff_messenger_observe_f4_publish_and_pancake_
                 "workerId": task_payload["workerId"],
                 "taskLeaseGeneration": task_payload["taskLeaseGeneration"],
                 "accountLockGeneration": task_payload["accountLockGeneration"],
-                "result": {"ok": True, "sent": True, "external_id": "fb_cmt_777888999111"},
+                "result": {"ok": True, "sent": True, "external_id": "827362901"},
             },
         )
         assert r_done.status_code == 200
@@ -371,7 +372,7 @@ def test_shadow_approval_inbox_handoff_messenger_observe_f4_publish_and_pancake_
         dp_after = db_session.get(DiscoveredPost, dp_id)
         assert dp_after is not None
         assert dp_after.status == DiscoveredPostStatus.COMMENTED.value
-        assert dp_after.external_comment_id == "fb_cmt_777888999111"
+        assert dp_after.external_comment_id == "827362901"
 
         # 3. Detect customer reply on our comment via /api/extension/comment-replies
         r_reply = client.post(
@@ -383,6 +384,7 @@ def test_shadow_approval_inbox_handoff_messenger_observe_f4_publish_and_pancake_
                 "comments": [
                     {
                         "author": "Phạm Hoàng Long",
+                        "parentCommentId": "827362901",
                         "authorUrl": "https://www.facebook.com/profile.php?id=1000666555444",
                         "text": "Shop inbox gửi ảnh thật chiếc Dell Latitude 3520 giúp mình nhé!",
                     }

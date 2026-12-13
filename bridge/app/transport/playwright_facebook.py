@@ -863,7 +863,7 @@ class GroupPlaywrightDriver:
             reply_text = str(rep.get("text") or "").strip()
             if not reply_text:
                 continue
-            if rep.get("parent") and rep.get("parent") != post.external_comment_id:
+            if (post.external_comment_id or rep.get("parent")) and rep.get("parent") != post.external_comment_id:
                 continue
             if post.author_id and replier_id == post.author_id:
                 post.has_customer_reply = True
@@ -1481,13 +1481,19 @@ class GroupPlaywrightDriver:
             )
             return False, "POST_COMMENTS_CLOSED_OR_UNAVAILABLE"
 
-        # Diversify identical consecutive comment text on real browser sessions to avoid duplicate-hash spam flags
-        if is_real_pw_page and comment_text:
-            comment_text = _diversify_comment_if_recent_duplicate(
-                session,
-                account_id=task.account_id,
-                comment_text=comment_text,
+        from app.hunting.receipt import COMPOSER, snapshot
+        from app.hunting.shift import valid_reader
+
+        uid = str(self.supervisor.get_account_session_state(task.account_id).get("fb_user_id") or "")
+        before = snapshot(page, fb_post_id, uid, comment_text)
+        if not comment_text or before is None or before[0] or before[1]:
+            error = "COMMENT_TARGET_UNVERIFIED" if not before or not comment_text else "COMMENT_ALREADY_VISIBLE"
+            complete_task_dispatch(
+                session, task_id=task_id, outcome=TaskStatus.FAILED, worker_id=worker_id,
+                task_lease_generation=task_lease_generation, account_lock_generation=account_lock_generation,
+                error_message=error,
             )
+            return False, error
 
         comment_sel = SELECTOR_REGISTRY_V1["facebook_group"]["comment_box"]
         comment_box_selectors = [
@@ -1522,6 +1528,12 @@ class GroupPlaywrightDriver:
                 except Exception:
                     pass
                 box = _query_first_selector(page, comment_box_selectors)
+        if is_real_pw_page and box is not None:
+            try:
+                if not box.evaluate(COMPOSER, fb_post_id):
+                    box = None
+            except Exception:
+                box = None
         if box is None:
             complete_task_dispatch(
                 session,
@@ -1565,39 +1577,17 @@ class GroupPlaywrightDriver:
                             except Exception:
                                 pass
 
-                kb = getattr(page, "keyboard", None)
-                submit_selectors = [
-                    "#focused-state-composer-submit div[role='button']:not([aria-disabled='true'])",
-                    "div[role='button'][aria-label='Bình luận']:not([aria-disabled='true'])",
-                    "div[role='button'][aria-label='Gửi']:not([aria-disabled='true'])",
-                    "div[role='button'][aria-label='Comment']:not([aria-disabled='true'])",
-                    "div[role='button'][aria-label='Send']:not([aria-disabled='true'])",
-                ]
-                submit_btn = _query_first_selector(page, submit_selectors)
-                if submit_btn is not None and callable(getattr(submit_btn, "click", None)):
-                    submit_btn.click()
-                elif kb is not None and callable(getattr(kb, "press", None)):
-                    kb.press("Enter")
-                else:
-                    press_fn = getattr(box, "press", None)
-                    if callable(press_fn):
-                        press_fn("Enter")
-
-                # If composer still holds the full draft after 800ms, press Enter once more
-                _safe_wait_ms(page, 800)
-                try:
-                    still_txt = str(getattr(box, "inner_text", lambda: "")() or "").strip()
-                except Exception:
-                    still_txt = ""
-                if still_txt and len(still_txt) >= min(20, len(comment_text)) and kb is not None and callable(getattr(kb, "press", None)):
-                    kb.press("Enter")
             else:
-                fill_fn = getattr(box, "fill", None)
-                press_fn = getattr(box, "press", None)
-                if callable(fill_fn):
-                    fill_fn(comment_text)
-                if callable(press_fn):
-                    press_fn("Enter")
+                box.fill(comment_text)
+            session.refresh(task)
+            if (task.status != TaskStatus.SENDING.value
+                    or self.supervisor.is_fenced(task.account_id, worker_id, account_lock_generation)
+                    or not valid_reader(session, task.account_id, worker_id, account_lock_generation)
+                    or snapshot(page, fb_post_id, uid, comment_text) != before
+                    or (is_real_pw_page and not box.evaluate(COMPOSER, fb_post_id))
+                    or (is_real_pw_page and " ".join(box.inner_text().split()) != " ".join(comment_text.split()))):
+                raise RuntimeError("COMMENT_SEND_GATE_CHANGED")
+            box.press("Enter")
         except Exception as exc:
             # Failure during/after typing/pressing Enter -> outcome ambiguous -> UNCERTAIN
             complete_task_dispatch(
@@ -1611,57 +1601,32 @@ class GroupPlaywrightDriver:
             )
             return False, "UNCERTAIN"
 
-        # Verify DOM confirmation after submission (poll up to 6s on real Playwright pages)
-        verify_fn = getattr(page, "verify_comment_present", None)
-        non_empty_lines = [ln.strip() for ln in comment_text.splitlines() if ln.strip()]
-        raw_anchors = [ln[:24] for ln in non_empty_lines[:3] if len(ln) >= 6]
-        norm_anchors = [_norm_ws(a) for a in raw_anchors if len(_norm_ws(a)) >= 6]
-        dom_confirmed = False
-        if callable(verify_fn):
-            dom_confirmed = bool(verify_fn(comment_text))
-        else:
-            poll_rounds = 12 if is_real_pw_page else 1
-            for _ in range(poll_rounds):
-                if is_real_pw_page:
-                    _safe_wait_ms(page, 500)
-                after_body = str(body_fn("body") or "") if callable(body_fn) else ""
-                if self.supervisor.inspect_dom_for_facebook_restriction(
-                    session, task.account_id, after_body
-                ):
-                    break
-                if comment_text and comment_text in after_body:
-                    dom_confirmed = True
-                    break
-                if is_real_pw_page:
-                    try:
-                        box_txt = str(getattr(box, "inner_text", lambda: "")() or "").strip()
-                    except Exception:
-                        box_txt = ""
-                    box_cleared = (not box_txt) or len(box_txt) < 8
-                    norm_body = _norm_ws(after_body)
-                    if box_cleared and norm_anchors and any(a in norm_body for a in norm_anchors):
-                        dom_confirmed = True
-                        break
-                    if box_cleared and any(m in norm_body for m in _PENDING_APPROVAL_MARKERS):
-                        dom_confirmed = True
-                        break
-        if not dom_confirmed:
+        ext_id = ""
+        error = "DOM_COMMENT_VERIFICATION_FAILED_AFTER_SUBMIT"
+        for _ in range(12 if is_real_pw_page else 1):
+            if is_real_pw_page:
+                _safe_wait_ms(page, 500)
+            after_body = str(body_fn("body") or "") if callable(body_fn) else ""
+            if self.supervisor.inspect_dom_for_facebook_restriction(session, task.account_id, after_body):
+                break
+            proof = snapshot(page, fb_post_id, uid, comment_text)
+            if proof is None:
+                break
+            ids, pending = proof
+            if pending or len(ids) > 1:
+                error = "COMMENT_PENDING_APPROVAL" if pending else "COMMENT_AMBIGUOUS"
+                break
+            if ids:
+                ext_id = next(iter(ids))
+                break
+        if not ext_id:
             complete_task_dispatch(
-                session,
-                task_id=task_id,
-                outcome=TaskStatus.UNCERTAIN,
-                worker_id=worker_id,
-                task_lease_generation=task_lease_generation,
-                account_lock_generation=account_lock_generation,
-                error_message="DOM_COMMENT_VERIFICATION_FAILED_AFTER_SUBMIT",
+                session, task_id=task_id, outcome=TaskStatus.UNCERTAIN, worker_id=worker_id,
+                task_lease_generation=task_lease_generation, account_lock_generation=account_lock_generation,
+                error_message=error,
             )
             return False, "UNCERTAIN"
 
-        ext_id = f"fb_cmt_{fb_post_id or task.id}"
-        if task.discovered_post_id:
-            dp = session.get(DiscoveredPost, task.discovered_post_id)
-            if dp is not None:
-                dp.status = DiscoveredPostStatus.COMMENTED.value
         complete_task_dispatch(
             session,
             task_id=task_id,
@@ -2135,6 +2100,12 @@ class GroupPlaywrightDriver:
                             "text": str(item.get("text") or ""),
                         }
                     )
+        elif discovered_post_id and callable(getattr(page, "evaluate", None)):
+            from app.hunting.receipt import REPLIES
+
+            target = session.get(DiscoveredPost, discovered_post_id)
+            if target and target.external_comment_id:
+                observed_replies = page.evaluate(REPLIES, [target.fb_post_id, target.external_comment_id])
         else:
             qsa_fn = getattr(page, "query_selector_all", None)
             if callable(qsa_fn):

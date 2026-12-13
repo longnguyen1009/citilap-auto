@@ -85,6 +85,9 @@ class _FakePlaywrightResponse:
 class _FakePlaywrightPage:
     """Offline local browser Page fixture for GroupPlaywrightDriver & PersonalMessengerAdapter."""
 
+    def comment_receipts(self, pid: str, text: str) -> dict[str, object]:
+        return {"ids": ["827362901"] if text in self.body_text else [], "pending": False}
+
     def __init__(
         self,
         *,
@@ -359,7 +362,7 @@ def test_imp06_s3_s5_playwright_page_loop_no_1001_fallback_and_meta_pages_dispat
                                 "node": {
                                     "post_id": "91000001",
                                     "message": {
-                                        "text": "Cần tìm laptop tầm 10tr học kế toán có phím số"
+                                        "text": "Cần tìm laptop tầm 10tr học kế toán"
                                     },
                                     "actors": [{"id": "10005551", "name": "Nguyễn Hải"}],
                                     "creation_time": fresh_ts,
@@ -430,7 +433,9 @@ def test_imp06_s3_s5_playwright_page_loop_no_1001_fallback_and_meta_pages_dispat
         catalog_adapter=catalog_fixture,
     )
     assert ok_cmt is True
-    assert ext_cmt_id == "fb_cmt_91000001"
+    assert ext_cmt_id == "827362901"
+    from app.core.models import DiscoveredPost
+    assert db_session.query(DiscoveredPost).filter_by(fb_post_id="91000001").one().external_comment_id == ext_cmt_id
     cmt_task = db_session.get(Task, cmt_task_id)
     assert cmt_task is not None and cmt_task.status == TaskStatus.SUCCEEDED.value
 

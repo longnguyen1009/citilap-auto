@@ -82,6 +82,9 @@ class _FakeElement:
 
 
 class _FakeGroupPage:
+    def comment_receipts(self, pid: str, text: str) -> dict[str, object]:
+        return {"ids": ["827362901"] if text in self.body_text else [], "pending": False}
+
     def __init__(
         self,
         *,

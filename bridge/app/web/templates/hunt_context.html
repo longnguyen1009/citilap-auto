@@ -1,3 +1,11 @@
+{% if case %}
+  <h3>{{ case.kind }} · {{ post.lead_score }}/100 · {{ case.level }}</h3>
+  <p>{% for name, value in case.points.items() if value %}{{ name }} +{{ value }}{% if not loop.last %} · {% endif %}{% endfor %}</p>
+  {% if case.skus %}<p>Mã máy khi phân tích · {{ case.skus|join(", ")|e }}</p>{% endif %}
+  {% if case.review and post.status == "SHADOW_LOGGED" %}<p>Cần sale xem lại trước khi gửi.</p>{% endif %}
+{% endif %}
+{% if post.external_comment_id %}<p>Mã bình luận · {{ post.external_comment_id|e }}</p>
+{% elif post.status == "UNCERTAIN" %}<p>Chưa xác minh được bình luận. Kiểm tra trên Facebook trước khi thao tác tiếp.</p>{% endif %}
 {% if not note %}
   <p>Chưa có dữ liệu ảnh hoặc bình luận cho bài này.</p>
 {% else %}

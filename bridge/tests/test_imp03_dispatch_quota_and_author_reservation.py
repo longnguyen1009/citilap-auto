@@ -318,7 +318,7 @@ def test_imp03_min_action_gap_blocks_immediate_second_comment_and_allows_after_g
 
 
 def test_imp03_two_accounts_same_author_atomic_final_gate_reservation(
-    db_session: Session, catalog_fixture: CatalogAdapter
+    db_session: Session, catalog_fixture: CatalogAdapter, monkeypatch
 ):
     pipeline = FacebookGroupPipeline(catalog_adapter=catalog_fixture)
 
@@ -334,6 +334,8 @@ def test_imp03_two_accounts_same_author_atomic_final_gate_reservation(
     )
     db_session.commit()
 
+    # Simulate the legacy queue created before HuntCase existed. The final gate must still work.
+    monkeypatch.setattr("app.hunting.cases.claim", lambda db, pid, author, details: pid)
     # Both accounts enqueue tasks for the SAME author across 2 different Groups before either dispatches
     _p1, t1 = pipeline.process_scanned_post(
         db_session,

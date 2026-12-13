@@ -905,3 +905,13 @@ class HuntContext(Base):
     notes_json: Mapped[str] = mapped_column(Text, nullable=False)
     review: Mapped[bool] = mapped_column(Boolean, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class HuntCase(Base):
+    """Active owner is the assigned sale on this post. NULL author keys never reserve a customer."""
+    __tablename__ = "hunt_cases"
+
+    fb_post_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    author_key: Mapped[str | None] = mapped_column(String(128), unique=True, nullable=True)
+    details_json: Mapped[str] = mapped_column(Text)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

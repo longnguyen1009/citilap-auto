@@ -16,7 +16,7 @@
       button.type = "button";
       button.className = "btn btn-sm";
       button.dataset.openContext = "1";
-      button.textContent = "Ảnh và bình luận";
+      button.textContent = "Tư vấn · Ảnh và bình luận";
       button.onclick = async event => {
         event.stopPropagation();
         current?.abort();

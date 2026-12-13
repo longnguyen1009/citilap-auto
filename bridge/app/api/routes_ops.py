@@ -4095,6 +4095,9 @@ def reassign_discovered_post_account_endpoint(
     acc = db.get(Account, assigned_account_id)
     if not acc:
         raise HTTPException(status_code=404, detail="Assigned account not found")
+    from app.hunting.cases import can_transfer
+    if not can_transfer(db, post):
+        raise HTTPException(status_code=409, detail="HUNT_TRANSFER_BLOCKED")
     post.assigned_account_id = acc.id
     for t in (
         db.query(Task)
@@ -4143,6 +4146,9 @@ def bulk_discovered_posts_action_endpoint(
         if not post:
             continue
         if act == "reassign" and target_acc is not None:
+            from app.hunting.cases import can_transfer
+            if not can_transfer(db, post):
+                continue
             post.assigned_account_id = target_acc.id
             for t in (
                 db.query(Task)

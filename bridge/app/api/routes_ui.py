@@ -546,7 +546,12 @@ def hunt_context(
     if not post:
         raise HTTPException(status_code=404, detail="Bài viết không tồn tại")
     row = db.get(HuntContext, (post.group_id, post.fb_post_id)) if post.fb_post_id else None
-    html = jinja_env.get_template("hunt_context.html").render(note=json.loads(row.notes_json) if row else None)
+    from app.core.models import HuntCase
+    case = db.get(HuntCase, post.fb_post_id) if post.fb_post_id else None
+    html = jinja_env.get_template("hunt_context.html").render(
+        note=json.loads(row.notes_json) if row else None, post=post,
+        case=json.loads(case.details_json) if case else None,
+    )
     return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
 

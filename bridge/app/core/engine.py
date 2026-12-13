@@ -1543,7 +1543,7 @@ def authorize_dispatch(
         last_commented = _as_utc(lead.last_commented_at)
         current_post_ref = fb_post_id or task.discovered_post_id or task.id
         allow_multi_sale_same_post = (
-            (bool(settings.multi_sale_comment_mode) or (grp is not None and grp.assigned_account_id is None))
+            bool(settings.multi_sale_comment_mode)
             and lead.last_commented_by_account_id is not None
             and lead.last_commented_by_account_id != acc.id
             and lead.last_commented_post_id == current_post_ref
@@ -1568,6 +1568,15 @@ def authorize_dispatch(
             task.error_message = dup_reason
             session.commit()
             return False, dup_reason
+
+        if fb_post_id:
+            from app.hunting.cases import owner_block
+            reason = owner_block(session, _disc_post, fb_post_id, stable_author_id, acc.id)
+            if reason:
+                task.status = TaskStatus.CANCELLED_STALE.value
+                task.error_message = reason
+                session.commit()
+                return False, reason
 
         lead.last_commented_at = now_final
         lead.last_commented_by_account_id = acc.id
@@ -1756,6 +1765,13 @@ def complete_task_dispatch(
         if external_msg_id:
             disp.external_msg_id = external_msg_id
 
+    if task.type == TaskType.GROUP_COMMENT.value and task.discovered_post_id:
+        post = session.get(DiscoveredPost, task.discovered_post_id)
+        if post and outcome == TaskStatus.UNCERTAIN:
+            post.status = "UNCERTAIN"
+        elif post and outcome == TaskStatus.SUCCEEDED and external_msg_id and external_msg_id.isdecimal():
+            post.status = "COMMENTED"
+            post.external_comment_id = external_msg_id
     session.flush()
 
     if acc and task.type in QUOTA_GOVERNED_TASK_TYPES:
