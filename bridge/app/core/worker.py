@@ -11,6 +11,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy import inspect, or_, select, update
@@ -29,6 +30,7 @@ from app.core.engine import (
     complete_task_dispatch,
     is_stop_all_enabled,
     lease_next_task,
+    mark_account_checkpoint,
     release_account_lock,
 )
 from app.core.models import (
@@ -41,6 +43,7 @@ from app.core.models import (
     ExternalConnection,
     FacebookGroup,
     GroupMode,
+    HuntProgress,
     MessengerMode,
     PublishPlan,
     PublishPlanStatus,
@@ -51,6 +54,7 @@ from app.core.models import (
     TaskType,
     utcnow,
 )
+from app.hunting import shift
 from app.supervisor import LOGIN_STATE_LOGGED_IN, PlaywrightSupervisor, supervisor
 from app.transport import FacebookGroupPipeline, MetaPagesPublisher
 from app.transport.playwright_facebook import (
@@ -114,8 +118,9 @@ class AccountWorkerOrchestrator:
         self.catalog_adapter = catalog_adapter or CatalogAdapter()
         self.supervisor = pw_supervisor or supervisor
         self.scheduler = scheduler or FairnessScheduler(window_seconds=600, slice_seconds=15)
-        self._group_rr_cursor: dict[str, int] = {}
+        self._opened_shift: dict[str, str] = {}
         self._group_last_scanned_mono: dict[tuple[str, str], float] = {}
+        self._group_turn: set[str] = set()
         self._messenger_last_polled_mono: dict[str, float] = {}
         self._group_rr_lock = threading.Lock()
 
@@ -129,6 +134,8 @@ class AccountWorkerOrchestrator:
         http_client: Any | None = None,
         fence_callback: Any | None = None,
         max_post_age_hours: float | None = None,
+        page_selector: Callable[[bool], Any] | None = None,
+        start_browser: bool = False,
     ) -> dict[str, Any]:
         if is_stop_all_enabled(session):
             return {"ok": True, "account_id": account_id, "action": "SKIPPED_STOP_ALL"}
@@ -148,7 +155,7 @@ class AccountWorkerOrchestrator:
                 "detail": sched_reason,
             }
 
-        wid = worker_id or f"pw_worker_{account_id}"
+        wid = worker_id or f"pw_worker_{account_id}_{uuid.uuid4().hex[:12]}"
         cb = fence_callback if fence_callback is not None else self.supervisor.fence_callback
         lock = acquire_account_lock(
             session,
@@ -160,12 +167,34 @@ class AccountWorkerOrchestrator:
             return {"ok": True, "account_id": account_id, "action": "SKIPPED_LOCK_BUSY"}
 
         try:
+            if start_browser and page is None and acc.channel_type == ChannelType.PERSONAL.value:
+                state = self.supervisor.get_account_session_state(account_id)
+                enabled = account_id in {x.strip() for x in shift.options.hunting_auto_open_accounts.split(",")}
+                day = (utcnow() + timedelta(hours=7)).date().isoformat()
+                if (enabled and acc.group_mode in shift.SCAN_MODES and
+                        self._opened_shift.get(account_id) != day and not state.get("browser_running")
+                        and state.get("login_state") == LOGIN_STATE_LOGGED_IN):
+                    self._opened_shift[account_id] = day
+
+                    def checkpoint(aid: str, _url: str) -> None:
+                        with db_mod.SessionLocal() as db:
+                            mark_account_checkpoint(db, account_id=aid, reason="HUNTING_LOGIN_CHECKPOINT")
+
+                    ok, _ = self.supervisor.open_account_login_browser(
+                        account_id=account_id, account_name=acc.name or account_id,
+                        persona_id=acc.persona_id, group_mode=acc.group_mode,
+                        messenger_mode=acc.messenger_mode, on_checkpoint_detected=checkpoint,
+                    )
+                    return {"account_id": account_id, "ok": ok,
+                            "action": "BROWSER_STARTING" if ok else "BROWSER_START_FAILED"}
+                return {"account_id": account_id, "ok": True, "action": "SKIPPED_NOT_LOGGED_IN"}
             return self._execute_locked_account_tick(
                 session,
                 acc=acc,
                 account_id=account_id,
                 wid=wid,
                 lock=lock,
+                page_selector=page_selector,
                 page=page,
                 http_client=http_client,
                 max_post_age_hours=max_post_age_hours,
@@ -197,6 +226,7 @@ class AccountWorkerOrchestrator:
         account_id: str,
         wid: str,
         lock: Any,
+        page_selector: Callable[[bool], Any] | None = None,
         page: Any | None = None,
         http_client: Any | None = None,
         max_post_age_hours: float | None = None,
@@ -212,6 +242,24 @@ class AccountWorkerOrchestrator:
         t0 = time.perf_counter()
 
         if leased is None:
+            if page_selector:
+                # Pending but not-yet-due tasks must not suppress either lane.
+                # Reserve a group turn even when the worker interval exceeds the inbox poll interval.
+                now = time.monotonic()
+                last = self._messenger_last_polled_mono.get(account_id)
+                due = last is None or now - last >= settings.messenger_poll_min_interval_seconds
+                poll = (acc.messenger_mode != MessengerMode.HUMAN_ONLY.value and due
+                        and account_id not in self._group_turn)
+                session.rollback()  # release lease_next_task's read locks before any navigation
+                page = page_selector(poll)
+                if page is None:
+                    return {"account_id": account_id, "ok": False, "action": "BROWSER_TAB_UNAVAILABLE"}
+                if poll:
+                    self._messenger_last_polled_mono[account_id] = now
+                    if acc.group_mode in shift.SCAN_MODES:
+                        self._group_turn.add(account_id)
+                else:
+                    self._group_turn.discard(account_id)
             if page is not None:
                 cur_page_url = str(getattr(page, "url", "") or "").lower()
                 is_messenger_page = (
@@ -270,43 +318,35 @@ class AccountWorkerOrchestrator:
                 ):
                     assigned_groups = (
                         session.query(FacebookGroup)
-                        .filter(
-                            or_(
-                                FacebookGroup.assigned_account_id == account_id,
-                                FacebookGroup.assigned_account_id.is_(None),
-                            ),
-                            FacebookGroup.allow_comment.is_(True),
-                        )
-                        .order_by(FacebookGroup.id)
-                        .all()
+                        .filter(or_(FacebookGroup.assigned_account_id == account_id,
+                                    FacebookGroup.assigned_account_id.is_(None)))
+                        .order_by(FacebookGroup.id).all()
                     )
-                    if not assigned_groups:
-                        assigned_groups = (
-                            session.query(FacebookGroup)
-                            .filter(
-                                or_(
-                                    FacebookGroup.assigned_account_id == account_id,
-                                    FacebookGroup.assigned_account_id.is_(None),
-                                )
-                            )
-                            .order_by(FacebookGroup.id)
-                            .all()
-                        )
+                    if acc.group_mode not in shift.SCAN_MODES:
+                        assigned_groups = [g for g in assigned_groups if g.id in unverified_plan_group_ids]
+                    # Prioritize pending publications without starving other groups.
+                    progress = {p.group_id: p for p in session.query(HuntProgress).filter_by(
+                        account_id=account_id).all()}
+                    assigned_groups.sort(key=lambda g: (
+                        g.id not in unverified_plan_group_ids or (g.id in progress and
+                            progress[g.id].updated_at.replace(tzinfo=UTC) > utcnow() - timedelta(minutes=3)),
+                        progress[g.id].updated_at.isoformat() if g.id in progress else "",
+                        g.id,
+                    ))
                     grp = None
                     is_real_pw_page = callable(getattr(getattr(page, "mouse", None), "wheel", None))
                     min_scan_gap = float(settings.group_scan_min_interval_seconds) if is_real_pw_page else 0.0
                     now_mono = time.monotonic()
                     if assigned_groups:
                         with self._group_rr_lock:
-                            start_cur = self._group_rr_cursor.get(account_id, 0) % len(assigned_groups)
-                            for offset in range(len(assigned_groups)):
-                                idx_cand = (start_cur + offset) % len(assigned_groups)
-                                cand = assigned_groups[idx_cand]
-                                last_scan = self._group_last_scanned_mono.get((account_id, cand.id), 0.0)
+                            for cand in assigned_groups:
+                                last_scan = self._group_last_scanned_mono.get((account_id, cand.id))
                                 eff_gap = 15.0 if (cand.id in unverified_plan_group_ids and is_real_pw_page) else min_scan_gap
-                                if eff_gap <= 0 or (now_mono - last_scan) >= eff_gap:
+                                if last_scan is None and cand.id in progress:
+                                    previous = progress[cand.id].updated_at.replace(tzinfo=UTC)
+                                    last_scan = now_mono - max(0.0, (utcnow() - previous).total_seconds())
+                                if last_scan is None or eff_gap <= 0 or (now_mono - last_scan) >= eff_gap:
                                     grp = cand
-                                    self._group_rr_cursor[account_id] = (idx_cand + 1) % len(assigned_groups)
                                     self._group_last_scanned_mono[(account_id, cand.id)] = now_mono
                                     break
                     if grp is None and assigned_groups and is_real_pw_page:
@@ -322,16 +362,26 @@ class AccountWorkerOrchestrator:
                             f"https://www.facebook.com/groups/{grp.fb_group_id}/"
                             "?sorting_setting=CHRONOLOGICAL"
                         )
-                        scan_res = driver.scan_and_process_group_page(
-                            session,
-                            account_id=account_id,
-                            group_id=grp.id,
-                            page=page,
-                            pipeline=pipeline,
-                            target_url=target_url,
-                            scroll_steps=4,
-                            max_post_age_hours=max_post_age_hours,
-                        )
+                        def allowed() -> bool:
+                            return (not self.supervisor.is_fenced(account_id, wid, lock.lock_generation)
+                                    and shift.valid_reader(session, account_id, wid, lock.lock_generation))
+
+                        progress_row = shift.begin(session, account_id, grp.id)
+                        try:
+                            scan_res = driver.scan_and_process_group_page(
+                                session, account_id=account_id, group_id=grp.id, page=page,
+                                pipeline=pipeline, target_url=target_url, scroll_steps=4,
+                                max_post_age_hours=max_post_age_hours, allowed=allowed,
+                                resume_anchor=progress_row.anchor, resume_depth=progress_row.depth,
+                            )
+                        except Exception:
+                            session.rollback()
+                            if allowed():
+                                shift.finish(session, progress_row, {"slice_status": "READ_ERROR"})
+                            return {"account_id": account_id, "ok": False, "action": "GROUP_READ_ERROR",
+                                    "group_id": grp.id, "group_name": grp.name}
+                        if allowed():
+                            shift.finish(session, progress_row, scan_res)
                         self.scheduler.record_slice(
                             account_id,
                             TaskType.GROUP_SCAN.value,
@@ -340,7 +390,8 @@ class AccountWorkerOrchestrator:
                         return {
                             "ok": bool(scan_res.get("ok")),
                             "account_id": account_id,
-                            "action": "GROUP_SCANNED",
+                            "action": "GROUP_SCANNED" if scan_res["ok"] else "GROUP_SCAN_HALTED",
+                            "slice_status": scan_res.get("slice_status"),
                             "group_id": grp.id,
                             "group_name": grp.name or grp.id,
                             "discovered_count": len(scan_res.get("discovered_posts") or []),
@@ -406,6 +457,9 @@ class AccountWorkerOrchestrator:
                 "detail": detail,
             }
 
+        if page_selector:
+            # Use the task that actually won the lease, not a guess based on the pending queue.
+            page = page_selector(task.type == TaskType.MESSENGER_SEND.value)
         if page is None:
             return {
                 "ok": True,
@@ -2506,25 +2560,24 @@ class BackgroundWorkerManager:
                     """
                     pages_attr = getattr(ctx, "pages", None)
                     pages_list = pages_attr() if callable(pages_attr) else pages_attr
-                    if not isinstance(pages_list, list) or not pages_list:
+                    if not isinstance(pages_list, list):
                         return fallback_page
+                    domain = "messenger.com" if want_messenger else "facebook.com"
                     for p in pages_list:
-                        u = str(getattr(p, "url", "") or "").lower()
-                        if want_messenger and "messenger.com" in u:
-                            return p
-                        if not want_messenger and "messenger.com" not in u:
+                        host = urlsplit(str(getattr(p, "url", "") or "")).hostname or ""
+                        if host == domain or host.endswith("." + domain):
                             return p
                     new_page_fn = getattr(ctx, "new_page", None)
-                    if want_messenger and callable(new_page_fn) and len(pages_list) < 3:
+                    if callable(new_page_fn) and len(pages_list) < 3:
                         try:
                             mp = new_page_fn()
                             goto_fn = getattr(mp, "goto", None)
                             if callable(goto_fn):
-                                goto_fn("https://www.messenger.com/", wait_until="domcontentloaded", timeout=25000)
+                                goto_fn(f"https://www.{domain}/", wait_until="domcontentloaded", timeout=10000)
                             return mp
                         except Exception:
-                            return fallback_page
-                    return fallback_page
+                            return None
+                    return None
 
                 def _run_one_account(acc_id: str, acc_channel: str) -> tuple[dict[str, Any], int]:
                     page: Any | None = None
@@ -2538,6 +2591,7 @@ class BackgroundWorkerManager:
                     # Personal accounts using PlaywrightSupervisor's open browser thread dispatch on that thread
                     if acc_channel == ChannelType.PERSONAL.value and page is None:
                         if self.orchestrator.supervisor.has_live_managed_session(acc_id):
+                            self.orchestrator._opened_shift[acc_id] = (utcnow() + timedelta(hours=7)).date().isoformat()
                             def _exec_tick_on_live_browser(
                                 _ctx: Any,
                                 live_page: Any,
@@ -2545,48 +2599,12 @@ class BackgroundWorkerManager:
                                 target_account_id: str = acc_id,
                             ) -> dict[str, Any]:
                                 with factory() as pw_session:
-                                    acc_obj = pw_session.get(Account, target_account_id)
-                                    has_msg_task = (
-                                        pw_session.query(Task.id)
-                                        .filter(
-                                            Task.account_id == target_account_id,
-                                            Task.status == TaskStatus.PENDING.value,
-                                            Task.type == TaskType.MESSENGER_SEND.value,
-                                        )
-                                        .first()
-                                        is not None
-                                    )
-                                    has_other_task = (
-                                        pw_session.query(Task.id)
-                                        .filter(
-                                            Task.account_id == target_account_id,
-                                            Task.status == TaskStatus.PENDING.value,
-                                            Task.type != TaskType.MESSENGER_SEND.value,
-                                        )
-                                        .first()
-                                        is not None
-                                    )
-                                    now_m = time.monotonic()
-                                    last_m = self.orchestrator._messenger_last_polled_mono.get(target_account_id, 0.0)
-                                    poll_gap = float(settings.messenger_poll_min_interval_seconds)
-                                    due_msg_poll = (
-                                        acc_obj is not None
-                                        and acc_obj.messenger_mode != MessengerMode.HUMAN_ONLY.value
-                                        and not has_other_task
-                                        and (now_m - last_m) >= poll_gap
-                                    )
-                                    want_msg_tab = has_msg_task or due_msg_poll
-                                    if due_msg_poll:
-                                        self.orchestrator._messenger_last_polled_mono[target_account_id] = now_m
-                                    chosen_page = _select_or_open_role_page(
-                                        _ctx,
-                                        live_page,
-                                        want_messenger=want_msg_tab,
-                                    )
                                     return self.orchestrator.run_account_tick(
                                         pw_session,
                                         account_id=target_account_id,
-                                        page=chosen_page,
+                                        page_selector=lambda want_msg_tab: _select_or_open_role_page(
+                                            _ctx, live_page, want_messenger=want_msg_tab,
+                                        ),
                                         max_post_age_hours=max_post_age_hours,
                                     )
 
@@ -2632,6 +2650,7 @@ class BackgroundWorkerManager:
                             acc_session,
                             account_id=acc_id,
                             page=page,
+                            start_browser=page is None and acc_channel == ChannelType.PERSONAL.value,
                             max_post_age_hours=max_post_age_hours,
                         )
                     inc = (

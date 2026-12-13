@@ -882,3 +882,15 @@ class SyncCheckpoint(Base):
 
 
 
+
+
+class HuntProgress(Base):
+    __tablename__ = "hunt_progress"
+
+    account_id: Mapped[str] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True)
+    group_id: Mapped[str] = mapped_column(ForeignKey("groups.id", ondelete="CASCADE"), primary_key=True)
+    state: Mapped[str] = mapped_column(String(64))
+    anchor: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    depth: Mapped[int] = mapped_column(Integer, default=0)
+    events_json: Mapped[str] = mapped_column(Text, default="[]")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

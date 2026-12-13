@@ -9,12 +9,13 @@ import random
 import re
 import time
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from sqlalchemy.orm import Session
 
@@ -179,6 +180,7 @@ class ExtractedGroupPost:
     extraction_source: str = "network_graphql"  # network_graphql | dom_fallback
     extracted_phones: list[str] = field(default_factory=list)
     author_url: str | None = None
+    incomplete: bool = False
 
 
 def _text_of_message_node(msg_node: Any) -> str:
@@ -357,6 +359,7 @@ def extract_post_from_dom_card(dom_card: dict[str, Any]) -> ExtractedGroupPost:
         created_timestamp=created_ts,
         existing_comments_count=int(dom_card.get("comments_count") or 0),
         extraction_source="dom_fallback",
+        incomplete=bool(dom_card.get("incomplete")),
         extracted_phones=extract_vn_phones(f"{content_val} {dom_card.get('author_name') or ''}"),
         author_url=clean_facebook_url(author_href) if author_href else None,
     )
@@ -376,11 +379,12 @@ _FB_SSR_JSON_EXTRACT_JS = r"""() => {
   return chunks;
 }"""
 
-_FB_GROUP_DOM_EXTRACT_JS = r"""() => {
+_FB_GROUP_DOM_EXTRACT_JS = r"""async () => {
   const feed = document.querySelector("div[role='feed']");
   if (!feed) return [];
   const rawNodes = Array.from(feed.querySelectorAll("div[role='article']"));
   const articles = rawNodes.filter((el) => {
+    if (el.parentElement.closest("[role='article']")) return false;
     const aria = (el.getAttribute("aria-label") || "").toLowerCase();
     if (aria.includes("bình luận") || aria.includes("comment") || aria.includes("phản hồi") || aria.includes("reply")) {
       return false;
@@ -402,13 +406,32 @@ _FB_GROUP_DOM_EXTRACT_JS = r"""() => {
     if (m) return nowSec - parseInt(m[1], 10) * 86400;
     return null;
   };
-  for (const el of candidates.slice(0, 20)) {
+  const messages = el => Array.from(el.querySelectorAll("[data-ad-preview='message'], [data-ad-comet-preview='message']"))
+    .filter(m => (m.closest("[role='article']") || el) === el);
+  const more = el => messages(el).flatMap(m => Array.from(m.querySelectorAll("[role='button'], button")))
+    .filter(b => !b.closest("a,form,[contenteditable=true]") && b.getClientRects().length &&
+      /^(xem thêm|see more)$/i.test(b.innerText.trim()));
+  const visible = candidates.filter(el => {
+    const r = el.getBoundingClientRect();
+    return r.bottom > 0 && r.top < innerHeight + 200;
+  }).slice(0, 20);
+  const expanded = new Set();
+  for (const el of visible) {
+    const button = more(el)[0];
+    if (button && el.isConnected) {
+      expanded.add(el);
+      button.click();
+    }
+  }
+  if (expanded.size) await new Promise(resolve => setTimeout(resolve, 180));
+  for (const el of visible) {
+    if (!el.isConnected) continue;
     const linkEl = el.querySelector("a[href*='/posts/'], a[href*='/permalink/'], a[href*='multi_permalinks='], a[href*='story_fbid=']");
     const permalinkHref = linkEl ? (linkEl.getAttribute("href") || linkEl.href || "") : "";
     const authorEl = el.querySelector("h2 a[href], h3 a[href], h4 a[href], strong a[href]");
     const authorHref = authorEl ? (authorEl.getAttribute("href") || authorEl.href || "") : "";
     const authorName = authorEl ? (authorEl.textContent || "").trim() : "";
-    const msgEls = Array.from(el.querySelectorAll("[data-ad-preview='message'], [data-ad-comet-preview='message']"));
+    const msgEls = messages(el);
     let txt = msgEls.map((m) => (m.innerText || "").trim()).filter(Boolean).join("\n");
     if (!txt) {
       const dirAutos = Array.from(el.querySelectorAll("div[dir='auto']"));
@@ -423,6 +446,9 @@ _FB_GROUP_DOM_EXTRACT_JS = r"""() => {
     if (txt || permalinkHref) {
       out.push({
         permalink_href: permalinkHref,
+        incomplete: more(el).length > 0 || !msgEls.length,
+        truncated: more(el).length > 0,
+        expanded: expanded.has(el) && !more(el).length && msgEls.length > 0,
         author_href: authorHref,
         author_name: authorName || null,
         data_utime: createdTs,
@@ -699,6 +725,7 @@ class GroupPlaywrightDriver:
     ):
         self.supervisor = pw_supervisor or supervisor
         self.max_slice_seconds = float(max_slice_seconds or settings.slice_max_seconds)
+        self.read_stats: dict[str, Any] = {}
 
     def run_bounded_scan_slice(
         self,
@@ -737,12 +764,23 @@ class GroupPlaywrightDriver:
                     seen_ids.add(post.fb_post_id)
                     results.append(post)
 
+        by_id = {p.fb_post_id: p for p in results}
         for card in dom_cards or []:
             if (time.perf_counter() - t0) >= self.max_slice_seconds:
                 return True, results, "SLICE_TIME_BUDGET_REACHED"
             post = extract_post_from_dom_card(card)
             if post.fb_post_id:
+                previous = by_id.get(post.fb_post_id)
+                if previous is not None:
+                    # Keep network identity and timestamps while preferring complete, expanded text.
+                    if not post.incomplete and (previous.incomplete or len(post.content_text) > len(previous.content_text)):
+                        previous.content_text = post.content_text
+                        previous.extracted_phones = post.extracted_phones
+                        previous.incomplete = False
+                    elif post.incomplete and card.get("truncated") and previous.extraction_source != "dom_fallback":
+                        previous.incomplete = True
                 if post.fb_post_id not in seen_ids:
+                    by_id[post.fb_post_id] = post
                     seen_ids.add(post.fb_post_id)
                     results.append(post)
             elif post.content_text:
@@ -826,6 +864,9 @@ class GroupPlaywrightDriver:
         page: Any,
         target_url: str | None = None,
         scroll_steps: int = 2,
+        allowed: Callable[[], bool] | None = None,
+        resume_anchor: str | None = None,
+        resume_depth: int = 0,
     ) -> tuple[bool, list[ExtractedGroupPost], str]:
         """
         IMP-06/S3: Bounded Playwright browser page loop (<= 15s slice).
@@ -836,6 +877,9 @@ class GroupPlaywrightDriver:
         - Delegates captured payloads + DOM cards to `run_bounded_scan_slice`.
         """
         t0 = time.perf_counter()
+        self.read_stats = {}
+        if allowed and not allowed():
+            return False, [], "READ_PAUSED"
         captured_graphql: list[str] = []
 
         def _on_response(resp: Any) -> None:
@@ -855,7 +899,7 @@ class GroupPlaywrightDriver:
 
         try:
             if target_url:
-                _safe_page_goto(page, target_url)
+                _safe_page_goto(page, target_url, timeout_ms=min(9000, int(self.max_slice_seconds * 1000)))
                 _safe_wait_ms(page, 1500)
 
             is_real_pw_page = callable(getattr(getattr(page, "mouse", None), "wheel", None))
@@ -884,10 +928,57 @@ class GroupPlaywrightDriver:
             if self.supervisor.inspect_dom_for_facebook_restriction(session, account_id, body_txt):
                 return False, [], "HALTED_FB_RESTRICTION_DETECTED"
 
+            def correct_group(url: str) -> bool:
+                if not is_real_pw_page or not target_url:
+                    return True
+                expected, actual = urlsplit(target_url), urlsplit(url)
+                host = actual.hostname or ""
+                return (actual.scheme == "https" and (host == "facebook.com" or host.endswith(".facebook.com"))
+                        and actual.path.rstrip("/") == expected.path.rstrip("/"))
+
+            if not correct_group(cur_url):
+                return False, [], "WRONG_GROUP"
+            dom_cards: list[dict[str, Any]] = []
+            eval_fn = getattr(page, "evaluate", None)
+            expanded: set[str] = set()
+            reading_failed = False
+
+            def snapshot() -> list[str]:
+                nonlocal reading_failed
+                ids: list[str] = []
+                if is_real_pw_page and callable(eval_fn):
+                    try:
+                        cards = eval_fn(_FB_GROUP_DOM_EXTRACT_JS)
+                        for card in cards if isinstance(cards, list) else []:
+                            if not isinstance(card, dict) or not (card.get("text") or card.get("permalink_href")):
+                                continue
+                            dom_cards.append(card)
+                            pid = extract_post_from_dom_card(card).fb_post_id
+                            if pid:
+                                ids.append(pid)
+                                if card.get("expanded"):
+                                    expanded.add(pid)
+                    except Exception:
+                        reading_failed = True
+                return ids
+
+            if allowed and not allowed():
+                return False, [], "READ_PAUSED"
+            visible = snapshot()
             paced_scroll = bool(is_real_pw_page and settings.enable_human_browser_pacing)
-            for _ in range(max(0, scroll_steps)):
-                if (time.perf_counter() - t0) >= self.max_slice_seconds:
+            seeking = bool(resume_anchor and resume_anchor not in visible)
+            depth = 0
+            remaining = max(0, scroll_steps)
+            while remaining > 0:
+                if time.perf_counter() - t0 >= self.max_slice_seconds - (0.8 if seeking else 2.0):
                     break
+                if allowed and not allowed():
+                    return False, [], "READ_PAUSED"
+                if seeking and depth >= min(resume_depth + 2, 12):
+                    break
+                if not seeking:
+                    remaining -= 1
+                depth += 1
                 dy = random.randint(540, 880) if paced_scroll else 800
                 dwell_ms = random.randint(850, 1650) if paced_scroll else 1000
                 wheel_fn = getattr(getattr(page, "mouse", None), "wheel", None)
@@ -897,7 +988,7 @@ class GroupPlaywrightDriver:
                     eval_fn = getattr(page, "evaluate", None)
                     if callable(eval_fn):
                         eval_fn(f"window.scrollBy(0, {dy})")
-                _safe_wait_ms(page, dwell_ms)
+                _safe_wait_ms(page, 350 if seeking else dwell_ms)
                 cur_url, body_txt = _read_url_and_text()
                 if self.supervisor.inspect_url_or_dom_for_checkpoint(
                     session, account_id, cur_url, body_txt
@@ -906,8 +997,17 @@ class GroupPlaywrightDriver:
                 if self.supervisor.inspect_dom_for_facebook_restriction(session, account_id, body_txt):
                     return False, [], "HALTED_FB_RESTRICTION_DETECTED"
 
-            dom_cards: list[dict[str, Any]] = []
-            eval_fn = getattr(page, "evaluate", None)
+                if allowed and not allowed():
+                    return False, [], "READ_PAUSED"
+                if not correct_group(cur_url):
+                    return False, [], "WRONG_GROUP"
+                visible = snapshot()
+                if seeking and resume_anchor in visible:
+                    seeking = False
+            self.read_stats = {
+                "depth": depth, "anchor": visible[-1] if visible else None,
+                "expanded": len(expanded), "resumed": bool(resume_anchor and not seeking),
+            }
             if is_real_pw_page and callable(eval_fn):
                 try:
                     ssr_chunks = eval_fn(_FB_SSR_JSON_EXTRACT_JS)
@@ -917,17 +1017,7 @@ class GroupPlaywrightDriver:
                                 captured_graphql.append(chunk)
                 except Exception:
                     pass
-                try:
-                    eval_cards = eval_fn(_FB_GROUP_DOM_EXTRACT_JS)
-                    if isinstance(eval_cards, list) and any(
-                        isinstance(c, dict) and (c.get("text") or c.get("permalink_href"))
-                        for c in eval_cards
-                    ):
-                        dom_cards.extend(c for c in eval_cards if isinstance(c, dict))
-                except Exception:
-                    pass
-
-            if not dom_cards:
+            if not dom_cards and not is_real_pw_page:
                 qsa_fn = getattr(page, "query_selector_all", None)
                 if callable(qsa_fn):
                     feed_sel = SELECTOR_REGISTRY_V1["facebook_group"]["feed_article"]
@@ -952,7 +1042,7 @@ class GroupPlaywrightDriver:
             prev_budget = self.max_slice_seconds
             self.max_slice_seconds = remaining_budget
             try:
-                return self.run_bounded_scan_slice(
+                ok, posts, status = self.run_bounded_scan_slice(
                     session,
                     account_id=account_id,
                     current_url=cur_url,
@@ -960,6 +1050,20 @@ class GroupPlaywrightDriver:
                     graphql_Payloads=captured_graphql,
                     dom_cards=dom_cards,
                 )
+                if not ok:
+                    return ok, posts, status
+                if is_real_pw_page and not dom_cards and not posts and not reading_failed and not seeking:
+                    return True, [], 'EMPTY'
+                if reading_failed:
+                    return False, [], "READ_ERROR"
+                if status == "SLICE_TIME_BUDGET_REACHED":
+                    return False, [], status
+                if seeking:
+                    status = "ANCHOR_MISSING"
+                elif remaining or any(p.incomplete for p in posts):
+                    status = "PARTIAL"
+                self.read_stats["partial"] = sum(p.incomplete for p in posts)
+                return True, [p for p in posts if not p.incomplete], status
             finally:
                 self.max_slice_seconds = prev_budget
         finally:
@@ -1049,6 +1153,9 @@ class GroupPlaywrightDriver:
         pipeline: Any,
         target_url: str | None = None,
         scroll_steps: int = 2,
+        allowed: Callable[[], bool] | None = None,
+        resume_anchor: str | None = None,
+        resume_depth: int = 0,
         now_epoch: float | None = None,
         max_post_age_hours: float | None = None,
     ) -> dict[str, Any]:
@@ -1062,7 +1169,8 @@ class GroupPlaywrightDriver:
             account_id=account_id,
             page=page,
             target_url=target_url,
-            scroll_steps=scroll_steps,
+            scroll_steps=scroll_steps, allowed=allowed,
+            resume_anchor=resume_anchor, resume_depth=resume_depth,
         )
         if not ok:
             return {
@@ -1072,6 +1180,8 @@ class GroupPlaywrightDriver:
                 "created_task_ids": [],
             }
 
+        if allowed and not allowed():
+            return {"ok": False, "slice_status": "READ_PAUSED"}
         # Batch-classify ONLY newly discovered posts via AI in 1 call (already-seen posts are skipped -> 0 AI tokens)
         batch_decisions: dict[str, dict[str, Any]] = {}
         candidate_ids = [
@@ -1117,6 +1227,8 @@ class GroupPlaywrightDriver:
         new_posts_count = 0
         already_seen_count = 0
         for post in extracted_posts:
+            if allowed and not allowed():
+                return {"ok": False, "slice_status": "READ_PAUSED"}
             is_already_seen = bool(post.fb_post_id and post.fb_post_id in existing_ids)
             if is_already_seen:
                 already_seen_count += 1
@@ -1164,6 +1276,8 @@ class GroupPlaywrightDriver:
         return {
             "ok": True,
             "slice_status": slice_status,
+            **self.read_stats,
+            "read_count": len(extracted_posts),
             "discovered_posts": discovered,
             "created_task_ids": task_ids,
             "new_posts_count": new_posts_count,

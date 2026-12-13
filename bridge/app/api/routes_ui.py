@@ -531,6 +531,19 @@ def accounts_page(
     )
 
 
+@router.get("/api/leads/shift-board", response_class=HTMLResponse)
+def hunting_shift_board(
+    db: Session = Depends(get_db),
+    _auth: str = Depends(require_admin_read),
+) -> HTMLResponse:
+    from app.api.templating import jinja_env
+    from app.hunting.shift import board
+
+    data = board(db, supervisor, worker_manager.status()["running"])
+    return HTMLResponse(jinja_env.get_template("hunt_board.html").render(shifts=data),
+                        headers={"Cache-Control": "no-store"})
+
+
 @router.get("/leads", response_model=None)
 def leads_page(
     request: Request,
@@ -546,6 +559,7 @@ def leads_page(
 ) -> Response:
     from app.autosale.pipeline import list_pipeline_board
     from app.core.leads_query import query_leads_page_data
+    from app.hunting.shift import board
 
     redir = _authorize_html_or_redirect(request)
     if redir is not None:
@@ -601,6 +615,7 @@ def leads_page(
             "active_sales_count": data["active_sales_count"],
             "worker_status": worker_manager.status(),
             "lead_items": data["decorated_leads"],
+            "shifts": board(db, supervisor, worker_manager.status()["running"]),
             "has_more": data["has_more"],
             "next_cursor": data["next_cursor"],
             "total_matched": data["total_matched"],

@@ -1,0 +1,35 @@
+{% set states = {
+  'SLICE_COMPLETED': 'Đã đọc', 'SLICE_TIME_BUDGET_REACHED': 'Hết thời gian lượt đọc',
+  'PARTIAL': 'Cần đọc tiếp', 'ANCHOR_MISSING': 'Mất mốc · đọc lại từ đầu',
+  'WRONG_GROUP': 'Không đúng trang nhóm', 'READ_ERROR': 'Lỗi đọc', 'EMPTY': 'Chưa thấy bài', 'READ_PAUSED': 'Tạm dừng',
+  'HALTED_CHECKPOINT_DETECTED': 'Cần xác minh', 'HALTED_FB_RESTRICTION_DETECTED': 'Tài khoản bị hạn chế'
+} %}
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr));gap:10px;margin-top:12px">
+{% for sale in shifts %}
+  <article style="border:1px solid var(--border);border-radius:12px;padding:12px;min-width:0;overflow-wrap:anywhere">
+    <div class="inline-row" style="justify-content:space-between">
+      <strong>{{ sale.name }}</strong>
+      <span class="badge {{ 'badge-ok' if sale.browser == 'Đã đăng nhập' else 'badge-info' }}">{{ sale.browser }}</span>
+    </div>
+    <div style="margin:8px 0">{{ sale.plan }}</div>
+    <small style="color:var(--muted)">{{ sale.hours }}{% if sale.auto %} · Tự mở Chrome{% endif %} · {{ sale.saved }} nhóm có mốc đọc</small>
+    {% if sale.group %}<div style="margin-top:8px">{{ sale.group }}</div>{% endif %}
+    {% if sale.events %}
+      {% set last = sale.events[0] %}
+      <p style="margin:6px 0;font-size:13px">Lượt trước · {{ last.read }} bài phân tích · {{ last.expanded }} mở rộng · {{ last.partial }} chưa đủ nội dung</p>
+      <details data-hunt-log="{{ loop.index }}">
+        <summary style="cursor:pointer;color:var(--brand)">Nhật ký gần đây</summary>
+        <ol style="list-style:none;padding:0;margin:0;font-size:12px">
+        {% for e in sale.events %}
+          <li style="border-top:1px solid var(--border);padding:8px 0">
+            <time>{{ e.time }}</time> · {{ e.group }}<br>
+            <strong>{{ states.get(e.state, 'Chưa hoàn tất') }}</strong>{% if e.resume %} · nối từ mốc{% endif %}<br>
+            {{ e.new }} mới · {{ e.seen }} đã gặp · {{ e.partial }} chưa đủ nội dung
+          </li>
+        {% endfor %}
+        </ol>
+      </details>
+    {% else %}<p style="color:var(--muted)">Chưa có lượt đọc hoàn tất.</p>{% endif %}
+  </article>
+{% else %}<p>Chưa có tài khoản sale cá nhân.</p>{% endfor %}
+</div>

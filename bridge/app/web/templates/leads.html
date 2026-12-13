@@ -33,6 +33,19 @@
   </div>
   {% endif %}
 
+  <details id="hunt-panel" class="leads-command-bar" open>
+    <summary style="cursor:pointer;font-weight:700">Ca làm việc · Săn khách
+      <small data-shift-status style="font-weight:400;color:var(--muted)">Tự cập nhật mỗi 5 giây</small>
+    </summary>
+    <div data-shifts>{% include "hunt_board.html" %}</div>
+    <div class="inline-row" style="margin-top:10px">
+      <a href="/accounts" class="btn btn-sm">Quản lý Chrome và tài khoản</a>
+      <a href="/ai-hub?tab=schedules" class="btn btn-sm">Chỉnh ca làm việc</a>
+      <small style="color:var(--muted)">Giờ nhật ký UTC+7 · Số bài theo từng lượt, có thể trùng giữa các lượt.</small>
+    </div>
+  </details>
+  <script src="/static/hunt.js?v=25" defer></script>
+
   <!-- 1. Thanh điều khiển đơn (Command Bar): Trạng thái Quét + Chế độ + KPI + Nick Sale -->
   <section
     id="realtime-scanner-root"
