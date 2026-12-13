@@ -3,6 +3,46 @@
   if (!panel) return;
   const body = panel.querySelector("[data-shifts]");
   const status = panel.querySelector("[data-shift-status]");
+  const dialog = document.querySelector("#hunt-context");
+  if (dialog) {
+    const output = dialog.querySelector("[data-evidence]");
+    let current;
+    dialog.querySelector("[data-close-context]").onclick = () => dialog.close();
+    dialog.addEventListener("close", () => current?.abort());
+    function attach(row) {
+      const cell = row.querySelector(".leads-content-col");
+      if (!cell || cell.querySelector("[data-open-context]")) return;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn btn-sm";
+      button.dataset.openContext = "1";
+      button.textContent = "Ảnh và bình luận";
+      button.onclick = async event => {
+        event.stopPropagation();
+        current?.abort();
+        const req = current = new AbortController();
+        output.textContent = "Đang tải…";
+        dialog.showModal();
+        try {
+          const res = await fetch("/api/leads/context/" + encodeURIComponent(row.dataset.leadRow),
+            {signal: req.signal, cache: "no-store", redirect: "error"});
+          if (!res.ok) throw new Error();
+          const html = await res.text();
+          if (current === req) output.innerHTML = html;
+        } catch {
+          if (!req.signal.aborted) output.textContent = "Không tải được dữ liệu. Vui lòng thử lại.";
+        }
+      };
+      cell.appendChild(button);
+    }
+    const rows = document.querySelector("[data-lead-row]")?.parentElement ||
+      document.querySelector("#leads-table-body");
+    if (rows) {
+      rows.querySelectorAll("[data-lead-row]").forEach(attach);
+      new MutationObserver(() => rows.querySelectorAll("[data-lead-row]").forEach(attach))
+        .observe(rows, {childList:true});
+    }
+  }
   let busy = false;
   async function refresh() {
     if (!panel.open || document.hidden || busy) return;

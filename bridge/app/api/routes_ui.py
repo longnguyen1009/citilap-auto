@@ -531,6 +531,25 @@ def accounts_page(
     )
 
 
+@router.get("/api/leads/context/{post_id}", response_class=HTMLResponse)
+def hunt_context(
+    post_id: str,
+    db: Session = Depends(get_db),
+    _auth: str = Depends(require_admin_read),
+) -> HTMLResponse:
+    import json
+
+    from app.api.templating import jinja_env
+    from app.core.models import HuntContext
+
+    post = db.get(DiscoveredPost, post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Bài viết không tồn tại")
+    row = db.get(HuntContext, (post.group_id, post.fb_post_id)) if post.fb_post_id else None
+    html = jinja_env.get_template("hunt_context.html").render(note=json.loads(row.notes_json) if row else None)
+    return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+
 @router.get("/api/leads/shift-board", response_class=HTMLResponse)
 def hunting_shift_board(
     db: Session = Depends(get_db),

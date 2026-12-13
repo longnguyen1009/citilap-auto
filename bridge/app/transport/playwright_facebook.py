@@ -39,6 +39,7 @@ from app.core.models import (
     utcnow,
 )
 from app.core.sync import observe_personal_messenger_event
+from app.hunting.context import Reading, prompt
 from app.notify import notifier
 from app.supervisor import SELECTOR_REGISTRY_V1, PlaywrightSupervisor, supervisor
 from app.transport.chatwoot import ChatwootClient
@@ -333,7 +334,7 @@ def extract_post_from_dom_card(dom_card: dict[str, Any]) -> ExtractedGroupPost:
 
     author_href = str(dom_card.get("author_href") or "")
     author_id: str | None = None
-    m_user = re.search(r"/(?:user|profile\.php\?id=)(\d{6,25})", author_href)
+    m_user = re.search(r"/(?:user/|profile\.php\?id=)(\d{6,25})(?!\d)", author_href)
     if m_user:
         author_id = m_user.group(1)
 
@@ -415,6 +416,54 @@ _FB_GROUP_DOM_EXTRACT_JS = r"""async () => {
     const r = el.getBoundingClientRect();
     return r.bottom > 0 && r.top < innerHeight + 200;
   }).slice(0, 20);
+  const owned = (el, selector) => Array.from(el.querySelectorAll(selector))
+    .filter(n => (n.closest("[role='article']") || el) === el);
+  const authorId = href => (href || "").match(/(?:\/user\/|\/profile\.php\?id=)(\d{6,25})/)?.[1] || "";
+  const commentButton = b => !b.closest("a,form,[contenteditable=true]") && b.getClientRects().length &&
+    /^(?:xem (?:thêm )?(?:\d+ )?(?:bình luận|phản hồi|câu trả lời)(?: khác| trước)?|view (?:all |more |previous )?(?:\d+ )?(?:more )?(?:comments|replies|reply))$/i.test(b.innerText.trim());
+  const thread = root => {
+    const nodes = Array.from(root.querySelectorAll("[role='article']")).slice(0,40);
+    const comments = [];
+    const ids = new Map();
+    for (const n of nodes) {
+      const link = owned(n,"a[href*='comment_id=']")[0];
+      const params = link ? new URL(link.href,document.baseURI).searchParams : null;
+      const reply = params?.get("reply_comment_id");
+      const id = reply || params?.get("comment_id") || n.getAttribute("data-comment-id");
+      if (!id || !/^\d{1,30}$/.test(id)) continue;
+      ids.set(n,id);
+      const parent = n.parentElement.closest("[role='article']");
+      const parentId = (parent !== root && ids.get(parent)) || (reply && params.get("comment_id")) || null;
+      const author = owned(n,"h2 a[href], h3 a[href], h4 a[href], strong a[href], a[role='link'][tabindex='0']")[0];
+      const body = owned(n,"[data-ad-preview='message'],[data-ad-comet-preview='message'],div[dir='auto']")
+        .filter(v=>!v.closest("a,button,[role='button'],[contenteditable=true]"))
+        .map(v=>v.innerText.trim()).filter(Boolean).sort((a,b)=>b.length-a.length)[0];
+      if (body) comments.push({id,parent:parentId,author_id:authorId(author?.href),text:body.slice(0,500)});
+    }
+    return {comments,more_comments:nodes.length>comments.length ||
+      Array.from(root.querySelectorAll("[role='button'],button")).some(commentButton)};
+  };
+  const album = (el, pid) => {
+    const photos = [];
+    let extra = 0;
+    if (pid) for (const a of owned(el,"a[href*='/photo']")) {
+      const url = new URL(a.href,document.baseURI);
+      if (url.protocol !== "https:" || !/(^|\.)facebook\.com$/.test(url.hostname)) continue;
+      const fid = url.searchParams.get("fbid") || url.pathname.match(/\/photos\/(?:[^/]+\/)?(\d{6,25})\/?$/)?.[1];
+      const img = a.querySelector("img");
+      if (!fid || !/^\d{6,25}$/.test(fid) || !img || photos.includes(fid)) continue;
+      img.dataset.huntPhoto = pid+"-"+fid;
+      const count = a.innerText.trim().match(/^\+(\d{1,4})$/);
+      if (count) extra = Number(count[1]);
+      photos.push(fid);
+    }
+    return {photos:photos.slice(0,12),photo_total:photos.length+extra};
+  };
+  const toggles = visible.flatMap(el => Array.from(el.querySelectorAll("[role='button'],button")))
+    .filter(commentButton).slice(0,3);
+  for (const b of toggles) if (b.isConnected) b.click();
+  if (toggles.length) await new Promise(r=>setTimeout(r,160));
+
   const expanded = new Set();
   for (const el of visible) {
     const button = more(el)[0];
@@ -426,18 +475,19 @@ _FB_GROUP_DOM_EXTRACT_JS = r"""async () => {
   if (expanded.size) await new Promise(resolve => setTimeout(resolve, 180));
   for (const el of visible) {
     if (!el.isConnected) continue;
-    const linkEl = el.querySelector("a[href*='/posts/'], a[href*='/permalink/'], a[href*='multi_permalinks='], a[href*='story_fbid=']");
+    const linkEl = owned(el,"a[href*='/posts/'], a[href*='/permalink/'], a[href*='multi_permalinks='], a[href*='story_fbid=']")[0];
     const permalinkHref = linkEl ? (linkEl.getAttribute("href") || linkEl.href || "") : "";
-    const authorEl = el.querySelector("h2 a[href], h3 a[href], h4 a[href], strong a[href]");
+    const authorEl = owned(el,"h2 a[href], h3 a[href], h4 a[href], strong a[href]")[0];
     const authorHref = authorEl ? (authorEl.getAttribute("href") || authorEl.href || "") : "";
     const authorName = authorEl ? (authorEl.textContent || "").trim() : "";
     const msgEls = messages(el);
     let txt = msgEls.map((m) => (m.innerText || "").trim()).filter(Boolean).join("\n");
-    if (!txt) {
-      const dirAutos = Array.from(el.querySelectorAll("div[dir='auto']"));
-      txt = dirAutos.map((d) => (d.innerText || "").trim()).filter((t) => t.length >= 12).slice(0, 6).join("\n");
+    const pid = permalinkHref.match(/(?:\/(?:posts|permalink)\/|multi_permalinks=|story_fbid=)(\d{8,25})/)?.[1];
+    const media = album(el,pid);
+    const discussion = thread(el);
+    if (!txt && !media.photo_total) {
+      txt = owned(el,"div[dir='auto']").map(d=>d.innerText.trim()).filter(t=>t.length>=12).slice(0,6).join("\n");
     }
-    if (!txt) txt = (el.innerText || "").trim().slice(0, 1500);
     const utimeEl = el.querySelector("[data-utime]");
     let createdTs = utimeEl ? parseInt(utimeEl.getAttribute("data-utime") || "0", 10) : null;
     if (!createdTs && linkEl) createdTs = parseRelativeTime(linkEl.textContent || linkEl.getAttribute("aria-label") || "");
@@ -446,7 +496,9 @@ _FB_GROUP_DOM_EXTRACT_JS = r"""async () => {
     if (txt || permalinkHref) {
       out.push({
         permalink_href: permalinkHref,
-        incomplete: more(el).length > 0 || !msgEls.length,
+        ...media, ...discussion,
+        more_comments: discussion.more_comments || commentsCount > discussion.comments.length,
+        incomplete: more(el).length > 0 || (!msgEls.length && !media.photo_total),
         truncated: more(el).length > 0,
         expanded: expanded.has(el) && !more(el).length && msgEls.length > 0,
         author_href: authorHref,
@@ -811,7 +863,9 @@ class GroupPlaywrightDriver:
             reply_text = str(rep.get("text") or "").strip()
             if not reply_text:
                 continue
-            if post.author_id is None or replier_id == post.author_id:
+            if rep.get("parent") and rep.get("parent") != post.external_comment_id:
+                continue
+            if post.author_id and replier_id == post.author_id:
                 post.has_customer_reply = True
                 session.commit()
                 notifier.send_alert(
@@ -867,6 +921,9 @@ class GroupPlaywrightDriver:
         allowed: Callable[[], bool] | None = None,
         resume_anchor: str | None = None,
         resume_depth: int = 0,
+        reading: Reading | None = None,
+        max_age: float | None = None,
+        reference_time: float | None = None,
     ) -> tuple[bool, list[ExtractedGroupPost], str]:
         """
         IMP-06/S3: Bounded Playwright browser page loop (<= 15s slice).
@@ -956,6 +1013,10 @@ class GroupPlaywrightDriver:
                             pid = extract_post_from_dom_card(card).fb_post_id
                             if pid:
                                 ids.append(pid)
+                                age = compute_post_age_hours(card.get("data_utime") or card.get("created_timestamp"),
+                                                             now_epoch=reference_time)
+                                if reading and not (max_age and max_age > 0 and age is not None and age > max_age) and reading.allowed():
+                                    reading.observe(page,pid,card)
                                 if card.get("expanded"):
                                     expanded.add(pid)
                     except Exception:
@@ -1164,8 +1225,13 @@ class GroupPlaywrightDriver:
         into `FacebookGroupPipeline.process_scanned_post` using its observed `created_timestamp`
         (computing actual `post_age_hours` or `None` when timestamp is unknown — never defaulting to `0.2`).
         """
+        reading = Reading(session, group_id, allowed or (lambda: True),
+                          time.monotonic() + self.max_slice_seconds)
         ok, extracted_posts, slice_status = self.scan_page_slice(
             session,
+            reading=reading,
+            max_age=max_post_age_hours,
+            reference_time=now_epoch,
             account_id=account_id,
             page=page,
             target_url=target_url,
@@ -1182,6 +1248,15 @@ class GroupPlaywrightDriver:
 
         if allowed and not allowed():
             return {"ok": False, "slice_status": "READ_PAUSED"}
+        notes = reading.resolve(extracted_posts)
+        if allowed and not allowed():
+            return {"ok": False, "slice_status": "READ_PAUSED"}
+        self.read_stats.update(
+            photos=sum(n["total"] for n in notes.values()),
+            understood=sum(n["understood"] for n in notes.values()),
+            comments=sum(len(n["comments"]) for n in notes.values()),
+            review=sum(bool(n["review"]) for n in notes.values()),
+        )
         # Batch-classify ONLY newly discovered posts via AI in 1 call (already-seen posts are skipped -> 0 AI tokens)
         batch_decisions: dict[str, dict[str, Any]] = {}
         candidate_ids = [
@@ -1213,8 +1288,10 @@ class GroupPlaywrightDriver:
                 obs_age = compute_post_age_hours(p.created_timestamp, now_epoch=now_epoch)
                 if max_post_age_hours is not None and max_post_age_hours > 0 and obs_age is not None and obs_age > max_post_age_hours:
                     continue
-                if p.content_text and p.content_text.strip():
-                    batch_payload.append({"id": p.fb_post_id, "text": p.content_text})
+                evidence = notes.get(p.fb_post_id, {})
+                summary = prompt(p.content_text, evidence)
+                if p.content_text.strip() and summary.strip() and not evidence.get("closed"):
+                    batch_payload.append({"id": p.fb_post_id, "text": summary})
             if batch_payload:
                 batch_decisions = ai_orch.classify_posts_batch_with_ai(
                     session,
@@ -1236,6 +1313,8 @@ class GroupPlaywrightDriver:
                 new_posts_count += 1
             observed_age = compute_post_age_hours(post.created_timestamp, now_epoch=now_epoch)
             extra_kw: dict[str, Any] = {}
+            if post.fb_post_id and post.fb_post_id in notes:
+                extra_kw["hunt_note"] = notes[post.fb_post_id]
             if max_post_age_hours is not None:
                 extra_kw["max_post_age_hours"] = max_post_age_hours
             if post.fb_post_id and post.fb_post_id in batch_decisions:
@@ -2052,6 +2131,7 @@ class GroupPlaywrightDriver:
                     observed_replies.append(
                         {
                             "author_id": str(item.get("author_id") or ""),
+                            "parent": str(item.get("parent") or item.get("parent_id") or ""),
                             "text": str(item.get("text") or ""),
                         }
                     )

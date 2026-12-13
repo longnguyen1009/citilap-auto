@@ -1,0 +1,26 @@
+{% if not note %}
+  <p>Chưa có dữ liệu ảnh hoặc bình luận cho bài này.</p>
+{% else %}
+  <p><strong>{{ note.understood }}/{{ note.total }} ảnh có thông số hoặc giá</strong> · {{ note.comments|length }} bình luận</p>
+  {% for warning in note.warnings %}<div class="alert alert-warn">{{ warning }}</div>{% endfor %}
+  {% set labels = {'model':'Dòng máy','cpu':'CPU','gpu':'GPU','ram':'RAM','ssd':'Dung lượng','price':'Giá trong ảnh','display':'Màn hình'} %}
+  {% for photo in note.photos %}
+    <section style="padding:10px 0;border-bottom:1px solid var(--border)">
+      <strong>Ảnh {{ photo.number }}</strong> · {{ photo.sources|join(' + ') or 'Chưa đọc rõ' }}
+      {% if photo.unclear_price %}<div class="alert alert-warn">OCR chưa phân biệt được chữ O và số 0 trong giá. Kiểm tra ảnh gốc.</div>{% endif %}
+      {% for k,v in photo.fields.items() %}
+        <div>{{ labels.get(k,k) }} · {{ v }}{% if k in photo.conflict %} · <strong>Cần đối chiếu</strong>{% endif %}</div>
+      {% endfor %}
+    </section>
+  {% endfor %}
+  {% if note.comments %}<h3>Trao đổi dưới bài</h3>{% endif %}
+  {% set numbers = {} %}
+  {% for c in note.comments %}{% set _ = numbers.update({c.id:loop.index}) %}{% endfor %}
+  {% for c in note.comments %}
+    <article style="margin:8px 0 8px {{ '18px' if c.parent else '0' }};padding:8px;border-left:2px solid var(--border)">
+      <strong>#{{ loop.index }} · {{ 'Chủ bài' if c.owner else 'Người bình luận' }}</strong>
+      {% if c.parent %}<small>↳ {{ 'Trả lời #' ~ numbers[c.parent] if c.parent in numbers else 'Chưa tải bình luận gốc' }}</small>{% endif %}
+      <div>{{ c.text }}</div>
+    </article>
+  {% endfor %}
+{% endif %}

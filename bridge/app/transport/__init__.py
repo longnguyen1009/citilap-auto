@@ -228,6 +228,7 @@ class FacebookGroupPipeline:
         existing_sales_comments_count: int = 0,
         max_post_age_hours: float | None = None,
         ai_batch_decision: dict[str, Any] | None = None,
+        hunt_note: dict[str, Any] | None = None,
     ) -> tuple[DiscoveredPost, Task | None]:
         grp = session.get(FacebookGroup, group_id)
         if not grp:
@@ -329,6 +330,27 @@ class FacebookGroupPipeline:
             _emit_lead_realtime_event(post)
             return post, None
 
+        from app.hunting.context import prompt
+
+        evidence = hunt_note or {}
+        summary = prompt(content_text, evidence)
+        if evidence.get("review") and fb_post_id:
+            previous = session.query(DiscoveredPost).filter_by(fb_post_id=fb_post_id).first()
+            if previous:
+                return previous, None
+            if evidence["closed"] or not content_text.strip():
+                # An image alone does not establish buyer intent or a customer budget.
+                post = DiscoveredPost(
+                    id=f"dp_{uuid.uuid4().hex[:10]}", fb_post_id=fb_post_id, group_id=group_id,
+                    author_id=author_id, author_name=author_name, content_text=content_text,
+                    post_url=post_url, assigned_account_id=account_id,
+                    status=DiscoveredPostStatus.SKIPPED.value if evidence["closed"] else DiscoveredPostStatus.SHADOW_LOGGED.value,
+                    intent="SKIP:CLOSED_BY_AUTHOR" if evidence["closed"] else "IMAGE_REVIEW",
+                )
+                session.add(post)
+                session.commit()
+                _emit_lead_realtime_event(post)
+                return post, None
         use_ai_decision = settings.ai_provider_mode in ("direct_9router", "cloud_ai") or ai_batch_decision is not None
         decision = evaluate_hard_eligibility_filter(
             session,
@@ -482,7 +504,7 @@ class FacebookGroupPipeline:
             batch_res = self.ai.classify_posts_batch_with_ai(
                 session,
                 account_id=account_id,
-                posts=[{"id": fb_post_id, "text": content_text}],
+                posts=[{"id": fb_post_id, "text": summary}],
             )
             effective_ai_decision = batch_res.get(fb_post_id)
 
@@ -542,7 +564,7 @@ class FacebookGroupPipeline:
             entity_id=fb_post_id or "unknown",
             task_type="comment",
             persona_id=acc.persona_id,
-            customer_text=content_text,
+            customer_text=summary,
             catalog_adapter=self.catalog_adapter,
         )
         if not ok or not ai_output:
@@ -623,7 +645,7 @@ class FacebookGroupPipeline:
             )
 
         # 1b: Shadow / Draft Mode support (D-08)
-        if acc.group_mode in (GroupMode.SHADOW.value, GroupMode.AI_DRAFT.value):
+        if evidence.get("review") or acc.group_mode in (GroupMode.SHADOW.value, GroupMode.AI_DRAFT.value):
             post = DiscoveredPost(
                 id=f"dp_{uuid.uuid4().hex[:10]}",
                 fb_post_id=fb_post_id,

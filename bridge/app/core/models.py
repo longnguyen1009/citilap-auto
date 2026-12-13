@@ -894,3 +894,14 @@ class HuntProgress(Base):
     depth: Mapped[int] = mapped_column(Integer, default=0)
     events_json: Mapped[str] = mapped_column(Text, default="[]")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class HuntContext(Base):
+    """Redacted per-post evidence, also consulted before automated dispatch."""
+    __tablename__ = "hunt_contexts"
+
+    group_id: Mapped[str] = mapped_column(ForeignKey("groups.id", ondelete="CASCADE"), primary_key=True)
+    fb_post_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    notes_json: Mapped[str] = mapped_column(Text, nullable=False)
+    review: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

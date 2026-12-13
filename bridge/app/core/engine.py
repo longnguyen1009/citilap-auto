@@ -1398,6 +1398,17 @@ def authorize_dispatch(
             return False, "ACCOUNT_NOT_ASSIGNED_TO_GROUP"
 
         if task.type == TaskType.GROUP_COMMENT.value:
+            if task.origin == TaskOrigin.AI.value and fb_post_id:
+                from app.core.models import HuntContext
+
+                hold = session.query(HuntContext.review).filter_by(
+                    group_id=grp.id, fb_post_id=fb_post_id
+                ).scalar()
+                if hold:
+                    task.status = TaskStatus.CANCELLED_STALE.value
+                    task.error_message = "HUNT_CONTEXT_REQUIRES_REVIEW"
+                    session.commit()
+                    return False, task.error_message
             stable_author_id = normalize_stable_author_id(raw_author_id)
             if stable_author_id is None:
                 task.status = TaskStatus.CANCELLED_STALE.value
