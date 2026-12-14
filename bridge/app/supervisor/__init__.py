@@ -402,14 +402,13 @@ class PlaywrightSupervisor:
             self._managed_sessions[account_id] = session_obj
 
         def _worker() -> None:
-            pw_cm: Any = None
+            pw: Any = None
             context: Any = None
             checkpoint_notified = False
             try:
                 from playwright.sync_api import sync_playwright
 
-                pw_cm = sync_playwright()
-                pw = pw_cm.start()
+                pw = sync_playwright().start()
 
                 launch_args = [
                     "--no-first-run",
@@ -605,9 +604,9 @@ class PlaywrightSupervisor:
                         context.close()
                     except Exception:
                         pass
-                if pw_cm is not None:
+                if pw is not None:
                     try:
-                        pw_cm.stop()
+                        pw.stop()
                     except Exception:
                         pass
                 with self._sessions_lock:

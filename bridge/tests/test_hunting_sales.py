@@ -229,6 +229,10 @@ def test_comment_reconcile(db_session, catalog_fixture):
     visits = []
 
     def evaluate(script, args):
+        from app.hunting.receipt import COMMENT_VIEW
+
+        if script == COMMENT_VIEW:
+            return "READY"
         assert args == ["3456", "123", data["text"].strip(), "fb_grp_1001"]
         return dict(ids=ids, pending=pending)
 
@@ -260,7 +264,7 @@ def test_comment_reconcile(db_session, catalog_fixture):
     assert check() == "PENDING"
     pending = False
     ids.append("333")
-    assert check() == "UNVERIFIED"
+    assert check() == "CONFLICT"
     ids.pop()
     visits.clear()
     fenced = True
@@ -273,3 +277,40 @@ def test_comment_reconcile(db_session, catalog_fixture):
     assert db.query(AuditLog).filter_by(action="HUNT_COMMENT_RECONCILED").count() == 1
     assert not db.get(AccountLock, task.account_id).lock_owner
     assert db.query(Task).filter_by(discovered_post_id=post.id).count() == 1
+
+
+@pytest.mark.parametrize("state", ["DELETED", "UNAVAILABLE", "LOGIN", "LOADING", "INCOMPLETE"])
+def test_unreadable_comment_never_verified(state):
+    from types import SimpleNamespace
+
+    from app.hunting.receipt import read_comment
+
+    page = SimpleNamespace(evaluate=lambda script, args: state, wait_for_timeout=lambda ms: None,
+                           comment_receipts=lambda *args: {"ids": ["999"], "pending": False})
+    expected = "INCOMPLETE" if state == "LOADING" else state
+    assert read_comment(page, "100", "123", "333", "Nội dung", lambda: True) == (expected, None)
+
+
+def test_expand_comment_limit_and_stop():
+    from types import SimpleNamespace
+
+    from app.hunting.receipt import read_comment
+
+    clicks = []
+
+    def view(script, args):
+        if not args[-1]:
+            return "INCOMPLETE"
+        clicks.append(1)
+        return "EXPANDED"
+
+    page = SimpleNamespace(evaluate=view, wait_for_timeout=lambda ms: None,
+                           comment_receipts=lambda *args: {"ids": ["999"], "pending": False})
+    assert read_comment(page, "100", "123", "333", "X", lambda: True) == ("INCOMPLETE", None)
+    assert len(clicks) == 3
+    clicks.clear()
+    assert read_comment(page, "100", "123", "333", "X", lambda: not clicks) == ("STALE", None)
+    assert len(clicks) == 1
+    states = iter(["LOADING"] * 13 + ["EXPANDED", "READY", "READY"])
+    page.evaluate = lambda *args: next(states)
+    assert read_comment(page, "100", "123", "333", "X", lambda: True) == ("VERIFIED", "999")

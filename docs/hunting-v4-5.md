@@ -1,8 +1,14 @@
-# Săn khách V4.0–V4.7 · Từ phản hồi Group đến cơ hội CRM
+# Săn khách V4.0–V4.8 · Từ phản hồi Group đến cơ hội CRM
 
 [Tiến độ dự án](55-citilap-auto-roadmap.md) · [Theo dõi bình luận V3.9](hunting-v3-9.md) · [Quyền gửi Inbox V5.0](56-inbox-upgrade.md)
 
 **Điểm vào** — Mở **Săn khách → Ca làm việc → Khách đã phản hồi**, hoặc **Chăm sóc** trên dòng bài. Bảng mới cần bài `COMMENTED` có mã bình luận và phản hồi của đúng tác giả, đúng sale. Bài chỉ được quét, bài chưa xác minh kết quả gửi và bài chưa có phản hồi vẫn dùng màn hình trước.
+
+## V4.8 · Đọc bình luận chưa hiển thị
+
+- Khi đối soát, Chrome kiểm tra đúng đường dẫn nhóm và bài. Nếu có nhiều hộp thoại lồng nhau, chọn hộp trong cùng có liên kết bình luận đúng bài. Chỉ mở tối đa ba lần **Xem thêm bình luận** khi xác định được nguồn. Không mở liên kết trong nội dung khách, biểu mẫu hay ô trả lời.
+- Chỉ hiển thị **đã xóa** nếu Facebook ghi rõ. Mất quyền truy cập, yêu cầu đăng nhập, đang tải, chờ duyệt và nhiều bình luận khớp đều giữ nguyên trạng thái. Không suy ra gửi thất bại từ việc thiếu bình luận.
+- Hai lượt trên cùng bài có hai nút kiểm tra riêng. Tác vụ cũ thiếu ID Sale phải kiểm tra thủ công ngay cả khi tìm thấy nội dung.
 
 ## V4.7 · Đối soát và chọn khách trong ca
 

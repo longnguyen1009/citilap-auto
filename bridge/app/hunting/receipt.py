@@ -26,7 +26,7 @@ READ = r"""([pid, uid, text, group]) => {
      u.pathname==='/profile.php' ? u.searchParams.get('id') :
      u.pathname.match(/(?:\/user|^)\/(\d+)\/?$/)?.[1]).find(Boolean);
    if (author!==uid) continue;
-   if (/pending approval|awaiting approval|chờ (?:phê )?duyệt|đang chờ xét duyệt/i.test(article.innerText)) {
+   if (/pending (?:admin |moderator )?approval|awaiting approval|pending review|chờ (?:được |quản trị viên )?(?:phê |xét )?duyệt/i.test(article.innerText)) {
       pending=true; continue;
    }
    const before=ids.length;
@@ -99,6 +99,84 @@ REPLIES = r"""([pid,parent]) => {
  }
  return visible ? replies.slice(0,80) : null;
 }"""
+
+
+# Only expand native comment controls on the requested permalink, never links or composers.
+COMMENT_VIEW = r"""([group, pid, expand]) => {
+ const here = new URL(location.href);
+ if (here.protocol !== "https:" || !/(^|\.)facebook\.com$/.test(here.hostname)) return "UNAVAILABLE";
+ if (/^\/(?:login|checkpoint|challenge)(?:[./]|$)/.test(here.pathname)) return "LOGIN";
+ const target = here.pathname.replace(/\/$/, "");
+ if (!["posts","permalink"].some(k=>target==="/groups/"+group+"/"+k+"/"+pid)) return "UNAVAILABLE";
+ const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== "hidden";
+ const dialogs = [...document.querySelectorAll('[role=dialog]')].filter(visible);
+ const matches = el => [...el.querySelectorAll('a[href*="comment_id="]')].some(a =>
+   visible(a) && a.origin===here.origin && a.pathname.replace(/\/$/,"")===target);
+ const linked = dialogs.filter(matches);
+ const candidates = linked.length ? linked : dialogs;
+ const scoped = candidates.filter(d=>!candidates.some(child=>child!==d && d.contains(child)));
+ if (scoped.length>1) return "LOADING";
+ const root = scoped[0] || document.querySelector('[role=main]') || document.body;
+ const nodes = sel => [...root.querySelectorAll(sel)].filter(visible);
+ const norm = s => (s||"").replace(/\s+/g," ").trim();
+ const outside = el => !el.closest('[role=article],[contenteditable=true],form,a,[data-ad-preview=message]');
+ for (const el of nodes('h1,h2,h3,[role=heading],[role=alert],span[dir=auto]').filter(outside)) {
+   const msg = norm(el.innerText);
+   if (/^(?:this post (?:has been|was) deleted|bài viết này đã bị xóa)[.!]?$/i.test(msg)) return "DELETED";
+   if (/^(?:this (?:content|post) (?:isn['’]t|is not) available(?: right now)?|nội dung này (?:hiện )?không (?:còn )?khả dụng|bạn không có quyền xem (?:bài viết|nội dung) này)[.!]?$/i.test(msg)) return "UNAVAILABLE";
+ }
+ if (nodes('[aria-busy=true],[role=progressbar]').length) return "LOADING";
+ const more = nodes('button,[role=button]').filter(el=>outside(el) && !el.closest('[aria-disabled=true],button:disabled') &&
+    /^(?:view (?:\d+ )?(?:more|previous|older) comments?|xem (?:thêm |các )?(?:\d+ )?bình luận (?:trước(?: đó)?|khác|cũ hơn)|xem thêm (?:\d+ )?bình luận)$/i.test(norm(el.innerText)));
+ if (more.length>1) return "INCOMPLETE";
+ if (more.length) {
+   if (!matches(root)) return "LOADING";
+   if (!expand) return "INCOMPLETE";
+   more[0].click();
+   return "EXPANDED";
+ }
+ return matches(root) ? "READY" : "LOADING";
+}"""
+
+
+def read_comment(page, group, pid, uid, text, allowed):
+    """Require two stable observations after loading. Keep partial views unresolved."""
+    expansions = 0
+    previous = None
+    ready_reads = 0
+    for attempt in range(24):
+        if not allowed():
+            return "STALE", None
+        state = page.evaluate(COMMENT_VIEW, [group, pid, expansions < 3])
+        if state == "EXPANDED":
+            expansions += 1
+        if state == "EXPANDED" or (state == "LOADING" and attempt < 23):
+            previous = None
+            ready_reads = 0
+            page.wait_for_timeout(750 if state == "EXPANDED" else 450)
+            continue
+        if state not in ("READY", "INCOMPLETE", "LOADING"):
+            return state, None
+        # A pending label may be visible even when Facebook withholds the permalink.
+        proof = snapshot(page, pid, uid, text, group)
+        if proof and proof[1]:
+            return "PENDING", None
+        if proof and len(proof[0]) > 1:
+            return "CONFLICT", None
+        if state != "READY":
+            return "INCOMPLETE", None
+        if previous:
+            if proof != previous:
+                return "UNVERIFIED", None
+            return "VERIFIED", next(iter(previous[0]))
+        if proof and proof[0]:
+            previous = proof
+        else:
+            ready_reads += 1
+            if ready_reads >= 8:
+                return "UNVERIFIED", None
+        page.wait_for_timeout(750 if previous else 450)
+    return "INCOMPLETE", None
 
 
 def reconcile(db, supervisor, post_id: str, task_id: str) -> str:
@@ -175,16 +253,18 @@ def reconcile(db, supervisor, post_id: str, task_id: str) -> str:
                 tab_closed = False
                 try:
                     page.goto(url, wait_until="domcontentloaded", timeout=15000)
-                    page.wait_for_selector('[role="article"]', timeout=5000)
-                    proof = snapshot(page, pid, uid, text, group)
-                    if not proof or proof[1] or len(proof[0]) != 1:
-                        return "PENDING" if proof and proof[1] else "UNVERIFIED"
-                    page.wait_for_timeout(750)
-                    if proof != snapshot(page, pid, uid, text, group):
+                    def can_read():
+                        ok = allowed()
+                        session.rollback()
+                        return ok
+
+                    result, comment_id = read_comment(page, group, pid, uid, text, can_read)
+                    if result != "VERIFIED":
+                        return result
+                    if not comment_id:
                         return "UNVERIFIED"
                     if not saved_uid:
                         return "MANUAL"
-                    comment_id = next(iter(proof[0]))
                 finally:
                     page.close()
                     tab_closed = page.is_closed()
