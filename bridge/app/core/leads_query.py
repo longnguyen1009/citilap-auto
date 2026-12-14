@@ -64,7 +64,7 @@ def _decode_cursor(cursor: str) -> tuple[datetime, str] | None:
 def decorate_post_items(
     posts: list[DiscoveredPost],
     groups_by_id: dict[str, FacebookGroup],
-    tasks_by_post_id: dict[str, Task] | None = None,
+    tasks_by_post_id: dict[str, list[Task]] | None = None,
     *,
     catalog_adapter: CatalogAdapter,
 ) -> list[dict[str, Any]]:
@@ -85,7 +85,8 @@ def decorate_post_items(
     for p in posts:
         grp = groups_by_id.get(p.group_id)
         phones = extract_vn_phones(f"{p.content_text or ''} {p.author_name or ''}")
-        latest_task = (tasks_by_post_id or {}).get(p.id)
+        tasks = (tasks_by_post_id or {}).get(p.id, [])
+        latest_task = tasks[0] if tasks else None
         t_meta = task_status_meta.get(latest_task.status) if latest_task else None
         task_error_human = (
             humanize_task_error(latest_task.error_message)
@@ -109,18 +110,21 @@ def decorate_post_items(
         uncertain = p.status == "UNCERTAIN" or bool(latest_task and latest_task.status == "UNCERTAIN")
         locked = (uncertain or bool(p.external_comment_id) or p.status == "COMMENTED" or p.intent == "SKIP:OWNER"
                   or bool(latest_task and latest_task.status in ("LEASED", "SENDING", "SUCCEEDED")))
-        attempt = None
-        if uncertain and latest_task and latest_task.status == "UNCERTAIN":
+        attempts = []
+        for task in tasks:
+            if task.status != "UNCERTAIN":
+                continue
             try:
-                payload = json.loads(latest_task.payload_json or "{}")
+                payload = json.loads(task.payload_json or "{}")
             except ValueError:
                 payload = {}
             text = payload.get("text") if isinstance(payload, dict) else None
-            when = _format_vn_ts(latest_task.sending_started_at)
-            attempt = {
-                "label": f"Lượt cần kiểm tra · {latest_task.account_id}" + (f" · {when}" if when else ""),
+            when = _format_vn_ts(task.sending_started_at)
+            attempts.append({
+                "task_id": task.id,
+                "label": f"Lượt cần kiểm tra · {task.account_id}" + (f" · {when}" if when else ""),
                 "text": text if isinstance(text, str) and text.strip() else "Không có nội dung lần gửi.",
-            }
+            })
         if uncertain:
             effective_status_meta = {"label": "Cần đối soát", "badge": "danger"}
             is_retry = False
@@ -143,7 +147,7 @@ def decorate_post_items(
                 "group_name": grp.name if grp and grp.name else p.group_id,
                 "phones": phones,
                 "signals": signals,
-                "attempt": attempt,
+                "attempt": attempts[0] if attempts else None, "attempts": attempts,
                 "locked": locked, "uncertain": uncertain,
                 "can_approve": can_approve,
                 "is_retry": is_retry,
@@ -193,7 +197,7 @@ def serialize_decorated_lead(item: dict[str, Any]) -> dict[str, Any]:
         ),
         "task_meta": item["task_meta"],
         "task_error_human": item["task_error_human"],
-        "attempt": item["attempt"],
+        "attempt": item["attempt"], "attempts": item["attempts"],
         "locked": item["locked"], "uncertain": item["uncertain"], "overdue": item.get("overdue"),
         "can_approve": bool(item["can_approve"]),
         "is_retry": bool(item["is_retry"]),
@@ -222,7 +226,7 @@ def _build_phone_sql_filter() -> Any:
     )
 
 
-def _load_comment_tasks(db: Session, posts: list[DiscoveredPost]) -> dict[str, Task]:
+def _load_comment_tasks(db: Session, posts: list[DiscoveredPost]) -> dict[str, list[Task]]:
     if not posts:
         return {}
     keys = {f"comment:{p.fb_post_id}": p.id for p in posts if p.fb_post_id}
@@ -234,11 +238,11 @@ def _load_comment_tasks(db: Session, posts: list[DiscoveredPost]) -> dict[str, T
         Task.status.in_(("LEASED", "SENDING", "SUCCEEDED")).desc(),
         (Task.status == "PENDING").desc(), Task.created_at.desc(), Task.id.desc(),
     )
-    result: dict[str, Task] = {}
+    result: dict[str, list[Task]] = {}
     for task in rows:
-        for pid in (task.discovered_post_id, keys.get(task.idempotency_key)):
+        for pid in {task.discovered_post_id, keys.get(task.idempotency_key)}:
             if pid:
-                result.setdefault(pid, task)
+                result.setdefault(pid, []).append(task)
     return result
 
 

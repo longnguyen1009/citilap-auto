@@ -432,6 +432,9 @@ def test_hunt_review_filters_and_dispatch_fencing(ux_client, catalog_fixture):
                         idempotency_key="comment:" + key, status=status, lease_owner="old", payload_json=json.dumps({"text": "Thử <b>gửi</b>"})))
         db.add(Task(id="second", discovered_post_id="unclear", account_id="acc_sale_1", type="GROUP_COMMENT",
                     idempotency_key="other", status="FAILED", created_at=now + timedelta(seconds=1)))
+        db.add(Task(id="earlier", discovered_post_id="unclear", account_id="acc_sale_1", type="GROUP_COMMENT",
+                    idempotency_key="older", status="UNCERTAIN", created_at=now - timedelta(hours=1),
+                    payload_json=json.dumps({"text": "Nội dung trước"})))
         for key in ("due", "future", "done", "other"):
             db.add(DiscoveredPost(id=key, group_id="grp_sv", fb_post_id=key, assigned_account_id="acc_sale_1",
                                   status="COMMENTED", has_customer_reply=True, external_comment_id="c" + key))
@@ -457,7 +460,8 @@ def test_hunt_review_filters_and_dispatch_fencing(ux_client, catalog_fixture):
         if key == "unclear":
             assert "Thử &lt;b&gt;gửi&lt;/b&gt;" in html and "hoặc bấm Gửi lại" not in html
             assert item["attempt"]["text"] == "Thử <b>gửi</b>"
-            assert "Đối soát Facebook" in html
+            assert [a["task_id"] for a in item["attempts"]] == ["unclear", "earlier"]
+            assert html.count("Đối soát Facebook") == 2 and "Nội dung trước" in html
             path = "/api/leads/reconcile/unclear"
             assert client.post(path, data={"task_id": key}).status_code == 403
             assert client.post(path, data={"task_id": "second", "csrf_token": csrf}).json()["result"] == "STALE"

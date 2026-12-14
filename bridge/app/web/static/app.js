@@ -1429,17 +1429,21 @@
       const tdComment = document.createElement("td");
       tdComment.setAttribute("data-label", "Bình luận gợi ý");
       tdComment.className = "leads-comment-col";
-      if (item.attempt) {
-        const label = document.createElement("small");
-        label.textContent = item.attempt.label;
-        tdComment.appendChild(label);
-      }
-      if (item.attempt || item.rendered_comment_text) {
+      const attempts = item.attempts || (item.attempt ? [item.attempt] : []);
+      const comments = attempts.length ? attempts : [{text: item.rendered_comment_text}];
+      for (const [index, comment] of comments.entries()) {
+        if (comment.label) {
+          const label = document.createElement("small");
+          label.textContent = (attempts.length > 1 ? `${index + 1}. ` : "") + comment.label;
+          tdComment.appendChild(label);
+        }
+        if (!comment.text) continue;
         const pre = document.createElement("div");
         pre.className = "pre-box";
-        pre.textContent = item.attempt?.text || item.rendered_comment_text;
+        pre.textContent = comment.text;
         tdComment.appendChild(pre);
-      } else {
+      }
+      if (!tdComment.childElementCount) {
         const dash = document.createElement("span");
         dash.style.color = "var(--muted)";
         dash.textContent = "—";
@@ -1468,7 +1472,7 @@
         warning.className = "error-hint-box";
         warning.textContent = "Kiểm tra bình luận trên bài gốc trước khi xử lý. Đã khóa gửi lại.";
         actCol.appendChild(warning);
-        if (item.attempt && item.task) {
+        for (const [index, attempt] of attempts.entries()) {
           const check = document.createElement("form");
           check.method = "post";
           check.action = `/api/leads/reconcile/${encodeURIComponent(item.id)}`;
@@ -1477,8 +1481,8 @@
           const button = document.createElement("button");
           button.type = "submit";
           button.className = "btn btn-sm btn-block";
-          button.textContent = "Đối soát Facebook";
-          check.append(makeHidden("csrf_token", leadsCsrf), makeHidden("task_id", item.task.id), button);
+          button.textContent = "Đối soát Facebook" + (attempts.length > 1 ? ` · lượt ${index + 1}` : "");
+          check.append(makeHidden("csrf_token", leadsCsrf), makeHidden("task_id", attempt.task_id || item.task.id), button);
           actCol.appendChild(check);
         }
       }
