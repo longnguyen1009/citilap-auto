@@ -6636,10 +6636,18 @@
         for (const a of data.accounts || []) {
           const strip = document.querySelector(`[data-acc-quota-strip="${CSS.escape(a.id)}"]`);
           if (!strip) continue;
+          const hourEl = strip.querySelector("[data-acc-hour-quota]");
+          if (hourEl) hourEl.textContent = `${a.comments_last_hour}/${a.max_comments_per_hour}`;
           const cmtEl = strip.querySelector("[data-acc-cmt-quota]");
           if (cmtEl) cmtEl.textContent = `${a.comments_sent_today}/${a.max_comments_per_day}`;
           const postEl = strip.querySelector("[data-acc-post-quota]");
           if (postEl) postEl.textContent = `${a.posts_sent_today}/${a.max_posts_per_day}`;
+          for (const bar of strip.querySelectorAll(".quota-bar-fill")) {
+            const isPost = bar.classList.contains("is-post");
+            const used = isPost ? a.posts_sent_today : a.comments_sent_today;
+            const cap = isPost ? a.max_posts_per_day : a.max_comments_per_day;
+            bar.style.width = (cap ? Math.min(100, Math.floor(100 * used / cap)) : 0) + "%";
+          }
         }
       } catch (_) {
         /* ignore */

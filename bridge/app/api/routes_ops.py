@@ -395,7 +395,7 @@ def bulk_accounts_action_endpoint(
             acc.posts_sent_today = 0
             affected += 1
         db.commit()
-        msg = f"Đã đặt lại hạn mức bình luận & đăng bài hôm nay cho {affected} nick Sale."
+        msg = f"Đã đặt lại bộ đếm lưu sẵn cho {affected} Sale. Các lượt gửi trong lịch sử vẫn được tính."
     elif clean_action == "pause_all_sales":
         for acc in accounts:
             if not acc.stop_flag:
@@ -443,7 +443,7 @@ def update_account_settings_endpoint(
     max_comments_per_hour: int | None = Form(None, ge=1, le=COMMENT_HOURLY_CAP),
     max_comments_per_day: int | None = Form(None, ge=1, le=COMMENT_DAILY_CAP),
     max_posts_per_day: int = Form(2),
-    min_action_gap_seconds: int = Form(180),
+    min_action_gap_seconds: int | None = Form(None, ge=30, le=3600),
     redirect_to: str = Form("/accounts"),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
@@ -490,7 +490,8 @@ def update_account_settings_endpoint(
     acc.max_comments_per_hour = max_comments_per_hour or acc.max_comments_per_hour
     acc.max_comments_per_day = max_comments_per_day or acc.max_comments_per_day
     acc.max_posts_per_day = max(0, min(10, int(max_posts_per_day)))
-    acc.min_action_gap_seconds = max(30, min(3600, int(min_action_gap_seconds)))
+    if min_action_gap_seconds is not None:
+        acc.min_action_gap_seconds = min_action_gap_seconds
     db.commit()
 
     if acc.channel_type == ChannelType.PERSONAL.value:
@@ -4459,7 +4460,7 @@ def reset_account_quota_endpoint(
     db.commit()
     if "application/json" in (request.headers.get("Accept") or ""):
         return {"ok": True, "account_id": acc.id}
-    return _redirect_with_flash(redirect_to, f"Đã đặt lại hạn mức hôm nay cho {acc.name or acc.id}.", kind="ok")
+    return _redirect_with_flash(redirect_to, f"Đã đặt lại bộ đếm lưu sẵn cho {acc.name or acc.id}. Các lượt gửi trong lịch sử vẫn được tính.", kind="ok")
 
 
 @router.post("/api/inbox/channels/{account_id}/delete")

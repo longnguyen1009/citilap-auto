@@ -491,6 +491,7 @@ def test_lead_quota_matches_dispatch_across_utc_midnight(ux_client, monkeypatch)
     client, factory = ux_client
     now = utcnow().replace(hour=0, minute=20)
     monkeypatch.setattr(leads_query, "utcnow", lambda: now)
+    monkeypatch.setattr("app.core.engine.utcnow", lambda: now)
     with factory() as db:
         sale = db.get(Account, "acc_sale_1")
         sale.max_comments_per_hour, sale.max_comments_per_day = 150, 500
@@ -505,3 +506,27 @@ def test_lead_quota_matches_dispatch_across_utc_midnight(ux_client, monkeypatch)
     lane = next(row for row in lanes if row["account_id"] == "acc_sale_1")
     assert (lane["comments_last_hour"], lane["comments_sent_today"]) == (3, 2)
     assert "Giờ 3/150 · Ngày 2/500" in client.get("/leads").text
+    account = next(a for a in client.get("/api/health").json()["accounts"] if a["id"] == "acc_sale_1")
+    assert (account["comments_last_hour"], account["comments_sent_today"]) == (3, 2)
+    assert "data-acc-cmt-quota>2/500" in client.get("/accounts").text
+    assert "<strong>2</strong>/500" in client.get("/").text
+    with factory() as db:
+        assert db.get(Account, "acc_sale_1").comments_sent_today == 99
+
+
+def test_legacy_gap_can_keep_value_but_not_lower_limit(ux_client):
+    client, factory = ux_client
+    with factory() as db:
+        sale = db.get(Account, "acc_sale_1")
+        sale.min_action_gap_seconds = 0
+        db.commit()
+    page = client.get("/accounts").text
+    assert "Hiện tại 0 giây" in page
+    data = {"name": "Sale 1", "csrf_token": _extract_csrf(page), "min_action_gap_seconds": "",
+            "max_comments_per_hour": 150, "max_comments_per_day": 500}
+    url = "/api/accounts/acc_sale_1/settings"
+    assert client.post(url, data=data, headers={"Accept": "application/json"}).status_code == 200
+    with factory() as db:
+        sale = db.get(Account, "acc_sale_1")
+        assert (sale.max_comments_per_hour, sale.max_comments_per_day, sale.min_action_gap_seconds) == (150, 500, 0)
+    assert client.post(url, data={**data, "min_action_gap_seconds": 29}).status_code == 422

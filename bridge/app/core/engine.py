@@ -5,9 +5,9 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Unpack
+from typing import Any, NamedTuple, Unpack
 
-from sqlalchemy import and_, inspect, or_, select, update
+from sqlalchemy import and_, func, inspect, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, CursorResult, Result
@@ -261,6 +261,32 @@ def _ensure_author_lead_row_exists(
                 )
             )
             session.flush()
+
+
+class QuotaUsage(NamedTuple):
+    comments_last_hour: int = 0
+    comments_sent_today: int = 0
+    posts_sent_today: int = 0
+
+
+def quota_by_account(db: Session, now: datetime | None = None) -> dict[str, QuotaUsage]:
+    """Batch UI projection of dispatch accounting. Never reset or reserve quota here."""
+    now = now or utcnow()
+    hour = now - timedelta(hours=1)
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    sent = func.coalesce(Task.sending_started_at, Task.completed_at, Task.created_at)
+    comment = Task.type == TaskType.GROUP_COMMENT.value
+    rows = db.query(
+        Task.account_id,
+        func.count().filter(comment, sent >= hour),
+        func.count().filter(comment, sent >= day),
+        func.count().filter(~comment, sent >= day),
+    ).filter(
+        Task.type.in_(QUOTA_GOVERNED_TASK_TYPES),
+        Task.status.in_(QUOTA_COUNTED_STATUSES),
+        sent >= min(hour, day),
+    ).group_by(Task.account_id)
+    return {aid: QuotaUsage(hourly, daily, posts) for aid, hourly, daily, posts in rows}
 
 
 def _query_account_quota_usage(

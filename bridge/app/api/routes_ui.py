@@ -27,7 +27,7 @@ from app.api.routes_ops import build_system_diagnostics, infer_catalog_brand
 from app.api.state import catalog_adapter, seed_initial_demo_data
 from app.api.templating import POST_STATUS_LABELS, humanize_task_error, render_html
 from app.config import settings
-from app.core.engine import is_stop_all_enabled
+from app.core.engine import QuotaUsage, is_stop_all_enabled, quota_by_account
 from app.core.kpi import compute_business_kpi_report, summarize_ai_token_usage
 from app.core.models import (
     AIAgentDecision,
@@ -328,6 +328,7 @@ def overview_page(
         if g.assigned_account_id:
             groups_per_acc[g.assigned_account_id] = groups_per_acc.get(g.assigned_account_id, 0) + 1
 
+    usage = quota_by_account(db)
     sale_leaderboard: list[dict[str, Any]] = []
     for acc in accounts:
         if acc.channel_type != ChannelType.PERSONAL.value:
@@ -338,6 +339,7 @@ def overview_page(
         sale_leaderboard.append(
             {
                 "account": acc,
+                "quota": usage.get(acc.id, QuotaUsage()),
                 "groups_count": groups_per_acc.get(acc.id, 0),
                 "buyer_leads": buyer_cnt,
                 "commented_count": commented_cnt,
@@ -467,10 +469,12 @@ def accounts_page(
         if g.assigned_account_id:
             groups_count_by_acc[g.assigned_account_id] = groups_count_by_acc.get(g.assigned_account_id, 0) + 1
 
+    usage = quota_by_account(db)
     sale_cards: list[dict[str, Any]] = [
         {
             "account": acc,
             "profile": profiles_by_id[acc.id],
+            "quota": usage.get(acc.id, QuotaUsage()),
             "groups_count": groups_count_by_acc.get(acc.id, 0),
         }
         for acc in accounts
@@ -510,9 +514,9 @@ def accounts_page(
             for item in sale_cards
             if item["account"].stop_flag or item["account"].status != AccountStatus.ACTIVE.value
         ),
-        "comments_today": sum(int(item["account"].comments_sent_today or 0) for item in sale_cards),
+        "comments_today": sum(item["quota"].comments_sent_today for item in sale_cards),
         "comments_max": sum(int(item["account"].max_comments_per_day or 0) for item in sale_cards),
-        "posts_today": sum(int(item["account"].posts_sent_today or 0) for item in sale_cards),
+        "posts_today": sum(item["quota"].posts_sent_today for item in sale_cards),
         "posts_max": sum(int(item["account"].max_posts_per_day or 0) for item in sale_cards),
     }
 

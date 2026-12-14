@@ -17,6 +17,8 @@ from app.api.auth import require_admin_json_mutation, require_admin_read
 from app.api.state import catalog_adapter
 from app.config import settings
 from app.core.engine import (
+    QuotaUsage,
+    quota_by_account,
     acquire_account_lock,
     authorize_dispatch,
     complete_task_dispatch,
@@ -284,6 +286,7 @@ def extension_api_health(
 ) -> dict[str, Any]:
     snap = catalog_adapter.get_snapshot()
     accounts = db.query(Account).order_by(Account.id).all()
+    usage = quota_by_account(db)
     return {
         "ok": True,
         "status": "ok",
@@ -299,9 +302,9 @@ def extension_api_health(
                 "messenger_mode": a.messenger_mode,
                 "status": a.status,
                 "stop_flag": a.stop_flag,
-                "comments_sent_today": a.comments_sent_today,
+                **usage.get(a.id, QuotaUsage())._asdict(),
+                "max_comments_per_hour": a.max_comments_per_hour,
                 "max_comments_per_day": a.max_comments_per_day,
-                "posts_sent_today": a.posts_sent_today,
                 "max_posts_per_day": a.max_posts_per_day,
             }
             for a in accounts

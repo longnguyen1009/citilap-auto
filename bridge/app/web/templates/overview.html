@@ -270,7 +270,7 @@
                   {% endif %}
                 </td>
                 <td data-label="Group">{{ row.groups_count }}</td>
-                <td data-label="Cmt hôm nay"><strong>{{ acc.comments_sent_today }}</strong>/{{ acc.max_comments_per_day }}</td>
+                <td data-label="Cmt hôm nay"><strong>{{ (row.quota|default(acc)).comments_sent_today }}</strong>/{{ acc.max_comments_per_day }}</td>
                 <td data-label="Khách nét">{{ row.buyer_leads }} nét · {{ row.commented_count }} cmt</td>
                 <td data-label="Phản hồi"><strong>{{ row.replied_count }}</strong> ({{ row.reply_rate_pct }}%)</td>
                 <td data-label="Chốt đơn">{{ row.conversations_count }} chat · <strong style="color: var(--ok-text);">{{ row.won_count }} WON</strong></td>

@@ -70,7 +70,7 @@
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="redirect_to" value="/accounts">
                 <input type="hidden" name="action" value="reset_all_quotas">
-                <button type="submit" class="btn btn-sm btn-block">↺ Đặt lại hạn mức ngày cho tất cả</button>
+                <button type="submit" class="btn btn-sm btn-block">Đặt lại bộ đếm lưu sẵn của đội Sale</button>
               </form>
               <form method="post" action="/api/accounts/bulk-action">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -121,9 +121,10 @@
       {% for item in sale_cards %}
       {% set acc = item.account %}
       {% set prof = item.profile %}
+      {% set quota = item.quota|default(acc) %}
       {% set meta = login_state_meta.get(prof.login_state, login_state_meta['NOT_LOGGED_IN']) %}
-      {% set cmt_pct = ((acc.comments_sent_today * 100 // acc.max_comments_per_day) if acc.max_comments_per_day else 0) %}
-      {% set post_pct = ((acc.posts_sent_today * 100 // acc.max_posts_per_day) if acc.max_posts_per_day else 0) %}
+      {% set cmt_pct = ((quota.comments_sent_today * 100 // acc.max_comments_per_day) if acc.max_comments_per_day else 0) %}
+      {% set post_pct = ((quota.posts_sent_today * 100 // acc.max_posts_per_day) if acc.max_posts_per_day else 0) %}
       <article
         class="account-card {{ 'stopped' if acc.stop_flag or acc.status != 'ACTIVE' else '' }}"
         id="sale-{{ acc.id|e }}" data-account-card="{{ acc.id }}"
@@ -189,8 +190,9 @@
         <div class="quota-strip" data-acc-quota-strip="{{ acc.id }}">
           <div class="quota-meter">
             <div class="inline-row" style="justify-content: space-between; width: 100%;">
-              <span>Bình luận: <strong data-acc-cmt-quota>{{ acc.comments_sent_today }}/{{ acc.max_comments_per_day }}</strong></span>
-              <span>Đăng bài: <strong data-acc-post-quota>{{ acc.posts_sent_today }}/{{ acc.max_posts_per_day }}</strong></span>
+              {% if quota.comments_last_hour is defined %}<span>Giờ <strong data-acc-hour-quota>{{ quota.comments_last_hour }}/{{ acc.max_comments_per_hour }}</strong></span>{% endif %}
+              <span>Bình luận: <strong data-acc-cmt-quota>{{ quota.comments_sent_today }}/{{ acc.max_comments_per_day }}</strong></span>
+              <span>Đăng bài: <strong data-acc-post-quota>{{ quota.posts_sent_today }}/{{ acc.max_posts_per_day }}</strong></span>
             </div>
             <div class="quota-bars-row">
               <div class="quota-bar" title="Tỷ lệ bình luận trong ngày"><span class="quota-bar-fill" style="width: {{ [cmt_pct, 100]|min }}%;"></span></div>
@@ -301,7 +303,10 @@
 
             <div class="field">
               <label for="edit-gap-{{ acc.id }}">Giãn cách tối thiểu (giây)</label>
-              <input type="number" id="edit-gap-{{ acc.id }}" name="min_action_gap_seconds" value="{{ acc.min_action_gap_seconds }}" min="30" max="3600">
+              <input type="number" id="edit-gap-{{ acc.id }}" name="min_action_gap_seconds" value="{{ acc.min_action_gap_seconds if 30 <= acc.min_action_gap_seconds <= 3600 else '' }}" min="30" max="3600">
+              {% if not 30 <= acc.min_action_gap_seconds <= 3600 %}
+              <small>Hiện tại {{ acc.min_action_gap_seconds }} giây. Để trống để giữ nguyên hoặc nhập từ 30 đến 3600 giây.</small>
+              {% endif %}
             </div>
 
             <div class="dialog-actions" style="grid-column: 1 / -1; margin-top: 8px;">
@@ -310,11 +315,12 @@
             </div>
           </form>
 
+          <small>Hạn mức thực tế tính từ lịch sử gửi. Đặt lại bộ đếm không xóa lịch sử hoặc cấp thêm lượt gửi.</small>
           <div class="inline-row" style="justify-content: space-between; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);">
             <form method="post" action="/api/accounts/{{ acc.id }}/reset-quota">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <input type="hidden" name="redirect_to" value="/accounts">
-              <button type="submit" class="btn btn-sm">Đặt lại hạn mức hôm nay</button>
+              <button type="submit" class="btn btn-sm">Đặt lại bộ đếm lưu sẵn</button>
             </form>
             <form method="post" action="/api/accounts/{{ acc.id }}/delete" onsubmit="return confirm('Xác nhận xóa nick Sale {{ acc.name or acc.id }}? Các Group đang gán sẽ được bỏ phân công.');">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
