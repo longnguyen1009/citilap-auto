@@ -119,7 +119,7 @@ def humanize_task_error(error_message: str | None) -> str:
     if up.startswith("AUTHOR_RECENTLY_CONTACTED"):
         return "Bị chặn chống spam vì khách này vừa được tương tác trước đó (bấm Gửi lại nếu bạn xác nhận chưa có bình luận trên Facebook)."
     if "DOM_COMMENT_VERIFICATION_FAILED" in up:
-        return "Đã gõ bình luận nhưng chưa xác nhận được bình luận hiện trên bài Facebook (hãy mở link bài kiểm tra hoặc bấm Gửi lại)."
+        return "Đã thao tác gửi nhưng chưa xác minh được bình luận trên Facebook. Kiểm tra bài gốc bằng đúng tài khoản Sale."
     if "MISSING_COMMENT_BOX_SELECTOR" in up:
         return "Không tìm thấy ô bình luận trên bài viết (bài có thể đã bị khóa bình luận, xóa, hoặc nick chưa vào Group)."
     if "MISSING_GROUP_COMPOSER_SELECTOR" in up:

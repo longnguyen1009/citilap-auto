@@ -151,7 +151,7 @@ def test_board_bounded_escaped_and_stale_login(db_session):
     shifts = shift.board(db, sup, True)
     assert len(shifts) == 2 and len(shifts[0]["events"]) == 8
     html = jinja_env.get_template("hunt_board.html").render(shifts=shifts)
-    assert "Chrome đã đóng" in html and "<script>" not in html and "&lt;script&gt;" in html
+    assert "Đã lưu đăng nhập · Chưa kết nối Chrome" in html and "<script>" not in html and "&lt;script&gt;" in html
 
 
 def test_shift_endpoint_requires_login(db_session, monkeypatch):

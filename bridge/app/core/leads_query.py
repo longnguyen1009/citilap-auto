@@ -1,10 +1,11 @@
 """Cursor-Paginated Lead Query Engine & Serializer for `/leads` and `/api/leads/items`."""
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, case, func, or_
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.templating import POST_STATUS_LABELS, humanize_task_error
@@ -15,6 +16,7 @@ from app.core.models import (
     DiscoveredPost,
     DiscoveredPostStatus,
     FacebookGroup,
+    HuntReply,
     Task,
     TaskStatus,
     TaskType,
@@ -96,9 +98,6 @@ def decorate_post_items(
         if p.status == DiscoveredPostStatus.NEW.value and latest_task is not None:
             if latest_task.status == TaskStatus.SUCCEEDED.value:
                 effective_status_meta = POST_STATUS_LABELS[DiscoveredPostStatus.COMMENTED.value]
-            elif latest_task.status == TaskStatus.UNCERTAIN.value:
-                effective_status_meta = {"label": "Chưa xác nhận — Cần kiểm tra", "badge": "danger"}
-                is_retry = True
             elif latest_task.status in (
                 TaskStatus.FAILED.value,
                 TaskStatus.CANCELLED_STALE.value,
@@ -107,22 +106,31 @@ def decorate_post_items(
                 effective_status_meta = {"label": "Gửi chưa thành công", "badge": "danger"}
                 is_retry = True
 
+        uncertain = p.status == "UNCERTAIN" or bool(latest_task and latest_task.status == "UNCERTAIN")
+        locked = (uncertain or bool(p.external_comment_id) or p.status == "COMMENTED" or p.intent == "SKIP:OWNER"
+                  or bool(latest_task and latest_task.status in ("LEASED", "SENDING", "SUCCEEDED")))
+        attempt = None
+        if uncertain and latest_task and latest_task.status == "UNCERTAIN":
+            try:
+                payload = json.loads(latest_task.payload_json or "{}")
+            except ValueError:
+                payload = {}
+            text = payload.get("text") if isinstance(payload, dict) else None
+            when = _format_vn_ts(latest_task.sending_started_at)
+            attempt = {
+                "label": f"Lượt cần kiểm tra · {latest_task.account_id}" + (f" · {when}" if when else ""),
+                "text": text if isinstance(text, str) and text.strip() else "Không có nội dung lần gửi.",
+            }
+        if uncertain:
+            effective_status_meta = {"label": "Cần đối soát", "badge": "danger"}
+            is_retry = False
         can_approve = (
-            p.status in (DiscoveredPostStatus.SHADOW_LOGGED.value, DiscoveredPostStatus.NEW.value)
+            not locked and p.status in (DiscoveredPostStatus.SHADOW_LOGGED.value, DiscoveredPostStatus.NEW.value)
             and bool(p.rendered_comment_text)
             and bool(p.fb_post_id)
-            and not (
-                latest_task is not None
-                and latest_task.status
-                in (
-                    TaskStatus.PENDING.value,
-                    TaskStatus.LEASED.value,
-                    TaskStatus.SENDING.value,
-                    TaskStatus.SUCCEEDED.value,
-                )
-            )
+            and (latest_task is None or latest_task.status != TaskStatus.PENDING.value)
         )
-        can_skip = p.status not in (DiscoveredPostStatus.SKIPPED.value, DiscoveredPostStatus.COMMENTED.value)
+        can_skip = not locked and p.status != DiscoveredPostStatus.SKIPPED.value
         signals = extract_lead_structured_signals(
             p.content_text or "",
             stored_budget_vnd=p.customer_budget_vnd,
@@ -135,6 +143,8 @@ def decorate_post_items(
                 "group_name": grp.name if grp and grp.name else p.group_id,
                 "phones": phones,
                 "signals": signals,
+                "attempt": attempt,
+                "locked": locked, "uncertain": uncertain,
                 "can_approve": can_approve,
                 "is_retry": is_retry,
                 "can_skip": can_skip,
@@ -183,6 +193,8 @@ def serialize_decorated_lead(item: dict[str, Any]) -> dict[str, Any]:
         ),
         "task_meta": item["task_meta"],
         "task_error_human": item["task_error_human"],
+        "attempt": item["attempt"],
+        "locked": item["locked"], "uncertain": item["uncertain"], "overdue": item.get("overdue"),
         "can_approve": bool(item["can_approve"]),
         "is_retry": bool(item["is_retry"]),
         "can_skip": bool(item["can_skip"]),
@@ -210,23 +222,40 @@ def _build_phone_sql_filter() -> Any:
     )
 
 
-def _load_tasks_for_post_ids(db: Session, post_ids: list[str]) -> dict[str, Task]:
-    if not post_ids:
+def _load_comment_tasks(db: Session, posts: list[DiscoveredPost]) -> dict[str, Task]:
+    if not posts:
         return {}
-    rows = (
-        db.query(Task)
-        .filter(
-            Task.type == TaskType.GROUP_COMMENT.value,
-            Task.discovered_post_id.in_(post_ids),
-        )
-        .order_by(Task.created_at.desc(), Task.id.desc())
-        .all()
+    keys = {f"comment:{p.fb_post_id}": p.id for p in posts if p.fb_post_id}
+    rows = db.query(Task).filter(
+        Task.type == TaskType.GROUP_COMMENT.value,
+        or_(Task.discovered_post_id.in_([p.id for p in posts]), Task.idempotency_key.in_(list(keys))),
+    ).order_by(
+        (Task.status == "UNCERTAIN").desc(),
+        Task.status.in_(("LEASED", "SENDING", "SUCCEEDED")).desc(),
+        (Task.status == "PENDING").desc(), Task.created_at.desc(), Task.id.desc(),
     )
-    out: dict[str, Task] = {}
-    for t in rows:
-        if t.discovered_post_id and t.discovered_post_id not in out:
-            out[t.discovered_post_id] = t
-    return out
+    result: dict[str, Task] = {}
+    for task in rows:
+        for pid in (task.discovered_post_id, keys.get(task.idempotency_key)):
+            if pid:
+                result.setdefault(pid, task)
+    return result
+
+
+def _needs_check():
+    pending = select(Task).where(Task.type == "GROUP_COMMENT", Task.status == "UNCERTAIN")
+    return or_(DiscoveredPost.status == "UNCERTAIN",
+               DiscoveredPost.id.in_(pending.with_only_columns(Task.discovered_post_id)),
+               ("comment:" + DiscoveredPost.fb_post_id).in_(pending.with_only_columns(Task.idempotency_key)))
+
+
+def _overdue(now):
+    return select(HuntReply.post_id, func.min(HuntReply.due_at).label("due")).join(
+        DiscoveredPost, DiscoveredPost.id == HuntReply.post_id
+    ).where(
+        HuntReply.state.in_(("OPEN", "LATER")), HuntReply.due_at <= now,
+        HuntReply.account_id == DiscoveredPost.assigned_account_id,
+    ).group_by(HuntReply.post_id)
 
 
 def compute_leads_summary_stats(
@@ -236,6 +265,7 @@ def compute_leads_summary_stats(
     personal_accounts: list[Account],
 ) -> dict[str, Any]:
     """Compute KPIs, status pill counts, group ROI stats, and Sale lanes via SQL aggregates (no full-table .all())."""
+    now = utcnow()
     active_task_rows = (
         db.query(Task.account_id, Task.discovered_post_id)
         .filter(
@@ -335,6 +365,7 @@ def compute_leads_summary_stats(
     )
 
     return {
+        "as_of": now,
         "queued_post_ids": queued_post_ids,
         "pending_by_account": pending_by_account,
         "group_stats": group_stats,
@@ -348,6 +379,8 @@ def compute_leads_summary_stats(
         "reply_rate_pct": reply_rate_pct,
         "status_counts": {
             "ALL": total_posts_count,
+            "UNCERTAIN": db.query(DiscoveredPost).filter(_needs_check()).count(),
+            "OVERDUE": db.query(_overdue(now).subquery()).count(),
             "SHADOW_LOGGED": shadow_logged_count,
             "QUEUED": len(queued_post_ids),
             "COMMENTED": commented_count,
@@ -395,28 +428,6 @@ def query_leads_page_data(
     )
 
     clean_post_ids = [pid.strip() for pid in post_ids_csv.split(",") if pid.strip()]
-    if clean_post_ids:
-        target_posts = (
-            db.query(DiscoveredPost)
-            .filter(DiscoveredPost.id.in_(clean_post_ids[:100]))
-            .order_by(DiscoveredPost.created_at.desc(), DiscoveredPost.id.desc())
-            .all()
-        )
-        tasks_map = _load_tasks_for_post_ids(db, [p.id for p in target_posts])
-        decorated = decorate_post_items(
-            target_posts, groups_by_id, tasks_by_post_id=tasks_map, catalog_adapter=catalog_adapter
-        )
-        return {
-            **summary,
-            "groups": groups,
-            "groups_by_id": groups_by_id,
-            "personal_accounts": personal_accounts,
-            "decorated_leads": decorated,
-            "has_more": False,
-            "next_cursor": "",
-            "total_matched": len(decorated),
-        }
-
     queued_post_ids: set[str] = summary["queued_post_ids"]
     safe_limit = max(1, min(200, int(limit or 50)))
     clean_status = (status or "ALL").strip()
@@ -427,7 +438,14 @@ def query_leads_page_data(
     want_phone = bool(int(has_phone or 0))
 
     base_q = db.query(DiscoveredPost)
-    if clean_status == "REPLIED":
+    if clean_post_ids:
+        base_q = base_q.filter(DiscoveredPost.id.in_(clean_post_ids[:100]))
+        safe_limit = 100
+    if clean_status == "UNCERTAIN":
+        base_q = base_q.filter(_needs_check())
+    elif clean_status == "OVERDUE":
+        base_q = base_q.filter(DiscoveredPost.id.in_(_overdue(summary["as_of"]).with_only_columns(HuntReply.post_id)))
+    elif clean_status == "REPLIED":
         base_q = base_q.filter(DiscoveredPost.has_customer_reply.is_(True))
     elif clean_status == "QUEUED":
         if queued_post_ids:
@@ -488,7 +506,7 @@ def query_leads_page_data(
         )
         has_more = len(rows) > safe_limit
         page_posts = rows[:safe_limit]
-        tasks_map = _load_tasks_for_post_ids(db, [p.id for p in page_posts])
+        tasks_map = _load_comment_tasks(db, page_posts)
         decorated = decorate_post_items(
             page_posts, groups_by_id, tasks_by_post_id=tasks_map, catalog_adapter=catalog_adapter
         )
@@ -505,7 +523,7 @@ def query_leads_page_data(
                 exhausted = True
                 break
             batch_offset += len(batch_rows)
-            tasks_map = _load_tasks_for_post_ids(db, [p.id for p in batch_rows])
+            tasks_map = _load_comment_tasks(db, batch_rows)
             batch_dec = decorate_post_items(
                 batch_rows, groups_by_id, tasks_by_post_id=tasks_map, catalog_adapter=catalog_adapter
             )
@@ -543,6 +561,14 @@ def query_leads_page_data(
                             continue
                     cnt += 1
                 total_matched = cnt
+
+    if decorated and summary["status_counts"]["OVERDUE"]:
+        due = dict(db.execute(_overdue(summary["as_of"]).where(
+            HuntReply.post_id.in_([it["post"].id for it in decorated])
+        )).all())
+        for it in decorated:
+            if it["post"].id in due:
+                it["overdue"] = _format_vn_ts(due[it["post"].id])
 
     next_cursor = _encode_cursor(decorated[-1]["post"]) if (has_more and decorated) else ""
 

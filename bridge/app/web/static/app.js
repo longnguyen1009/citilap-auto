@@ -1204,7 +1204,7 @@
       const bulkBar = $("#bulk-action-bar");
       const bulkCount = $("#bulk-selected-count");
       const selectAll = $("#bulk-select-all");
-      const rowCbs = $$("[data-lead-checkbox]");
+      const rowCbs = $$("[data-lead-checkbox]:not(:disabled)");
       const bulkInputs = $$("[data-bulk-ids-input]");
       if (!bulkBar) return;
 
@@ -1226,14 +1226,14 @@
 
     function bindBulkCheckboxes() {
       const selectAll = $("#bulk-select-all");
-      const rowCbs = $$("[data-lead-checkbox]");
+      const rowCbs = $$("[data-lead-checkbox]:not(:disabled)");
       for (const cb of rowCbs) {
         if (selectedLeadIds.has(cb.value)) cb.checked = true;
         cb.onchange = syncBulkSelectionBar;
       }
       if (selectAll) {
         selectAll.onchange = () => {
-          for (const cb of $$("[data-lead-checkbox]")) cb.checked = selectAll.checked;
+          for (const cb of $$("[data-lead-checkbox]:not(:disabled)")) cb.checked = selectAll.checked;
           syncBulkSelectionBar();
         };
       }
@@ -1291,6 +1291,8 @@
       cb.value = item.id;
       cb.setAttribute("data-lead-checkbox", "");
       cb.setAttribute("aria-label", `Chọn bài ${item.id}`);
+      cb.disabled = Boolean(item.locked);
+      if (cb.disabled) selectedLeadIds.delete(item.id);
       cb.checked = selectedLeadIds.has(item.id);
       tdChk.appendChild(cb);
 
@@ -1346,7 +1348,7 @@
         tBadge.textContent = item.task_meta.label || "";
         tdStatus.appendChild(tBadge);
       }
-      if (item.task_error_human) {
+      if (item.task_error_human && !item.uncertain) {
         const errBox = document.createElement("div");
         errBox.className = "error-hint-box";
         errBox.textContent = item.task_error_human;
@@ -1427,10 +1429,15 @@
       const tdComment = document.createElement("td");
       tdComment.setAttribute("data-label", "Bình luận gợi ý");
       tdComment.className = "leads-comment-col";
-      if (item.rendered_comment_text) {
+      if (item.attempt) {
+        const label = document.createElement("small");
+        label.textContent = item.attempt.label;
+        tdComment.appendChild(label);
+      }
+      if (item.attempt || item.rendered_comment_text) {
         const pre = document.createElement("div");
         pre.className = "pre-box";
-        pre.textContent = item.rendered_comment_text;
+        pre.textContent = item.attempt?.text || item.rendered_comment_text;
         tdComment.appendChild(pre);
       } else {
         const dash = document.createElement("span");
@@ -1456,6 +1463,20 @@
         return h;
       };
 
+      if (item.uncertain) {
+        const warning = document.createElement("small");
+        warning.className = "error-hint-box";
+        warning.textContent = "Kiểm tra bình luận trên bài gốc trước khi xử lý. Đã khóa gửi lại.";
+        actCol.appendChild(warning);
+      }
+      if (item.overdue) {
+        const care = document.createElement("button");
+        care.type = "button";
+        care.className = "btn btn-sm";
+        care.dataset.carePost = item.id;
+        care.textContent = `Quá hạn ${item.overdue} · Chăm sóc`;
+        actCol.appendChild(care);
+      }
       if (item.can_approve) {
         const fApp = document.createElement("form");
         fApp.method = "post";
@@ -1518,7 +1539,7 @@
       btnInsp.className = "btn btn-sm";
       btnInsp.style.flex = "1";
       btnInsp.setAttribute("data-inspect-lead", item.id);
-      btnInsp.textContent = "Chi tiết / Sửa";
+      btnInsp.textContent = item.locked ? "Chi tiết" : "Chi tiết / Sửa";
       rowBtns.appendChild(btnInsp);
       actCol.appendChild(rowBtns);
 
@@ -1554,12 +1575,23 @@
         if (!res.ok) return false;
         const data = await res.json();
         if (!data || !data.ok) return false;
-        if (reset && myGen !== leadsReqGen) return false;
+        if (myGen !== leadsReqGen) return false;
 
         applyLeadsSummaryMetrics(data);
         const items = Array.isArray(data.items) ? data.items : [];
 
         if (postIdsCsv) {
+          let delta = 0;
+          for (const id of postIdsCsv.split(",")) {
+            if (items.some(it => it.id === id)) continue;
+            const removed = leadsBody.querySelector(`tr[data-lead-row="${CSS.escape(id)}"]`);
+            if (removed) {
+              removed.remove();
+              delta--;
+            }
+            leadItemsById.delete(id);
+            selectedLeadIds.delete(id);
+          }
           for (const it of items) {
             const existingRow = leadsBody.querySelector(`tr[data-lead-row="${CSS.escape(it.id)}"]`);
             const freshRow = buildLeadRowElement(it);
@@ -1568,10 +1600,11 @@
               existingRow.replaceWith(freshRow);
             } else {
               leadsBody.prepend(freshRow);
+              delta++;
             }
           }
           bindBulkCheckboxes();
-          updateLeadsCountersUi(null);
+          updateLeadsCountersUi(Math.max(0, Number(matchedCountEl?.textContent || 0) + delta));
           return true;
         }
 
@@ -1604,6 +1637,7 @@
 
         if (reset) {
           leadsBody.replaceChildren();
+          selectedLeadIds.clear();
           leadItemsById.clear();
           const urlParams = buildFilterSearchParams(st, { tab: "leads" });
           const nextUrl = `/leads?${urlParams.toString()}`;
@@ -1635,6 +1669,10 @@
         }
       }
     };
+
+    document.addEventListener("hunt:care-changed", () => {
+      if (isJsonLiveLeads && readFilterState().status === "OVERDUE") fetchLeadsItems({ reset: true });
+    });
 
     async function refreshLeadsListInPlace(postIdHint = "") {
       if (isJsonLiveLeads) {
@@ -1882,12 +1920,25 @@
         await fetchLeadsItems({ postIdsCsv: postId });
         item = leadItemsById.get(postId);
       }
-      if (!item) return;
+      if (!item || postId !== activeInspPostId) return;
 
+      const lockNotice = $("#lead-inspector-locked");
+      if (lockNotice) {
+        lockNotice.hidden = !item.locked;
+        lockNotice.textContent = item.uncertain ? "Cần đối soát trên bài gốc. Đã khóa gửi lại." : "Bài đang xử lý hoặc đã có kết quả.";
+      }
+      if (inspComment) inspComment.readOnly = Boolean(item.locked);
+      for (const button of inspEditForm?.querySelectorAll("button") || []) {
+        button.disabled = button.type === "submit" ? !item.can_approve : Boolean(item.locked);
+      }
+      if (inspReassignBtn) inspReassignBtn.disabled = Boolean(item.locked);
+      if (inspReassignSel) inspReassignSel.disabled = Boolean(item.locked);
       if (inspTitle) inspTitle.textContent = item.author_name || "Khách Facebook";
       if (inspSub) inspSub.textContent = `${item.group_name || item.group_id} · Sale: ${item.assigned_account_id} · Điểm AI: ${item.lead_score ?? "-"}/100`;
       if (inspContent) inspContent.textContent = item.content_text || "";
-      if (inspComment) inspComment.value = item.rendered_comment_text || "";
+      if (inspComment) inspComment.value = item.attempt?.text || item.rendered_comment_text || "";
+      const commentLabel = $('label[for="lead-inspector-comment"]');
+      if (commentLabel) commentLabel.textContent = item.attempt?.label || "Bình luận tư vấn (chuẩn giá kho)";
       if (inspEditForm) inspEditForm.setAttribute("action", `/api/discovered-posts/${encodeURIComponent(postId)}/approve-comment`);
       if (inspChatForm) inspChatForm.setAttribute("action", `/api/discovered-posts/${encodeURIComponent(postId)}/open-conversation`);
       if (inspReassignSel) inspReassignSel.value = item.assigned_account_id || "acc_sale_1";

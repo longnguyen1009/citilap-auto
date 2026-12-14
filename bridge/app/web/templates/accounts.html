@@ -126,7 +126,7 @@
       {% set post_pct = ((acc.posts_sent_today * 100 // acc.max_posts_per_day) if acc.max_posts_per_day else 0) %}
       <article
         class="account-card {{ 'stopped' if acc.stop_flag or acc.status != 'ACTIVE' else '' }}"
-        data-account-card="{{ acc.id }}"
+        id="sale-{{ acc.id|e }}" data-account-card="{{ acc.id }}"
         data-acc-status="{{ 'STOPPED' if acc.stop_flag or acc.status != 'ACTIVE' else 'ACTIVE' }}"
         data-acc-login="{{ prof.login_state }}"
         data-acc-browser="{{ '1' if prof.browser_running else '0' }}"

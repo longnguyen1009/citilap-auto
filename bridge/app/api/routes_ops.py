@@ -1174,6 +1174,9 @@ def approve_shadow_comment_endpoint(
     post = db.get(DiscoveredPost, post_id)
     if not post:
         raise HTTPException(status_code=404, detail="DiscoveredPost not found")
+    from app.hunting.cases import can_transfer
+    if not can_transfer(db, post, approving=True):
+        raise HTTPException(status_code=409, detail="HUNT_COMMENT_LOCKED")
     if not post.fb_post_id or not post.rendered_comment_text:
         raise HTTPException(
             status_code=400,
@@ -1262,7 +1265,6 @@ def approve_shadow_comment_endpoint(
         return _redirect_with_flash(redirect_to, "Bài viết này đã được bình luận thành công trước đó.", kind="info")
     elif existing_task.status in (
         TaskStatus.FAILED.value,
-        TaskStatus.UNCERTAIN.value,
         TaskStatus.CANCELLED_STALE.value,
         TaskStatus.BLOCKED_CATALOG_CHANGED.value,
     ):
@@ -1285,8 +1287,7 @@ def approve_shadow_comment_endpoint(
         task.catalog_snapshot_json = json.dumps(snapshot_map)
         task.expected_policy_v = catalog_adapter.policy_version
     else:
-        task = existing_task
-        task.payload_json = payload_str
+        raise HTTPException(status_code=409, detail="HUNT_COMMENT_LOCKED")
 
     post.status = DiscoveredPostStatus.NEW.value
     db.commit()
@@ -1346,6 +1347,9 @@ def skip_discovered_post_endpoint(
     post = db.get(DiscoveredPost, post_id)
     if not post:
         raise HTTPException(status_code=404, detail="DiscoveredPost not found")
+    from app.hunting.cases import can_transfer
+    if not can_transfer(db, post):
+        raise HTTPException(status_code=409, detail="HUNT_COMMENT_LOCKED")
     post.status = DiscoveredPostStatus.SKIPPED.value
     for t in (
         db.query(Task)
@@ -4210,14 +4214,12 @@ def bulk_discovered_posts_action_endpoint(
 
     affected = 0
     snap = catalog_adapter.prepare_snapshot() if act == "approve" else None
-    for pid in ids:
+    from app.hunting.cases import can_transfer
+    for pid in sorted(set(ids)):
         post = db.get(DiscoveredPost, pid)
-        if not post:
+        if not post or not can_transfer(db, post, approving=act == "approve"):
             continue
         if act == "reassign" and target_acc is not None:
-            from app.hunting.cases import can_transfer
-            if not can_transfer(db, post):
-                continue
             post.assigned_account_id = target_acc.id
             for t in (
                 db.query(Task)
@@ -4291,7 +4293,7 @@ def bulk_discovered_posts_action_endpoint(
                         created_at=utcnow(),
                     )
                 )
-            elif existing_task.status != TaskStatus.SUCCEEDED.value:
+            elif existing_task.status in ("FAILED", "CANCELLED_STALE", "BLOCKED_CATALOG_CHANGED"):
                 _release_same_post_author_retry_reservation(
                     db,
                     account_id=account_id,
@@ -4307,6 +4309,9 @@ def bulk_discovered_posts_action_endpoint(
                 existing_task.payload_json = payload_str
                 existing_task.referenced_skus_json = json.dumps(rec_skus)
                 existing_task.catalog_snapshot_json = json.dumps(snapshot_map)
+                existing_task.expected_policy_v = catalog_adapter.policy_version
+            else:
+                continue
             post.status = DiscoveredPostStatus.NEW.value
             affected += 1
 
@@ -4847,6 +4852,9 @@ def regenerate_discovered_post_comment_endpoint(
     post = db.get(DiscoveredPost, post_id)
     if not post:
         raise HTTPException(status_code=404, detail="DiscoveredPost not found")
+    from app.hunting.cases import can_transfer
+    if not can_transfer(db, post):
+        raise HTTPException(status_code=409, detail="HUNT_COMMENT_LOCKED")
 
     acc = db.get(Account, post.assigned_account_id or "acc_sale_1")
     persona_id = acc.persona_id if acc else "sale_1"
@@ -5313,6 +5321,9 @@ def mark_discovered_post_seller_noise_endpoint(
     post = db.get(DiscoveredPost, post_id)
     if not post:
         raise HTTPException(status_code=404, detail="DiscoveredPost not found")
+    from app.hunting.cases import can_transfer
+    if not can_transfer(db, post):
+        raise HTTPException(status_code=409, detail="HUNT_COMMENT_LOCKED")
 
     post.status = DiscoveredPostStatus.SKIPPED.value
     post.intent = "SKIP:SELLER_REPORTED"

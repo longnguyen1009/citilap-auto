@@ -144,7 +144,8 @@ def board(db: Session, supervisor: Any, running: bool) -> list[dict[str, Any]]:
         elif state.get("browser_starting"):
             browser = "Đang mở Chrome"
         elif not state.get("browser_running"):
-            browser = "Chrome đã đóng"
+            browser = ("Đã lưu đăng nhập · Chưa kết nối Chrome" if state.get("login_state") == LOGIN_STATE_LOGGED_IN
+                       else "Chưa kết nối Chrome")
         elif state.get("login_state") != LOGIN_STATE_LOGGED_IN:
             browser = "Chờ đăng nhập"
         if stopped or sale.stop_flag or sale.status != AccountStatus.ACTIVE.value:
@@ -170,6 +171,8 @@ def board(db: Session, supervisor: Any, running: bool) -> list[dict[str, Any]]:
         from app.hunting.cases import ranked
         rows.append(
             dict(
+                account_id=sale.id,
+                disconnected=not state.get("browser_running") and not state.get("browser_starting"),
                 priorities=ranked(db, sale.id),
                 replies=care.queue(db, sale.id),
                 deals=journey.summary(db, sale.id),

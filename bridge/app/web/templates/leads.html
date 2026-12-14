@@ -263,6 +263,11 @@
         <a href="/leads?tab=leads&status=ALL" data-leads-filter-link data-status-key="ALL" class="btn btn-sm {{ 'btn-primary' if status_filter == 'ALL' else '' }}">
           Tất cả (<span data-status-count="ALL">{{ status_counts.ALL if status_counts else total_posts_count }}</span>)
         </a>
+        {% for key, label in [('OVERDUE', 'Quá hạn chăm sóc'), ('UNCERTAIN', 'Cần đối soát')] %}
+        <a href="/leads?tab=leads&status={{ key }}" data-leads-filter-link data-status-key="{{ key }}" class="btn btn-sm {{ 'btn-primary' if status_filter == key else '' }}">
+          {{ label }} (<span data-status-count="{{ key }}">{{ status_counts[key] }}</span>)
+        </a>
+        {% endfor %}
         <a href="/leads?tab=leads&status=SHADOW_LOGGED" data-leads-filter-link data-status-key="SHADOW_LOGGED" class="btn btn-sm {{ 'btn-primary' if status_filter == 'SHADOW_LOGGED' else '' }}">
           Chờ duyệt (<span data-status-count="SHADOW_LOGGED">{{ status_counts.SHADOW_LOGGED if status_counts else 0 }}</span>)
         </a>
@@ -387,7 +392,7 @@
             {% set st = item.effective_status_meta %}
             <tr data-lead-row="{{ item.post.id }}">
               <td data-label="Chọn">
-                <input type="checkbox" value="{{ item.post.id }}" data-lead-checkbox aria-label="Chọn bài {{ item.post.id }}">
+                <input type="checkbox" value="{{ item.post.id }}" data-lead-checkbox {% if item.locked %}disabled{% endif %} aria-label="Chọn bài {{ item.post.id }}">
               </td>
               <td data-label="Khách hàng">
                 <strong>{{ item.post.author_name or item.post.author_id or 'Khách Facebook' }}</strong><br>
@@ -406,7 +411,7 @@
                     {{ item.task_meta.label }}
                   </span>
                 {% endif %}
-                {% if item.task_error_human %}
+                {% if item.task_error_human and not item.uncertain %}
                   <div class="error-hint-box">{{ item.task_error_human }}</div>
                 {% endif %}
                 {% if item.post.lead_score is not none %}
@@ -437,7 +442,10 @@
                 {% endif %}
               </td>
               <td data-label="Bình luận gợi ý" class="leads-comment-col">
-                {% if item.post.rendered_comment_text %}
+                {% if item.attempt %}
+                  <small>{{ item.attempt.label|e }}</small>
+                  <div class="pre-box">{{ item.attempt.text|e }}</div>
+                {% elif item.post.rendered_comment_text %}
                   <div class="pre-box">{{ item.post.rendered_comment_text }}</div>
                 {% else %}
                   <span style="color: var(--muted);">—</span>
@@ -445,6 +453,12 @@
               </td>
               <td data-label="Hành động">
                 <div style="display: flex; flex-direction: column; gap: 5px; min-inline-size: 142px;">
+                  {% if item.uncertain %}
+                  <small class="error-hint-box">Kiểm tra bình luận trên bài gốc trước khi xử lý. Đã khóa gửi lại.</small>
+                  {% endif %}
+                  {% if item.overdue %}
+                  <button type="button" class="btn btn-sm" data-care-post="{{ item.post.id|e }}">Quá hạn {{ item.overdue }} · Chăm sóc</button>
+                  {% endif %}
                   {% if item.can_approve %}
                   <form method="post" action="/api/discovered-posts/{{ item.post.id }}/approve-comment" data-lead-ajax-form="approve" data-post-id="{{ item.post.id }}">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -474,7 +488,7 @@
                     </form>
                     {% endif %}
                     <button type="button" class="btn btn-sm" style="flex: 1;" data-inspect-lead="{{ item.post.id }}">
-                      Chi tiết / Sửa
+                      {{ "Chi tiết" if item.locked else "Chi tiết / Sửa" }}
                     </button>
                   </div>
                 </div>
@@ -523,6 +537,7 @@
           <div id="lead-inspector-skus" class="lead-sku-matches" style="margin-top: 8px;"></div>
         </div>
 
+        <p id="lead-inspector-locked" class="error-hint-box" hidden></p>
         <form id="lead-inspector-edit-form" method="post" action="" style="display: flex; flex-direction: column; gap: 8px;">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <input type="hidden" name="dispatch_now" value="1">

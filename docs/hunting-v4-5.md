@@ -1,8 +1,14 @@
-# Săn khách V4.0–V4.5 · Từ phản hồi Group đến cơ hội CRM
+# Săn khách V4.0–V4.6 · Từ phản hồi Group đến cơ hội CRM
 
 [Tiến độ dự án](55-citilap-auto-roadmap.md) · [Theo dõi bình luận V3.9](hunting-v3-9.md) · [Quyền gửi Inbox V5.0](56-inbox-upgrade.md)
 
 **Điểm vào** — Mở **Săn khách → Ca làm việc → Khách đã phản hồi**, hoặc **Chăm sóc** trên dòng bài. Bảng mới cần bài `COMMENTED` có mã bình luận và phản hồi của đúng tác giả, đúng sale. Bài chỉ được quét, bài chưa xác minh kết quả gửi và bài chưa có phản hồi vẫn dùng màn hình trước.
+
+## V4.6 · Việc cần xử lý trong ca
+
+- [Quá hạn chăm sóc](/leads?status=OVERDUE) tính theo bài, chỉ lấy phản hồi đang mở hoặc đã hẹn tới hạn của Sale phụ trách. Nút Chăm sóc hiện giờ hẹn sớm nhất theo UTC+7. Bảng ca dẫn tới danh sách theo từng Sale.
+- [Cần đối soát](/leads?status=UNCERTAIN) gom bài hoặc tác vụ bình luận chưa xác minh, kể cả khi có lượt lỗi mới hơn. Đối chiếu tài khoản, giờ bắt đầu và nội dung của tác vụ với bài gốc. Thiếu bằng chứng không xác nhận bình luận đã gửi hay chưa. Không tự gửi lại, bỏ qua hoặc chuyển Sale. Việc kiểm tra thủ công không tự đổi trạng thái.
+- Đăng nhập đã lưu không chứng minh Chrome đang kết nối. Khi quét nền tắt, mở Săn khách vẫn xem được các bài đã lưu. Không tự mở Chrome hoặc bật quét chỉ vì xem danh sách.
 
 ## Sáu phần đã triển khai
 

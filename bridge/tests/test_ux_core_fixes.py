@@ -413,3 +413,63 @@ def test_catalog_search_api_and_publish_hides_full_product_dump(
     r_price = client.get("/api/catalog/search?price_range=under_10&limit=10")
     assert r_price.status_code == 200
     assert all(it["price_vnd"] < 10_000_000 for it in r_price.json()["items"])
+
+
+def test_hunt_review_filters_and_dispatch_fencing(ux_client, catalog_fixture):
+    from datetime import timedelta
+    from app.core.models import HuntReply
+
+    client, factory = ux_client
+    csrf = _extract_csrf(client.get("/leads").text)
+    sku = catalog_fixture.get_sellable_items(limit=1)[0].sku
+    now = utcnow()
+    with factory() as db:
+        for key, status in [("unclear", "UNCERTAIN"), ("sending", "SENDING"), ("leased", "LEASED"),
+                            ("sent", "SUCCEEDED"), ("pending", "PENDING")]:
+            db.add(DiscoveredPost(id=key, group_id="grp_sv", fb_post_id=key, assigned_account_id="acc_sale_1",
+                                  rendered_comment_text="Nội dung cũ", status="NEW", recommended_skus_json=json.dumps([sku])))
+            db.add(Task(id=key, discovered_post_id=key, account_id="acc_sale_1", type="GROUP_COMMENT",
+                        idempotency_key="comment:" + key, status=status, lease_owner="old", payload_json=json.dumps({"text": "Thử <b>gửi</b>"})))
+        db.add(Task(id="second", discovered_post_id="unclear", account_id="acc_sale_1", type="GROUP_COMMENT",
+                    idempotency_key="other", status="FAILED", created_at=now + timedelta(seconds=1)))
+        for key in ("due", "future", "done", "other"):
+            db.add(DiscoveredPost(id=key, group_id="grp_sv", fb_post_id=key, assigned_account_id="acc_sale_1",
+                                  status="COMMENTED", has_customer_reply=True, external_comment_id="c" + key))
+            for i in range(2):
+                db.add(HuntReply(id=key+str(i), post_id=key, author_key="123", body="Xin tư vấn", kind="advice" if i else "OTHER",
+                                 state="DONE" if key == "done" else ("OPEN" if i else "LATER"),
+                                 account_id="acc_sale_2" if key == "other" else "acc_sale_1",
+                                 due_at=now + timedelta(hours=1 if key == "future" else -1)))
+        db.commit()
+
+    for status, key in [("UNCERTAIN", "unclear"), ("OVERDUE", "due")]:
+        url = "/api/leads/items?status=" + status
+        data = client.get(url).json()
+        assert data["status_counts"][status] == data["total_matched"] == 1
+        item, = data["items"]
+        assert item["id"] == key and item["locked"] and not item["can_approve"] and not item["is_retry"]
+        assert bool(item["overdue"]) == (key == "due")
+        assert not client.get(url + "&post_ids_csv=future").json()["items"]
+        assert not client.get(url + "&account_id=acc_sale_2").json()["items"]
+        html = client.get("/leads?status=" + status).text
+        assert f'data-lead-row="{key}"' in html and 'data-lead-row="future"' not in html
+        assert ("Đã khóa gửi lại" if key == "unclear" else "Quá hạn ") in html
+        if key == "unclear":
+            assert "Thử &lt;b&gt;gửi&lt;/b&gt;" in html and "hoặc bấm Gửi lại" not in html
+            assert item["attempt"]["text"] == "Thử <b>gửi</b>"
+
+    headers = {"Accept": "application/json"}
+    base = "/api/discovered-posts/"
+    for key in ("unclear", "sending", "leased", "sent", "pending"):
+        assert client.post(base + key + "/approve-comment", data={"csrf_token": csrf}, headers=headers).status_code == 409
+    for action in ("skip", "regenerate", "mark-noise"):
+        assert client.post(base + "unclear/" + action, data={"csrf_token": csrf}, headers=headers).status_code == 409
+    for action in ("approve", "skip", "reassign"):
+        ids = "unclear,sending,leased,sent" + (",pending" if action == "approve" else "")
+        res = client.post(base + "bulk-action", headers=headers, data={
+            "csrf_token": csrf, "action": action, "post_ids_csv": ids, "target_account_id": "acc_sale_2"})
+        assert res.json()["affected"] == 0
+    with factory() as db:
+        assert db.get(Task, "unclear").status == "UNCERTAIN"
+        assert db.get(Task, "sending").lease_owner == "old"
+        assert db.get(DiscoveredPost, "unclear").status == "NEW"

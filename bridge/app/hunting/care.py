@@ -278,7 +278,7 @@ def describe(r: HuntReply, p: DiscoveredPost) -> dict[str, Any]:
         post_id=r.post_id,
         name=p.author_name or "Khách Facebook",
         body=r.body,
-        kind=LABELS[r.kind],
+        kind=LABELS.get(r.kind, "Phản hồi khác"),
         state=STATES[r.state],
         active=r.state in ("OPEN", "LATER"),
         due=clock(r.due_at),
@@ -292,7 +292,8 @@ def queue(db: Session, account: str) -> list[dict[str, Any]]:
     rows = (
         db.query(HuntReply, DiscoveredPost)
         .join(DiscoveredPost, DiscoveredPost.id == HuntReply.post_id)
-        .filter(HuntReply.account_id == account, HuntReply.state.in_(["OPEN", "LATER"]))
+        .filter(HuntReply.account_id == account, DiscoveredPost.assigned_account_id == account,
+                HuntReply.state.in_(["OPEN", "LATER"]))
         .order_by(HuntReply.due_at, HuntReply.id)
         .limit(8)
     )

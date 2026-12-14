@@ -12,6 +12,10 @@
       <span class="badge {{ 'badge-ok' if sale.browser == 'Đã đăng nhập' else 'badge-info' }}">{{ sale.browser }}</span>
     </div>
     <div style="margin:8px 0">{{ sale.plan }}</div>
+    {% if sale.disconnected and sale.plan in ("Chờ phiên Facebook", "Quét nền đang tắt") %}
+      <a href="/accounts#sale-{{ sale.account_id|urlencode }}">Kiểm tra Chrome của Sale</a>
+      <p class="card-desc">Chrome mở riêng có thể đã đăng nhập Facebook. Kiểm tra đúng hồ sơ Sale trong Studio.</p>
+    {% endif %}
     <small style="color:var(--muted)">{{ sale.hours }}{% if sale.auto %} · Tự mở Chrome{% endif %} · {{ sale.saved }} nhóm có mốc đọc</small>
     {% if sale.group %}<div style="margin-top:8px">{{ sale.group }}</div>{% endif %}
     {% if sale.deals and (sale.deals.active or sale.deals.won) %}
@@ -22,6 +26,9 @@
     {% if sale.replies %}
       <section style="margin:12px 0">
         <strong>Khách đã phản hồi</strong>
+        {% if sale.replies[0].overdue %}
+          <a href="/leads?tab=leads&amp;status=OVERDUE&amp;account_id={{ sale.account_id|urlencode }}">Xem bài quá hạn của Sale</a>
+        {% endif %}
         {% for r in sale.replies %}
           <button type="button" class="btn btn-sm" data-care-post="{{ r.post_id|e }}"
                   style="display:block;text-align:left;width:100%;white-space:normal;margin-top:6px">

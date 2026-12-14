@@ -6,7 +6,7 @@ import json
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import update
+from sqlalchemy import or_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -85,19 +85,22 @@ def ranked(db: Session, account_id: str) -> list[dict[str, Any]]:
     ]
 
 
-def can_transfer(db: Session, post: DiscoveredPost) -> bool:
+def can_transfer(db: Session, post: DiscoveredPost, *, approving: bool = False) -> bool:
     if post.intent == "SKIP:OWNER" or post.external_comment_id or post.status in ("COMMENTED", "UNCERTAIN"):
         return False
-    # Lock pending rows too, so a worker cannot lease the task midway through a transfer.
+    # Lock every attempt, including legacy tasks keyed only by the Facebook post ID.
+    target = Task.discovered_post_id == post.id
+    if post.fb_post_id:
+        target = or_(target, Task.idempotency_key == f"comment:{post.fb_post_id}")
     states = (
         db.query(Task.status)
-        .filter(Task.discovered_post_id == post.id, Task.type == TaskType.GROUP_COMMENT.value)
+        .filter(target, Task.type == TaskType.GROUP_COMMENT.value)
+        .order_by(Task.id)
         .with_for_update()
         .all()
     )
     return not any(
-        status
-        in {
+        (approving and status == TaskStatus.PENDING.value) or status in {
             TaskStatus.LEASED.value,
             TaskStatus.SENDING.value,
             TaskStatus.UNCERTAIN.value,

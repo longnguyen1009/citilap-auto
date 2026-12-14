@@ -57,6 +57,7 @@
           }
           if (dialog.open && output.contains(box)) await openPost(postId);
           refresh();
+          document.dispatchEvent(new Event("hunt:care-changed"));
         } catch (e) {
           err.textContent = e.message;
           box.querySelectorAll("[data-step]").forEach(b => b.disabled = false);
@@ -75,13 +76,14 @@
         if (!res.ok) throw new Error();
         if (dialog.open && output.contains(group)) await openPost(postId);
         refresh();
+        document.dispatchEvent(new Event("hunt:care-changed"));
       } catch {
         group.textContent = "Chưa lưu được. Mở lại phản hồi để kiểm tra.";
       }
     }, true);
     function attach(row) {
       const cell = row.querySelector(".leads-content-col");
-      if (!cell || cell.querySelector("[data-open-context]")) return;
+      if (!cell || row.querySelector("[data-care-post]")) return;
       const button = document.createElement("button");
       button.type = "button";
       button.className = "btn btn-sm";
