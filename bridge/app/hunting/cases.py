@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import timedelta
 from typing import Any
 
@@ -11,9 +12,9 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from app.hunting.advisor import Advice, LABELS, level
+from app.hunting.advisor import Advice, LABELS, level, understand
 from app.config import settings
-from app.core.models import DiscoveredPost, HuntCase, Task, TaskStatus, TaskType, utcnow
+from app.core.models import DealPipelineItem, DiscoveredPost, FacebookGroup, HuntCase, HuntContext, HuntReply, Task, TaskStatus, TaskType, utcnow
 
 
 def claim(db: Session, pid: str, author: str | None, details: dict[str, Any]) -> str | None:
@@ -62,26 +63,83 @@ def owner_block(db: Session, post: DiscoveredPost | None, pid: str, author: str,
     return ""
 
 
+def sources(db: Session, posts: list[DiscoveredPost]) -> dict[str, list[dict[str, str]]]:
+    # ponytail: exact cross-posts only. Require manual review for rewritten requests.
+    authors = {p.author_id for p in posts if p.author_id and p.author_id.isascii() and p.author_id.isdecimal()}
+    result: dict[str, list[dict[str, str]]] = {p.id: [] for p in posts}
+    if not authors:
+        return result
+    span = timedelta(hours=72)
+    rows = (db.query(DiscoveredPost, FacebookGroup).join(FacebookGroup, FacebookGroup.id == DiscoveredPost.group_id)
+            .filter(DiscoveredPost.author_id.in_(authors),
+                    DiscoveredPost.created_at.between(min(p.created_at for p in posts) - span,
+                                                      max(p.created_at for p in posts) + span))
+            .order_by(DiscoveredPost.created_at.desc()))
+    for other, group in rows:
+        for p in posts:
+            if (other.author_id != p.author_id or other.group_id == p.group_id
+                    or abs(other.created_at.replace(tzinfo=None) - p.created_at.replace(tzinfo=None)) > span):
+                continue
+            body = " ".join(p.content_text.casefold().split())
+            if body and body == " ".join(other.content_text.casefold().split()):
+                url = ""
+                if re.fullmatch(r"[A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)*", group.fb_group_id) and re.fullmatch("[0-9]+", other.fb_post_id or ""):
+                    url = f"https://www.facebook.com/groups/{group.fb_group_id}/posts/{other.fb_post_id}/"
+                result[p.id].append(dict(id=other.id, group=group.name or group.fb_group_id,
+                                         group_id=group.id, status=other.status, url=url))
+    return result
+
+
 def ranked(db: Session, account_id: str) -> list[dict[str, Any]]:
+    from app.autosale.pipeline import CLOSED_STAGE_KEYS
+
+    busy = db.query(Task.id).filter(
+        Task.type == "GROUP_COMMENT", Task.status.in_(["LEASED", "SENDING", "UNCERTAIN", "SUCCEEDED"]),
+        or_(Task.discovered_post_id == DiscoveredPost.id,
+            Task.idempotency_key == "comment:" + DiscoveredPost.fb_post_id),
+    ).exists()
     items = (
-        db.query(DiscoveredPost, HuntCase)
+        db.query(DiscoveredPost, HuntCase, HuntContext.notes_json)
         .join(HuntCase, HuntCase.fb_post_id == DiscoveredPost.fb_post_id)
+        .outerjoin(HuntContext, (HuntContext.group_id == DiscoveredPost.group_id)
+                   & (HuntContext.fb_post_id == DiscoveredPost.fb_post_id))
         .filter(
             DiscoveredPost.assigned_account_id == account_id,
             DiscoveredPost.status.in_(["NEW", "SHADOW_LOGGED"]),
-            HuntCase.expires_at > utcnow(),
+            DiscoveredPost.external_comment_id.is_(None),
+            HuntCase.author_key == DiscoveredPost.author_id,
+            HuntCase.expires_at > utcnow(), ~busy,
+            ~db.query(DealPipelineItem.id).filter(
+                DealPipelineItem.discovered_post_id == DiscoveredPost.id,
+                DealPipelineItem.stage_key.in_(CLOSED_STAGE_KEYS),
+            ).exists(),
+            ~DiscoveredPost.id.in_(db.query(HuntReply.post_id).filter_by(state="CLOSED")),
+            ~DiscoveredPost.author_id.in_(db.query(HuntReply.author_key).filter_by(kind="stop")),
         )
         .order_by(DiscoveredPost.lead_score.desc(), DiscoveredPost.created_at.desc(), DiscoveredPost.id)
-        .limit(5)
     )
+    candidates = []
+    for p, case, notes in items:
+        evidence = json.loads(notes or "{}")
+        need = understand(p.content_text, evidence)
+        if (not need.direct or need.ambiguous or need.kind in {"seller", "support", "closed", "price", "trade", "compare"}
+                or not p.intent or not (p.intent == "BUY_LAPTOP" or p.intent.startswith("REVIEW:"))):
+            continue
+        details = json.loads(case.details_json)
+        if evidence.get("review"):
+            details["review"] = True
+        reasons = ["Cần mua gấp" if need.urgent else "Đang tìm mua"]
+        if need.budget:
+            reasons.append("có ngân sách")
+        if details.get("skus"):
+            reasons.append("đã gợi ý máy")
+        candidates.append(((need.urgent, bool(need.budget), bool(details.get("skus"))), p, details, reasons))
+    top = sorted(candidates, key=lambda row: row[0], reverse=True)[:5]
+    related = sources(db, [row[1] for row in top])
     return [
-        dict(
-            id=p.id,
-            name=p.author_name or "Khách Facebook",
-            score=p.lead_score,
-            **json.loads(case.details_json),
-        )
-        for p, case in items
+        dict(id=p.id, name=p.author_name or "Khách Facebook", score=p.lead_score,
+             reason=" · ".join(reasons), groups=1 + len({r["group_id"] for r in related[p.id]}), **details)
+        for _, p, details, reasons in top
     ]
 
 

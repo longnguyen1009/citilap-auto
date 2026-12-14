@@ -32,6 +32,7 @@ Số phiên bản thuộc từng phân hệ. Ví dụ, V4.5 của Hộp chat nó
 | [V3.0–V3.5](https://github.com/longnguyen1009/citilap-auto/commit/3ce3cc18724b603fcb4a4518b340683d587bc2a5) | V3.0 phân loại, V3.1 chấm điểm, V3.2 ghép máy, V3.3 soạn bình luận, V3.4 xác minh ID, V3.5 phân công một sale. | [Hướng dẫn](hunting-v3-5.md) · 0015 `hunt_cases` |
 | [V3.6–V3.9](https://github.com/longnguyen1009/citilap-auto/commit/fd7cf8c76b99d341ed2a37ec4438407f959e1aa3) | V3.6 lên lịch đọc lại, V3.7 nhận diện phản hồi, V3.8 lịch sử khách, V3.9 hàng đợi chăm sóc và nhắc việc. | [Hướng dẫn](hunting-v3-9.md) · 0016 `hunt_replies` |
 | [V4.0–V4.5](https://github.com/longnguyen1009/citilap-auto/commit/fda317687830bf4c3e8d8d24e015b3e685a427fd) | V4.0 hội thoại nhiều lượt, V4.1 cập nhật nhu cầu, V4.2 tư vấn theo kho, V4.3 tiếp quản Inbox, V4.4 phễu bán hàng, V4.5 theo dõi và đóng cơ hội. | [Hướng dẫn](hunting-v4-5.md) · Dùng lại schema V3.9 và CRM |
+| V4.6–V4.7 | Lọc quá hạn, khóa gửi lại, đối soát bình luận trên Facebook, ưu tiên nhu cầu mua và gom bài cùng khách giữa các nhóm. | [Hướng dẫn](hunting-v4-5.md) · Cần xác minh trên phiên Chrome của Sale. |
 
 **Giới hạn của mục tiêu ban đầu** · Facebook có thể ẩn bài, ảnh hoặc nhánh trả lời. Mỗi lượt có giới hạn. Lịch đọc lại không phải thông báo tức thời. Hai phiên này chưa xác nhận tự viết và đăng status cá nhân, tự gửi tin riêng cho người lạ hoặc tự trả lời mọi bình luận lồng nhau. Chức năng đăng bài hiện có của dự án là luồng riêng. Chế độ AI của Inbox không tự cấp quyền đăng trên Group.
 

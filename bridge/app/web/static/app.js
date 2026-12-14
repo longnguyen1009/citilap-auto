@@ -1468,6 +1468,19 @@
         warning.className = "error-hint-box";
         warning.textContent = "Kiểm tra bình luận trên bài gốc trước khi xử lý. Đã khóa gửi lại.";
         actCol.appendChild(warning);
+        if (item.attempt && item.task) {
+          const check = document.createElement("form");
+          check.method = "post";
+          check.action = `/api/leads/reconcile/${encodeURIComponent(item.id)}`;
+          check.dataset.leadAjaxForm = "reconcile";
+          check.dataset.postId = item.id;
+          const button = document.createElement("button");
+          button.type = "submit";
+          button.className = "btn btn-sm btn-block";
+          button.textContent = "Đối soát Facebook";
+          check.append(makeHidden("csrf_token", leadsCsrf), makeHidden("task_id", item.task.id), button);
+          actCol.appendChild(check);
+        }
       }
       if (item.overdue) {
         const care = document.createElement("button");
@@ -2086,11 +2099,27 @@
           });
           const data = await res.json().catch(() => null);
           if (res.ok && data && data.ok) {
-            showToast(kind === "approve" ? "Đã duyệt & đưa bình luận vào hàng đợi gửi!" : "Đã bỏ qua bài viết.");
+            showToast(kind === "reconcile" ? "Đã xác minh bình luận trên Facebook." : kind === "approve" ? "Đã duyệt & đưa bình luận vào hàng đợi gửi!" : "Đã bỏ qua bài viết.");
             if (postId) await fetchLeadsItems({ postIdsCsv: postId });
+          } else if (kind === "reconcile") {
+            const reasons = {
+              OFFLINE: "Mở Chrome và đăng nhập đúng Sale trong Tài khoản.",
+              BLOCKED: "Kiểm tra ca, khóa tài khoản, trạng thái dừng và thông tin lần gửi.",
+              MANUAL: "Thấy nội dung khớp nhưng lượt cũ thiếu ID người gửi. Cần kiểm tra thủ công.",
+              PENDING: "Bình luận đang chờ duyệt.",
+              STALE: "Dữ liệu đã đổi. Tải lại danh sách.",
+              CONFLICT: "Bằng chứng trùng hoặc mâu thuẫn với lượt khác.",
+              UNVERIFIED: "Chưa thấy đúng một bình luận khớp.",
+              TIMEOUT: "Hết thời gian chờ.",
+              READ_ERROR: "Không đọc được bài trên Facebook.",
+            };
+            showToast(res.status === 404 ? "Studio chưa hỗ trợ đối soát." :
+              reasons[data?.result] || "Chưa xác minh được bình luận.");
           } else {
             showToast((data && (data.detail || data.error)) || "Thao tác không thành công.");
           }
+        } catch {
+          showToast("Mất kết nối. Tải lại để kiểm tra kết quả.");
         } finally {
           if (btn) btn.disabled = false;
         }

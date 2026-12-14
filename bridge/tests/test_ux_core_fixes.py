@@ -457,6 +457,10 @@ def test_hunt_review_filters_and_dispatch_fencing(ux_client, catalog_fixture):
         if key == "unclear":
             assert "Thử &lt;b&gt;gửi&lt;/b&gt;" in html and "hoặc bấm Gửi lại" not in html
             assert item["attempt"]["text"] == "Thử <b>gửi</b>"
+            assert "Đối soát Facebook" in html
+            path = "/api/leads/reconcile/unclear"
+            assert client.post(path, data={"task_id": key}).status_code == 403
+            assert client.post(path, data={"task_id": "second", "csrf_token": csrf}).json()["result"] == "STALE"
 
     headers = {"Accept": "application/json"}
     base = "/api/discovered-posts/"

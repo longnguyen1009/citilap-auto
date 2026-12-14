@@ -1626,6 +1626,7 @@ class GroupPlaywrightDriver:
         if not ext_id:
             complete_task_dispatch(
                 session, task_id=task_id, outcome=TaskStatus.UNCERTAIN, worker_id=worker_id,
+                comment_sender_uid=uid if is_real_pw_page else None,
                 task_lease_generation=task_lease_generation, account_lock_generation=account_lock_generation,
                 error_message=error,
             )

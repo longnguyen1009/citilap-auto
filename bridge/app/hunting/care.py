@@ -317,6 +317,9 @@ def history(db: Session, p: DiscoveredPost) -> dict[str, Any]:
         .limit(1)
         .scalar()
     )
+    from app.hunting.cases import sources
+
+    duplicates = sources(db, [p])[p.id]
     previous = []
     if author and not author.startswith(("fb_author_", "fb_approved_")):
         for old in (
@@ -324,6 +327,7 @@ def history(db: Session, p: DiscoveredPost) -> dict[str, Any]:
             .filter(
                 DiscoveredPost.author_id == author,
                 DiscoveredPost.id != p.id,
+                ~DiscoveredPost.id.in_([row["id"] for row in duplicates]),
                 DiscoveredPost.opportunity_id.is_not(None),
             )
             .order_by(DiscoveredPost.created_at.desc())
@@ -333,7 +337,7 @@ def history(db: Session, p: DiscoveredPost) -> dict[str, Any]:
                 dict(id=old.id, time=clock(old.created_at), text=redact_pii(old.content_text)[:180])
             )
     return dict(
-        previous=previous,
+        duplicates=duplicates, previous=previous, summary=redact_pii(p.content_text or "")[:500],
         events=[describe(r, post) for r, post in rows],
         url=link(db, p),
         next=clock(next_due) if next_due else "",

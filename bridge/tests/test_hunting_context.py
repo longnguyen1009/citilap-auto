@@ -115,6 +115,9 @@ def test_update_blocks_already_queued_ai_comment(db_session, catalog_fixture):
         db, catalog_fixture, Page(comments=[dict(id="9", author_id="12345678", text="Em đã mua được rồi")])
     )
     assert result["already_seen_count"] == 1 and note(db)["closed"]
+    from app.hunting.cases import ranked
+
+    assert not ranked(db, SALE)
     lock = acquire_account_lock(db, account_id=SALE, worker_id="review")
     lease = lease_next_task(db, account_id=SALE, worker_id="review")
     ok, reason = authorize_dispatch(

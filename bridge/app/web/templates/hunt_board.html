@@ -43,7 +43,9 @@
         <summary style="cursor:pointer;color:var(--brand)">Khách ưu tiên · {{ sale.priorities|length }}</summary>
         <ol style="padding-left:20px">
           {% for lead in sale.priorities %}
-            <li style="margin:6px 0"><strong>{{ lead.score }}/100 · {{ lead.name|e }}</strong><br>
+            <li style="margin:6px 0"><button type="button" class="btn btn-sm" data-care-post="{{ lead.id|e }}">{{ lead.score }}/100 · {{ lead.name|e }}</button>
+              {% if lead.groups > 1 %} · {{ lead.groups }} nhóm{% endif %}<br>
+              {{ lead.reason }}<br>
               {{ lead.kind }} · {{ lead.level }}{% if lead.review %} · Cần duyệt{% endif %}
             </li>
           {% endfor %}

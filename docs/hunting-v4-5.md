@@ -1,8 +1,14 @@
-# Săn khách V4.0–V4.6 · Từ phản hồi Group đến cơ hội CRM
+# Săn khách V4.0–V4.7 · Từ phản hồi Group đến cơ hội CRM
 
 [Tiến độ dự án](55-citilap-auto-roadmap.md) · [Theo dõi bình luận V3.9](hunting-v3-9.md) · [Quyền gửi Inbox V5.0](56-inbox-upgrade.md)
 
 **Điểm vào** — Mở **Săn khách → Ca làm việc → Khách đã phản hồi**, hoặc **Chăm sóc** trên dòng bài. Bảng mới cần bài `COMMENTED` có mã bình luận và phản hồi của đúng tác giả, đúng sale. Bài chỉ được quét, bài chưa xác minh kết quả gửi và bài chưa có phản hồi vẫn dùng màn hình trước.
+
+## V4.7 · Đối soát và chọn khách trong ca
+
+- Trong **Cần đối soát**, bấm **Đối soát Facebook**. Chrome do Studio quản lý phải đăng nhập đúng Sale và đang trong ca. Hệ thống mở tab riêng, chỉ đọc bình luận đang hiển thị rồi đóng tab. Hai lần đọc phải khớp duy nhất một mã bình luận cấp đầu, đúng nhóm, bài, ID Sale và toàn văn. Khi đủ bằng chứng, cập nhật bài, tác vụ và biên nhận, ghi nhật ký. Không gửi lại hoặc tạo lịch chăm sóc.
+- Bình luận ẩn, chờ duyệt, nhiều kết quả hoặc lượt cũ thiếu ID người gửi vẫn cần kiểm tra thủ công. Không tìm thấy bình luận chưa đủ để kết luận gửi thất bại.
+- **Khách ưu tiên** hiển thị tối đa 5 khách có tín hiệu tìm mua trực tiếp, ưu tiên cần gấp, ngân sách, gợi ý máy rồi điểm và thời gian. Bấm tên để xem chi tiết. Bài ở nhóm khác có cùng ID tác giả dạng số và cùng nội dung sau khi chuẩn hóa chữ hoa, chữ thường và khoảng trắng trong 72 giờ được gom khi xem. Giữ nguyên lịch sử, quyền phụ trách và trạng thái từng bài.
 
 ## V4.6 · Việc cần xử lý trong ca
 

@@ -161,3 +161,115 @@ def test_single_enter_when_unverified(db_session, catalog_fixture, ids, pending)
     assert page.presses == 1 and result == (False, "UNCERTAIN")
     assert post.status == task.status == "UNCERTAIN" and not post.external_comment_id
     assert not lease_next_task(db_session, account_id=task.account_id, worker_id="w")
+
+
+def test_priority_and_cross_group_sources(db_session, catalog_fixture):
+    from app.core.models import DiscoveredPost, HuntReply, utcnow
+    from app.hunting.care import history
+
+    db = db_session
+    pipeline = FacebookGroupPipeline(catalog_adapter=catalog_fixture)
+    body = "Cần tìm laptop tầm 12tr học kế toán"
+
+    def scan(pid, author, group="grp_sv"):
+        return pipeline.process_scanned_post(
+            db, group_id=group, account_id="acc_sale_1", fb_post_id=pid,
+            author_id=author, author_name="An", content_text=body,
+        )
+
+    db.add(FacebookGroup(id="second", fb_group_id="2002", name="Nhóm B", assigned_account_id="acc_sale_1"))
+    db.commit()
+    first, task = scan("3456", "123456")
+    copy, duplicate_task = scan("3457", "123456", "second")
+    other, _ = scan("3458", "123457")
+    assert duplicate_task is None and copy.intent == "SKIP:OWNER"
+    assert history(db, first)["duplicates"][0]["group"] == "Nhóm B"
+    assert not history(db, other)["duplicates"]
+    other.content_text = "Cần mua laptop lấy ngay hôm nay tầm 12tr"
+    other.lead_score = 30
+    db.commit()
+    ranked = cases.ranked(db, "acc_sale_1")
+    assert [r["id"] for r in ranked] == [other.id, first.id]
+    assert ranked[1]["groups"] == 2 and "gấp" in ranked[0]["reason"]
+    for text in ("Cần bán laptop", "Cần mua laptop, giá này có ổn không?", "Đã mua được rồi"):
+        other.content_text = text
+        db.commit()
+        assert [r["id"] for r in cases.ranked(db, "acc_sale_1")] == [first.id]
+    copy.content_text = body + " 16GB"
+    task.status = "UNCERTAIN"
+    other.content_text = body
+    db.add(HuntReply(id="stop", post_id=other.id, author_key=other.author_id, account_id="acc_sale_1",
+                     body="", kind="stop", state="DONE", due_at=utcnow()))
+    db.commit()
+    assert not cases.ranked(db, "acc_sale_1")
+    assert not history(db, first)["duplicates"]
+    assert db.get(DiscoveredPost, copy.id).status == "SKIPPED"
+
+
+def test_comment_reconcile(db_session, catalog_fixture):
+    import json
+    from types import SimpleNamespace
+
+    from app.core.engine import set_stop_all
+    from app.core.models import AccountLock, AuditLog, OutboundDispatch
+    from app.hunting.receipt import reconcile
+
+    db = db_session
+    post, task = FacebookGroupPipeline(catalog_adapter=catalog_fixture).process_scanned_post(
+        db, group_id="grp_sv", account_id="acc_sale_1", fb_post_id="3456",
+        author_id="127812", author_name="An", content_text="Cần tìm laptop tầm 12tr học kế toán",
+    )
+    task.status = post.status = "UNCERTAIN"
+    db.add(OutboundDispatch(dispatch_id="d", account_id=task.account_id, task_id=task.id,
+                            channel_type="PERSONAL", source_id="br:d", delivery_status="uncertain"))
+    db.commit()
+    data = json.loads(task.payload_json)
+    ids = ["222"]
+    pending = fenced = False
+    visits = []
+
+    def evaluate(script, args):
+        assert args == ["3456", "123", data["text"].strip(), "fb_grp_1001"]
+        return dict(ids=ids, pending=pending)
+
+    page = SimpleNamespace(goto=lambda url, **kw: visits.append(url), evaluate=evaluate,
+                           wait_for_selector=lambda *a, **kw: None, wait_for_timeout=lambda ms: None,
+                           close=lambda: None, is_closed=lambda: True)
+    supervisor = SimpleNamespace(
+        has_live_managed_session=lambda a: True, get_account_session_state=lambda a: {"fb_user_id": "123"},
+        fence_callback=lambda *a: True, is_fenced=lambda *a: fenced and bool(visits),
+        run_on_account_page=lambda a, fn, timeout: (True, fn(SimpleNamespace(new_page=lambda: page), None)),
+    )
+
+    def check():
+        result = reconcile(db, supervisor, post.id, task.id)
+        db.expire_all()
+        return result
+
+    assert check() == "MANUAL"
+    assert visits.pop() == "https://www.facebook.com/groups/fb_grp_1001/posts/3456/"
+    task.payload_json = json.dumps(dict(data, sale_fb_uid="124"))
+    db.commit()
+    assert check() == "BLOCKED" and not visits
+    task.payload_json = json.dumps(dict(data, sale_fb_uid="123"))
+    db.commit()
+    set_stop_all(db, True)
+    assert check() == "BLOCKED" and not visits
+    set_stop_all(db, False)
+    pending = True
+    assert check() == "PENDING"
+    pending = False
+    ids.append("333")
+    assert check() == "UNVERIFIED"
+    ids.pop()
+    visits.clear()
+    fenced = True
+    assert check() == "STALE"
+    fenced = False
+    assert task.status == "UNCERTAIN" and not post.external_comment_id
+    assert check() == "VERIFIED" and check() == "STALE"
+    assert task.status == "SUCCEEDED" and post.status == "COMMENTED" and post.external_comment_id == "222"
+    assert db.get(OutboundDispatch, "d").external_msg_id == "222"
+    assert db.query(AuditLog).filter_by(action="HUNT_COMMENT_RECONCILED").count() == 1
+    assert not db.get(AccountLock, task.account_id).lock_owner
+    assert db.query(Task).filter_by(discovered_post_id=post.id).count() == 1

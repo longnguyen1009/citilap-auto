@@ -1,7 +1,15 @@
 {% if care %}
+  {% if care.summary %}<p>{{ care.summary|e }}</p>{% endif %}
   {% if care.url %}<a class="btn btn-sm" href="{{ care.url|e }}" target="_blank" rel="noopener noreferrer">Mở bình luận trên Facebook ↗</a>{% endif %}
   {% if care.next %}<p>Lượt kiểm tra tiếp theo · {{ care.next }} (UTC+7)</p>{% endif %}
   {% if journey %}{% include "hunt_journey.html" %}{% endif %}
+  {% if care.duplicates %}
+    <h3>Cùng nhu cầu ở nhóm khác</h3>
+    {% for source in care.duplicates %}
+      <p><button type="button" class="btn btn-sm" data-care-post="{{ source.id|e }}">{{ source.group|e }}</button> · {{ source.status|e }}
+        {% if source.url %}<a href="{{ source.url|e }}" target="_blank" rel="noopener noreferrer">Bài gốc ↗</a>{% endif %}</p>
+    {% endfor %}
+  {% endif %}
   {% if care.previous %}
     <details style="margin:10px 0">
       <summary style="cursor:pointer">Các nhu cầu trước của khách</summary>

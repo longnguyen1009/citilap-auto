@@ -558,6 +558,20 @@ def hunt_context(
     return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
 
+@router.post("/api/leads/reconcile/{post_id}")
+def reconcile_comment(post_id: str, request: Request, task_id: str = Form(...),
+                      csrf_token: str | None = Form(None), db: Session = Depends(get_db),
+                      _auth: str = Depends(require_admin_read)) -> dict[str, Any]:
+    from app.hunting.receipt import reconcile
+
+    verify_admin_form_csrf(request, csrf_token)
+    result = reconcile(db, supervisor, post_id, task_id)
+    if result == "VERIFIED":
+        from app.core.realtime_bus import publish_realtime_event
+        publish_realtime_event(topic="leads", event_type="lead_changed", data={"post_id": post_id})
+    return {"ok": result == "VERIFIED", "result": result}
+
+
 @router.post("/api/leads/journey/{post_id}")
 def hunt_journey_action(
     post_id: str, request: Request, action: str = Form(...), latest: str = Form(...),

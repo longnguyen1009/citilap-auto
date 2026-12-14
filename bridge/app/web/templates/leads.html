@@ -455,6 +455,13 @@
                 <div style="display: flex; flex-direction: column; gap: 5px; min-inline-size: 142px;">
                   {% if item.uncertain %}
                   <small class="error-hint-box">Kiểm tra bình luận trên bài gốc trước khi xử lý. Đã khóa gửi lại.</small>
+                  {% if item.attempt %}
+                  <form method="post" action="/api/leads/reconcile/{{ item.post.id|e }}" data-lead-ajax-form="reconcile" data-post-id="{{ item.post.id|e }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="task_id" value="{{ item.task.id|e }}">
+                    <button type="submit" class="btn btn-sm btn-block">Đối soát Facebook</button>
+                  </form>
+                  {% endif %}
                   {% endif %}
                   {% if item.overdue %}
                   <button type="button" class="btn btn-sm" data-care-post="{{ item.post.id|e }}">Quá hạn {{ item.overdue }} · Chăm sóc</button>

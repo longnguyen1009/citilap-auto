@@ -1672,6 +1672,7 @@ def complete_task_dispatch(
     worker_id: str | None = None,
     task_lease_generation: int | None = None,
     account_lock_generation: int | None = None,
+    comment_sender_uid: str | None = None,
 ) -> Task:
     """
     Finalize a SENDING task to SUCCEEDED, FAILED, or UNCERTAIN after verifying worker_id,
@@ -1800,6 +1801,10 @@ def complete_task_dispatch(
     if task.type == TaskType.GROUP_COMMENT.value and task.discovered_post_id:
         post = session.get(DiscoveredPost, task.discovered_post_id)
         if post and outcome == TaskStatus.UNCERTAIN:
+            if comment_sender_uid:
+                payload = json.loads(task.payload_json)
+                payload["sale_fb_uid"] = comment_sender_uid
+                task.payload_json = json.dumps(payload, ensure_ascii=False)
             post.status = "UNCERTAIN"
         elif post and outcome == TaskStatus.SUCCEEDED and external_msg_id and external_msg_id.isdecimal():
             post.status = "COMMENTED"
