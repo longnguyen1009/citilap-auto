@@ -3460,6 +3460,8 @@ def list_leads_items_paginated_endpoint(
             "group_mode": ln["group_mode"],
             "stop_flag": ln["stop_flag"],
             "status": ln["status"],
+            "comments_last_hour": ln["comments_last_hour"],
+            "max_comments_per_hour": ln["max_comments_per_hour"],
             "comments_sent_today": ln["comments_sent_today"],
             "max_comments_per_day": ln["max_comments_per_day"],
             "browser_running": ln["browser_running"],

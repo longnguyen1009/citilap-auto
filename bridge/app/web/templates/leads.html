@@ -149,7 +149,9 @@
         >
           <span class="live-dot {{ 'active' if lane.browser_running else '' }}" style="inline-size: 7px; block-size: 7px;"></span>
           <strong>{{ acc.name or acc.id }}</strong>
-          <span style="color: var(--muted);">{{ acc.comments_sent_today }}/{{ acc.max_comments_per_day }}</span>
+          <span data-sale-quota title="Tính cả lượt đang gửi và chưa xác minh. Ngày mới bắt đầu lúc 07:00 giờ Việt Nam.">
+            {% if lane.comments_last_hour is defined %}Giờ {{ lane.comments_last_hour }}/{{ acc.max_comments_per_hour }} · {% endif %}Ngày {{ lane.comments_sent_today }}/{{ acc.max_comments_per_day }}
+          </span>
           {% if lane.pending_comments %}
             <span class="badge badge-info" style="font-size: 10px; padding: 1px 5px;">{{ lane.pending_comments }} chờ</span>
           {% endif %}

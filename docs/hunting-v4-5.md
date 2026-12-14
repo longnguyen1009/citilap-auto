@@ -1,8 +1,14 @@
-# Săn khách V4.0–V4.8 · Từ phản hồi Group đến cơ hội CRM
+# Săn khách V4.0–V4.9 · Từ phản hồi Group đến cơ hội CRM
 
 [Tiến độ dự án](55-citilap-auto-roadmap.md) · [Theo dõi bình luận V3.9](hunting-v3-9.md) · [Quyền gửi Inbox V5.0](56-inbox-upgrade.md)
 
 **Điểm vào** — Mở **Săn khách → Ca làm việc → Khách đã phản hồi**, hoặc **Chăm sóc** trên dòng bài. Bảng mới cần bài `COMMENTED` có mã bình luận và phản hồi của đúng tác giả, đúng sale. Bài chỉ được quét, bài chưa xác minh kết quả gửi và bài chưa có phản hồi vẫn dùng màn hình trước.
+
+## V4.9 · Hạn mức và kết quả theo từng lượt
+
+- Chọn Sale trên màn Săn khách để xem mức sử dụng trong 60 phút gần nhất và từ 00:00 UTC (07:00 Việt Nam). Tính cả lượt đang gửi, chưa rõ kết quả và thành công. Không tính lượt chờ, bị hủy hoặc lỗi. Đây là hạn mức, không phải số bình luận đã xác nhận công khai.
+- Trần cấu hình là 150 bình luận/giờ và 500 bình luận/ngày cho mỗi Sale. Cài đặt mặc định áp dụng khi thêm Sale. Thay đổi mức từng người trong **Tài khoản**. Khoảng nghỉ, giờ làm việc, kiểm tra trùng và khóa dừng vẫn áp dụng.
+- Mỗi lượt đối soát có kết quả riêng ngay dưới nút. Đổi bộ lọc hoặc cập nhật bảng trong cùng trang vẫn giữ kết quả. Tải lại trang sẽ xóa thông báo tạm.
 
 ## V4.8 · Đọc bình luận chưa hiển thị
 

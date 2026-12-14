@@ -1117,6 +1117,19 @@
     const clearFilterBtn = $("#leads-clear-filter-btn");
     const leadsCsrf = (leadsContainer && leadsContainer.getAttribute("data-csrf")) || "";
 
+    const checks = new Map();
+    function showCheck(form, state) {
+      const button = form.querySelector("button");
+      button.disabled = state.pending;
+      let note = form.querySelector("output");
+      if (!note) {
+        note = document.createElement("output");
+        note.style.display = "block";
+        form.appendChild(note);
+      }
+      note.textContent = state.text;
+    }
+
     const selectedLeadIds = new Set();
     const leadItemsById = new Map();
     let leadsCursor = (leadsContainer && leadsContainer.getAttribute("data-next-cursor")) || "";
@@ -1267,6 +1280,12 @@
       if (browsersEl && k.active_browsers_count !== undefined) browsersEl.textContent = String(k.active_browsers_count);
       if (groupsEl && k.active_groups_count !== undefined) groupsEl.textContent = String(k.active_groups_count);
 
+      for (const lane of data.sale_lanes || []) {
+        const quota = document.querySelector(`[data-sale-chip="${CSS.escape(lane.account_id)}"] [data-sale-quota]`);
+        if (quota && lane.comments_last_hour != null) {
+          quota.textContent = `Giờ ${lane.comments_last_hour}/${lane.max_comments_per_hour} · Ngày ${lane.comments_sent_today}/${lane.max_comments_per_day}`;
+        }
+      }
       const sc = data.status_counts || {};
       for (const el of $$("[data-status-count]")) {
         const key = el.getAttribute("data-status-count") || "";
@@ -1483,6 +1502,8 @@
           button.className = "btn btn-sm btn-block";
           button.textContent = "Đối soát Facebook" + (attempts.length > 1 ? ` · lượt ${index + 1}` : "");
           check.append(makeHidden("csrf_token", leadsCsrf), makeHidden("task_id", attempt.task_id || item.task.id), button);
+          const state = checks.get(check.elements.task_id.value);
+          if (state) showCheck(check, state);
           actCol.appendChild(check);
         }
       }
@@ -2092,6 +2113,15 @@
         if (!form) return;
         e.preventDefault();
         const kind = form.getAttribute("data-lead-ajax-form");
+        const taskId = kind === "reconcile" ? form.elements.task_id.value : null;
+        if (taskId && checks.get(taskId)?.pending) return;
+        const updateCheck = (text, pending = false) => {
+          const state = {text, pending};
+          checks.set(taskId, state);
+          const current = leadsBody.querySelector(`form[data-lead-ajax-form="reconcile"] input[name="task_id"][value="${CSS.escape(taskId)}"]`);
+          if (current) showCheck(current.form, state);
+        };
+        if (taskId) updateCheck("Đang đọc bình luận trên Facebook…", true);
         const postId = form.getAttribute("data-post-id") || "";
         const btn = form.querySelector('button[type="submit"]');
         if (btn) btn.disabled = true;
@@ -2103,6 +2133,7 @@
           });
           const data = await res.json().catch(() => null);
           if (res.ok && data && data.ok) {
+            if (taskId) updateCheck("Đã xác minh trên Facebook.");
             showToast(kind === "reconcile" ? "Đã xác minh bình luận trên Facebook." : kind === "approve" ? "Đã duyệt & đưa bình luận vào hàng đợi gửi!" : "Đã bỏ qua bài viết.");
             if (postId) await fetchLeadsItems({ postIdsCsv: postId });
           } else if (kind === "reconcile") {
@@ -2121,13 +2152,17 @@
               TIMEOUT: "Hết thời gian chờ.",
               READ_ERROR: "Không đọc được bài trên Facebook.",
             };
-            showToast(res.status === 404 ? "Studio chưa hỗ trợ đối soát." :
-              reasons[data?.result] || "Chưa xác minh được bình luận.");
+            const message = res.status === 404 ? "Studio chưa hỗ trợ đối soát." :
+              reasons[data?.result] || "Chưa xác minh được bình luận.";
+            updateCheck(message);
+            showToast(message);
           } else {
             showToast((data && (data.detail || data.error)) || "Thao tác không thành công.");
           }
         } catch {
-          showToast("Mất kết nối. Tải lại để kiểm tra kết quả.");
+          const message = "Mất kết nối. Tải lại để kiểm tra kết quả.";
+          if (taskId) updateCheck(message);
+          showToast(message);
         } finally {
           if (btn) btn.disabled = false;
         }

@@ -481,3 +481,27 @@ def test_hunt_review_filters_and_dispatch_fencing(ux_client, catalog_fixture):
         assert db.get(Task, "unclear").status == "UNCERTAIN"
         assert db.get(Task, "sending").lease_owner == "old"
         assert db.get(DiscoveredPost, "unclear").status == "NEW"
+
+
+def test_lead_quota_matches_dispatch_across_utc_midnight(ux_client, monkeypatch):
+    from datetime import timedelta
+    from app.core import leads_query
+    from app.core.engine import _query_account_quota_usage
+
+    client, factory = ux_client
+    now = utcnow().replace(hour=0, minute=20)
+    monkeypatch.setattr(leads_query, "utcnow", lambda: now)
+    with factory() as db:
+        sale = db.get(Account, "acc_sale_1")
+        sale.max_comments_per_hour, sale.max_comments_per_day = 150, 500
+        sale.comments_sent_today = 99
+        for i, (status, minutes) in enumerate([("SENDING", 1), ("UNCERTAIN", 10), ("SUCCEEDED", 60),
+                                               ("SUCCEEDED", 61), ("PENDING", 3), ("FAILED", 1)]):
+            db.add(Task(id=f"q{i}", idempotency_key=f"q{i}", account_id=sale.id, type="GROUP_COMMENT",
+                        status=status, sending_started_at=now - timedelta(minutes=minutes), completed_at=now))
+        db.commit()
+        assert _query_account_quota_usage(db, sale, now)[:2] == (3, 2)
+    lanes = client.get("/api/leads/items").json()["sale_lanes"]
+    lane = next(row for row in lanes if row["account_id"] == "acc_sale_1")
+    assert (lane["comments_last_hour"], lane["comments_sent_today"]) == (3, 2)
+    assert "Giờ 3/150 · Ngày 2/500" in client.get("/leads").text

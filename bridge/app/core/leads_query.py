@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.api.templating import POST_STATUS_LABELS, humanize_task_error
 from app.catalog.adapter import CatalogAdapter
+from app.core.engine import QUOTA_COUNTED_STATUSES
 from app.core.models import (
     Account,
     ChannelType,
@@ -329,7 +330,20 @@ def compute_leads_summary_stats(
         if g.assigned_account_id and g.allow_comment:
             groups_by_account[g.assigned_account_id] = groups_by_account.get(g.assigned_account_id, 0) + 1
 
-    now_dt = utcnow()
+    # Mirror dispatch accounting, including unresolved sends and the UTC day boundary.
+    hour = now - timedelta(hours=1)
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    sent = func.coalesce(Task.sending_started_at, Task.completed_at, Task.created_at)
+    usage = {
+        aid: (hourly, daily)
+        for aid, hourly, daily in db.query(
+            Task.account_id, func.count().filter(sent >= hour), func.count().filter(sent >= day)
+        ).filter(
+            Task.type == TaskType.GROUP_COMMENT.value,
+            Task.status.in_(QUOTA_COUNTED_STATUSES),
+            sent >= min(hour, day),
+        ).group_by(Task.account_id)
+    }
     sale_lanes: list[dict[str, Any]] = []
     active_browsers_count = 0
     for acc in personal_accounts:
@@ -341,9 +355,10 @@ def compute_leads_summary_stats(
         if acc.last_action_at is not None and acc.min_action_gap_seconds:
             last_dt = _normalize_dt_utc(acc.last_action_at)
             if last_dt is not None:
-                elapsed = (now_dt - last_dt).total_seconds()
+                elapsed = (now - last_dt).total_seconds()
                 if elapsed < acc.min_action_gap_seconds:
                     gap_rem = max(0, int(acc.min_action_gap_seconds - elapsed))
+        hourly, daily = usage.get(acc.id, (0, 0))
         sale_lanes.append(
             {
                 "account": acc,
@@ -352,7 +367,9 @@ def compute_leads_summary_stats(
                 "group_mode": acc.group_mode,
                 "stop_flag": bool(acc.stop_flag),
                 "status": acc.status,
-                "comments_sent_today": int(acc.comments_sent_today or 0),
+                "comments_last_hour": hourly,
+                "max_comments_per_hour": acc.max_comments_per_hour,
+                "comments_sent_today": daily,
                 "max_comments_per_day": int(acc.max_comments_per_day or 0),
                 "browser_running": is_running,
                 "login_state": st.get("login_state", "NOT_LOGGED_IN"),
