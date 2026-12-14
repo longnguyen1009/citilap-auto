@@ -1048,6 +1048,122 @@ def _extract_quoted_laptop_prices_vnd(text: str) -> list[tuple[int, int]]:
     return out
 
 
+_MONEY = re.compile(
+    r"(?<!\d)(?:(\d{1,3}(?:[., ]\d{3})+|\d+)\s*(?:vnđ|vnd|đ|₫)(?!\w)"
+    r"|(\d{1,4})(?:[.,](\d{1,3}))?\s*(triệu|trieu|tr|củ|(?<=\d\d\d)k)(\d{1,2})?(?!\w)"
+    r"|(?<!\w)(\d{1,3}(?:[., ]\d{3}){2,}|\d{6,})(?!\w))",
+    re.I,
+)
+
+
+def _amounts(text: str) -> list[int]:
+    amounts = []
+    for full, major, decimal, unit, tail, bare in _MONEY.findall(text):
+        if full or bare:
+            amounts.append(int(re.sub(r"\D", "", full or bare)))
+        else:
+            scale = 1000 if unit.lower() == "k" else 1_000_000
+            amounts.append(int(major) * scale + int((decimal or tail).ljust(3, "0")) * (scale // 1000))
+    return amounts
+
+
+def _numbers(text: str) -> set[str]:
+    return set(re.findall(r"\d+(?:[.,]\d+)?", text.replace(",", ".")))
+
+
+def check_chat_evidence(
+    reply: str, claims: Any, refs: list[str], seen: dict[str, CatalogItem], adapter: CatalogAdapter,
+    installments: dict[str, dict[str, Any]], customer: str, old_quote: dict[str, Any],
+) -> str | None:
+    """Check model-declared spans against the exact rows shown to it. Never select a SKU or edit text."""
+    if not isinstance(claims, list) or len(claims) > 24:
+        return "BLOCKED_EVIDENCE:claims"
+    current = adapter.prepare_snapshot() if refs else None
+    if refs and (not current or adapter.is_stale()):
+        return "BLOCKED_CATALOG_STALE"
+    for code in refs:
+        row = current.items_by_sku.get(code) if current else None
+        if not row or row.version != seen[code].version:
+            return f"BLOCKED_CATALOG_CHANGED:{code}.version"
+
+    cursor = 0
+    cited: set[str] = set()
+    covered_amounts: list[int] = []
+    for claim in claims:
+        if not isinstance(claim, dict):
+            return "BLOCKED_EVIDENCE:claim"
+        text = claim.get("text")
+        if not isinstance(text, str) or not text.strip() or (start := reply.find(text, cursor)) < 0:
+            return "BLOCKED_EVIDENCE:text"
+        if _numbers(reply[cursor:start]):
+            return "BLOCKED_EVIDENCE:uncovered_number"
+        cursor = start + len(text)
+        prices = _amounts(text)
+        covered_amounts.extend(prices)
+        if "kind" in claim:
+            kind = claim["kind"]
+            if set(claim) != {"kind", "text"}:
+                return "BLOCKED_EVIDENCE:kind"
+            if kind == "non_claim" and not prices:
+                continue
+            if kind == "customer" and prices and set(prices) <= set(_amounts(customer)):
+                continue
+            if kind == "historical_quote" and prices == [old_quote.get("price_vnd")]:
+                continue
+            return "BLOCKED_EVIDENCE:context"
+
+        sku = claim.get("sku")
+        if not isinstance(sku, str) or sku not in refs:
+            return "BLOCKED_UNKNOWN_SKU"
+        item = seen[sku]
+        if claim.get("version") != item.version:
+            return f"BLOCKED_EVIDENCE:{sku}.version"
+        fields = claim.get("fields")
+        sources = {"model": item.model_name, "specs": item.specs_summary, "battery": item.battery_test,
+                   "warranty": item.warranty_note, "status": item.status,
+                   "price_vnd": item.price_vnd, "installment": installments.get(sku)}
+        if (not isinstance(fields, list) or not fields or len(fields) > len(sources)
+                or any(not isinstance(k, str) or not sources.get(k) for k in fields)):
+            return f"BLOCKED_EVIDENCE:{sku}.fields"
+        if "status" in fields and claim.get("status") != item.status:
+            return f"BLOCKED_EVIDENCE:{sku}.status"
+        if len(refs) > 1:
+            # Two configurations can share the same name and price. Require an unambiguous anchor.
+            unique_name = sum(seen[s].model_name.casefold() == item.model_name.casefold() for s in refs) == 1
+            anchors = [sku, item.model_name] if unique_name else [sku]
+            if not any(re.search(r"(?<!\w)" + re.escape(a) + r"(?!\w)", text, re.I) for a in anchors):
+                return f"BLOCKED_EVIDENCE:{sku}.model"
+        amounts: set[int] = set()
+        numbers: set[str] = set()
+        for key in fields:
+            if key == "price_vnd":
+                if item.status != "CON_HANG" or item.price_vnd not in prices:
+                    return f"BLOCKED_HALLUCINATED_PRICE:{sku}.price_vnd"
+                amounts.add(item.price_vnd)
+            elif key == "installment":
+                ref = installments[sku]
+                plan = next((p for p in ref["plans"] if p["months"] == claim.get("months")), None)
+                if not plan or item.status != "CON_HANG":
+                    return f"BLOCKED_EVIDENCE:{sku}.installment"
+                numbers.update((str(plan["months"]), str(ref["down_payment_pct"])))
+                amounts.update((ref["down_payment_vnd"], plan["monthly_vnd"], plan["total_payable_vnd"]))
+            elif key != "model":
+                numbers.update(_numbers(str(sources[key])))
+        if not set(prices) <= amounts:
+            return f"BLOCKED_HALLUCINATED_PRICE:{sku}.price_vnd"
+        # Digits in a SKU or a model name are not evidence of a capacity or clock speed.
+        detail = _MONEY.sub(" ", text)
+        if not _numbers(detail) <= numbers | _numbers(sku) | (_numbers(item.model_name) if "model" in fields else set()):
+            return f"BLOCKED_EVIDENCE:{sku}.specs"
+        quantities = re.findall(r"(\d+(?:[.,]\d+)?)\s*(?:[gmt]b|[mg]?hz|wh|mah)\b", detail, re.I)
+        if not {q.replace(",", ".") for q in quantities} <= numbers:
+            return f"BLOCKED_EVIDENCE:{sku}.specs"
+        cited.add(sku)
+    if set(refs) != cited or _numbers(reply[cursor:]) or covered_amounts != _amounts(reply):
+        return "BLOCKED_EVIDENCE:missing_claim"
+    return None
+
+
 def validate_autonomous_chat_reply(
     *,
     reply_text: str,
@@ -1058,12 +1174,11 @@ def validate_autonomous_chat_reply(
     max_length: int = 1500,
 ) -> GuardrailRenderResult:
     """
-    Post-LLM Truth Guardrail for autonomous natural AI replies in 1-on-1 Inbox chat:
+    Legacy check for Group proposals. Inbox checks versioned spans with check_chat_evidence.
     - Rejects empty replies or forbidden marketing claims (`validate_manual_comment_edit`).
     - Allows verified `CON_HANG` laptop prices, customer-stated budget amounts from
       `customer_context_text`, exact arithmetic differences (e.g. `28.16tr - 25tr = 3.16tr`),
       and small auxiliary figures (< `min_laptop_threshold`, e.g. installment/deposit amounts).
-    - Auto-links any additional `CON_HANG` SKU whose exact `price_vnd` is cited in `reply_text`.
     - Strictly blocks any unverified/hallucinated laptop selling price (`BLOCKED_HALLUCINATED_PRICE`).
     """
     clean_ok, clean_or_err = validate_manual_comment_edit(reply_text, max_length=max_length)
@@ -1175,17 +1290,6 @@ def validate_autonomous_chat_reply(
 
     for q_price, tol in quoted_prices:
         if any(abs(q_price - vp) <= tol for vp in verified_prices):
-            continue
-        # Auto-link an additional CON_HANG SKU if AI quoted its exact price from live stock
-        matched_other = next(
-            (it for it in sellable_all if abs(q_price - int(it.price_vnd)) <= min(tol, 150_000)),
-            None,
-        )
-        if matched_other is not None:
-            if matched_other.sku not in snapshot_map:
-                verified_items.append(matched_other)
-                snapshot_map[matched_other.sku] = matched_other.commercial_fingerprint()
-                verified_prices.append(int(matched_other.price_vnd))
             continue
         if (q_price, tol) not in sale_prices and q_price < min_laptop_threshold:
             continue

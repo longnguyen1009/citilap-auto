@@ -134,7 +134,11 @@ def test_multi_turn_autonomous_thinking_and_self_updating_living_context(
             payload = {
                 "deep_thinking": "Khách nhắm Y7000 2024 dù tầm tiền ban đầu 25tr -> giải thích lợi ích RTX 4060 kèm phương án 2 trong tầm tiền.",
                 "updated_customer_context": turn1_ctx,
-                "reply_text": "Dạ em gửi anh Long cả 2 lựa chọn để anh dễ chọn: phương án 1 Y7000 2024 (28.160.000đ) cao hơn ngân sách, trong khi phương án 2 Y7000P 2022 (20.510.000đ) phù hợp hơn ạ!",
+                "decision": "reply",
+                "reply_text": "Dạ em gửi anh Long cả hai lựa chọn, Legion 5 2024 Y7000 (28.160.000đ) cao hơn ngân sách, trong khi Legion 5 2022 Y7000P (20.510.000đ) phù hợp hơn ạ!",
+                "claims": [{"sku": sku, "version": adapter.get_snapshot().items_by_sku[sku].version,
+                            "text": text, "fields": ["model", "price_vnd"]} for sku, text in (
+                                ("2360", "Legion 5 2024 Y7000 (28.160.000đ)"), ("2136", "Legion 5 2022 Y7000P (20.510.000đ)"))],
                 "referenced_skus": ["2360", "2136"],
                 "need_handoff": False,
                 "handoff_reason": None,
@@ -143,6 +147,9 @@ def test_multi_turn_autonomous_thinking_and_self_updating_living_context(
             payload = {
                 "deep_thinking": "Khách quay lại nhắn rất ngắn nhưng nhờ ngữ cảnh sống mình hiểu ngay phương án 1 là SKU 2360 ship Hải Phòng.",
                 "updated_customer_context": turn2_ctx,
+                "claims": [{"sku": "2360", "version": adapter.get_snapshot().items_by_sku["2360"].version,
+                            "text": "Legion 5 2024 Y7000", "fields": ["model"]}, {"kind": "non_claim", "text": "phương án 1"}],
+                "decision": "reply",
                 "reply_text": "Dạ vâng anh Long! Em kiểm tra lại chiếc Legion 5 2024 Y7000 (phương án 1) cho anh giá cao hơn mức anh dự tính. Em sẽ quay video test kỹ trước khi ship COD đồng kiểm về Hải Phòng nhé ạ!",
                 "referenced_skus": ["2360"],
                 "need_handoff": False,
@@ -240,9 +247,10 @@ def test_multi_turn_autonomous_thinking_and_self_updating_living_context(
     r1 = orch.run_account_tick(db_session, account_id=acc.id)
     assert r1["ok"] is True, str(r1)
 
-    # Turn 1 received deep brain context (>5000 chars) and NO regex steering field
+    # Turn 1 uses lean per-customer payload (no bloated second_brain_context or regex steering field)
     assert "detected_customer_budget_vnd" not in captured_payloads[0]
-    assert len(captured_payloads[0]["second_brain_context"]) > 5000
+    assert "second_brain_context" not in captured_payloads[0]
+    assert "catalog_con_hang" not in captured_payloads[0]
 
     # CustomerProfile holds owner note + full self-authored AI living context (>650 chars) + deep_thinking
     prof_after_t1 = get_customer_profile_context(db_session, conv.id)
@@ -292,11 +300,11 @@ def test_multi_turn_autonomous_thinking_and_self_updating_living_context(
     r2 = orch.run_account_tick(db_session, account_id=acc.id)
     assert r2["ok"] is True, str(r2)
 
-    # Turn 2 received the FULL living_conversation_context (not clipped at 600 chars!)
+    # Turn 2 received the FULL living_conversation_context (not clipped at 600 chars) WITHOUT duplicating it inside chronological_transcript
     living_ctx_in_t2 = captured_payloads[1]["customer_memory"]["living_conversation_context"]
     assert "Hướng mở lượt sau: Nhấn mạnh mở hộp đồng kiểm Hải Phòng" in living_ctx_in_t2
     transcript_str_t2 = "\n".join(captured_payloads[1]["chronological_transcript"])
-    assert "Hướng mở lượt sau: Nhấn mạnh mở hộp đồng kiểm Hải Phòng" in transcript_str_t2
+    assert "Hướng mở lượt sau: Nhấn mạnh mở hộp đồng kiểm Hải Phòng" not in transcript_str_t2
 
     # Turn 2 evolved living context into Turn 2's updated_customer_context while still keeping owner note
     prof_after_t2 = get_customer_profile_context(db_session, conv.id)
@@ -324,7 +332,11 @@ def test_messenger_ai_consultant_uses_autonomous_brain_and_updates_context(
                                 {
                                     "deep_thinking": "Khách hỏi ThinkPad X1 sắp về nên báo đúng thông số SAP_VE để giữ khách.",
                                     "updated_customer_context": "Khách quan tâm ThinkPad X1 Carbon Gen 11 (SAP_VE SKU 3100).",
+                                    "decision": "reply",
                                     "reply_text": "Dạ mẫu ThinkPad X1 Carbon Gen 11 bên em đang về lô mới, em sẽ xác nhận lại giá khi có hàng ạ!",
+                                    "claims": [{"sku": "3100", "version": adapter.get_snapshot().items_by_sku["3100"].version,
+                                                "text": "ThinkPad X1 Carbon Gen 11 bên em đang về", "fields": ["model", "status"],
+                                                "status": "SAP_VE"}],
                                     "referenced_skus": ["3100"],
                                     "need_handoff": False,
                                     "handoff_reason": None,
@@ -376,13 +388,15 @@ def test_messenger_ai_consultant_uses_autonomous_brain_and_updates_context(
     assert "ThinkPad X1 Carbon Gen 11 bên em đang về" in res["rendered_text"]
 
     prof_txt = get_customer_profile_context(db_session, conv.id)
+    assert "Chưa gửi" in prof_txt
+    assert not get_customer_profile_context(db_session, conv.id, include_activity=False)
     assert "Khách quan tâm ThinkPad X1 Carbon Gen 11 (SAP_VE SKU 3100)." in prof_txt
     assert "báo đúng thông số SAP_VE để giữ khách" in prof_txt
 
 @pytest.mark.parametrize(
     ("request_text", "reply", "skus", "route"),
     [
-        ("Y7000 2024", "Anh muốn so với Y7000P 2022 không?", ["2360", "2136"], "auto"),
+        ("Y7000 2024", "Anh muốn so Legion 5 2024 Y7000 với Legion 5 2022 Y7000P không?", ["2360", "2136"], "auto"),
         ("Chốt phương án 1", "", [], "handoff"),
         ("Shop có X1 Carbon Gen 11 sắp về ko?", "Em xác nhận khi hàng về nhé", ["3100"], "auto"),
         ("Tầm 25tr thích Y7000 2024", "Y7000 2024 giá 28.160.000đ", ["2360"], "draft"),
@@ -396,7 +410,10 @@ def test_v35_provider_routing(db_session, tmp_path, monkeypatch, request_text, r
     monkeypatch.setattr(settings, "ai_provider_mode", "direct_9router")
     monkeypatch.setattr(settings, "ninerouter_api_key", "nr_test_key")
     monkeypatch.setattr(settings, "ninerouter_select_model", "citilap-pool")
-    data = json.dumps({"reply_text": reply, "referenced_skus": skus, "draft_only": route == "draft",
+    items = adapter.get_snapshot().items_by_sku
+    claims = [{"sku": s, "version": items[s].version, "text": items[s].model_name if len(skus) > 1 else reply,
+               "fields": ["model", "price_vnd"] if "đ" in reply else ["model"]} for s in skus if s in items]
+    data = json.dumps({"decision": route if route in ("draft", "handoff") else "reply", "reply_text": reply, "claims": claims, "referenced_skus": skus, "draft_only": route == "draft",
                        "need_handoff": route == "handoff"})
 
     def provider(req):

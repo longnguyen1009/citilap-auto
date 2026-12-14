@@ -185,7 +185,6 @@ _META_SAFE_RETRY_CODES = frozenset({613, 1200})
 _CLOCK_SAMPLES = 5
 _CLOCK_WARN_S = 300.0
 _LATE_REPLY_S = 3600.0
-_LATE_MAX_S = 7 * 86400.0
 _AUTO_REPLY_EARLY_S = 2.0
 _AUTO_REPLY_WINDOW_S = 10.0
 
@@ -262,7 +261,7 @@ def is_meta_event_late(event_timestamp_ms: Any, *, received_at: float | None = N
         return False
     cur = time.time() if received_at is None else float(received_at)
     age = cur - META_CLOCK.offset() - sent_at
-    return _LATE_REPLY_S < age < _LATE_MAX_S
+    return age > _LATE_REPLY_S
 
 
 def is_channel_auto_reply(staff_ts: float, customer_timestamps: list[float]) -> bool:
@@ -1531,7 +1530,9 @@ def _apply_external_meta_takeover(
         mark_conversation_read,
         record_human_yield_window,
     )
+    from app.autosale.smart_delay import cancel_inbound_message_batch
 
+    cancel_inbound_message_batch(db, conversation_id=conv.id)
     yield_min = get_account_yield_minutes(db, conv.account_id)
     transitioned = False
     if yield_min < 0:
@@ -1610,6 +1611,7 @@ def sync_meta_page_conversations_to_inbox(
     all_conv_rows: list[dict[str, Any]] = []
     after_cursor: str | None = None
     last_cursor_used: str | None = None
+    partial_read = False
     for page_idx in range(safe_pages):
         q_params: dict[str, Any] = {
             "platform": "messenger",
@@ -1625,6 +1627,7 @@ def sync_meta_page_conversations_to_inbox(
         if res.get("error"):
             if page_idx == 0:
                 return {"ok": False, "error": _explain_meta_error(res)}
+            partial_read = True
             break
         page_rows = [r for r in (res.get("data") or []) if isinstance(r, dict)]
         if not page_rows:
@@ -1717,14 +1720,13 @@ def sync_meta_page_conversations_to_inbox(
         if all_ts_valid and len(prepared_msgs) > 1:
             prepared_msgs.sort(key=lambda item: (item[1], item[0]))
 
-        saw_batch_attachment_or_sale = False
         for _orig_idx, msg_ts, ts_ok, m_obj in prepared_msgs:
             if cutoff_utc is not None and ts_ok and msg_ts < cutoff_utc:
                 continue
             mid = str(m_obj.get("id") or "").strip()
             raw_caption = str(m_obj.get("message") or "").strip()
             norm_atts = _normalize_graph_message_attachments(m_obj)
-            text, has_text_caption, has_attachments = _format_meta_message_content(
+            text, has_text_caption, _has_attachments = _format_meta_message_content(
                 {
                     "text": raw_caption,
                     "attachments": norm_atts,
@@ -1763,12 +1765,12 @@ def sync_meta_page_conversations_to_inbox(
                 if _apply_external_meta_takeover(db, conv, source_reason="external Meta polling takeover"):
                     human_takeovers += 1
                 latest_customer_text_by_conv.pop(conv.id, None)
-                saw_batch_attachment_or_sale = True
 
             if exists is None:
                 db.add(
                     Message(
-                        id=f"msg_meta_{uuid.uuid4().hex[:10]}",
+                        # Graph timestamps can tie. Preserve import order in the secondary sort key.
+                        id=f"msg_meta_{time.time_ns()}_{uuid.uuid4().hex[:10]}",
                         conversation_id=conv.id,
                         channel_type=ChannelType.FANPAGE.value,
                         account_id=acc_id,
@@ -1784,12 +1786,11 @@ def sync_meta_page_conversations_to_inbox(
                 touched_convs.add(conv.id)
                 if not is_self:
                     mark_conversation_unread(db, conv.id, increment=True, commit=False)
-                    if has_attachments:
-                        # Newer customer attachment -> do not auto-answer an older text from earlier in the batch
+                    if not has_text_caption or not ts_ok or is_meta_event_late(msg_ts.timestamp() * 1000):
+                        # Older messages and files without captions supersede preceding text.
                         latest_customer_text_by_conv.pop(conv.id, None)
-                        saw_batch_attachment_or_sale = True
                     elif has_text_caption:
-                        latest_customer_text_by_conv[conv.id] = raw_caption
+                        latest_customer_text_by_conv[conv.id] = text
                     if has_text_caption:
                         capture_customer_phones_from_text(
                             db,
@@ -1801,11 +1802,11 @@ def sync_meta_page_conversations_to_inbox(
                             account_id=acc_id,
                             commit=False,
                         )
-            elif is_self:
-                # Already-known outgoing message chronologically after an earlier customer text -> do not reply to older text
+            else:
+                # A known newer message also supersedes a newly imported older message with identical text.
                 latest_customer_text_by_conv.pop(conv.id, None)
 
-        if not all_ts_valid and saw_batch_attachment_or_sale:
+        if not all_ts_valid:
             latest_customer_text_by_conv.pop(conv.id, None)
 
     if only_thread is None:
@@ -1819,7 +1820,7 @@ def sync_meta_page_conversations_to_inbox(
         try:
             # A trial attaches its recipient and expiry guards before making the task visible.
             result = trigger_ai_for_inbound_conversation(
-                db, conversation_id=cid, customer_text=cust_txt, commit=only_thread is None,
+                db, conversation_id=cid, customer_text=cust_txt, commit=only_thread is None, trial=only_thread is not None,
             )
             if only_thread is not None and result.get("action") == "AI_AUTO_TASK_QUEUED":
                 queued = result["task_id"]
@@ -1828,6 +1829,7 @@ def sync_meta_page_conversations_to_inbox(
         except Exception:
             if only_thread is not None:
                 raise
+            db.rollback()
 
     if client is None and settings.chatwoot_api_access_token.strip():
         from app.transport.chatwoot import sync_single_conversation_to_chatwoot
@@ -1850,6 +1852,7 @@ def sync_meta_page_conversations_to_inbox(
         "connection_id": conn.id,
         "page_id": page_id,
         "imported_messages": imported,
+        "partial_read": partial_read,
         "human_takeovers": human_takeovers,
         **({"task_id": queued} if only_thread is not None else {}),
         "conversations_updated": len(touched_convs),
@@ -2367,10 +2370,14 @@ def ingest_meta_webhook_payload(
                 touched_conv_ids.add(conv.id)
                 if not is_echo:
                     mark_conversation_unread(db, conv.id, increment=True, commit=False)
-                    # Do NOT auto-trigger AI on image/attachment messages or genuine hours-late redeliveries
+                    # Require a dated event before considering new captions on media.
                     is_late_delivery = is_meta_event_late(event.get("timestamp"))
-                    if has_text_caption and not has_attachments and not is_late_delivery:
-                        latest_webhook_customer_text[conv.id] = raw_caption
+                    stamp = event.get("timestamp")
+                    dated = isinstance(stamp, (int, float)) and 0 < stamp <= (time.time() - META_CLOCK.offset() + 60) * 1000
+                    if has_text_caption and (not has_attachments or dated) and not is_late_delivery:
+                        latest_webhook_customer_text[conv.id] = text
+                    else:
+                        latest_webhook_customer_text.pop(conv.id, None)
                     if has_text_caption:
                         capture_customer_phones_from_text(
                             db,
@@ -2503,35 +2510,11 @@ def ingest_meta_webhook_payload(
 
     db.commit()
 
-    ai_auto_account_ids: set[str] = set()
     for cid, cust_txt in latest_webhook_customer_text.items():
         try:
-            ai_res = trigger_ai_for_inbound_conversation(db, conversation_id=cid, customer_text=cust_txt, commit=True)
-            if ai_res.get("action") == "AI_AUTO_TASK_QUEUED":
-                c_ai = db.get(Conversation, cid)
-                if c_ai is not None:
-                    ai_auto_account_ids.add(c_ai.account_id)
+            trigger_ai_for_inbound_conversation(db, conversation_id=cid, customer_text=cust_txt, commit=True)
         except Exception:
-            pass
-
-    if client is None and ai_auto_account_ids and settings.ai_provider_mode != "heuristic_fallback":
-        import threading
-        import app.db as db_mod
-        from app.core.worker import worker_manager
-
-        def _dispatch_ai_replies(acc_ids: list[str]) -> None:
-            for aid in acc_ids:
-                try:
-                    with db_mod.SessionLocal() as s_bg:
-                        worker_manager.orchestrator.run_account_tick(s_bg, account_id=aid)
-                except Exception:
-                    pass
-
-        threading.Thread(
-            target=_dispatch_ai_replies,
-            args=(list(ai_auto_account_ids),),
-            daemon=True,
-        ).start()
+            db.rollback()
 
     if client is None and touched_conv_ids and settings.chatwoot_api_access_token.strip():
         from app.transport.chatwoot import sync_single_conversation_to_chatwoot

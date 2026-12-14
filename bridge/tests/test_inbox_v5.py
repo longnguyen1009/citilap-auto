@@ -1,4 +1,5 @@
 """Offline acceptance checks for the sales controls."""
+import json
 from datetime import timedelta
 
 import pytest
@@ -72,6 +73,13 @@ def test_pilot_requires_versions_latest_customer_and_stock(db_session):
     assert dispatch_block(db, task, conv) is None
     task.payload_json = '{"text":"test","customer_text":"Khác"}'
     assert dispatch_block(db, task, conv) == "INBOX_V5_CONTEXT"
+    batch = {"text": "test", "last_customer_message_id": "m", "customer_text": "Shop ơi\nCòn máy không?"}
+    task.payload_json = json.dumps(batch)
+    assert dispatch_block(db, task, conv) is None
+    for mismatch in ({"last_customer_message_id": "older"}, {"customer_text": "Khác"}, {"external_thread_id": "other"}):
+        task.payload_json = json.dumps({**batch, **mismatch})
+        assert dispatch_block(db, task, conv) == "INBOX_V5_CONTEXT"
+    task.payload_json = json.dumps(batch)
     task.idempotency_key = "followup:abc"
     assert dispatch_block(db, task, conv) == "INBOX_V5_FOLLOWUP"
 

@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import json
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from math import ceil
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -59,16 +61,20 @@ class AITokenUsageSummary:
     missing_usage_count: int
     non_billable_count: int
     usage_complete: bool
+    cached_tokens_known: int = 0
+    cache_reported_tokens_in: int = 0
 
 
 def summarize_ai_token_usage(logs: list[AuditLog]) -> AITokenUsageSummary:
     """
-    Aggregate known AI tokens and completeness from `WORKFLOW_*` audit entries ONLY.
+    Aggregate known AI tokens (including prompt-cache hits) and completeness from `WORKFLOW_*` audit entries ONLY.
     Non-AI operational audit rows (which leave tokens_in/out as NULL or legacy 0) are excluded
     from `missing_usage_count` so they never falsely mark AI usage as incomplete.
     """
     tokens_in_known = 0
     tokens_out_known = 0
+    cached_tokens_known = 0
+    cache_reported_tokens_in = 0
     workflow_runs_total = 0
     known_usage_count = 0
     missing_usage_count = 0
@@ -96,6 +102,17 @@ def summarize_ai_token_usage(logs: list[AuditLog]) -> AITokenUsageSummary:
         if usage_status == "non_billable":
             non_billable_count += 1
             continue
+
+        raw_cached = (
+            details["known_cached_tokens"]
+            if "known_cached_tokens" in details
+            else details.get("cached_tokens")
+        )
+        t_cached = _parse_non_negative_int(raw_cached)
+        reported = _parse_non_negative_int(details.get("cache_reported_tokens_in", details.get("tokens_in")))
+        if t_cached is not None and reported is not None and t_cached <= reported:
+            cached_tokens_known += t_cached
+            cache_reported_tokens_in += reported
 
         if usage_status == "known" and usage_complete is not False:
             raw_in = (
@@ -136,6 +153,8 @@ def summarize_ai_token_usage(logs: list[AuditLog]) -> AITokenUsageSummary:
         missing_usage_count=missing_usage_count,
         non_billable_count=non_billable_count,
         usage_complete=(missing_usage_count == 0),
+        cached_tokens_known=cached_tokens_known,
+        cache_reported_tokens_in=cache_reported_tokens_in,
     )
 
 
@@ -162,6 +181,86 @@ class BusinessKPIReport:
     ai_usage_non_billable_count: int = 0
     ai_usage_complete: bool = True
     ai_cost_is_reference_estimate: bool = True
+    cached_tokens_total: int = 0
+    prompt_cache_hit_rate_pct: float | None = None
+    chat_performance: dict[str, Any] = field(default_factory=dict)
+
+
+def _percentiles(values: list[int]) -> dict[str, int]:
+    values.sort()
+    return {"n": len(values), "p50": values[ceil(len(values) / 2) - 1], "p95": values[ceil(len(values) * .95) - 1]}
+
+
+def _delivery_times(session: Session, report: dict[str, Any]) -> None:
+    def epoch(ts):
+        return (ts if ts.tzinfo else ts.replace(tzinfo=UTC)).timestamp()
+
+    samples: dict[tuple[str, str], list[int]] = {}
+    tasks = session.query(Task.payload_json, Task.created_at, Task.status).filter(
+        Task.origin == "AI", Task.type == "MESSENGER_SEND", Task.payload_json.contains('"_decision_at"'))
+    for task in tasks:
+        try:
+            data = json.loads(task.payload_json)
+            decided = epoch(datetime.fromisoformat(data["_decision_at"]))
+            start = epoch(datetime.fromisoformat(data["_inbound_at"]))
+            receipt = epoch(datetime.fromisoformat(data["_receipt_at"])) if data.get("_receipt_at") else None
+        except (TypeError, KeyError, ValueError, OverflowError):
+            continue
+        group = "tools" if data.get("_used_tools") else "direct"
+        times = {"inbound_to_decision_ms": decided}
+        if data.get("batched_message_ids"):
+            times["last_message_to_flush_ms"] = epoch(task.created_at)
+        if task.status == "SUCCEEDED" and receipt is not None:
+            times["inbound_to_receipt_ms"] = receipt
+        for key, end in times.items():
+            if end >= start:
+                samples.setdefault((group, key), []).append(round((end - start) * 1000))
+    for (group, key), values in samples.items():
+        report.setdefault(group, {})[key] = _percentiles(values)
+
+
+def chat_performance(logs: list[AuditLog]) -> dict[str, Any]:
+    groups: dict[str, list[tuple[AuditLog, list[dict[str, Any]]]]] = {}
+    for log in logs:
+        if log.action != "WORKFLOW_CHAT_AUTONOMOUS":
+            continue
+        try:
+            attempts = json.loads(log.details_json or "{}")["attempts"]
+        except (ValueError, TypeError, KeyError):
+            continue
+        if not isinstance(attempts, list) or not all(isinstance(a, dict) for a in attempts):
+            continue
+        group = "tools" if any("tool_ms" in a or a.get("status") == "tool_calls" for a in attempts) else "direct"
+        groups.setdefault(group, []).append((log, attempts))
+
+    report = {}
+    for group, rows in groups.items():
+        usage = summarize_ai_token_usage([log for log, _ in rows])
+        calls = [a for _, attempts in rows for a in attempts]
+        metrics = {
+            "turns": len(rows), "tokens_in_known": usage.tokens_in_known, "tokens_out_known": usage.tokens_out_known,
+            "missing_usage": usage.missing_usage_count,
+            "cached_tokens": usage.cached_tokens_known if usage.cache_reported_tokens_in else None,
+            "http_429": sum(a.get("http_status") == 429 for a in calls),
+            "http_503": sum(a.get("http_status") == 503 for a in calls),
+            "timeouts": sum("timeout" in str(a.get("status")).lower() for a in calls),
+        }
+        for key in ("latency_ms", "queue_ms", "model_ms", "tool_ms", "rounds"):
+            values = []
+            for log, attempts in rows:
+                if key == "latency_ms":
+                    if log.latency_ms is not None:
+                        values.append(log.latency_ms)
+                elif key == "rounds":
+                    values.append(len({a["round"] for a in attempts if isinstance(a.get("round"), str)}))
+                else:
+                    samples = [n for a in attempts if (n := _parse_non_negative_int(a.get(key))) is not None]
+                    if samples:
+                        values.append(sum(samples))
+            if values:
+                metrics[key] = _percentiles(values)
+        report[group] = metrics
+    return report
 
 
 def compute_business_kpi_report(
@@ -207,6 +306,8 @@ def compute_business_kpi_report(
     won_count = sum(1 for c in convs if c.lead_outcome == "WON")
     lost_count = sum(1 for c in convs if c.lead_outcome == "LOST")
 
+    performance = chat_performance(logs)
+    _delivery_times(session, performance)
     usage_summary = summarize_ai_token_usage(logs)
     tokens_in = usage_summary.tokens_in_known
     tokens_out = usage_summary.tokens_out_known
@@ -249,6 +350,7 @@ def compute_business_kpi_report(
         unattributed_direct_leads=direct_qualified_convs,
         won_orders_count=won_count,
         lost_orders_count=lost_count,
+        chat_performance=performance,
         tokens_in_total=tokens_in,
         tokens_out_total=tokens_out,
         estimated_ai_cost_vnd=cost_vnd,
@@ -262,6 +364,11 @@ def compute_business_kpi_report(
         ai_usage_non_billable_count=usage_summary.non_billable_count,
         ai_usage_complete=usage_summary.usage_complete,
         ai_cost_is_reference_estimate=True,
+        cached_tokens_total=usage_summary.cached_tokens_known,
+        prompt_cache_hit_rate_pct=(
+            round(usage_summary.cached_tokens_known / usage_summary.cache_reported_tokens_in * 100.0, 2)
+            if usage_summary.cache_reported_tokens_in else None
+        ),
     )
 
 
@@ -390,122 +497,93 @@ class MessengerAIConsultant:
         )
         from app.brain.customer_profiles import record_ai_consultation_thought
 
+        from app.config import settings
+
+        if (settings.ai_provider_mode in ("direct_9router", "cloud_ai")
+                and conv.handoff_state == HandoffState.AI_AUTO.value
+                and acc.messenger_mode == MessengerMode.AI_AUTO.value):
+            # DOM observation and extension ingestion can already have queued the same turn.
+            existing = session.query(Task.id).filter_by(idempotency_key=f"msg:{conv.id}:{conv.context_version}").first()
+            if existing:
+                return {"action": "AI_AUTO_ALREADY_QUEUED", "task_id": existing.id}
+            from app.core.models import InboundMessageBatch
+
+            batch = session.get(InboundMessageBatch, conv.id)
+            if batch and batch.status == "BUFFERING":
+                return {"action": "AI_AUTO_BATCH_BUFFERED", "task_id": None}
+
         recent_msgs = (
             session.query(Message)
-            .filter(Message.conversation_id == conv.id)
-            .order_by(Message.created_at.desc())
-            .limit(24)
+            .filter(Message.conversation_id == conv.id, Message.account_id == conv.account_id)
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(settings.ai_recent_messages_limit)
             .all()
         )
-        filtered_recent = [
-            m
-            for m in recent_msgs
-            if (m.content_text or "").strip() and not (m.content_text or "").startswith("[NHÁP ")
-        ]
-        history_turns = build_conversation_history_with_profile(session, conv.id, filtered_recent)
+        history_turns = build_conversation_history_with_profile(
+            session, conv.id, recent_msgs, include_profile=False
+        )
         customer_mem = build_living_customer_memory(session, conv)
-        if customer_mem.get("living_conversation_context"):
-            customer_mem["distilled_profile"] = str(customer_mem["living_conversation_context"])[:3600]
 
         ai_mode = str(getattr(self.ai, "mode", "") or "").strip()
         rendered_text = ""
         ref_skus: list[str] = []
         snap_map: dict[str, dict[str, Any]] = {}
+        pending_memory: dict[str, Any] = {}
 
         if ai_mode in ("direct_9router", "cloud_ai") and hasattr(self.ai, "execute_autonomous_chat_reply"):
             original_versions = (conv.context_version, conv.handoff_version)
-            ok_auto, auto_out, auto_info = self.ai.execute_autonomous_chat_reply(
-                session,
-                account_id=acc.id,
-                entity_id=conv.id,
-                persona_id=acc.persona_id or "sale_1",
-                customer_text=customer_text,
-                catalog_adapter=self.catalog_adapter,
-                conversation_history=history_turns,
-                customer_memory=customer_mem,
-            )
+            aid, persona = acc.id, acc.persona_id or "sale_1"
+            if session.info.get("ai_read_only"):
+                session.rollback()
+            try:
+                ok_auto, auto_out, auto_info = self.ai.execute_autonomous_chat_reply(
+                    session, account_id=aid, entity_id=conversation_id, persona_id=persona,
+                    customer_text=customer_text, catalog_adapter=self.catalog_adapter,
+                    conversation_history=history_turns, customer_memory=customer_mem,
+                )
+            except Exception as exc:
+                ok_auto, auto_out, auto_info = False, None, f"PROVIDER_EXCEPTION:{type(exc).__name__}"
+            from app.core.engine import is_stop_all_enabled
+
+            if is_stop_all_enabled(session, for_share=True):
+                return {"action": "SKIPPED_STOP_ALL", "task_id": None}
+            session.refresh(acc)
             session.refresh(conv, with_for_update=True)
-            if ((conv.context_version, conv.handoff_version) != original_versions
+            if (acc.status != "ACTIVE" or acc.stop_flag or acc.messenger_mode == MessengerMode.HUMAN_ONLY.value
+                    or conv.account_id != aid or conv.sync_state != SyncState.READY.value
+                    or (conv.context_version, conv.handoff_version) != original_versions
                     or conv.handoff_state in (HandoffState.HUMAN_ACTIVE.value, HandoffState.WAITING_HUMAN.value)):
                 return {"action": "STALE_CONTEXT", "task_id": None}
+            from app.autosale.inbox_pro import apply_chat_decision, chat_task_context, humanize_ai_failure_reason
+
             if not ok_auto or not auto_out:
-                try:
-                    record_ai_consultation_thought(
-                        session,
-                        conversation_id=conv.id,
-                        paused_reason=f"AI tạm dừng ({auto_info})",
-                        commit=False,
+                from app.core.realtime_bus import set_conversation_ai_activity
+
+                set_conversation_ai_activity(conv.id, phase="blocked", level="error",
+                                             label=humanize_ai_failure_reason(auto_info), detail=auto_info[:240])
+                session.commit()
+                return {"action": "AI_TURN_FAILED", "reason": auto_info, "task_id": None}
+
+            terminal = apply_chat_decision(session, conv, auto_out)
+            if terminal:
+                session.commit()
+                if terminal.startswith("AI_EXPLICIT_HANDOFF:"):
+                    notifier.send_alert(
+                        title=f"Cần Sale tiếp quản hội thoại ({acc.id})",
+                        body=f"Hội thoại `{conv.id}` đang chờ Sale. Xem lý do trong Hộp chat.",
                     )
-                except Exception:
-                    pass
-                conv.handoff_state = HandoffState.WAITING_HUMAN.value
-                conv.handoff_version = (conv.handoff_version or 0) + 1
-                session.commit()
-                return {"action": f"FAIL_CLOSED_TO_WAITING_HUMAN:{auto_info}", "task_id": None}
+                    return {"action": "HANDOFF_TO_WAITING_HUMAN", "reason": auto_out.get("reason"), "task_id": None}
+                return {"action": terminal, "task_id": None}
 
-            deep_thought = str(auto_out.get("deep_thinking") or auto_out.get("ai_thought_summary") or "").strip()
-            updated_ctx = str(auto_out.get("updated_customer_context") or "").strip()
-            all_thought_skus = list(
-                dict.fromkeys([*(auto_out.get("referenced_skus") or []), *(auto_out.get("sap_ve_skus") or [])])
-            )
-
-            if auto_out.get("need_handoff") is True:
-                if auto_out.get("opt_out"):
-                    from app.autosale.inbox_pro import record_customer_opt_out
-
-                    record_customer_opt_out(session, conv.id)
-                h_reason = str(auto_out.get("handoff_reason") or "").strip() or "AI đề xuất Sale trực tiếp hỗ trợ khách"
-                try:
-                    record_ai_consultation_thought(
-                        session,
-                        conversation_id=conv.id,
-                        thought_summary=deep_thought,
-                        updated_context=updated_ctx,
-                        referenced_skus=all_thought_skus,
-                        paused_reason=h_reason,
-                        commit=False,
-                    )
-                except Exception:
-                    pass
-                conv.handoff_state = HandoffState.WAITING_HUMAN.value
-                conv.handoff_version = (conv.handoff_version or 0) + 1
-                session.commit()
-                notifier.send_alert(
-                    title=f"Cần Sale Tiếp Quản Hội Thoại ({acc.id})",
-                    body=(
-                        f"Hội thoại `{conv.id}` chuyển sang `WAITING_HUMAN` "
-                        f"(lý do: `{h_reason}`).\nKhách nhắn: \"{customer_text}\""
-                    ),
-                )
-                return {
-                    "action": "HANDOFF_TO_WAITING_HUMAN",
-                    "reason": auto_out.get("handoff_reason"),
-                    "task_id": None,
-                }
-
-            if (auto_out.get("draft_only") and conv.handoff_state == HandoffState.AI_AUTO.value
-                    and acc.messenger_mode == MessengerMode.AI_AUTO.value):
-                from app.autosale.inbox_pro import hold_brain_draft
-
-                held = hold_brain_draft(session, conv, auto_out, *original_versions)
-                session.commit()
-                return {"action": "BRAIN_DRAFT_REVIEW" if held else "STALE_CONTEXT", "task_id": None}
-
+            pending_memory = chat_task_context(auto_out)
             rendered_text = str(auto_out["reply_text"])
             ref_skus = list(auto_out.get("referenced_skus") or [])
             snap_map = dict(auto_out.get("catalog_snapshot_map") or {})
-            try:
-                record_ai_consultation_thought(
-                    session,
-                    conversation_id=conv.id,
-                    thought_summary=deep_thought,
-                    updated_context=updated_ctx,
-                    referenced_skus=all_thought_skus,
-                    reply_preview=rendered_text[:160],
-                    commit=False,
-                )
-            except Exception:
-                pass
+            record_ai_consultation_thought(
+                session, conversation_id=conv.id, thought_summary=pending_memory["_ai_thought_summary"],
+                updated_context=pending_memory["_ai_updated_context"], referenced_skus=pending_memory["_ai_thought_skus"],
+                reply_preview=rendered_text[:160], preview_only=True, commit=False,
+            )
         else:
             # Fallback for heuristic_fallback / non-autonomous test orchestrators
             chat_tpls = get_allowed_template_ids(session, persona_id=acc.persona_id, task_type="chat")
@@ -576,6 +654,12 @@ class MessengerAIConsultant:
         ):
             cw_id = conv.chatwoot_conversation_id
             if cw_id is None or cw_id <= 0:
+                if ai_mode in ("direct_9router", "cloud_ai"):
+                    from app.autosale.inbox_pro import save_conversation_ai_draft
+
+                    save_conversation_ai_draft(session, conv.id, draft_text=rendered_text,
+                                               context_version=conv.context_version, commit=True)
+                    return {"action": "AI_DRAFT_GENERATED", "draft_text": rendered_text, "task_id": None}
                 conv.handoff_state = HandoffState.WAITING_HUMAN.value
                 conv.handoff_version = (conv.handoff_version or 0) + 1
                 session.commit()
@@ -616,6 +700,8 @@ class MessengerAIConsultant:
                     "text": rendered_text,
                     "external_thread_id": conv.external_thread_id,
                     "dispatch_id": disp_id,
+                    "customer_text": customer_text,
+                    **pending_memory,
                 },
                 ensure_ascii=False,
             ),

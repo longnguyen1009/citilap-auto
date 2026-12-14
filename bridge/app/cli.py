@@ -86,6 +86,10 @@ def main(argv: list[str] | None = None) -> int:
     # Command 4: poc-check
     subparsers.add_parser("poc-check", help="Run offline PoC readiness verification suite")
 
+    shadow = subparsers.add_parser("sales-shadow", help="Preview one AI decision without creating a send task")
+    shadow.add_argument("purpose", choices=("stock", "followup", "group"))
+    shadow.add_argument("source_id", help="Conversation ID, follow-up schedule ID or shadow post ID")
+
     # Command 5: kpi-report
     subparsers.add_parser("kpi-report", help="Print business KPI and baseline comparison report")
 
@@ -242,6 +246,16 @@ def main(argv: list[str] | None = None) -> int:
             }
             print(json.dumps(report, indent=2, ensure_ascii=False))
             return 0 if report["ok"] else 1
+
+    if args.command == "sales-shadow":
+        import json
+        from app.api.state import catalog_adapter
+        from app.autosale.shadow import preview
+
+        with SessionLocal() as session:
+            result = preview(session, catalog_adapter, args.purpose, args.source_id)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result["ok"] else 1
 
     init_db()
 

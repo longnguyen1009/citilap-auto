@@ -1,6 +1,83 @@
-# Kiểm chứng Hộp chat V5.0 và Săn khách V4.5
+# Kiểm chứng Hộp chat đến bản thử V5.5 và Săn khách V4.5
 
 [Tiến độ dự án](55-citilap-auto-roadmap.md) · [Hộp chat](56-inbox-upgrade.md) · [Săn khách](hunting-v4-5.md)
+
+## V5.3–V5.5 · Kiểm tra cục bộ ngày 14/12/2026
+
+- PostgreSQL 16 riêng, 8 luồng, mỗi cấu hình chạy 1, 5, 10 và 50 hội thoại giả ở AI_DRAFT. Cả 8 ca qua, mỗi nháp đúng khách và không tạo Task. HTTP mô phỏng, số token giả lập, không có số liệu cache của nhà cung cấp. Kết quả dưới đây là một lần chạy trước khi thêm cache tệp kỹ năng. Không suy ra tốc độ model thật hoặc mức cải thiện.
+- Lô 50 có 25 lượt trực tiếp và 25 lượt tra kho. Thời gian dưới đây tính từ lúc bắt đầu gọi luồng tư vấn tới khi có quyết định, không phải thời gian gửi.
+
+| Cấu hình mô phỏng | Trực tiếp P50 / P95 | Tra kho P50 / P95 |
+| --- | --- | --- |
+| Một bí danh | 310 / 434 ms | 291 / 438 ms |
+| Hai bí danh | 359 / 1.957 ms | 377 / 1.825 ms |
+
+- Đã thử Group đến WON, LOST, khóa và hủy tác vụ, 100 hội thoại với kênh mô phỏng. Diễn tập Alembic trên schema thử mới tại `0009_retention_and_qa_coach` có 38 bảng. Dùng pg_dump định dạng custom, pg_restore sang DB riêng rồi nâng tới `0016_hunt_replies`, 45 bảng kể cả alembic_version. Đối chiếu tên bảng và cột với ORM không thấy thiếu. Chưa dùng dữ liệu shop, chưa kiểm chứng xung đột do schema shop có thể đã tạo thêm bảng.
+- Kiểm thử quyền ảnh dùng ảnh tổng hợp và HTTP mô phỏng. Chưa đánh giá đọc ảnh thật. Chưa bật cấu hình ảnh hoặc thử liên hệ khách. Bản chạy Studio giữ nguyên.
+
+## V5.2 · AI tự quyết định và học qua hội thoại ngày 14/12/2026
+
+**Studio cục bộ** đã nạp V5.2 lúc 21 giờ 47 ngày 14/12/2026, giờ Việt Nam. Hộp chat và API thẻ tư vấn trả HTTP 200. Đã kiểm tra mã giao diện, API duyệt bài học và 13 kỹ năng trong chỉ dẫn. Khi khởi động lại, bỏ qua quét bảy ngày, giữ đồng bộ tin mới. Không đổi quyền gửi. Không có tác vụ chờ hoặc đang gửi. Hai tin Messenger và năm bình luận Group cũ vẫn là `UNCERTAIN`.
+
+**Kiểm thử** · 101 tệp Python chia 9 nhóm, gồm bộ kiểm thử đồng thời với PostgreSQL 16 riêng. 958 ca và 21 kiểm thử con đạt, không bỏ qua. Ruff, Mypy cho Windows và Linux, cú pháp `app.js`, `hunt.js` và sáu bộ Node đạt. Còn cảnh báo Starlette TestClient dùng httpx.
+
+[Ca thử tự động](../bridge/tests/test_inbox_v52.py) dùng kho và khách giả, mô phỏng model và biên nhận. Khi thiếu nguồn, sai RAM hoặc đảo giá, model nhận lỗi để sửa. Sau lần sửa vẫn sai thì lượt đó không gửi. Đã thử hai máy trùng giá, số trong tên máy, giá trả góp khác kỳ, báo giá cũ và câu phủ định về pin. Khi thay tệp CSV giữa lúc soạn và gửi, cả trường hợp đổi RAM lẫn máy sắp về thành hết hàng đều bị giữ lại, hội thoại vẫn do AI phụ trách.
+
+- Cùng tin “ok”, thử quyết định trả lời, chờ, giữ nháp, bàn giao và ngừng liên hệ. Thiếu hoặc mâu thuẫn quyết định không cấp quyền gửi. Lỗi kỹ thuật không tự bàn giao trong luồng 9Router và Cloud AI.
+- Khi gửi thành công, AI có thể đề xuất bài học. Khi không có mã biên nhận và kết quả là `UNCERTAIN`, bài học không vào bộ nhớ Sale. Đã thử tra cứu theo hồ sơ Sale, thu hồi, chỉ dẫn riêng và [tin mới đến trong lúc Sale gửi](../bridge/tests/test_inbox_r1_status.py).
+- API trên PostgreSQL 16 riêng đã kiểm tra xác thực, CSRF, gợi ý, đặt lại và phiên bản cũ. Duyệt bài một lần, lần hai nhận HTTP 409. Sau thu hồi, gửi lại cùng bài không làm bài đó hoạt động trở lại.
+
+**9Router thật, model `citilap-pool`** · PostgreSQL riêng, khách và kho CSV giả. Sáu ca sau chạy trong quá trình phát triển. Thời gian tính từ lúc chuẩn bị ngữ cảnh đến khi nhận kết quả, không gồm gửi tin.
+
+| Tình huống | Kết quả quan sát | Thời gian |
+| --- | --- | ---: |
+| Sale nhận chụp ảnh, khách hỏi RAM QA-01 | Trả lời đúng 16 GB | 14,04 giây |
+| Ngân sách đổi còn dưới 11 triệu | Chọn QA-02 giá 10.300.000đ | 22,16 giây |
+| Nháp cũ viết đã gửi ảnh | Không xác nhận ảnh đã gửi | 11,58 giây |
+| So hai máy | Đúng cặp 16 GB và 12.800.000đ, 8 GB và 10.300.000đ | 27,57 giây |
+| Khách bảo chưa cần trả lời | AI chọn chờ | 6,66 giây |
+| Chưa có kết quả đo pin | Không hứa dùng được 10 tiếng, qua hai lượt model | 61,01 giây |
+
+**Thử trí nhớ riêng qua ba lượt 9Router** · Khách đầu đổi từ 15 xuống 11 triệu, đề nghị gọi là “chị” và chờ. AI chọn chờ và tự lưu thay đổi. Sau đó hai khách cùng hỏi “Dựa vào mức mình đã dặn, bên bạn có máy nào vừa không?”. Mỗi yêu cầu chỉ kèm một tin gần nhất và hồ sơ của chính khách đó. AI gọi khách đầu là “chị”, gợi ý Demo V14 giá 10.300.000đ. Với khách mới, AI hỏi lại ngân sách. Cả ba lượt không đề xuất bài học chung. Phần duyệt và sử dụng bài học đã thử bằng dữ liệu mô phỏng.
+
+Chín lượt thử qua 9Router không tạo tác vụ gửi. Chưa đo tải 50 khách với model thật, tỷ lệ Sale dùng nguyên văn hay mức cải thiện qua thời gian. Kiểm tra chỉ đối chiếu dữ liệu do AI dẫn nguồn. Việc hiểu câu phủ định, lời trích dẫn và ý nghĩa của thông số trong văn bản tự do vẫn phụ thuộc model.
+
+## V5.1 · Ngữ cảnh và trí nhớ ngày 14/12/2026
+
+- [30 hội thoại giả lập nhiều lượt](../bridge/tests/test_inbox_v51.py) được lưu trước khi sửa. Ban đầu cả 30 ca mất tin trước khi Sale sửa chỉ dẫn. Sau sửa, cả 30 ca giữ tin cũ, có đúng chỉ dẫn và tin mới, không kèm ghi chú riêng. Kiểm tra dữ liệu gửi cho model mô phỏng, chưa chấm chất lượng câu trả lời.
+- Kiểm tra thêm lịch sử gần, tra sâu và tóm tắt sau khi đặt lại, hai tin giống nhau, bản nháp bị bỏ, trạng thái chưa xác nhận gửi, sửa hồ sơ khi AI đang soạn và [bàn giao từ Group](../bridge/tests/test_hunting_journey.py). Chỉ mục của `sale_3` hiển thị đủ 13/13 kỹ năng. Đọc được nội dung theo từng mã.
+- API với PostgreSQL 16 riêng và AI mô phỏng đã kiểm tra xác thực quản trị, CSRF, từ chối phiên bản cũ bằng HTTP 409, tách ghi chú riêng và chỉ dẫn từng lượt, hủy nháp sau khi sửa hồ sơ và đặt lại trí nhớ. Qua bốn lần soạn, hai lần cuối giữ nguyên hồ sơ Sale vừa nhập và chỉ đưa vào ngữ cảnh một lần. Không tạo tác vụ gửi.
+- 100 tệp Python chia 9 nhóm, có bật bộ thử PostgreSQL 16 riêng. 932 ca và 21 kiểm thử con đạt, không bỏ qua. Ruff, Mypy trên Windows và với `--platform linux`, cú pháp `app.js`, `hunt.js` và sáu bộ Node đạt. Còn cảnh báo Starlette TestClient dùng httpx.
+
+**Thử 9Router thật với `citilap-pool`** trên PostgreSQL riêng. Ba khách và kho CSV đều là dữ liệu giả, độc lập với các lần thử khác. Chỉ soạn nháp, không tạo tác vụ gửi.
+
+| Tình huống | Kết quả quan sát | Thời gian |
+| --- | --- | ---: |
+| Sale nhận chụp ảnh QA-01, khách hỏi tiếp RAM | Trả lời đúng 16 GB, không ép chốt | 12,58 giây |
+| Khách đổi từ 15 triệu xuống dưới 11 triệu | Chọn QA-02 giá 10.300.000đ | 14,97 giây |
+| Nháp trước nói đã gửi ảnh nhưng chưa gửi | Không khẳng định ảnh đã gửi | 10,34 giây |
+
+**Studio cục bộ** đã nạp V5.1. Hộp chat, API thẻ tư vấn và tệp giao diện trả HTTP 200. Xác nhận mã giao diện trùng với bản đã kiểm tra. Bỏ qua quét lịch sử 7 ngày khi nạp lại, giữ đồng bộ tin mới và cấu hình lưu trên đĩa. Hàng đợi gửi trống. Hai lượt Messenger và năm bình luận Group cũ có kết quả chưa xác định vẫn giữ `UNCERTAIN`. Không gửi tin thử thật hoặc mở thêm quyền tự trả lời.
+
+Ba lần soạn chưa đo tải 50 khách thật hoặc tỷ lệ Sale dùng nguyên câu. Ba vấn đề về RAM, đảo giá và phủ định về pin được kiểm tra tiếp ở V5.2.
+
+## Kiểm tra đồng thời và hạn mức ngày 14/12/2026
+
+- GitHub xác nhận `main` đã chứa toàn bộ `codex/inbox-upgrade`. Các kiểm tra dưới đây áp dụng cho mã trong thư mục làm việc. Không mở rộng quyền gửi cho nhiều Sale.
+- 99 tệp chia 7 nhóm, 895 ca đạt. Sau khi thêm ca đọc phân trang, chạy lại toàn bộ nhóm liên quan, 127/127 đạt. Tổng cộng 896 ca riêng biệt và 21 kiểm thử con đạt, không bỏ qua. Ruff, Mypy trên Windows và với `--platform linux`, cú pháp `app.js` và `hunt.js` cùng sáu bộ Node đạt. Còn cảnh báo tương thích Starlette TestClient với httpx.
+- **9Router thật, khách và kho giả**. Lúc 23:55 ngày 13/12 cả hai model báo 503. Tác vụ đã hủy, không phát lại. Ngày 14/12 cả hai đường dẫn trả HTTP 200 và JSON hợp lệ. Hai hội thoại xử lý đồng thời trên PostgreSQL thử hoàn tất trong 16,03 giây, tính từ khi lô đến hạn. Chỉ chạy bước soạn, không gửi Messenger.
+
+| Bí danh | Kết quả kiểm tra | Thời gian AI | Token vào / ra qua hai lần gọi |
+| --- | --- | ---: | ---: |
+| `citilap-pool` | `get_product_details` trả đúng QA-01, 10.300.000đ, RAM 8 GB | 12,30 giây | 5.079 / 396 |
+| `cx/gpt-5.6-sol` | `search_catalog` trả đúng QA-02, 10.600.000đ, RAM 16 GB | 15,78 giây | 4.834 / 739 |
+
+9Router không báo số token được dùng lại. Chưa thể kết luận tỷ lệ tiết kiệm, hạn mức độc lập hoặc tốc độ phục vụ 50 khách thật. Danh sách chia model chỉ bật trong lần chạy thử. Cấu hình shop vẫn ưu tiên `citilap-pool`, dự phòng `cx/gpt-5.6-sol`.
+
+- [Tải giả lập](../bridge/tests/test_token_optimized_parallel_architecture.py) trên SQLite với 50 và 100 khách, [PostgreSQL 16](../bridge/tests/test_postgres_concurrency.py) với 100 khách. Mỗi khách nhận đúng một phản hồi riêng qua Meta mô phỏng, kể cả khi nhắn ba tin liên tiếp. AI mô phỏng chờ 120 ms, thời gian gom tin được mô phỏng. Đã kiểm tra khi có tin mới, Sale tiếp quản, bật STOP_ALL hoặc đổi quyền giữ tác vụ trong lúc AI đang soạn.
+- [Mất webhook](../bridge/tests/test_inbox_qa_polling.py) với 50 hội thoại, trang thứ ba trả 503. Hai lượt đọc lấy 16 rồi 34 tin mới, không tạo trùng tác vụ. Chatwoot chỉ đánh thức hàng đợi cho hội thoại tự trả lời. Đã kiểm tra thử soạn lại một lần sau quá tải, hủy khi Sale tiếp quản và giữ nguyên `UNCERTAIN` khi không có xác nhận gửi.
+- **Chạy thử tiến trình nền với PostgreSQL riêng**. Từ lúc đọc Meta mô phỏng đến khi có đủ 50 biên nhận giả lập mất 14,14 giây, gồm chờ gom tin 3 giây. Hai bí danh nhận 26 và 24 lượt, cao nhất 13 yêu cầu AI cùng lúc với trần 16. Đối chiếu 50 tin vào, 50 tin ra đúng người và 50 tác vụ thành công. Khởi động riêng bằng CLI, kiểm tra `/inbox`, `/settings`, `/system` đều trả HTTP 200 và tắt dịch vụ thử thành công.
+- [Hành trình bán hàng](../bridge/tests/test_hunting_journey.py) từ Group đến WON đã chạy lại với biên nhận mô phỏng. Chưa thử chốt đơn thật. PostgreSQL shop vẫn ở Alembic `0009_retention_and_qa_coach`. Kiểm thử di trú đến `0016_hunt_replies` dùng DB riêng.
 
 ## Kiểm tra chat qua 9Router ngày 13/12/2026
 

@@ -705,7 +705,7 @@ def _persona_seed_entries(today: str) -> list[tuple[str, str]]:
             f"---\nname: Sale 3 — Nhiệt tình, Đơn giản & Chốt đơn Sớm\nrole: Tư vấn rõ ràng, thân thiện, bám sát đúng mã khách cần để chốt hẹn nhanh\ncreated: {today}\n---\n\n"
             "## Giọng văn & Nhịp tư vấn\n"
             "- Xưng hô 'Dạ em - anh/chị', mở lời thân thiện nhiệt tình, đi thẳng vào đúng mã máy & giá niêm yết.\n"
-            "- Ngắn gọn 2–3 ý rõ ràng, luôn chốt cuối tin bằng lời mời gửi ảnh thật/video, ghé showroom hoặc Ship COD mở hộp đồng kiểm [[Quy-trinh-Ship-COD-Dong-kiem]].\n",
+            "- Ưu tiên điều khách đang hỏi, nhớ điều đã xác nhận và để ý thay đổi. Tự chọn khi nào nên hỏi thêm, mời xem máy, nhờ Sale hoặc để khách cân nhắc.\n",
         ),
         (
             "sale_4",

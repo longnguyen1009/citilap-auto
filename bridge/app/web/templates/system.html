@@ -123,18 +123,32 @@
         </div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">Chế độ AI đang chạy</div>
+        <div class="stat-label">Chế độ AI và giới hạn xử lý</div>
         <div class="stat-value" style="font-size: 16px;"><code>{{ ai_provider_mode }}</code></div>
-        <div class="stat-meta">Chính sách: <code>{{ policy_version }}</code></div>
+        <div class="stat-meta">
+          Tối đa <strong>{{ diagnostics.ai.parallel_conversations_max }}</strong> luồng ·
+          {% if ai_provider_mode == "direct_9router" %}
+            <strong>{{ diagnostics.ai.model_pool_slots_count }}</strong> model 9Router ·
+          {% endif %}
+          Gom tin trong <strong>{{ diagnostics.ai.smart_delay_seconds }} giây</strong> ·
+          Gửi kèm tối đa {{ diagnostics.ai.recent_messages_limit }} tin · {{ policy_version }}
+        </div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">Token AI đã ghi nhận</div>
+        <div class="stat-label">Token AI &amp; Prompt Cache</div>
         <div class="stat-value" style="font-size: 18px;">{{ "{:,}".format(ai_usage.tokens_in_known) }} in / {{ "{:,}".format(ai_usage.tokens_out_known) }} out</div>
         <div class="stat-meta">
-          {% if ai_usage.missing_usage_count > 0 %}
-            Thiếu usage ở {{ ai_usage.missing_usage_count }} lượt AI (chưa đủ tính chi phí)
+          {% if ai_usage.cache_reported_tokens_in %}
+            Cache dùng lại <strong>{{ "{:,}".format(ai_usage.cached_tokens_known) }}</strong> trên
+            {{ "{:,}".format(ai_usage.cache_reported_tokens_in) }} token có số liệu
+            ({{ "{:.1f}%".format(ai_usage.cached_tokens_known / ai_usage.cache_reported_tokens_in * 100.0) }}) ·
           {% else %}
-            Đủ dữ liệu ghi nhận token
+            Chưa có số liệu cache ·
+          {% endif %}
+          {% if ai_usage.missing_usage_count > 0 %}
+            Thiếu số liệu ở {{ ai_usage.missing_usage_count }} lượt AI
+          {% else %}
+            Đã ghi nhận token đầu vào và đầu ra
           {% endif %}
         </div>
       </div>

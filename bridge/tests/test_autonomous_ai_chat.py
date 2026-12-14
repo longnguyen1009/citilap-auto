@@ -76,6 +76,7 @@ def test_autonomous_chat_sends_unfiltered_catalog_and_dispatches_natural_reply(
                         "message": {
                             "content": json.dumps(
                                 {
+                                    "decision": "reply",
                                     "reply_text": (
                                         "Dạ sẵn hàng anh ơi! Em còn Legion 5 2024 Y7000 "
                                         "(i7-13650HX / RAM 24GB / SSD 512GB / RTX 4060 / 144Hz) "
@@ -83,6 +84,9 @@ def test_autonomous_chat_sends_unfiltered_catalog_and_dispatches_natural_reply(
                                         "hoặc ghé showroom test trực tiếp nhé!"
                                     ),
                                     "referenced_skus": ["2360"],
+                                    "claims": [{"text": "Legion 5 2024 Y7000 (i7-13650HX / RAM 24GB / SSD 512GB / RTX 4060 / 144Hz) giá 28.160.000đ",
+                                                "sku": "2360", "version": adapter.get_snapshot().items_by_sku["2360"].version,
+                                                "fields": ["model", "specs", "price_vnd", "status"], "status": "CON_HANG"}],
                                     "need_handoff": False,
                                     "handoff_reason": None,
                                 },
@@ -173,20 +177,19 @@ def test_autonomous_chat_sends_unfiltered_catalog_and_dispatches_natural_reply(
 
         assert not sent_texts
         assert task.error_message == "BRAIN_DRAFT_REVIEW", res
-        assert conv.handoff_state == HandoffState.WAITING_HUMAN.value
+        assert conv.handoff_state == HandoffState.AI_AUTO.value
         draft = db_session.query(ConversationInboxState).filter_by(conversation_id=conv.id).one()
         assert "28.160.000đ" in draft.ai_draft_text
         return
     assert res["ok"] is True, (res, task.error_message)
     assert res["action"] == "EXECUTED_CONNECTOR_REPLY"
 
-    # Full unfiltered distinct catalog was passed to 9Router (all 4 items, no keyword pre-filter!)
+    # Small local catalogs fit inline. All sellable SKUs remain visible without keyword filtering.
     assert len(captured_payloads) == 1
-    assert captured_payloads[0]["catalog_con_hang_total"] == 4
-    assert all(item["catalog_image_count"] == 0 for item in captured_payloads[0]["catalog_con_hang"])
-    sent_skus = {item["sku"] for item in captured_payloads[0]["catalog_con_hang"]}
-    assert sent_skus == {"1972", "2332", "2360", "2275"}
-    assert "Sale 3" in captured_payloads[0]["second_brain_context"]
+    inline = captured_payloads[0]["catalog"]
+    assert {item["sku"] for item in inline} == {"1972", "2332", "2360", "2275"}
+    assert all(item["catalog_image_count"] == 0 for item in inline)
+    assert "second_brain_context" not in captured_payloads[0]
 
     # Natural 9Router reply went directly to customer without rigid template wrapping
     assert len(sent_texts) == 1
@@ -273,7 +276,7 @@ def test_autonomous_truth_guardrail_blocks_hallucinated_price_and_allows_no_sku_
             "(nhỉnh hơn tầm 3.160.000đ nhưng có trả góp 0% rất nhẹ). Hoặc gọn trong tầm 25tr em có "
             "Legion 5 2022 Y7000P giá 20.510.000đ ạ!"
         ),
-        referenced_skus=["2360"],
+        referenced_skus=["2360", "2136"],
         catalog_adapter=adapter,
         customer_context_text="tầm 25tr nhé, m thích mã Y7000 2024",
     )
@@ -312,6 +315,7 @@ def test_autonomous_self_correction_retry_and_ai_auto_retention_on_error(
             # First turn returns empty reply_text -> triggers 1 automatic self-correction turn
             content = json.dumps(
                 {
+                    "decision": "reply",
                     "reply_text": "",
                     "referenced_skus": ["2360"],
                     "need_handoff": False,
@@ -321,7 +325,10 @@ def test_autonomous_self_correction_retry_and_ai_auto_retention_on_error(
         else:
             content = json.dumps(
                 {
+                    "decision": "reply",
                     "reply_text": "Dạ em gửi lại thông tin mẫu Legion 5 2024 Y7000 giá 28.160.000đ, cao hơn mức anh dự tính ạ!",
+                    "claims": [{"text": "Legion 5 2024 Y7000 giá 28.160.000đ", "sku": "2360",
+                                "version": adapter.get_snapshot().items_by_sku["2360"].version, "fields": ["model", "price_vnd"]}],
                     "referenced_skus": ["2360"],
                     "ai_thought_summary": "Khách thích Y7000 2024 tầm 25tr, báo giá chuẩn + giữ suất.",
                     "need_handoff": False,

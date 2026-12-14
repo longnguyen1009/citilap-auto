@@ -77,8 +77,11 @@ def test_consultation_catalog_includes_incoming_sap_ve_without_unverified_price(
 
     captured_payloads: list[dict[str, Any]] = []
 
+    captured_requests: list[dict[str, Any]] = []
+
     def _mock_9router(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode("utf-8"))
+        captured_requests.append(body)
         user_json = json.loads(body["messages"][1]["content"])
         captured_payloads.append(user_json)
         return httpx.Response(
@@ -91,12 +94,16 @@ def test_consultation_catalog_includes_incoming_sap_ve_without_unverified_price(
                         "message": {
                             "content": json.dumps(
                                 {
+                                    "decision": "handoff" if handoff else "reply",
                                     "reply_text": (
                                         "Dạ mẫu ThinkPad X1 Carbon Gen 11 (i7-1365U/16/512) bên em ĐANG VỀ lô mới, "
                                         "chưa về kho. Anh muốn em báo ngay "
                                         "khi máy cập bến không ạ?"
                                     ),
                                     "referenced_skus": ["3100"],
+                                    "claims": [{"text": "ThinkPad X1 Carbon Gen 11 (i7-1365U/16/512) bên em ĐANG VỀ",
+                                                "sku": "3100", "version": adapter.get_snapshot().items_by_sku["3100"].version,
+                                                "fields": ["model", "specs", "status"], "status": "SAP_VE"}],
                                     "ai_thought_summary": "Khách hỏi X1 Carbon Gen 11 đang về kho; hỏi khách có muốn nhận tin khi hàng về.",
                                     "need_handoff": handoff,
                                     "handoff_reason": "Cần Sale xác nhận khi hàng về" if handoff else None,
@@ -189,7 +196,16 @@ def test_consultation_catalog_includes_incoming_sap_ve_without_unverified_price(
 
     orch = AccountWorkerOrchestrator(catalog_adapter=adapter)
     res = orch.run_account_tick(db_session, account_id=acc.id)
-    assert all(item["price_vnd"] is None for item in captured_payloads[0]["catalog_sap_ve"])
+    from app.ai.chat_tools import execute_chat_consultant_tool
+
+    tool_search = execute_chat_consultant_tool(
+        db_session,
+        tool_name="search_catalog",
+        arguments={"query": "X1 Carbon Gen 11", "include_incoming": True},
+        catalog_adapter=adapter,
+    )
+    sap_ve_hits = [it for it in tool_search["items"] if it["status"] == "SAP_VE"]
+    assert sap_ve_hits and all(item["price_vnd"] is None for item in sap_ve_hits)
     if handoff:
         assert not res["ok"] and "AI_EXPLICIT_HANDOFF" in res["detail"]
         assert not sent_texts and conv.handoff_state == HandoffState.WAITING_HUMAN.value
@@ -199,10 +215,12 @@ def test_consultation_catalog_includes_incoming_sap_ve_without_unverified_price(
     assert len(sent_texts) == 1
     assert "ĐANG VỀ" in sent_texts[0] and "21.500.000" not in sent_texts[0]
 
-    # Prompt exposed both CON_HANG and SAP_VE catalogs without rigid pre-filtering
-    assert captured_payloads[0]["catalog_con_hang_total"] == 1
-    assert captured_payloads[0]["catalog_sap_ve_total"] == 2
-    assert {x["sku"] for x in captured_payloads[0]["catalog_sap_ve"]} == {"3100", "3101"}
+    # Prompt stays compact while exposing search_catalog / get_product_details tools for CON_HANG + SAP_VE
+    assert {it["sku"]: it["price_vnd"] for it in captured_payloads[0]["catalog"]} == {
+        "2360": 28160000, "3100": None, "3101": None,
+    }
+    tool_names = {t["function"]["name"] for t in captured_requests[0]["tools"]}
+    assert {"search_catalog", "get_product_details"} <= tool_names
 
     # Task persisted empty CON_HANG referenced_skus so authorize_dispatch does not block SAP_VE
     db_session.expire_all()
@@ -286,6 +304,7 @@ def test_ai_pause_reason_persisted_across_profile_refresh_and_cleared_on_resume(
                         "message": {
                             "content": json.dumps(
                                 {
+                                    "decision": "handoff",
                                     "reply_text": "Dạ em chuyển bộ phận kỹ thuật & quản lý hỗ trợ anh ngay ạ!",
                                     "referenced_skus": [],
                                     "ai_thought_summary": "Khách hỏi lỗi màn hình sọc sau mua và yêu cầu gặp quản lý.",
@@ -372,7 +391,9 @@ def test_ai_pause_reason_persisted_across_profile_refresh_and_cleared_on_resume(
                                 "message": {
                                     "content": json.dumps(
                                         {
+                                            "decision": "reply",
                                             "reply_text": "Dạ anh mang qua 23 ngõ 40 Tạ Quang Bửu em đón tiếp ạ!",
+                                            "claims": [{"kind": "non_claim", "text": "23 ngõ 40 Tạ Quang Bửu"}],
                                             "referenced_skus": [],
                                             "ai_thought_summary": "Khách chốt lịch mang máy qua Tạ Quang Bửu.",
                                             "need_handoff": False,

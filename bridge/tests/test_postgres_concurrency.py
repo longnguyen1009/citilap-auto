@@ -791,3 +791,141 @@ def test_pg_shared_opportunity_has_one_owner(pg_session_factory, catalog_fixture
         assert len(posts) == (1 if same_post else 2)
         assert {p.assigned_account_id for p in posts} == {task.account_id}
         assert [p.id for p in posts if p.status == "NEW"] == [task.discovered_post_id]
+
+
+@pytest.mark.parametrize("change", ["new_message", "takeover", "stop", "new_lease"])
+def test_pg_parallel_inbox_discards_stale_completions(pg_session_factory, catalog_fixture, monkeypatch, change):
+    """Two independent sessions must be able to change the thread while the LLM is blocked."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.ai.client import StatelessAIOrchestrator
+    from app.autosale.inbox_pro import trigger_ai_for_inbound_conversation
+    from app.brain.customer_profiles import get_customer_profile_context
+    from app.config import settings
+    from app.core.worker import AccountWorkerOrchestrator
+
+    _, factory = pg_session_factory
+    worker = AccountWorkerOrchestrator(catalog_adapter=catalog_fixture)
+    monkeypatch.setattr(settings, "ai_provider_mode", "direct_9router")
+    calls, sends = [], []
+    started, resume = threading.Event(), threading.Event()
+
+    def generate(self, session, **kw):
+        calls.append(kw["customer_text"])
+        started.set()
+        assert resume.wait(10)
+        return True, {"reply_text": "Tin cũ", "updated_customer_context": "Không lưu"}, "ok"
+
+    monkeypatch.setattr(StatelessAIOrchestrator, "execute_autonomous_chat_reply", generate)
+    monkeypatch.setattr("app.connectors.meta_graph.fb_page_send_messenger_reply", lambda *a, **kw: sends.append(kw))
+    with factory() as db:
+        conv = Conversation(id="parallel", channel_type="FANPAGE", account_id="acc_sale_1",
+                            external_thread_id="meta_msg:example:123", handoff_state="AI_AUTO",
+                            sync_state="READY", context_version=1, handoff_version=1)
+        db.add(conv)
+        db.commit()
+        tid = trigger_ai_for_inbound_conversation(db, conversation_id=conv.id, customer_text="Tin đầu", commit=True)["task_id"]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(worker.process_connector_conversations_parallel, factory)
+        try:
+            assert started.wait(6)
+            with factory() as db:
+                assert db.get(AccountLock, "acc_sale_1") is None
+                task = db.get(Task, tid)
+                assert task.status == "LEASED"
+                if change == "takeover":
+                    commit_takeover(db, conversation_id="parallel", actor="sale")
+                elif change == "new_message":
+                    db.get(Conversation, "parallel").context_version += 1
+                    db.commit()
+                    trigger_ai_for_inbound_conversation(db, conversation_id="parallel", customer_text="Tin sau", commit=True)
+                    assert worker.process_connector_conversations_parallel(factory)["prepared"] == 0
+                elif change == "new_lease":
+                    task.lease_owner = "other"
+                    task.lease_generation += 1
+                    db.commit()
+                else:
+                    db.get(SystemFlag, "STOP_ALL").value = "TRUE"
+                    db.commit()
+        finally:
+            resume.set()
+        result = job.result(timeout=10)
+        assert result["prepared"] == result["dispatched"] == 0
+    with factory() as db:
+        task = db.get(Task, tid)
+        assert task.status == ("LEASED" if change == "new_lease" else "CANCELLED_STALE")
+        assert "text" not in json.loads(task.payload_json)
+        assert calls == ["Tin đầu"] and not sends
+        assert not get_customer_profile_context(db, "parallel")
+        if change == "new_message":
+            assert db.query(Task).filter_by(status="PENDING", conversation_id="parallel").count() == 1
+
+
+def test_pg_parallel_inbox_100_customers(pg_session_factory, tmp_path, monkeypatch):
+    from test_token_optimized_parallel_architecture import check_parallel_load
+
+    _, factory = pg_session_factory
+    check_parallel_load(factory, 100, tmp_path, monkeypatch, delay=3)
+
+
+@pytest.mark.parametrize("count", [1, 5, 10, 50])
+@pytest.mark.parametrize("pool", ["", "draft-a,draft-b"], ids=["primary", "pool"])
+def test_pg_draft_ramp(pg_session_factory, catalog_fixture, monkeypatch, count, pool):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+
+    import httpx
+
+    from app.ai.client import StatelessAIOrchestrator
+    from app.autosale.inbox_pro import trigger_ai_for_inbound_conversation
+    from app.config import settings
+    from app.core.kpi import compute_business_kpi_report
+    from app.core.models import AuditLog, Conversation, Message, Task
+
+    _, factory = pg_session_factory
+    monkeypatch.setattr(settings, "ai_provider_mode", "direct_9router")
+    monkeypatch.setattr(settings, "ninerouter_api_key", "offline")
+    monkeypatch.setattr(settings, "ninerouter_select_model", "draft-a")
+    monkeypatch.setattr(settings, "ninerouter_model_pool", pool)
+
+    def respond(req):
+        messages = json.loads(req.content)["messages"]
+        latest = json.loads(messages[1]["content"])["customer_latest_message"]
+        if len(messages) == 2 and int(latest.split()[-1]) % 2:
+            msg = {"tool_calls": [{"id": "q", "type": "function",
+                                   "function": {"name": "search_catalog", "arguments": "{}"}}]}
+        else:
+            msg = {"content": json.dumps({"decision": "reply", "reply_text": "Chào bạn " + latest,
+                                          "claims": [{"kind": "non_claim", "text": latest}]})}
+        return httpx.Response(200, json={"choices": [{"message": msg}],
+                                         "usage": {"prompt_tokens": 100, "completion_tokens": 20}})
+
+    monkeypatch.setattr(StatelessAIOrchestrator, "_make_http_client",
+                        lambda self: httpx.Client(transport=httpx.MockTransport(respond)))
+    with factory() as db:
+        for i in range(count):
+            cid = f"draft{i}"
+            db.add(Conversation(id=cid, account_id="acc_sale_1", channel_type="PERSONAL",
+                                external_thread_id=cid, handoff_state="AI_DRAFT", sync_state="READY"))
+            db.flush()
+            db.add(Message(id=cid, account_id="acc_sale_1", channel_type="PERSONAL", conversation_id=cid,
+                           sender_origin="CUSTOMER", external_msg_id=cid, content_text=f"Khách {i}"))
+        db.commit()
+
+    def draft(i):
+        with factory() as db:
+            result = trigger_ai_for_inbound_conversation(db, conversation_id=f"draft{i}", customer_text=f"Khách {i}",
+                                                         catalog_adapter=catalog_fixture, background_draft=False, commit=True)
+            assert result.get("draft_text") == f"Chào bạn Khách {i}", result
+
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        list(workers.map(draft, range(count)))
+    with factory() as db:
+        assert db.query(Task).count() == 0
+        assert db.query(AuditLog).filter_by(action="WORKFLOW_CHAT_AUTONOMOUS").count() == count
+        perf = compute_business_kpi_report(db).chat_performance
+        assert perf["direct"]["turns"] == (count + 1) // 2
+        if count > 1:
+            assert perf["tools"]["turns"] == count // 2
+        print("draft", count, pool or "primary", json.dumps(perf))

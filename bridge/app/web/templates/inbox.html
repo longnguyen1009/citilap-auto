@@ -358,10 +358,17 @@
       <div class="pk-ai-draft-head">
         <div class="inline-row" style="gap: 8px; flex-wrap: wrap;">
           <strong style="font-size: 12px;">Nháp AI · Chưa gửi khách</strong>
-          <label id="pk-ai-draft-learn-wrap" class="pk-ai-learn-toggle" title="Lưu cặp câu hỏi - trả lời đã duyệt vào Kho Tri Thức (tự che SĐT & tách giá động)" hidden>
-            <input type="checkbox" id="pk-ai-draft-learn-chk" checked>
-            <span>Cho A.I. học câu này</span>
-          </label>
+          <div id="pk-ai-draft-learn-wrap" class="pk-ai-learn-toggle" title="Lưu cặp câu hỏi - trả lời đã duyệt vào Kho Tri Thức (tự che SĐT & tách giá động)" hidden>
+            <label><input type="checkbox" id="pk-ai-draft-learn-chk" checked> Cho A.I. học câu này</label>
+            <select id="pk-ai-edit-reason" aria-label="Lý do sửa nháp">
+              <option value="">Lý do sửa (tùy chọn)</option>
+              <option>Giọng điệu</option>
+              <option>Rút gọn</option>
+              <option>Hiểu sai nhu cầu</option>
+              <option>Sai dữ kiện</option>
+              <option>Hỏi lại điều đã rõ</option>
+            </select>
+          </div>
         </div>
         <div class="inline-row" style="gap: 6px; flex-wrap: wrap;">
           <button type="button" id="pk-ai-draft-redo-btn" class="btn btn-sm" title="Yêu cầu A.I. viết lại bản nháp">Soạn lại</button>
@@ -657,6 +664,7 @@
     <section class="pk-work-pane" role="tabpanel" id="pk-pane-history" aria-labelledby="pk-tab-history" hidden>
     <div class="pk-crm-block">
       <div class="pk-crm-label">Ghi chú nội bộ Sale</div>
+      <small>Chỉ Sale đọc. Để hướng dẫn AI, mở AI tư vấn và chọn Bộ nhớ tư vấn.</small>
       <form id="pk-note-form" method="post" action="" style="display: flex; gap: 6px; margin-block-end: 8px;">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <label for="pk-note-input" class="visually-hidden">Thêm ghi chú nội bộ</label>

@@ -208,10 +208,12 @@ def test_routes_ops_human_reply_and_ai_handoff_tick_custom_canonical_account(db_
         assert r_hr.status_code == 200 and r_hr.json()["ok"] is True
         assert ticked_accounts == [account.id]
 
-        # 2. Handoff switch to AI_AUTO on same custom canonical account triggers background tick
+        # 2. AI handoff wakes the parallel queue, without an inline tick under the account lock.
         from app.autosale.inbox_pro import clear_conversation_yield_window
 
         ticked_accounts.clear()
+        wakeups = []
+        monkeypatch.setattr("app.core.realtime_bus.wake_connector_outbound", lambda: wakeups.append(True))
         clear_conversation_yield_window(db_session, conv.id)
         db_session.add(Message(
             id="ci04f-return", conversation_id=conv.id, channel_type="FANPAGE", account_id=account.id,
@@ -224,6 +226,8 @@ def test_routes_ops_human_reply_and_ai_handoff_tick_custom_canonical_account(db_
             headers=headers,
         )
         assert r_ho.status_code == 200 and r_ho.json()["ok"] is True
-        assert ticked_accounts == [account.id], r_ho.text
+        assert r_ho.json()["ai_action"] == "AI_AUTO_TASK_QUEUED"
+        assert wakeups and not ticked_accounts
+        assert db_session.query(Task).filter_by(account_id=account.id, origin="AI", status="PENDING").count() == 1
     finally:
         fastapi_app.dependency_overrides.pop(get_db, None)

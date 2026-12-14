@@ -2710,6 +2710,10 @@
     const pkAiDraftRedoBtn = $("#pk-ai-draft-redo-btn");
     const pkAiDraftLearnWrap = $("#pk-ai-draft-learn-wrap");
     const pkAiDraftLearnChk = $("#pk-ai-draft-learn-chk");
+    const editReason = $("#pk-ai-edit-reason");
+    pkAiDraftLearnChk?.addEventListener("change", () => {
+      if (editReason) editReason.disabled = !pkAiDraftLearnChk.checked;
+    });
     const pkAiDraftUseBtn = $("#pk-ai-draft-use-btn");
     const pkAiDraftSendBtn = $("#pk-ai-draft-send-btn");
     const pkAiDraftDismissBtn = $("#pk-ai-draft-dismiss-btn");
@@ -3237,6 +3241,7 @@
       pkAiDraftBanner.setAttribute("data-conv-id", convId);
       pkAiDraftTextEl.textContent = clean;
       if (!sameDraft || forceEditor) {
+        if (editReason) editReason.value = "";
         currentOriginalDraftText = clean;
       }
       if (instruction) {
@@ -4136,9 +4141,9 @@
         if (pkCustProfileMeta) pkCustProfileMeta.textContent = "Chưa có tóm tắt hồ sơ.";
         return;
       }
-      loadedCustProfileVersion = typeof prof.version === "number" && prof.version > 0 ? prof.version : null;
       const txtVal = prof.profile_text || prof.summary_text || "";
       if (document.activeElement !== pkCustProfileInput) {
+        loadedCustProfileVersion = typeof prof.version === "number" ? prof.version : null;
         pkCustProfileInput.value = txtVal;
       }
       if (pkAiPauseReasonBox) {
@@ -4600,11 +4605,14 @@
       if (card.rejected?.length) add("small", "Đã loại · " + card.rejected.join(", ").toUpperCase());
       const memory = add("details", "");
       add("summary", "Bộ nhớ tư vấn", memory);
-      add("p", "Thay đổi sẽ xóa nháp AI, hủy lịch chăm sóc bán hàng đang chờ và đợi tin khách mới. Lịch sử chat, hồ sơ gốc và yêu cầu dừng liên hệ vẫn được giữ.", memory);
+      add("p", card.ai_memory
+        ? "Chỉ dẫn cho AI trong cuộc chat này đến khi sửa hoặc gỡ. Giữ lịch sử, không gửi lại tin cũ. Ghi chú nội bộ Sale vẫn riêng tư."
+        : "Thay đổi sẽ xóa nháp AI, hủy lịch chăm sóc bán hàng đang chờ và đợi tin khách mới.", memory);
       const field = add("textarea", "", memory);
-      field.placeholder = "Nhập lại toàn bộ nhu cầu, VD Y7000 2024, tối đa 25tr, cần RAM 32GB, chơi game";
+      field.placeholder = card.ai_memory ? "Ví dụ, Sale đã nhận chụp ảnh máy, chưa gửi cho khách." : "Nhập lại toàn bộ nhu cầu";
+      field.value = card.instruction || "";
       field.maxLength = 240;
-      field.setAttribute("aria-label", "Nhu cầu mới");
+      field.setAttribute("aria-label", card.ai_memory ? "Chỉ dẫn cho AI" : "Nhu cầu mới");
       field.style.width = "100%";
       const tools = add("footer", "", memory);
       let pending = false;
@@ -4615,7 +4623,9 @@
         button.addEventListener("click", async () => {
           if (pending || cid !== selectedConvId || !panel.contains(button)) return;
           if (mode === "edit" && !field.value.trim()) { field.focus(); return; }
-          if (!window.confirm(question + "\nThao tác này xóa nháp AI và hủy lịch chăm sóc bán hàng đang chờ.")) return;
+          const editing = card.ai_memory && (mode === "edit" || mode === "clear");
+          if (!window.confirm(question + (editing ? "\nNháp và lượt AI đang chờ sẽ bị hủy." :
+            "\nThao tác này xóa nháp AI và hủy lịch chăm sóc bán hàng đang chờ."))) return;
           pending = true;
           button.disabled = true;
           const body = new FormData();
@@ -4643,8 +4653,11 @@
           } finally { pending = false; button.disabled = false; }
         });
       };
-      change("Thay nhu cầu", "edit", "Thay toàn bộ nhu cầu đã nhớ bằng nội dung vừa nhập?");
-      change("Quên nhu cầu", "reset", "Bỏ các tiêu chí tư vấn cũ của khách này?");
+      if (card.ai_memory) {
+        change("Lưu chỉ dẫn cho AI", "edit", "Áp dụng chỉ dẫn cho cuộc trò chuyện này?");
+        if (card.instruction) change("Gỡ chỉ dẫn", "clear", "Gỡ chỉ dẫn và giữ mạch chat?");
+      } else change("Thay nhu cầu", "edit", "Thay toàn bộ nhu cầu đã nhớ bằng nội dung vừa nhập?");
+      change("Quên nhu cầu", "reset", "Đặt lại bộ nhớ và gỡ chỉ dẫn? AI sẽ chỉ đọc tin sau thời điểm này. Lịch sử của Sale và yêu cầu dừng liên hệ vẫn được giữ.");
       for (const peer of linked.slice(0, 15)) {
         const name = peer.channel_type + " · " + (peer.customer_name || peer.conversation_id);
         change("Nhập từ " + name, "import", "Bạn đã xác minh " + name +
@@ -4696,7 +4709,7 @@
         action(actions, "So sánh 2 máy", "Kiểm tra lại giá và so sánh SKU " + pair.first + " và " + pair.second +
           " theo tác vụ khách cần. Chỉ dùng dữ kiện đã xác minh.");
       }
-      action(actions, "Nháp tư vấn", card.next);
+      action(actions, "Nháp tư vấn", card.ai_memory ? "" : card.next);
       action(actions, "Gỡ băn khoăn", "Bám vào điều khách thực sự lo, đưa cách kiểm chứng. Không hứa giảm giá hay cam kết chưa xác minh.");
       if (card.follow) action(actions, "Nháp chăm sóc", "Viết tin chăm sóc ngắn theo cuộc trò chuyện. Gợi ý nếu phù hợp: " + card.follow);
     }
@@ -5018,6 +5031,7 @@
       overrideText = null,
       replyMode = "comment",
       learnReply = false,
+      reason = "",
       draftInstruction = "",
       originalDraftText = "",
       clearComposerOnSuccess = false,
@@ -5038,6 +5052,7 @@
       fd.set("media_asset_ids_csv", mediaCsv);
       fd.set("reply_mode", replyMode || "comment");
       if (learnReply) fd.set("learn_reply", "true");
+      if (learnReply && reason) fd.set("edit_reason", reason);
       if (draftInstruction) fd.set("draft_instruction", draftInstruction);
       if (originalDraftText) fd.set("original_draft_text", originalDraftText);
       const opSaleName = getOperatorSaleName();
@@ -5087,7 +5102,7 @@
             }
           }
           if (st === "sent") {
-            const learnNote = data.learned && data.learned.learned ? " · Đã dạy A.I. câu này!" : "";
+            const learnNote = data.learned === true || data.learned?.learned ? " · Đã lưu mẫu tư vấn" : "";
             showToast(
               replyMode === "private_reply"
                 ? `Đã gửi tin nhắn riêng 1-1 từ bình luận Fanpage${learnNote}!`
@@ -5138,6 +5153,7 @@
             overrideText: txt,
             replyMode: commentReplyMode,
             learnReply: wantLearn,
+            reason: editReason?.value,
             draftInstruction: currentDraftInstruction,
             originalDraftText: currentOriginalDraftText,
             clearComposerOnSuccess: false,
@@ -5398,12 +5414,16 @@
           }
           if (myGen !== aiSuggestGen || targetConvId !== selectedConvId) return;
           if (data && data.conversation_id && data.conversation_id !== selectedConvId) return;
-          if (res && res.ok && data && data.ok && data.draft_text) {
+          if (res && res.ok && data?.ok && data.decision === "wait") {
+            renderAiDraftBanner(targetConvId, "");
+            renderAiActivityBar(null);
+            showToast(["AI chọn chờ", data.reason, data.sale_request].filter(Boolean).join(" · "));
+          } else if (res && res.ok && data && data.ok && data.draft_text) {
             renderAiActivityBar(null);
             pkReplyInput.value = data.draft_text;
             saveCurrentDraft(targetConvId);
             pkReplyInput.focus();
-            showToast("Đã điền gợi ý AI (đúng giá kho + tri thức Pancake) vào ô chat — kiểm tra rồi Enter để gửi!");
+            showToast(["Đã điền gợi ý AI. Kiểm tra rồi nhấn Enter để gửi.", data.sale_request].filter(Boolean).join(" · "));
           } else {
             const errMsg = (data && data.error) || "AI chưa thể tạo gợi ý cho hội thoại này.";
             renderAiActivityBar({ phase: "blocked", level: "error", label: errMsg, detail: errMsg });
@@ -5464,7 +5484,11 @@
         }
         if (myGen !== aiSuggestGen || targetConvId !== selectedConvId) return;
         if (data && data.conversation_id && data.conversation_id !== selectedConvId) return;
-        if (res && res.ok && data && data.ok && data.draft_text) {
+        if (res && res.ok && data?.ok && data.decision === "wait") {
+          renderAiDraftBanner(targetConvId, "");
+          renderAiActivityBar(null);
+          showToast(["AI chọn chờ", data.reason, data.sale_request].filter(Boolean).join(" · "));
+        } else if (res && res.ok && data && data.ok && data.draft_text) {
           renderAiActivityBar(null);
           dismissedDraftSig = "";
           renderAiDraftBanner(targetConvId, data.draft_text, {
@@ -5477,11 +5501,7 @@
             saveCurrentDraft(targetConvId);
           }
           if (pkAiDraftEditor) pkAiDraftEditor.focus();
-          showToast(
-            rawInst
-              ? "✨ A.I. đã soạn nháp theo lệnh chỉ đạo (chuẩn giá kho) — kiểm tra hoặc sửa trực tiếp rồi bấm Gửi ngay!"
-              : "✨ A.I. đã soạn nháp dựa trên hồ sơ khách & giá kho!"
-          );
+          showToast(["Đã soạn nháp. Kiểm tra trước khi gửi.", data.sale_request].filter(Boolean).join(" · "));
         } else {
           const errMsg = (data && data.error) || "A.I. chưa thể soạn nháp cho hội thoại này.";
           renderAiActivityBar({ phase: "blocked", level: "error", label: errMsg, detail: errMsg });
@@ -5579,6 +5599,13 @@
             if (data.customer_profile) {
               pkCustProfileInput.blur();
               renderCustomerProfileCard(data.customer_profile);
+            }
+            if (actionType === "save") {
+              aiSuggestGen += 1;
+              aiSuggestInFlightConv = null;
+              clearAiDraftBanner();
+              syncComposerControls();
+              loadCrmExtrasForConv(targetConvId);
             }
             showToast(
               actionType === "refresh"

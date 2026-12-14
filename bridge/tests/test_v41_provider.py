@@ -23,6 +23,8 @@ class ChatContract(unittest.TestCase):
             self.addCleanup(mocked.stop)
 
     def run_chat(self, question, reply, history=None, channel="FANPAGE", **decision):
+        if not {"draft_only", "need_handoff", "opt_out"}.intersection(decision):
+            decision["decision"] = "reply"
         content = json.dumps(dict(reply_text=reply, referenced_skus=[], **decision))
         self.provider.return_value = True, {
             "choices": [{"message": {"content": content}}],

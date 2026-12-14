@@ -1,12 +1,14 @@
 # CitiLap Auto · Kế hoạch và tiến độ hai phân hệ
 
-**Chốt ngày 13/12/2026 · Nhánh [main](https://github.com/longnguyen1009/citilap-auto/tree/main)**
+**Cập nhật ngày 14/12/2026 · Nhánh [main](https://github.com/longnguyen1009/citilap-auto/tree/main)**
 
 | Phân hệ | Mốc có mã | Tài liệu dùng tại shop |
 | --- | --- | --- |
 | Hộp chat | [V5.0](https://github.com/longnguyen1009/citilap-auto/commit/3d828b320331409f64b3c6551c93b40dcdf6d920) · 8 commit | [Từng đợt nâng cấp, cách duyệt và quyền AI](56-inbox-upgrade.md) |
 | Săn khách | [V4.5](https://github.com/longnguyen1009/citilap-auto/commit/fda317687830bf4c3e8d8d24e015b3e685a427fd) · 5 commit | [Bàn giao Group → Inbox → CRM](hunting-v4-5.md) |
 | Kiểm chứng chung | Đã xử lý 15 ca lỗi. Luồng Group đến WON đạt trên SQLite và PostgreSQL 16 với dữ liệu thử. Chưa mở rộng tự gửi. | [So sánh trước và sau, lệnh chạy, điều kiện chạy thử](57-upgrade-verification.md) |
+
+**Hộp chat V5.2 đang dùng, V5.3–V5.5 thử cục bộ** · [AI tự quyết định từng lượt](56-inbox-upgrade.md), đối chiếu dữ kiện từng máy và tích lũy kinh nghiệm. [Kiểm chứng](57-upgrade-verification.md) trên PostgreSQL riêng và 9Router. [V5.3–V5.5](58-ai-sale-autonomy-plan.md) thêm tra cứu, quyền đọc ảnh, học sau biên nhận, đo tải và thử nháp.
 
 Số phiên bản thuộc từng phân hệ. Ví dụ, V4.5 của Hộp chat nói về chất lượng câu trả lời, còn V4.5 của Săn khách nói về theo dõi cơ hội. “Có mã” nghĩa là tìm thấy thay đổi trên nhánh. Chưa có bằng chứng hai phiên bản này cùng chạy trên hệ thống thật của shop.
 

@@ -9,6 +9,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ValidationError
 from sqlalchemy.orm import Session
 
@@ -33,6 +34,7 @@ from app.core.models import (
     FacebookGroup,
     HandoffState,
     Message,
+    MessengerMode,
     PublishPlan,
     PublishPlanStatus,
     SenderOrigin,
@@ -241,26 +243,25 @@ async def chatwoot_webhook_endpoint(
                     pass
         elif outcome.action == "INGESTED_INBOUND" and outcome.conversation_id and acc is not None:
             conv = db.get(Conversation, outcome.conversation_id)
-            if conv is not None and conv.handoff_state in (
-                HandoffState.AI_DRAFT.value,
-                HandoffState.AI_AUTO.value,
-            ):
+            if (conv is not None and conv.handoff_state == HandoffState.AI_AUTO.value
+                    and acc.messenger_mode == MessengerMode.AI_AUTO.value):
+                # Ingestion already persisted the turn or its batch. Only the worker should call AI.
+                from app.core.realtime_bus import wake_connector_outbound
+
+                wake_connector_outbound()
+            elif conv is not None and conv.handoff_state in (HandoffState.AI_DRAFT.value, HandoffState.AI_AUTO.value):
                 try:
                     consultant = MessengerAIConsultant(
                         catalog_adapter=catalog_adapter,
                         chatwoot_client=ChatwootClient(dry_run=not bool(settings.chatwoot_api_access_token.strip())),
                     )
-                    consultant.handle_customer_turn(
+                    db.info["ai_read_only"] = True
+                    await run_in_threadpool(
+                        consultant.handle_customer_turn,
                         db,
                         conversation_id=conv.id,
                         customer_text=payload.content_text,
                     )
-                    if conv.handoff_state == HandoffState.AI_AUTO.value and (
-                        acc.channel_type == "ZALO" or acc.id.startswith("acc_pancake_")
-                    ):
-                        from app.core.worker import worker_manager
-
-                        worker_manager.orchestrator.run_account_tick(db, account_id=acc.id)
                 except Exception:
                     pass
 
@@ -547,7 +548,7 @@ def extension_poll_next_bridge_task(
     if leased is None:
         return {"ok": True, "task": None}
 
-    validator = catalog_adapter.make_task_validator()
+    validator = catalog_adapter.make_task_validator(task=db.get(Task, leased.task_id))
     authorized, auth_reason = authorize_dispatch(
         db,
         task_id=leased.task_id,

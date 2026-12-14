@@ -15,6 +15,7 @@ from app.core.models import (
     AuditLog,
     ChannelType,
     Conversation,
+    ExternalConnection,
     HandoffState,
     Message,
     MessengerMode,
@@ -99,6 +100,8 @@ def handle_chatwoot_message_webhook(
     chatwoot_message_id: int | None = None,
     customer_name: str | None = None,
     create_ai_task_if_auto: bool = True,
+    learn_customer_id: str | None = None,
+    edit_reason: str = "",
 ) -> WebhookRouteOutcome:
     """
     05-data-and-contracts.md §3.1 & §3.3:
@@ -142,6 +145,12 @@ def handle_chatwoot_message_webhook(
 
     if conv is None:
         default_ho = _default_handoff_state_for_account(acc)
+        # New conversations on a connected Meta Page start in draft mode on both entry paths.
+        if (channel_type == ChannelType.FANPAGE.value and default_ho == HandoffState.AI_AUTO.value
+                and session.query(ExternalConnection.id).filter_by(
+                    account_id=account_id, connector_type="meta_page", enabled=True,
+                ).first()):
+            default_ho = HandoffState.AI_DRAFT.value
         conv = Conversation(
             id=f"conv_{uuid.uuid4().hex[:12]}",
             channel_type=channel_type,
@@ -302,6 +311,7 @@ def handle_chatwoot_message_webhook(
                     "chatwoot_message_id": chatwoot_message_id,
                     "dispatch_id": disp_id,
                     "local_message_id": msg.id,
+                    **({"learn_customer_id": learn_customer_id, "edit_reason": edit_reason} if learn_customer_id else {}),
                 }
             ),
             created_at=now,
@@ -365,6 +375,7 @@ def handle_chatwoot_message_webhook(
     from app.autosale.inbox_pro import mark_conversation_unread
     from app.autosale.response_sla import open_human_reply_sla
     from app.autosale.smart_delay import (
+        coalesce_pending_ai_conversation_tasks,
         enqueue_inbound_message_batch,
         try_acquire_contact_circuit,
     )
@@ -441,6 +452,11 @@ def handle_chatwoot_message_webhook(
                 commit=False,
             )
             if cb.allowed:
+                effective_text = coalesce_pending_ai_conversation_tasks(
+                    session,
+                    conversation_id=conv.id,
+                    latest_text=effective_text,
+                )
                 task_id = f"tsk_ai_{uuid.uuid4().hex[:10]}"
                 idem_key = f"msg:{conv.id}:{conv.context_version}"
                 ai_task = Task(
@@ -455,7 +471,7 @@ def handle_chatwoot_message_webhook(
                     expected_handoff_v=conv.handoff_version,
                     expected_context_v=conv.context_version,
                     expected_policy_v=settings.current_policy_version,
-                    payload_json=json.dumps({"customer_text": effective_text}),
+                    payload_json=json.dumps({"customer_text": effective_text, "last_customer_message_id": msg.id}),
                     created_at=now,
                 )
                 session.add(ai_task)
@@ -659,6 +675,9 @@ def observe_personal_messenger_event(
             and acc.messenger_mode == MessengerMode.AI_AUTO.value
             and conv.handoff_state == HandoffState.AI_AUTO.value
         ):
+            from app.autosale.smart_delay import coalesce_pending_ai_conversation_tasks
+
+            combined = coalesce_pending_ai_conversation_tasks(session, conversation_id=conv.id, latest_text=content_text)
             task_id = f"tsk_ai_{uuid.uuid4().hex[:10]}"
             idem_key = f"msg:{conv.id}:{conv.context_version}"
             ai_task = Task(
@@ -673,7 +692,7 @@ def observe_personal_messenger_event(
                 expected_handoff_v=conv.handoff_version,
                 expected_context_v=conv.context_version,
                 expected_policy_v=settings.current_policy_version,
-                payload_json=json.dumps({"customer_text": content_text}),
+                payload_json=json.dumps({"customer_text": combined, "last_customer_message_id": msg.id}),
                 created_at=now,
             )
             session.add(ai_task)

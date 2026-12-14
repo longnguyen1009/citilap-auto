@@ -4,7 +4,8 @@ from collections import Counter, defaultdict
 from datetime import UTC, timedelta
 
 from app.brain.sales_coach import LESSONS, engagement, followup_copy, observed_patterns, outcomes, ranked
-from app.autosale.advisor_memory import boundary
+from app.autosale.advisor_memory import boundary, instruction
+from app.config import settings
 from app.laptop_advisor import LABELS, TASKS
 from app.core.models import Conversation, KBExample, Message, OutboundDispatch, Task, utcnow
 
@@ -24,6 +25,7 @@ def coach_card(db, cid, adapter):
     conv = db.get(Conversation, cid)
     if not conv:
         return None
+    saved = instruction(db, cid)
     facts = customer_sales_facts(db, cid)
     latest = latest_question(db, cid)
     # Never initiate a catalog refresh from a CRM heartbeat.
@@ -45,6 +47,8 @@ def coach_card(db, cid, adapter):
         "next": "Đã đóng cơ hội. Dừng chăm sóc bán hàng." if closed else g["next_step"],
         "watch": state(db, conv, facts, latest, choices, stale),
         "version": conv.context_version, "waiting": waiting,
+        "ai_memory": settings.ai_provider_mode in ("direct_9router", "cloud_ai"),
+        "instruction": saved.note_text if saved else "",
         "models": facts.get("models", []), "rejected": facts.get("rejected", []),
         "needs": [TASKS[key][0] for key in facts.get("needs", []) if key in TASKS],
         "requirements": [LABELS[k] + " " + v for k, v in facts.get("requirements", {}).items()],

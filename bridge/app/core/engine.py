@@ -1097,7 +1097,9 @@ def commit_takeover(
     conv.handoff_state = HandoffState.HUMAN_ACTIVE.value
     conv.handoff_version = (conv.handoff_version or 0) + 1
     conv.takeover_acked_at = now
+    from app.autosale.smart_delay import cancel_inbound_message_batch
 
+    cancel_inbound_message_batch(session, conversation_id=conversation_id)
     session.execute(
         update(Task)
         .where(
@@ -1767,6 +1769,15 @@ def complete_task_dispatch(
     now = utcnow()
     task.status = outcome.value
     task.completed_at = now
+    if (outcome == TaskStatus.SUCCEEDED and external_msg_id and task.origin == TaskOrigin.AI.value
+            and '"_decision_at"' in (task.payload_json or "")):
+        try:
+            payload = json.loads(task.payload_json)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict) and "_decision_at" in payload:
+            payload["_receipt_at"] = now.isoformat()
+            task.payload_json = json.dumps(payload, ensure_ascii=False)
     if error_message:
         task.error_message = error_message
 
@@ -1807,6 +1818,26 @@ def complete_task_dispatch(
             acc.last_action_at = now
 
     session.commit()
+    if outcome == TaskStatus.SUCCEEDED and external_msg_id and disp and task.origin == TaskOrigin.HUMAN.value:
+        try:
+            from app.autosale.inbox_pro import learn_confirmed_reply_from_inbox
+            from app.core.models import Message, SenderOrigin
+
+            data = json.loads(task.payload_json)
+            if data.get("learn_customer_id"):
+                reply = session.get(Message, data["local_message_id"])
+                if (reply and reply.conversation_id == task.conversation_id and reply.account_id == task.account_id
+                        and reply.sender_origin == SenderOrigin.HUMAN_CHATWOOT.value
+                        and reply.content_text == data["text"] and data["dispatch_id"] == disp.dispatch_id):
+                    session.info["learned_task_id"] = None
+                    learned = learn_confirmed_reply_from_inbox(
+                        session, conversation_id=reply.conversation_id, customer_message_id=data["learn_customer_id"],
+                        sent_text=reply.content_text, owner_edited=True, edit_reason=data.get("edit_reason", ""),
+                    )
+                    if learned.get("learned"):
+                        session.info["learned_task_id"] = task_id
+        except Exception:
+            session.rollback()  # Delivery already committed. Never replay it for learning.
     return task
 
 

@@ -386,7 +386,7 @@ def apply(
                 deal_id=deal.id,
                 action="INBOX_LINKED",
                 actor="hunting",
-                detail={"conversation_id": conv.id},
+                detail={"conversation_id": conv.id, "handoff_note_id": note_id},
                 now=utcnow(),
             )
         deal.discovered_post_id = p.id

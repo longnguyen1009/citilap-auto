@@ -154,6 +154,44 @@ toàn tại một nơi duy nhất{% endblock %}
         <label for="cfg-m-fb">Model dự phòng (Fallback)</label>
         <input type="text" id="cfg-m-fb" name="ninerouter_fallback_model" value="{{ cfg.ninerouter_fallback_model }}">
       </div>
+
+      <div class="field">
+        <label for="cfg-m-pool">Danh sách model 9Router cho Inbox</label>
+        <input type="text" id="cfg-m-pool" name="ninerouter_model_pool" value="{{ cfg.ninerouter_model_pool }}"
+          placeholder="model-a, model-b" aria-describedby="pool-help">
+        <small class="muted" id="pool-help">Nhập bí danh đã có trên 9Router, cách nhau bằng dấu phẩy. Để trống để dùng model chính. Không nhập khóa API.</small>
+      </div>
+
+      <div class="field">
+        <label for="cfg-routing">Phân cuộc trò chuyện</label>
+        <select id="cfg-routing" name="ai_sticky_conversation_routing">
+          <option value="true" {% if cfg.ai_sticky_conversation_routing %}selected{% endif %}>Chia đều, ưu tiên giữ cùng model cho mỗi cuộc trò chuyện</option>
+          <option value="false" {% if not cfg.ai_sticky_conversation_routing %}selected{% endif %}>Ưu tiên theo thứ tự danh sách</option>
+        </select>
+        <small class="muted">Áp dụng cho danh sách 9Router hoặc các nhà cung cấp Cloud AI đã bật. Nhiều model có thể dùng chung hạn mức.</small>
+      </div>
+
+      <div class="field">
+        <label for="cfg-m-senior">Model chuyên gia trên 9Router (tùy chọn)</label>
+        <input type="text" id="cfg-m-senior" name="ninerouter_senior_model" value="{{ cfg.ninerouter_senior_model }}"
+          placeholder="Để trống để tắt">
+        <small class="muted">AI có thể hỏi chuyên gia một lần mỗi lượt. Lần gọi này dùng thêm token.</small>
+      </div>
+
+      <div class="field">
+        <label for="cfg-ai-recent">Số tin gần nhất gửi kèm</label>
+        <input type="number" id="cfg-ai-recent" name="ai_recent_messages_limit" value="{{ cfg.ai_recent_messages_limit }}" min="2" max="50">
+      </div>
+
+      <div class="field">
+        <label for="cfg-ai-par">Số cuộc hội thoại xử lý đồng thời tối đa</label>
+        <input type="number" id="cfg-ai-par" name="ai_parallel_conversations_max" value="{{ cfg.ai_parallel_conversations_max }}" min="1" max="128">
+      </div>
+
+      <div class="field">
+        <label for="cfg-smart-delay">Thời gian chờ gom tin liên tiếp (giây, 0 để tắt)</label>
+        <input type="number" id="cfg-smart-delay" name="smart_delay_seconds" value="{{ cfg.smart_delay_seconds }}" min="0" max="60">
+      </div>
     </div>
   </section>
 

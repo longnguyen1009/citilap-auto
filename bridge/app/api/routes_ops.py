@@ -1993,6 +1993,9 @@ def set_conversation_handoff_state_endpoint(
     if handoff_state == HandoffState.HUMAN_ACTIVE.value:
         commit_takeover(db, conversation_id=conv.id, actor="chat_ui_operator")
     else:
+        from app.autosale.smart_delay import cancel_inbound_message_batch
+
+        cancel_inbound_message_batch(db, conversation_id=conv.id)
         conv.handoff_state = handoff_state
         conv.handoff_version = (conv.handoff_version or 0) + 1
         db.commit()
@@ -2014,26 +2017,6 @@ def set_conversation_handoff_state_endpoint(
                         catalog_adapter=catalog_adapter,
                         commit=True,
                     )
-                    if (
-                        ai_res.get("action") == "AI_AUTO_TASK_QUEUED"
-                        and settings.ai_provider_mode != "heuristic_fallback"
-                        and is_connector_outbound_target(
-                            channel_type=conv.channel_type,
-                            account_id=conv.account_id,
-                            external_thread_id=conv.external_thread_id,
-                        )
-                    ):
-                        import threading
-                        import app.db as db_mod
-
-                        def _bg_tick(aid: str) -> None:
-                            try:
-                                with db_mod.SessionLocal() as s_bg:
-                                    worker_manager.orchestrator.run_account_tick(s_bg, account_id=aid)
-                            except Exception:
-                                pass
-
-                        threading.Thread(target=_bg_tick, args=(conv.account_id,), daemon=True).start()
                 except Exception as exc:
                     ai_res = {
                         "ok": False,
@@ -2280,6 +2263,7 @@ def send_human_reply_from_chat_ui_endpoint(
     sender_name: str = Form(""),
     reply_mode: str = Form("default"),
     learn_reply: bool = Form(False),
+    edit_reason: str = Form(""),
     draft_instruction: str = Form(""),
     original_draft_text: str = Form(""),
     csrf_token: str | None = Form(None),
@@ -2296,6 +2280,10 @@ def send_human_reply_from_chat_ui_endpoint(
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
+    from app.autosale.semantic_memory import EDIT_REASONS
+
+    if edit_reason and edit_reason not in EDIT_REASONS:
+        raise HTTPException(status_code=400, detail="Invalid edit reason")
     max_reply_media = 4
     raw_media_ids = [m.strip() for m in (media_asset_ids_csv or "").split(",") if m.strip()]
     media_ids = list(dict.fromkeys(raw_media_ids))
@@ -2329,7 +2317,16 @@ def send_human_reply_from_chat_ui_endpoint(
 
     # Javis OS `private_reply` mode: send 1-on-1 Messenger DM to the author of a Fanpage comment (`meta_cmt:`)
     ext_tid = conv.external_thread_id or ""
-    if (reply_mode or "").strip().lower() == "private_reply" and ext_tid.startswith("meta_cmt:"):
+    private_reply = (reply_mode or "").strip().lower() == "private_reply" and ext_tid.startswith("meta_cmt:")
+    last_cust = None
+    if learn_reply or private_reply:
+        last_cust = (
+            db.query(Message.id, Message.external_msg_id)
+            .filter_by(account_id=conv.account_id, conversation_id=conv.id, sender_origin=SenderOrigin.CUSTOMER.value)
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .first()
+        )
+    if private_reply:
         from app.connectors.meta_graph import fb_page_private_reply_comment
 
         if media_ids:
@@ -2340,15 +2337,6 @@ def send_human_reply_from_chat_ui_endpoint(
         cmt_parts = ext_tid.split(":", 2)
         page_ref_priv = cmt_parts[1] if len(cmt_parts) >= 2 else conv.account_id.removeprefix("acc_meta_")
         target_cmt_id = cmt_parts[2] if len(cmt_parts) == 3 else ""
-        last_cust = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == conv.id,
-                Message.sender_origin == SenderOrigin.CUSTOMER.value,
-            )
-            .order_by(Message.created_at.desc(), Message.id.desc())
-            .first()
-        )
         if last_cust and last_cust.external_msg_id:
             target_cmt_id = last_cust.external_msg_id
         priv_res = fb_page_private_reply_comment(
@@ -2403,13 +2391,14 @@ def send_human_reply_from_chat_ui_endpoint(
 
         publish_inbox_event(conv_id=conv.id, source="human_private_reply", imported=1)
         learned_priv: dict[str, Any] | None = None
-        if learn_reply:
+        if learn_reply and last_cust and priv_res.get("message_id"):
             learned_priv = learn_confirmed_reply_from_inbox(
                 db,
                 conversation_id=conv.id,
+                customer_message_id=last_cust.id,
                 sent_text=(reply_text or "").strip(),
                 instruction=draft_instruction,
-                original_draft=original_draft_text,
+                original_draft=original_draft_text, edit_reason=edit_reason,
             )
         return {
             "ok": True,
@@ -2440,6 +2429,10 @@ def send_human_reply_from_chat_ui_endpoint(
         private=False,
         source_id=src_id,
         content_text=effective_text,
+        edit_reason=edit_reason,
+        learn_customer_id=last_cust.id if learn_reply and last_cust and (
+            draft_instruction.strip() or original_draft_text.strip() and original_draft_text.strip() != reply_text.strip()
+        ) else None,
         chatwoot_conversation_id=conv.chatwoot_conversation_id,
         customer_name=conv.customer_name,
     )
@@ -2508,14 +2501,15 @@ def send_human_reply_from_chat_ui_endpoint(
             tick_error=tick_error,
         )
 
-    learned_flag = False
-    if bool(learn_reply) and delivery_status not in ("failed", "blocked", "ignored") and (reply_text or "").strip():
+    learned_flag = bool(task_obj and db.info.pop("learned_task_id", None) == task_obj.id)
+    if not learned_flag and learn_reply and last_cust and delivery_status == "sent" and task_status == TaskStatus.SUCCEEDED.value:
         learn_res = learn_confirmed_reply_from_inbox(
             db,
             conversation_id=conv.id,
+            customer_message_id=last_cust.id,
             sent_text=(reply_text or "").strip(),
             instruction=draft_instruction,
-            original_draft=original_draft_text,
+            original_draft=original_draft_text, edit_reason=edit_reason,
         )
         learned_flag = bool(learn_res.get("learned"))
 
@@ -2575,9 +2569,10 @@ def suggest_ai_reply_for_conversation_endpoint(
         db.query(Message)
         .filter(
             Message.conversation_id == conv.id,
+            Message.account_id == conv.account_id,
             Message.sender_origin == SenderOrigin.CUSTOMER.value,
         )
-        .order_by(Message.created_at.desc())
+        .order_by(Message.created_at.desc(), Message.id.desc())
         .first()
     )
     if last_inbound is None and settings.ai_provider_mode not in ("direct_9router", "cloud_ai"):
@@ -2592,27 +2587,33 @@ def suggest_ai_reply_for_conversation_endpoint(
     persona_id = (acc.persona_id if acc and acc.persona_id else None) or "sale_1"
     recent_msgs = (
         db.query(Message)
-        .filter(Message.conversation_id == conv.id)
-        .order_by(Message.created_at.desc())
-        .limit(24)
+        .filter(Message.conversation_id == conv.id, Message.account_id == conv.account_id)
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .limit(settings.ai_recent_messages_limit)
         .all()
     )
-    history_turns = build_conversation_history_with_profile(db, conv.id, recent_msgs)
+    history_turns = build_conversation_history_with_profile(
+        db, conv.id, recent_msgs, include_profile=False
+    )
 
     ai = StatelessAIOrchestrator()
     if settings.ai_provider_mode in ("direct_9router", "cloud_ai"):
         from app.brain.customer_profiles import record_ai_consultation_thought
 
         original_versions = (conv.context_version, conv.handoff_version)
+        aid, cid = conv.account_id, conv.id
+        memory = build_living_customer_memory(db, conv)
+        db.rollback()
+        db.info["ai_read_only"] = True
         ok_auto, auto_out, auto_info = ai.execute_autonomous_chat_reply(
             db,
-            account_id=conv.account_id,
-            entity_id=conv.id,
+            account_id=aid,
+            entity_id=cid,
             persona_id=persona_id,
             customer_text=base_customer_text,
             catalog_adapter=catalog_adapter,
             conversation_history=history_turns,
-            customer_memory=build_living_customer_memory(db, conv),
+            customer_memory=memory,
             sale_instruction=clean_inst,
         )
         db.refresh(conv, with_for_update=True)
@@ -2630,6 +2631,13 @@ def suggest_ai_reply_for_conversation_endpoint(
             except Exception:
                 pass
             return {"ok": False, "error": err_hint}
+        if auto_out.get("decision") == "wait":
+            if persist_draft:
+                from app.autosale.inbox_pro import clear_conversation_ai_draft
+
+                clear_conversation_ai_draft(db, conv.id, commit=True)
+            return {"ok": True, "conversation_id": conv.id, "decision": "wait",
+                    "reason": auto_out.get("reason"), "sale_request": auto_out.get("sale_request"), "draft_text": ""}
         if auto_out.get("need_handoff"):
             if auto_out.get("opt_out"):
                 from app.autosale.inbox_pro import record_customer_opt_out
@@ -2639,7 +2647,7 @@ def suggest_ai_reply_for_conversation_endpoint(
             record_ai_consultation_thought(
                 db, conversation_id=conv.id, paused_reason=reason,
                 thought_summary=auto_out.get("ai_thought_summary", ""),
-                updated_context=auto_out.get("updated_customer_context", ""), commit=True,
+                preview_only=True, commit=True,
             )
             return {"ok": False, "error": reason}
         auto_reply_txt = str(auto_out["reply_text"])
@@ -2651,7 +2659,7 @@ def suggest_ai_reply_for_conversation_endpoint(
                 conv.id,
                 draft_text=auto_reply_txt,
                 context_version=conv.context_version,
-                commit=True,
+                commit=False,
             )
         all_skus_suggest = list(
             dict.fromkeys([*(auto_out.get("referenced_skus") or []), *(auto_out.get("sap_ve_skus") or [])])
@@ -2662,6 +2670,7 @@ def suggest_ai_reply_for_conversation_endpoint(
                 conversation_id=conv.id,
                 thought_summary=deep_thought_txt,
                 updated_context=updated_ctx_txt,
+                preview_only=True,
                 referenced_skus=all_skus_suggest,
                 paused_reason=(
                     str(auto_out.get("handoff_reason") or "").strip()
@@ -2669,14 +2678,18 @@ def suggest_ai_reply_for_conversation_endpoint(
                     else ""
                 ),
                 reply_preview=auto_reply_txt[:160],
-                commit=True,
+                commit=False,
             )
         except Exception:
             pass
+        db.commit()
         return {
             "ok": True,
             "conversation_id": conv.id,
             "draft_text": auto_reply_txt,
+            "decision": auto_out.get("decision"),
+            "sale_request": auto_out.get("sale_request"),
+            "claims": auto_out.get("claims", []),
             "instruction": clean_inst,
             "referenced_skus": all_skus_suggest,
             "deep_thinking": deep_thought_txt,
@@ -3178,7 +3191,7 @@ def global_realtime_state_endpoint(
 
     conns_rows = db.query(ExternalConnection.id, ExternalConnection.status, ExternalConnection.enabled, ExternalConnection.perm_level, ExternalConnection.last_synced_at).all()
     conns_digest = "|".join(f"{cid}:{cst}:{int(bool(en))}:{pl}:{ls.isoformat() if ls else ''}" for cid, cst, en, pl, ls in conns_rows)
-    kb_cnt = db.query(func.count(KBExample.id)).scalar() or 0
+    kb_cnt = db.query(func.count(KBExample.id)).filter(KBExample.is_approved.is_(True)).scalar() or 0
     groups_cnt = db.query(func.count(FacebookGroup.id)).scalar() or 0
 
     ai_decisions_cnt = db.query(func.count(AIAgentDecision.id)).scalar() or 0
@@ -3317,6 +3330,16 @@ def build_system_diagnostics(db: Session) -> dict[str, Any]:
             "classify_model": settings.ninerouter_classify_model,
             "select_model": settings.ninerouter_select_model,
             "fallback_model": settings.ninerouter_fallback_model,
+            "senior_model": settings.ninerouter_senior_model,
+            "model_pool": settings.ninerouter_model_pool,
+            "model_pool_slots_count": max(
+                1,
+                len({x.strip() for x in settings.ninerouter_model_pool.split(",") if x.strip()}),
+            ),
+            "sticky_conversation_routing": bool(settings.ai_sticky_conversation_routing),
+            "recent_messages_limit": int(settings.ai_recent_messages_limit),
+            "parallel_conversations_max": int(settings.ai_parallel_conversations_max),
+            "smart_delay_seconds": int(settings.smart_delay_seconds),
             "api_key_configured": bool(settings.ninerouter_api_key.strip()),
         },
         "chatwoot": {
@@ -3850,6 +3873,12 @@ def save_app_settings_endpoint(
     ninerouter_classify_model: str = Form("citilap-pool"),
     ninerouter_select_model: str = Form("citilap-pool"),
     ninerouter_fallback_model: str = Form("cx/gpt-5.6-sol"),
+    ninerouter_model_pool: str | None = Form(None),
+    ninerouter_senior_model: str | None = Form(None),
+    ai_sticky_conversation_routing: bool | None = Form(None),
+    ai_recent_messages_limit: int | None = Form(None),
+    ai_parallel_conversations_max: int | None = Form(None),
+    smart_delay_seconds: int | None = Form(None),
     chatwoot_base_url: str = Form("http://127.0.0.1:3000"),
     chatwoot_account_id: int = Form(1),
     chatwoot_webhook_auth_mode: str = Form("hmac"),
@@ -3918,6 +3947,32 @@ def save_app_settings_endpoint(
         "MULTI_SALE_MAX_SALES_PER_POST": str(max(1, min(10, int(multi_sale_max_sales_per_post)))),
         "MULTI_SALE_STAGGER_SECONDS": str(max(15, min(600, int(multi_sale_stagger_seconds)))),
     }
+    # A complete settings form can clear the pool. Older partial submissions keep omitted fields.
+    if ai_sticky_conversation_routing is not None:
+        env_updates["AI_STICKY_CONVERSATION_ROUTING"] = str(ai_sticky_conversation_routing).lower()
+    aliases = list(dict.fromkeys(x.strip() for x in (ninerouter_model_pool or "").split(",") if x.strip()))
+    senior = (ninerouter_senior_model or "").strip()
+    if len(aliases) > 128 or any(
+        not re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,160}", name) or name.startswith(("sk-", "AIza", "Bearer"))
+        for name in aliases + ([senior] if senior else [])
+    ):
+        raise HTTPException(status_code=422, detail="Chỉ nhập tên model hoặc bí danh 9Router. Không nhập khóa API.")
+    if ninerouter_model_pool is not None or ai_sticky_conversation_routing is not None:
+        env_updates["NINEROUTER_MODEL_POOL"] = ",".join(aliases)
+    if ninerouter_senior_model is not None or ai_sticky_conversation_routing is not None:
+        env_updates["NINEROUTER_SENIOR_MODEL"] = senior
+    if ai_recent_messages_limit is not None:
+        clamped_recent = max(2, min(50, int(ai_recent_messages_limit)))
+        env_updates["AI_RECENT_MESSAGES_LIMIT"] = str(clamped_recent)
+        settings.ai_recent_messages_limit = clamped_recent
+    if ai_parallel_conversations_max is not None:
+        clamped_par = max(1, min(128, int(ai_parallel_conversations_max)))
+        env_updates["AI_PARALLEL_CONVERSATIONS_MAX"] = str(clamped_par)
+        settings.ai_parallel_conversations_max = clamped_par
+    if smart_delay_seconds is not None:
+        clamped_delay = max(0, min(60, int(smart_delay_seconds)))
+        env_updates["SMART_DELAY_SECONDS"] = str(clamped_delay)
+        settings.smart_delay_seconds = clamped_delay
 
     # Only overwrite secret keys when the user explicitly enters a new non-empty value
     secret_pairs = [
@@ -3960,6 +4015,10 @@ def save_app_settings_endpoint(
     settings.multi_sale_stagger_seconds = int(env_updates["MULTI_SALE_STAGGER_SECONDS"])
 
     _upsert_env_file(REPO_ROOT / ".env", env_updates)
+    settings.ninerouter_model_pool = env_updates.get("NINEROUTER_MODEL_POOL", settings.ninerouter_model_pool)
+    settings.ninerouter_senior_model = env_updates.get("NINEROUTER_SENIOR_MODEL", settings.ninerouter_senior_model)
+    if ai_sticky_conversation_routing is not None:
+        settings.ai_sticky_conversation_routing = ai_sticky_conversation_routing
     _reload_all_catalog_adapters()
     if not settings.offline_test_mode:
         try:

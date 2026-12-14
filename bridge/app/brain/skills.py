@@ -14,6 +14,7 @@ import json
 import re
 import shutil
 import unicodedata
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -125,10 +126,15 @@ def is_learn_locked(meta: dict[str, Any]) -> bool:
 
 def _read_skill_meta(skill_md: Path) -> dict[str, Any]:
     try:
-        raw = skill_md.read_text(encoding="utf-8", errors="replace")
+        stat = skill_md.stat()
+        return _versioned_skill(skill_md, stat.st_mtime_ns, stat.st_size, stat.st_ino)
     except OSError:
         return {"name": skill_md.parent.name, "description": "", "group": "Bán hàng", "meta": {}, "body": ""}
-    meta, body = parse_frontmatter(raw)
+
+
+@lru_cache(maxsize=128)
+def _versioned_skill(skill_md: Path, mtime: int, size: int, inode: int) -> dict[str, Any]:
+    meta, body = parse_frontmatter(skill_md.read_text(encoding="utf-8", errors="replace"))
     desc = str(meta.get("description") or "").strip()
     if not desc and body:
         desc = body.splitlines()[0].lstrip("# ").strip()[:SKILL_DESC_MAX]

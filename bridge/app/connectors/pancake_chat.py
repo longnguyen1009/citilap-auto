@@ -1615,6 +1615,9 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
         return {"ok": True, "ingested": 0, "duplicate": True, "conversation_id": local_conv.id}
 
     if norm["sender_role"] == "sale":
+        from app.autosale.smart_delay import cancel_inbound_message_batch
+
+        cancel_inbound_message_batch(db, conversation_id=local_conv.id)
         yield_min = get_account_yield_minutes(db, acc.id)
         if yield_min < 0:
             local_conv.handoff_state = HandoffState.HUMAN_ACTIVE.value

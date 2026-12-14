@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import re
+import threading
 import time
 import unicodedata
 from collections.abc import Callable
@@ -216,6 +217,12 @@ def task_requires_catalog_validation(task: Task) -> bool:
     """
     if task.origin == TaskOrigin.AI.value and task.type in CATALOG_REQUIRED_AI_TASK_TYPES:
         return True
+    if task.origin == TaskOrigin.AI.value and task.type == TaskType.MESSENGER_SEND.value:
+        try:
+            if json.loads(task.payload_json or "{}").get("_ai_incoming", {}) != {}:
+                return True
+        except (ValueError, TypeError, AttributeError):
+            return True
     return task_has_catalog_metadata(task)
 
 
@@ -238,6 +245,12 @@ class CatalogItem:
     battery_test: str | None = None
     source_updated_at: str = ""
     policy_version: str = "policy_v1.0"
+
+    @property
+    def version(self) -> str:
+        """Stable across refreshes that leave the commercial facts unchanged."""
+        data = json.dumps(self.commercial_fingerprint(), sort_keys=True).encode()
+        return hashlib.sha256(data).hexdigest()[:12]
 
     def commercial_fingerprint(self) -> dict[str, Any]:
         """Fields verified by Pre-send Catalog Check (R3-03, R4-01, R4-02)."""
@@ -623,6 +636,7 @@ class CatalogAdapter:
             stale_seconds if stale_seconds is not None else settings.catalog_stale_seconds
         )
         self.policy_version = policy_version or settings.current_policy_version
+        self._refresh_lock = threading.Lock()
         self._snapshot: CatalogSnapshot | None = None
         self._last_refresh_error: str | None = None
         self._last_refresh_error_at: datetime | None = None
@@ -767,6 +781,10 @@ class CatalogAdapter:
 
     def get_snapshot(self, now: datetime | None = None, force_refresh: bool = False) -> CatalogSnapshot:
         ts = _as_utc(now) if now is not None else datetime.now(UTC)
+        with self._refresh_lock:
+            return self._refresh_if_needed(ts, force_refresh)
+
+    def _refresh_if_needed(self, ts: datetime, force_refresh: bool) -> CatalogSnapshot:
         needs_refresh = (
             force_refresh
             or self._snapshot is None
@@ -1101,17 +1119,37 @@ class CatalogAdapter:
         now: datetime | None = None,
         *,
         force_refresh: bool = False,
+        task: Task | None = None,
     ) -> Callable[[Task], tuple[bool, str | None]]:
         """
         Prepare catalog data up front (before DB row locks) and return a pure in-memory closure
         compatible with `authorize_dispatch(..., pre_send_catalog_validator=...)`.
         """
         prepare_ts = _as_utc(now) if now is not None else datetime.now(UTC)
-        self.prepare_snapshot(now=prepare_ts, force_refresh=force_refresh)
+        if force_refresh or task is None or task_requires_catalog_validation(task):
+            # An AI quote can be older than its task. Read the source again before the dispatch gate.
+            ai_chat = task is not None and task.origin == TaskOrigin.AI.value and task.type == TaskType.MESSENGER_SEND.value
+            self.prepare_snapshot(now=prepare_ts, force_refresh=force_refresh or ai_chat)
 
         def _validate(task: Task) -> tuple[bool, str | None]:
             if not task_requires_catalog_validation(task):
                 return True, None
+
+            if task.origin == TaskOrigin.AI.value and task.type == TaskType.MESSENGER_SEND.value:
+                try:
+                    incoming = json.loads(task.payload_json or "{}").get("_ai_incoming", {})
+                except (ValueError, TypeError, AttributeError):
+                    return False, "BLOCKED_CATALOG_INVALID:task_payload"
+                if not isinstance(incoming, dict):
+                    return False, "BLOCKED_CATALOG_INVALID:incoming_versions"
+                for sku, version in incoming.items():
+                    if self._snapshot is None or self.is_stale(now=now):
+                        return False, "BLOCKED_CATALOG_STALE"
+                    item = self._snapshot.items_by_sku.get(sku)
+                    if not item or item.status != CatalogStatus.SAP_VE.value or item.version != version:
+                        return False, f"BLOCKED_CATALOG_CHANGED:{sku}.incoming"
+                if incoming and not task_has_catalog_metadata(task):
+                    return True, None
 
             raw_skus: Any = task.referenced_skus_json
             if not isinstance(raw_skus, str) or not raw_skus.strip():

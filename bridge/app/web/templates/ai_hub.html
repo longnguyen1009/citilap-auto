@@ -57,7 +57,7 @@
           Spec-Card Ảnh
         </a>
         <a href="/ai-hub?tab=memory" class="tab-pill {{ 'active' if active_tab == 'memory' else '' }}">
-          Bộ nhớ Pancake ({{ kb_examples_total_count }})
+          Bộ nhớ Sale ({{ kb_examples_total_count }})
         </a>
         <a href="/ai-hub?tab=schedules" class="tab-pill {{ 'active' if active_tab == 'schedules' else '' }}">
           Lịch giờ làm Sale
@@ -1020,8 +1020,8 @@
     <section class="card" aria-labelledby="kb-mem-heading" style="min-width: 0;">
       <div class="card-header">
         <div>
-          <h2 id="kb-mem-heading" class="card-title">Bộ nhớ Tri thức KB (Sparse Token Cosine) — Học cách tư vấn từ Pancake ({{ kb_examples|length }} mẫu)</h2>
-          <p class="card-desc">Lập chỉ mục <strong>Sparse Token Cosine</strong> để AI tham khảo phong cách tư vấn (không dùng làm nguồn giá/tồn kho).</p>
+          <h2 id="kb-mem-heading" class="card-title">Bộ nhớ Sale · {{ kb_examples_total_count }} mẫu đã duyệt</h2>
+          <p class="card-desc">AI tự chọn lúc tra kinh nghiệm tư vấn bằng Sparse Token Cosine. Các mẫu này không dùng làm nguồn giá/tồn kho. AI đối chiếu cấu hình và giá với kho hiện tại.</p>
         </div>
       </div>
 
@@ -1043,21 +1043,36 @@
       </div>
       {% endif %}
 
+      {% if pending_lessons %}
+      <h3>Bài học AI đề xuất từ Hộp chat</h3>
+      <p>Chỉ duyệt kinh nghiệm dùng lại được, không chứa thông tin riêng. AI cùng hồ sơ Sale có thể tra cứu sau khi duyệt.</p>
+      {% for lesson in pending_lessons %}
+        <article>
+          <strong>{{ lesson.persona_id }} · {{ lesson.customer_question }}</strong>
+          <p>{{ lesson.sale_answer }}</p>
+          <form method="post" action="/api/autosale/kb/{{ lesson.id }}/approve">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-sm btn-primary">Duyệt bài học</button>
+            <button type="submit" class="btn btn-sm" formaction="/api/autosale/kb/{{ lesson.id }}/delete">Bỏ qua</button>
+          </form>
+        </article>
+      {% endfor %}
+      {% endif %}
       {% if kb_examples %}
       <div class="table-wrapper">
         <table>
-          <thead><tr><th>Phân loại</th><th>Câu hỏi khách (đã ẩn danh)</th><th>Cách xử lý chuẩn CitiLap</th><th>Xóa</th></tr></thead>
+          <thead><tr><th>Hồ sơ Sale</th><th>Tình huống</th><th>Kinh nghiệm tư vấn</th><th>Thao tác</th></tr></thead>
           <tbody>
             {% for kb in kb_examples %}
             <tr>
-              <td><span class="badge badge-neutral">{{ kb.category }}</span></td>
+              <td>{{ kb.persona_id }} <span class="badge badge-neutral">{{ 'Bài học AI' if kb.category == 'CHAT_LESSON' else kb.category }}</span></td>
               <td>{{ kb.customer_question }}</td>
               <td>{{ kb.sale_answer }}</td>
               <td>
                 <form method="post" action="/api/autosale/kb/{{ kb.id }}/delete">
                   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                  <input type="hidden" name="redirect_to" value="/ai-hub?tab=memory">
-                  <button type="submit" class="btn btn-sm">Xóa</button>
+                  <input type="hidden" name="redirect_to" value="/ai-hub?tab=memory&amp;kb_page={{ kb_page }}">
+                  <button type="submit" class="btn btn-sm">{{ 'Thu hồi' if kb.category == 'CHAT_LESSON' else 'Xóa' }}</button>
                 </form>
               </td>
             </tr>
@@ -1065,8 +1080,15 @@
           </tbody>
         </table>
       </div>
+      {% if kb_examples_total_count > 40 %}
+      <nav aria-label="Các trang bộ nhớ Sale">
+        {% if kb_page > 1 %}<a href="/ai-hub?tab=memory&amp;kb_page={{ kb_page - 1 }}">Trang trước</a>{% endif %}
+        Trang {{ kb_page }}
+        {% if kb_page * 40 < kb_examples_total_count %}<a href="/ai-hub?tab=memory&amp;kb_page={{ kb_page + 1 }}">Trang sau</a>{% endif %}
+      </nav>
+      {% endif %}
       {% else %}
-        <p class="card-desc">Chưa có mẫu tư vấn nào trong Bộ nhớ KB. Dán JSON hội thoại Pancake ở cột bên trái để nạp ngay.</p>
+        <p class="card-desc">Chưa có mẫu tư vấn đã duyệt.</p>
       {% endif %}
     </section>
   </div>

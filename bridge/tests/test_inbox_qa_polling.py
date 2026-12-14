@@ -290,16 +290,67 @@ def test_polling_newer_attachment_suppresses_old_text_ai_while_plain_text_still_
     db_session.add(conv2)
     db_session.commit()
 
+    res_old = _pull(db_session, conn2, {
+        "id": "mid_archive", "message": "Tin cũ", "from": {"id": "qa_customer"},
+        "created_time": "2020-11-28T11:05:00+0000",
+    })
+    assert res_old["imported_messages"] == 1
+    assert not db_session.query(Task).filter_by(conversation_id=conv2.id).count()
     res_txt = _pull(db_session, conn2, {
         "id": "mid_plain_text_1",
         "message": "Tu van giup em Dell Latitude 5420",
         "from": {"id": "qa_customer"},
-        "created_time": "2026-11-28T11:05:00+0000",
+        "created_time": utcnow().isoformat(),
     })
     assert res_txt["imported_messages"] == 1
     ai_tasks = db_session.query(Task).filter(Task.conversation_id == conv2.id, Task.origin == TaskOrigin.AI.value).all()
     assert len(ai_tasks) == 1
     assert ai_tasks[0].status == TaskStatus.PENDING.value
+
+
+def test_meta_burst_recovers_missing_pages_without_repeating_turns(db_session, monkeypatch):
+    from sqlalchemy.orm import sessionmaker
+
+    from app.config import settings
+    from app.core.worker import BackgroundWorkerManager
+
+    monkeypatch.setattr(settings, "ai_provider_mode", "direct_9router")
+    monkeypatch.setattr(settings, "offline_test_mode", False)
+    db = db_session
+    acc, conn = _seed_meta_page_env(db, page_id="burst")
+    stamp = utcnow().isoformat()
+    rows = []
+    for i in range(50):
+        db.add(Conversation(id=f"c{i}", account_id=acc.id, channel_type="FANPAGE",
+                            external_thread_id=f"meta_msg:burst:u{i}", handoff_state="AI_AUTO", sync_state="READY"))
+        rows.append({"updated_time": stamp, "senders": {"data": [{"id": f"u{i}"}]},
+                     "messages": {"data": [{"id": f"m{i}", "from": {"id": f"u{i}"},
+                                            "message": f"Khách {i}", "created_time": stamp}]}})
+    db.commit()
+    offsets = []
+
+    def respond(request):
+        offset = int(request.url.params.get("after", "0"))
+        offsets.append(offset)
+        if len(offsets) == 3:
+            return httpx.Response(503, json={"error": {"message": "busy"}})
+        end = offset + int(request.url.params["limit"])
+        paging = {"next": "ignored", "cursors": {"after": str(end)}} if end < len(rows) else {}
+        return httpx.Response(200, json={"data": rows[offset:end], "paging": paging})
+
+    manager = BackgroundWorkerManager()
+    factory = sessionmaker(bind=db.get_bind(), expire_on_commit=False, autoflush=False)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(manager, "_get_meta_http_client", lambda: client)
+        monkeypatch.setattr(manager, "_get_pancake_http_client", lambda: client)
+        assert manager._run_omnichannel_connectors_tick(factory)["meta_msgs"] == 16
+        assert conn.id not in manager._last_meta_poll
+        manager._last_connector_sync_mono = 0
+        assert manager._run_omnichannel_connectors_tick(factory)["meta_msgs"] == 34
+    assert offsets == [0, 8, 16, 0, 8, 16, 24, 32, 40, 48]
+    assert db.query(Message).filter_by(account_id=acc.id).count() == 50
+    assert sorted(t.conversation_id for t in db.query(Task).filter_by(status="PENDING")) == sorted(f"c{i}" for i in range(50))
+
 
 def test_meta_trial_only_answers_new_verified_turn(db_session, catalog_fixture, monkeypatch):
     from datetime import timedelta
@@ -412,3 +463,32 @@ def test_model_opt_out_stops_contact_without_heuristics(db_session, catalog_fixt
     assert not schedule_followups_for_conversation(db, conversation_id=conv.id)
     assert "Khách từ chối liên hệ." in get_customer_profile_context(db, conv.id)
     assert not db.query(Message).filter_by(sender_origin="AI").count()
+
+
+def test_caption_poll_and_webhook_once_without_cdn_token(db_session, monkeypatch):
+    from app.ai.client import redact_pii
+    from app.autosale import inbox_pro
+    from app.connectors.meta_graph import ingest_meta_webhook_payload
+
+    _, conn = _seed_meta_page_env(db_session, page_id="caption", messenger_mode="AI_DRAFT")
+    calls = []
+
+    def trigger(db, **kwargs):
+        calls.append(redact_pii(kwargs["customer_text"]))
+        return {}
+
+    monkeypatch.setattr(inbox_pro, "trigger_ai_for_inbound_conversation", trigger)
+    url = "https://cdn.example.com/a.jpg?token=private"
+    msg = {"id": "photo1", "message": "Xem giúp em", "from": {"id": "qa_customer"},
+           "created_time": utcnow().isoformat(),
+           "attachments": {"data": [{"mime_type": "image/jpeg", "image_data": {"url": url}}]}}
+    _pull(db_session, conn, msg)
+    event = {"sender": msg["from"], "recipient": {"id": "caption"}, "timestamp": int(utcnow().timestamp()*1000),
+             "message": {"mid": "photo1", "text": msg["message"], "attachments": [{"type": "image", "payload": {"url": url}}]}}
+    payload = {"object": "page", "entry": [{"id": "caption", "messaging": [event]}]}
+    ingest_meta_webhook_payload(db_session, payload)
+    event["message"]["mid"] = "photo2"
+    ingest_meta_webhook_payload(db_session, payload)
+    ingest_meta_webhook_payload(db_session, payload)
+    assert len(calls) == 2
+    assert all("Xem giúp em" in text and "chưa đọc được" in text and "private" not in text for text in calls)

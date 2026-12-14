@@ -12,6 +12,7 @@ Supports:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
@@ -29,6 +30,21 @@ from app.connectors.secrets_store import decrypt_secret, encrypt_secret
 
 ANTHROPIC_API_VERSION = "2023-06-01"
 LEAD_IN_MAX = 280  # Javis OS turn_lead_in.py (#2255)
+
+_shared_cloud_http_lock = threading.Lock()
+_shared_cloud_http_client: httpx.Client | None = None
+
+
+def get_shared_cloud_http_client() -> httpx.Client:
+    """Thread-safe persistent keep-alive HTTP pool for Cloud AI multi-provider calls."""
+    global _shared_cloud_http_client
+    with _shared_cloud_http_lock:
+        if _shared_cloud_http_client is None or _shared_cloud_http_client.is_closed:
+            _shared_cloud_http_client = httpx.Client(
+                timeout=settings.ai_timeout_seconds,
+                limits=httpx.Limits(max_keepalive_connections=32, max_connections=128),
+            )
+        return _shared_cloud_http_client
 
 
 @dataclass(frozen=True)
@@ -735,7 +751,10 @@ def _anthropic_response_to_openai(data: dict[str, Any], *, model_name: str) -> d
             )
     raw_usage = data.get("usage")
     usage_raw: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
-    in_tok = int(usage_raw.get("input_tokens") or 0)
+    raw_in_tok = int(usage_raw.get("input_tokens") or 0)
+    cache_read_tok = int(usage_raw.get("cache_read_input_tokens") or 0)
+    cache_create_tok = int(usage_raw.get("cache_creation_input_tokens") or 0)
+    in_tok = raw_in_tok + cache_read_tok + cache_create_tok
     out_tok = int(usage_raw.get("output_tokens") or 0)
     msg_obj: dict[str, Any] = {
         "role": "assistant",
@@ -751,8 +770,44 @@ def _anthropic_response_to_openai(data: dict[str, Any], *, model_name: str) -> d
             "prompt_tokens": in_tok,
             "completion_tokens": out_tok,
             "total_tokens": in_tok + out_tok,
-        },
+            "prompt_tokens_details": {"cached_tokens": usage_raw.get("cache_read_input_tokens")},
+        } if all(type(usage_raw.get(key)) is int for key in ("input_tokens", "output_tokens")) else {},
     }
+
+
+def extract_cached_tokens_from_usage(usage: Any) -> int | None:
+    """Unknown is distinct from a reported cache miss."""
+    if not isinstance(usage, dict):
+        return None
+    for key in ("prompt_tokens_details", "input_tokens_details"):
+        details = usage.get(key)
+        if isinstance(details, dict):
+            val = details.get("cached_tokens")
+            if type(val) is int and val >= 0:
+                return val
+    for key in ("cached_tokens", "prompt_cache_hit_tokens", "cache_read_input_tokens",
+                "cached_content_token_count", "cachedContentTokenCount"):
+        val = usage.get(key)
+        if type(val) is int and val >= 0:
+            return val
+    return None
+
+
+def select_sticky_candidates_for_conversation(
+    candidates: list[Any],
+    conversation_key: str | None = None,
+    *,
+    enabled: bool = True,
+) -> list[Any]:
+    """Rendezvous hashing keeps unaffected conversations stable when a slot is added or removed."""
+    if not enabled or not conversation_key or len(candidates) < 2:
+        return list(candidates)
+
+    def score(candidate: Any) -> bytes:
+        name = candidate["id"] if isinstance(candidate, dict) else candidate
+        return hashlib.sha256(f"{conversation_key}\0{name}".encode()).digest()
+
+    return sorted(candidates, key=score, reverse=True)
 
 
 def _call_anthropic_messages(
@@ -766,6 +821,7 @@ def _call_anthropic_messages(
     tool_choice: str | dict[str, Any] | None = None,
     temperature: float = 0.1,
     max_tokens: int = 2048,
+    timeout: httpx.Timeout | None = None,
 ) -> tuple[int, dict[str, Any] | None, str]:
     system_text, anth_msgs = _openai_messages_to_anthropic(messages)
     body: dict[str, Any] = {
@@ -775,7 +831,16 @@ def _call_anthropic_messages(
         "messages": anth_msgs or [{"role": "user", "content": "Hello"}],
     }
     if system_text:
-        body["system"] = system_text
+        if len(system_text) >= 1024:
+            body["system"] = [
+                {
+                    "type": "text",
+                    "text": system_text,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
+        else:
+            body["system"] = system_text
     anth_tools = _openai_tools_to_anthropic(tools)
     if anth_tools:
         body["tools"] = anth_tools
@@ -792,6 +857,7 @@ def _call_anthropic_messages(
             "anthropic-version": ANTHROPIC_API_VERSION,
             "Content-Type": "application/json",
         },
+        timeout=timeout or client.timeout,
         json=body,
     )
     if resp.status_code != 200:
@@ -814,6 +880,7 @@ def _call_openai_compat(
     response_format: dict[str, Any] | None = None,
     temperature: float = 0.1,
     max_tokens: int | None = None,
+    timeout: httpx.Timeout | None = None,
 ) -> tuple[int, dict[str, Any] | None, str]:
     body: dict[str, Any] = {
         "model": model_name,
@@ -836,6 +903,7 @@ def _call_openai_compat(
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         },
+        timeout=timeout or client.timeout,
         json=body,
     )
     if resp.status_code != 200:
@@ -856,10 +924,13 @@ def call_cloud_chat_completion(
     temperature: float = 0.1,
     max_tokens: int | None = None,
     preferred_provider: str | None = None,
+    conversation_key: str | None = None,
+    deadline: float | None = None,
     http_client: httpx.Client | None = None,
 ) -> tuple[bool, dict[str, Any] | None, dict[str, Any]]:
     """
-    Execute a chat completion across configured Cloud AI providers in priority order,
+    Execute a chat completion across configured Cloud AI providers in priority order
+    (or sticky conversation-sharded order when `conversation_key` is supplied and sticky routing is on),
     skipping tripped lock-breakers and falling back automatically on failure.
     Returns `(ok, openai_normalized_response, meta)`.
     """
@@ -868,112 +939,120 @@ def call_cloud_chat_completion(
         for p in load_cloud_providers(include_secrets=True)
         if p["enabled"] and p["api_key"] and p["base_url"]
     ]
+    providers = select_sticky_candidates_for_conversation(
+        providers, conversation_key, enabled=settings.ai_sticky_conversation_routing,
+    )
     if preferred_provider:
-        providers.sort(key=lambda p: (0 if p["id"] == preferred_provider else 1))
+        providers.sort(key=lambda p: p["id"] != preferred_provider)
 
     if not providers:
         return False, None, {"error": "CLOUD_AI_NO_PROVIDERS_CONFIGURED", "attempts": []}
 
-    owns_client = http_client is None
-    client = http_client or httpx.Client(timeout=float(settings.ai_timeout_seconds))
+    client = http_client or get_shared_cloud_http_client()
     attempts: list[dict[str, Any]] = []
     last_error = "CLOUD_AI_ALL_FAILED"
 
-    try:
-        for p in providers:
-            pid = str(p["id"])
-            if PROVIDER_BREAKER.is_tripped(pid):
-                attempts.append({"provider": pid, "status": "skipped_breaker"})
-                continue
+    for p in providers:
+        timeout = None
+        if deadline is not None:
+            remaining = min(settings.ai_chat_timeout_seconds, deadline - time.monotonic())
+            if remaining <= 0:
+                last_error = "CLOUD_AI_TIMEOUT"
+                break
+            timeout = httpx.Timeout(remaining, connect=min(5.0, remaining))
+        pid = str(p["id"])
+        if PROVIDER_BREAKER.is_tripped(pid):
+            attempts.append({"provider": pid, "status": "skipped_breaker"})
+            continue
 
-            model_name = (
-                str(p.get("classify_model") or "").strip()
-                if role == "classify"
-                else str(p.get("select_model") or "").strip()
-            )
-            if not model_name:
-                model_name = str(p.get("select_model") or p.get("classify_model") or "").strip()
-            if not model_name:
-                attempts.append({"provider": pid, "status": "skipped_no_model"})
-                continue
+        model_name = (
+            str(p.get("classify_model") or "").strip()
+            if role == "classify"
+            else str(p.get("select_model") or "").strip()
+        )
+        if not model_name:
+            model_name = str(p.get("select_model") or p.get("classify_model") or "").strip()
+        if not model_name:
+            attempts.append({"provider": pid, "status": "skipped_no_model"})
+            continue
 
-            att: dict[str, Any] = {
-                "provider": pid,
-                "protocol": p["protocol"],
-                "model": model_name,
-                "status": "unknown",
-                "http_status": None,
-                "usage_status": "unknown",
-                "tokens_in": None,
-                "tokens_out": None,
-            }
-            attempts.append(att)
+        att: dict[str, Any] = {
+            "provider": pid,
+            "protocol": p["protocol"],
+            "model": model_name,
+            "status": "unknown",
+            "http_status": None,
+            "usage_status": "unknown",
+            "tokens_in": None,
+            "tokens_out": None,
+        }
+        attempts.append(att)
 
-            try:
-                if p["protocol"] == "anthropic":
-                    status_code, data, err_txt = _call_anthropic_messages(
-                        client,
-                        base_url=str(p["base_url"]),
-                        api_key=str(p["api_key"]),
-                        model_name=model_name,
-                        messages=messages,
-                        tools=tools,
-                        tool_choice=tool_choice,
-                        temperature=temperature,
-                        max_tokens=max_tokens or 2048,
-                    )
-                else:
-                    status_code, data, err_txt = _call_openai_compat(
-                        client,
-                        base_url=str(p["base_url"]),
-                        api_key=str(p["api_key"]),
-                        model_name=model_name,
-                        messages=messages,
-                        tools=tools,
-                        tool_choice=tool_choice,
-                        response_format=response_format,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                    )
-            except httpx.TimeoutException:
-                att["status"] = "request_timeout"
-                last_error = f"{pid.upper()}_TIMEOUT"
-                continue
-            except Exception as exc:
-                att["status"] = "request_error"
-                last_error = f"{pid.upper()}_REQUEST_ERROR:{type(exc).__name__}"
-                continue
-
-            att["http_status"] = status_code
-            if status_code != 200 or data is None:
-                att["status"] = "http_error"
-                last_error = f"{pid.upper()}_HTTP_{status_code}"
-                tripped = PROVIDER_BREAKER.maybe_trip_from_http_error(
-                    pid,
-                    status_code=status_code,
-                    error_text=err_txt,
+        try:
+            if p["protocol"] == "anthropic":
+                status_code, data, err_txt = _call_anthropic_messages(
+                    client,
+                    base_url=str(p["base_url"]),
+                    api_key=str(p["api_key"]),
+                    model_name=model_name,
+                    messages=messages,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    temperature=temperature,
+                    max_tokens=max_tokens or 2048,
+                    timeout=timeout,
                 )
-                if tripped is not None:
-                    att["breaker_tripped"] = True
-                continue
+            else:
+                status_code, data, err_txt = _call_openai_compat(
+                    client,
+                    base_url=str(p["base_url"]),
+                    api_key=str(p["api_key"]),
+                    model_name=model_name,
+                    messages=messages,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    response_format=response_format,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout=timeout,
+                )
+        except httpx.TimeoutException:
+            att["status"] = "request_timeout"
+            last_error = f"{pid.upper()}_TIMEOUT"
+            continue
+        except Exception as exc:
+            att["status"] = "request_error"
+            last_error = f"{pid.upper()}_REQUEST_ERROR:{type(exc).__name__}"
+            continue
 
-            raw_usage = data.get("usage")
-            usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
-            t_in = usage.get("prompt_tokens")
-            t_out = usage.get("completion_tokens")
-            if isinstance(t_in, int) and isinstance(t_out, int):
-                att["usage_status"] = "known"
-                att["tokens_in"] = t_in
-                att["tokens_out"] = t_out
-            att["status"] = "succeeded"
-            return True, data, {
-                "provider": pid,
-                "model": model_name,
-                "attempts": attempts,
-            }
-    finally:
-        if owns_client:
-            client.close()
+        att["http_status"] = status_code
+        if status_code != 200 or data is None:
+            att["status"] = "http_error"
+            last_error = f"{pid.upper()}_HTTP_{status_code}"
+            tripped = PROVIDER_BREAKER.maybe_trip_from_http_error(
+                pid,
+                status_code=status_code,
+                error_text=err_txt,
+            )
+            if tripped is not None:
+                att["breaker_tripped"] = True
+            continue
+
+        raw_usage = data.get("usage")
+        usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
+        t_in = usage.get("prompt_tokens")
+        t_out = usage.get("completion_tokens")
+        if type(t_in) is int and type(t_out) is int and min(t_in, t_out) >= 0:
+            att["usage_status"] = "known"
+            att["tokens_in"] = t_in
+            att["tokens_out"] = t_out
+            att["cached_tokens"] = extract_cached_tokens_from_usage(usage)
+        att["status"] = "succeeded"
+        return True, data, {
+            "provider": pid,
+            "model": model_name,
+            "attempts": attempts,
+        }
 
     return False, None, {"error": last_error, "attempts": attempts}
 

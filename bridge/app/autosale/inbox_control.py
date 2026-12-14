@@ -67,7 +67,7 @@ def _utc(dt):
 
 def dispatch_block(db, task, conv):
     """Recheck after generation under dispatch locks. The live catalog validator still runs next."""
-    from app.autosale.inbox_pro import customer_opted_out
+    from app.autosale.inbox_pro import customer_opted_out, is_conversation_human_yielding
 
     flag = db.get(SystemFlag, _key(task.account_id), populate_existing=True)
     mode = _mode(flag)
@@ -79,6 +79,16 @@ def dispatch_block(db, task, conv):
         return "INBOX_V5_CONTEXT" if mode == "pilot" or conv else None
     if customer_opted_out(db, conv.id):
         return "INBOX_V5_STOP"
+    if is_conversation_human_yielding(db, conv.id):
+        return "INBOX_V5_HUMAN_YIELD"
+    try:
+        data = json.loads(task.payload_json or "{}")
+    except ValueError:
+        return "INBOX_V5_INVALID"
+    if not isinstance(data, dict):
+        return "INBOX_V5_INVALID"
+    if data.get("external_thread_id") and data["external_thread_id"] != conv.external_thread_id:
+        return "INBOX_V5_CONTEXT"
     followup = (task.idempotency_key or "").startswith("followup:")
     if followup and (mode == "pilot" or conv.lead_outcome in {"WON", "LOST"}):
         return "INBOX_V5_FOLLOWUP"
@@ -94,12 +104,17 @@ def dispatch_block(db, task, conv):
         task.expected_context_v, task.expected_handoff_v, task.expected_policy_v
     ):
         return "INBOX_V5_CONTEXT"
-    latest = db.query(Message).filter(Message.conversation_id == conv.id).order_by(
+    latest = db.query(Message).filter_by(conversation_id=conv.id, account_id=task.account_id).order_by(
         Message.created_at.desc(), Message.id.desc()).first()
     try:
-        data = json.loads(task.payload_json)
-        if (not latest or latest.sender_origin != "CUSTOMER" or not latest.content_text
-                or latest.content_text.strip() != data["customer_text"].strip() or not data["text"].strip()):
+        if not latest or latest.sender_origin != "CUSTOMER" or not latest.content_text or not data["text"].strip():
+            return "INBOX_V5_CONTEXT"
+        last_text = latest.content_text.strip()
+        combined = data["customer_text"].strip()
+        mid = data.get("last_customer_message_id")
+        if mid is not None and mid != latest.id:
+            return "INBOX_V5_CONTEXT"
+        if combined != last_text and not (mid == latest.id and combined.endswith("\n" + last_text)):
             return "INBOX_V5_CONTEXT"
         snapshot = json.loads(task.catalog_snapshot_json or "{}")
         skus = json.loads(task.referenced_skus_json or "[]")

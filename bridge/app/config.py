@@ -26,6 +26,14 @@ class Settings(BaseSettings):
     ninerouter_classify_model: str = "gemini-2.5-flash"
     ninerouter_select_model: str = "gpt-4o-mini"
     ninerouter_fallback_model: str = "deepseek-chat"
+    ninerouter_model_pool: str = ""
+    ninerouter_senior_model: str = ""
+    ai_sticky_conversation_routing: bool = True
+    ai_approved_inbound_images: dict[str, str] = {}
+    ai_verified_product_images: dict[str, str] = {}
+    ai_recent_messages_limit: int = Field(default=8, ge=2, le=50)
+    ai_max_tool_rounds: int = Field(default=4, ge=1, le=8)
+    ai_parallel_conversations_max: int = Field(default=16, ge=1, le=128)
     ai_timeout_seconds: float = 25.0
     ai_chat_timeout_seconds: float = Field(default=90.0, gt=0, le=180)
 
@@ -121,8 +129,8 @@ class Settings(BaseSettings):
     auto_followup_interval_seconds: int = Field(default=300, ge=60, le=86400)
     auto_director_scheduler_enabled: bool = False
     auto_director_interval_seconds: int = Field(default=1800, ge=300, le=86400)
-    # ChatbotX-inspired enhancements
-    smart_delay_seconds: int = Field(default=0, ge=0, le=60)
+    # ChatbotX-inspired enhancements (3s default burst coalescing; conftest sets 0 for instant unit tests)
+    smart_delay_seconds: int = Field(default=3, ge=0, le=60)
     response_sla_target_seconds: int = Field(default=900, ge=60, le=86400)
 
     # Javis OS-inspired Second Brain (Obsidian-compatible Markdown Vault)

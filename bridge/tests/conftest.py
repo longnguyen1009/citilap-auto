@@ -137,6 +137,16 @@ def _isolate_offline_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """
     monkeypatch.setattr(settings, "ai_provider_mode", "heuristic_fallback")
     monkeypatch.setattr(settings, "offline_test_mode", True)
+    monkeypatch.setattr(settings, "smart_delay_seconds", 0)
+    monkeypatch.setattr(settings, "ai_recent_messages_limit", 8)
+    monkeypatch.setattr(settings, "ai_parallel_conversations_max", 16)
+    monkeypatch.setattr(settings, "ai_sticky_conversation_routing", True)
+    monkeypatch.setattr(settings, "ai_max_tool_rounds", 4)
+    monkeypatch.setattr("app.ai.client._retry_after", {})
+    monkeypatch.setattr(settings, "ai_approved_inbound_images", {})
+    monkeypatch.setattr(settings, "ai_verified_product_images", {})
+    monkeypatch.setattr(settings, "ninerouter_model_pool", "")
+    monkeypatch.setattr(settings, "ninerouter_senior_model", "")
     monkeypatch.setattr(settings, "redis_url", "")
     monkeypatch.setattr(settings, "profiles_base_dir", str(tmp_path / "profiles"))
     monkeypatch.setattr(_supervisor, "profiles_base_dir", tmp_path / "profiles")
@@ -271,7 +281,15 @@ def db_session(tmp_path) -> Session:
 
 
 @pytest.fixture()
-def catalog_fixture() -> CatalogAdapter:
-    adapter = CatalogAdapter(policy_version="policy_v1.0")
-    adapter.set_snapshot_from_rows(SAMPLE_CATALOG_FIXTURE_ROWS, policy_version="policy_v1.0")
+def catalog_fixture(tmp_path: Path) -> CatalogAdapter:
+    import csv
+
+    # Pre-send refresh must read the same source as the initial catalog.
+    source = tmp_path / "fixture.csv"
+    with source.open("w", newline="", encoding="utf8") as f:
+        writer = csv.DictWriter(f, fieldnames=SAMPLE_CATALOG_FIXTURE_ROWS[0].keys())
+        writer.writeheader()
+        writer.writerows(SAMPLE_CATALOG_FIXTURE_ROWS)
+    adapter = CatalogAdapter(csv_path=source, policy_version="policy_v1.0")
+    adapter.get_snapshot()
     return adapter

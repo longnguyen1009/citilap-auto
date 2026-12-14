@@ -8,7 +8,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -50,6 +50,7 @@ from app.core.models import (
     SystemFlag,
     Task,
     TaskOrigin,
+    TaskSchedule,
     TaskStatus,
     TaskType,
     utcnow,
@@ -64,11 +65,16 @@ from app.transport.playwright_facebook import (
 )
 
 
-def _extract_task_external_thread_id(session: Session, task: Task) -> str:
+def _task_payload(task: Task) -> dict[str, Any]:
     try:
         payload = json.loads(task.payload_json or "{}")
     except json.JSONDecodeError:
-        payload = {}
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _extract_task_external_thread_id(session: Session, task: Task) -> str:
+    payload = _task_payload(task)
     if isinstance(payload, dict):
         ext = str(payload.get("external_thread_id") or "").strip()
         if ext:
@@ -158,11 +164,12 @@ class AccountWorkerOrchestrator:
 
         wid = worker_id or f"pw_worker_{account_id}_{uuid.uuid4().hex[:12]}"
         cb = fence_callback if fence_callback is not None else self.supervisor.fence_callback
-        # Full-catalog chat permits two rounds, each with a fallback, before dispatch.
         ttl = 30
         if (acc.channel_type in ("FANPAGE", "ZALO") and acc.messenger_mode == "AI_AUTO"
-                and settings.ai_provider_mode == "direct_9router"):
-            ttl = int(4 * settings.ai_chat_timeout_seconds) + 45
+                and settings.ai_provider_mode in ("direct_9router", "cloud_ai")):
+            target = session.get(Task, only_task_id) if only_task_id else None
+            if not target or not _task_payload(target).get("text"):
+                ttl = int(4 * settings.ai_chat_timeout_seconds) + 45
         lock = acquire_account_lock(
             session,
             ttl_seconds=ttl,
@@ -452,6 +459,11 @@ class AccountWorkerOrchestrator:
             account_id=acc.id,
             external_thread_id=_extract_task_external_thread_id(session, task),
         ):
+            if (session.info.get("defer_connector_ai") and task.origin == TaskOrigin.AI.value
+                    and not _task_payload(task).get("text")):
+                task.status, task.lease_owner, task.lease_until = TaskStatus.PENDING.value, None, None
+                session.commit()
+                return {"ok": True, "action": "DEFERRED_CONNECTOR_AI", "account_id": account_id}
             ok, detail = self._execute_connector_outbound_task(
                 session,
                 acc=acc,
@@ -466,9 +478,9 @@ class AccountWorkerOrchestrator:
                 max(0.1, time.perf_counter() - t0),
             )
             return {
-                "ok": ok,
+                "ok": ok or detail == "AI_WAIT",
                 "account_id": account_id,
-                "action": "EXECUTED_CONNECTOR_REPLY",
+                "action": "AI_WAIT" if detail == "AI_WAIT" else "EXECUTED_CONNECTOR_REPLY",
                 "task_id": task.id,
                 "detail": detail,
             }
@@ -553,9 +565,9 @@ class AccountWorkerOrchestrator:
                 max(0.1, time.perf_counter() - t0),
             )
             return {
-                "ok": ok,
+                "ok": ok or detail == "AI_WAIT",
                 "account_id": account_id,
-                "action": "EXECUTED_MESSENGER_SEND",
+                "action": "AI_WAIT" if detail == "AI_WAIT" else "EXECUTED_MESSENGER_SEND",
                 "task_id": task.id,
                 "detail": detail,
             }
@@ -590,6 +602,178 @@ class AccountWorkerOrchestrator:
             "task_id": task.id,
         }
 
+    def _connector_queue(
+        self, session_factory: Any, account_id: str | None = None, now_utc: datetime | None = None,
+    ) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]], int]:
+        """Return ready sends and at most one pending AI turn per conversation, in priority order."""
+        from app.autosale.schedule import is_account_in_active_hours
+        from app.autosale.smart_delay import flush_due_inbound_batches
+        from app.core.engine import reclaim_expired_task_leases
+
+        ready: list[tuple[str, str]] = []
+        pending: list[tuple[str, str, str]] = []
+        with session_factory() as db:
+            if is_stop_all_enabled(db):
+                return ready, pending, 0
+            if not account_id and db.query(Task.id).filter(
+                Task.status == TaskStatus.LEASED.value, Task.lease_until <= utcnow(),
+            ).first():
+                reclaim_expired_task_leases(db)
+            batches = flush_due_inbound_batches(db, now_utc=now_utc, limit=100, account_id=account_id)
+            rows = (
+                db.query(Task, Account.channel_type, Conversation.external_thread_id)
+                .join(Account, Task.account_id == Account.id)
+                .outerjoin(Conversation, Task.conversation_id == Conversation.id)
+                .filter(Account.status == AccountStatus.ACTIVE.value, Account.stop_flag.is_(False),
+                        Task.type == TaskType.MESSENGER_SEND.value, Task.status == TaskStatus.PENDING.value)
+            )
+            if account_id:
+                rows = rows.filter(Task.account_id == account_id)
+            if inspect(db.connection()).has_table(TaskSchedule.__tablename__):
+                rows = rows.filter(~Task.id.in_(select(TaskSchedule.task_id).where(TaskSchedule.due_at > utcnow())))
+            scheduled: dict[str, bool] = {}
+            selected: set[str] = set()
+            for task, channel, thread in rows.order_by(Task.priority, Task.created_at, Task.id):
+                aid = task.account_id
+                payload = _task_payload(task)
+                if "_trial_mid" in payload or not is_connector_outbound_target(
+                    channel_type=channel, account_id=aid, external_thread_id=payload.get("external_thread_id") or thread,
+                ):
+                    continue
+                if aid not in scheduled:
+                    scheduled[aid] = is_account_in_active_hours(db, account_id=aid)[0]
+                if not scheduled[aid]:
+                    continue
+                if task.origin == TaskOrigin.AI.value and not str(payload.get("text") or "").strip():
+                    cid = task.conversation_id
+                    if cid and cid not in selected and str(payload.get("customer_text") or "").strip():
+                        selected.add(cid)
+                        pending.append((aid, task.id, cid))
+                else:
+                    ready.append((aid, task.id))
+            return ready, pending, int(batches["tasks_created"])
+
+    def _prepare_connector_reply(self, session_factory: Any, aid: str, tid: str, cid: str) -> bool:
+        """Lease only this task. Release database connections before waiting for AI."""
+        from app.core.realtime_bus import wake_connector_outbound
+
+        wid = f"ai_think_{uuid.uuid4().hex}"
+        with session_factory() as db:
+            try:
+                # SQLite ignores FOR UPDATE. Obtain its write lock before checking the conversation.
+                if db.get_bind().dialect.name == "sqlite":
+                    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                else:
+                    # Keep the same lock order as authorize_dispatch and lease_next_task.
+                    if is_stop_all_enabled(db, for_share=True) or not db.get(Account, aid, with_for_update={"read": True}):
+                        return False
+                conv = db.scalar(select(Conversation).where(
+                    Conversation.id == cid, Conversation.account_id == aid,
+                ).with_for_update(skip_locked=True))
+                if not conv or db.query(Task.id).filter(
+                    Task.conversation_id == cid, Task.type == TaskType.MESSENGER_SEND.value,
+                    Task.status.in_([TaskStatus.LEASED.value, TaskStatus.SENDING.value]),
+                ).first():
+                    return False
+                task = db.get(Task, tid)
+                if (not task or task.conversation_id != cid or task.origin != TaskOrigin.AI.value
+                        or task.status != TaskStatus.PENDING.value or _task_payload(task).get("text")):
+                    return False
+                leased = lease_next_task(
+                    db, aid, wid, only_task_id=tid, allowed_types=[TaskType.MESSENGER_SEND.value],
+                    lease_seconds=int(4 * settings.ai_chat_timeout_seconds) + 45,
+                )
+                if leased is None:
+                    return False
+                acc = db.get(Account, aid)
+                if not acc:
+                    return False
+                db.info["ai_read_only"] = True
+                ok, reason = self._execute_connector_outbound_task(
+                    db, acc=acc, task=task, worker_id=wid,
+                    task_lease_generation=leased.lease_generation, account_lock_generation=None,
+                )
+                return ok and reason == "AI_REPLY_PREPARED"
+            except Exception as exc:
+                db.rollback()
+                db.query(Task).filter_by(id=tid, status=TaskStatus.LEASED.value, lease_owner=wid).update(
+                    {"status": TaskStatus.CANCELLED_STALE.value, "error_message": f"AI_PREPARE_ERROR:{type(exc).__name__}"}
+                )
+                db.commit()
+                return False
+            finally:
+                wake_connector_outbound()
+
+    def _send_ready(self, session_factory: Any, aid: str, tid: str) -> bool:
+        with session_factory() as db:
+            result = self.run_account_tick(db, account_id=aid, only_task_id=tid)
+            return result.get("action") == "EXECUTED_CONNECTOR_REPLY" and bool(result.get("ok"))
+
+    def process_connector_conversations_parallel(
+        self, session_factory: Any, *, account_id: str | None = None, max_workers: int | None = None,
+        now_utc: datetime | None = None, prepare_only: bool = False,
+    ) -> dict[str, Any]:
+        """One bounded sweep for a standalone worker. Dispatch each completed answer immediately."""
+        ready, pending, flushed = self._connector_queue(session_factory, account_id, now_utc)
+        cap = max(1, min(128, max_workers or settings.ai_parallel_conversations_max))
+        prepared = dispatched = 0
+        if prepare_only:
+            pending = pending[:cap]
+        else:
+            for aid, tid in ready:
+                dispatched += self._send_ready(session_factory, aid, tid)
+        with session_factory() as db:
+            memory_db = ":memory:" in str(getattr(db.get_bind(), "url", ""))
+        if memory_db or len(pending) <= 1:
+            for aid, tid, cid in pending:
+                if self._prepare_connector_reply(session_factory, aid, tid, cid):
+                    prepared += 1
+                    if not prepare_only:
+                        dispatched += self._send_ready(session_factory, aid, tid)
+        else:
+            with ThreadPoolExecutor(max_workers=cap) as pool:
+                jobs = {pool.submit(self._prepare_connector_reply, session_factory, *row): row for row in pending}
+                for job in as_completed(jobs):
+                    if job.result():
+                        prepared += 1
+                        if not prepare_only:
+                            aid, tid, _ = jobs[job]
+                            dispatched += self._send_ready(session_factory, aid, tid)
+        return {"ok": True, "flushed": flushed, "prepared": prepared, "dispatched": dispatched}
+
+    @staticmethod
+    def _valid_ai_turn(
+        db: Session, aid: str, tid: str, cid: str, wid: str, generation: int,
+        versions: tuple[int, int],
+    ) -> bool:
+        """Lock in dispatch order and never transfer an old answer to a new context or owner."""
+        from app.autosale.inbox_pro import customer_opted_out, is_conversation_human_yielding
+        from app.core.models import HandoffState, SyncState
+
+        stopped = is_stop_all_enabled(db, for_share=True)
+        account = db.get(Account, aid, populate_existing=True, with_for_update={"read": True})
+        conversation = db.get(Conversation, cid, populate_existing=True, with_for_update=True)
+        task = db.get(Task, tid, populate_existing=True, with_for_update=True)
+        if (not task or task.status != TaskStatus.LEASED.value or task.lease_owner != wid
+                or task.lease_generation != generation or not task.lease_until or _to_utc(task.lease_until) <= utcnow()):
+            return False
+        if (stopped or not account or account.stop_flag or account.status != AccountStatus.ACTIVE.value
+                or account.messenger_mode != MessengerMode.AI_AUTO.value
+                or not conversation or conversation.account_id != aid or task.conversation_id != cid
+                or conversation.handoff_state != HandoffState.AI_AUTO.value
+                or conversation.sync_state != SyncState.READY.value
+                or (conversation.context_version, conversation.handoff_version) != versions
+                or task.expected_context_v not in (None, versions[0])
+                or task.expected_handoff_v not in (None, versions[1])
+                or task.expected_policy_v not in (None, settings.current_policy_version)
+                or (task.deadline_at and _to_utc(task.deadline_at) <= utcnow())
+                or is_conversation_human_yielding(db, cid) or customer_opted_out(db, cid)):
+            task.status = TaskStatus.CANCELLED_STALE.value
+            task.error_message = "STALE_AI_TURN"
+            db.commit()
+            return False
+        return True
+
     def _execute_connector_outbound_task(
         self,
         session: Session,
@@ -598,7 +782,7 @@ class AccountWorkerOrchestrator:
         task: Task,
         worker_id: str,
         task_lease_generation: int,
-        account_lock_generation: int,
+        account_lock_generation: int | None,
     ) -> tuple[bool, str]:
         is_ai_task = bool(task.origin == TaskOrigin.AI.value and task.conversation_id)
         conv_id_for_ai = str(task.conversation_id or "")
@@ -620,6 +804,8 @@ class AccountWorkerOrchestrator:
                 account_lock_generation=account_lock_generation,
             )
         except Exception as exc:
+            if account_lock_generation is None:
+                raise
             if is_ai_task and conv_id_for_ai:
                 from app.autosale.inbox_pro import humanize_ai_failure_reason
                 from app.brain.customer_profiles import record_ai_consultation_thought
@@ -670,6 +856,8 @@ class AccountWorkerOrchestrator:
                 skus_after = []
 
             upper_d = str(detail or "").upper()
+            if detail in ("AI_REPLY_PREPARED", "AI_RETRY_SCHEDULED"):
+                return ok, detail
             if ok:
                 clear_conversation_ai_activity(conv_id_for_ai, emit_event=True)
                 try:
@@ -678,36 +866,24 @@ class AccountWorkerOrchestrator:
                         conversation_id=conv_id_for_ai,
                         thought_summary=thought_after,
                         updated_context=updated_ctx_after,
+                        expected_context_version=task.expected_context_v + 1 if task.expected_context_v is not None else None,
                         referenced_skus=skus_after,
                         reply_preview=reply_prev,
+                        lesson=payload_after.get("_ai_lesson"), lesson_source=task.id,
                     )
                 except Exception:
-                    pass
-            elif any(tok in upper_d for tok in ("HANDOFF_NO_LONGER_AI_AUTO", "HUMAN_ACTIVE", "META_TRIAL_STALE", "BRAIN_DRAFT_REVIEW")):
+                    session.rollback()  # The receipt is committed. Memory failure cannot replay delivery.
+            elif any(tok in upper_d for tok in (
+                "HANDOFF_NO_LONGER_AI_AUTO", "HUMAN_ACTIVE", "META_TRIAL_STALE", "BRAIN_DRAFT_REVIEW",
+                "STALE_AI_TURN", "VERSION_MISMATCH", "TASK_LEASE_INVALID", "HANDOFF_STATE",
+                "AI_WAIT", "AI_EXPLICIT_HANDOFF:",
+            )):
                 clear_conversation_ai_activity(conv_id_for_ai, emit_event=True)
             else:
                 human_err = paused_after or humanize_ai_failure_reason(str(detail or ""))
-                if upper_d.startswith("AI_EXPLICIT_HANDOFF:"):
-                    clear_conversation_ai_activity(conv_id_for_ai, emit_event=True)
-                else:
-                    set_conversation_ai_activity(
-                        conv_id_for_ai,
-                        phase="blocked",
-                        level="error",
-                        label=human_err,
-                        detail=str(detail or "")[:240],
-                    )
-                try:
-                    record_ai_consultation_thought(
-                        session,
-                        conversation_id=conv_id_for_ai,
-                        thought_summary=thought_after,
-                        updated_context=updated_ctx_after,
-                        referenced_skus=skus_after,
-                        paused_reason=human_err,
-                    )
-                except Exception:
-                    pass
+                set_conversation_ai_activity(
+                    conv_id_for_ai, phase="blocked", level="error", label=human_err, detail=str(detail or "")[:240],
+                )
         return ok, detail
 
     def _execute_connector_outbound_task_impl(
@@ -718,7 +894,7 @@ class AccountWorkerOrchestrator:
         task: Task,
         worker_id: str,
         task_lease_generation: int,
-        account_lock_generation: int,
+        account_lock_generation: int | None,
     ) -> tuple[bool, str]:
         """
         Execute a bridged outbound reply task (`MESSENGER_SEND`) for API connectors (`ZALO` & `PANCAKE`)
@@ -727,13 +903,7 @@ class AccountWorkerOrchestrator:
         - Validates `authorize_dispatch` (fencing + catalog validator + `HUMAN_ACTIVE` guard).
         - Dispatches via `zalo_send_message` or `pancake_reply_conversation`.
         """
-        try:
-            payload = json.loads(task.payload_json or "{}")
-            if not isinstance(payload, dict):
-                payload = {}
-        except Exception:
-            payload = {}
-
+        payload = _task_payload(task)
         conv = session.get(Conversation, task.conversation_id) if task.conversation_id else None
         msg_text = str(payload.get("text") or "").strip()
         ext_thread = str(payload.get("external_thread_id") or (conv.external_thread_id if conv else "") or "").strip()
@@ -744,7 +914,7 @@ class AccountWorkerOrchestrator:
 
             from app.core.models import HandoffState, Message
 
-            def _handoff_ai_failure(reason_str: str, *, opt_out: bool = False) -> tuple[bool, str]:
+            def _handoff_ai_failure(reason_str: str) -> tuple[bool, str]:
                 task.status = TaskStatus.CANCELLED_STALE.value
                 task.error_message = reason_str[:240]
                 if task.conversation_id:
@@ -770,10 +940,6 @@ class AccountWorkerOrchestrator:
                         ):
                             from app.autosale.inbox_pro import clear_conversation_ai_draft, mark_conversation_unread
 
-                            if opt_out:
-                                from app.autosale.inbox_pro import record_customer_opt_out
-
-                                record_customer_opt_out(session, fresh_conv.id)
                             fresh_conv.handoff_state = HandoffState.WAITING_HUMAN.value
                             fresh_conv.handoff_version = (fresh_conv.handoff_version or 1) + 1
                             clear_conversation_ai_draft(session, fresh_conv.id, commit=False)
@@ -793,6 +959,12 @@ class AccountWorkerOrchestrator:
                 session.commit()
                 return False, reason_str
 
+            if conv is None:
+                return False, "STALE_AI_TURN"
+            aid, cid, tid = acc.id, conv.id, task.id
+            versions = (conv.context_version, conv.handoff_version)
+            if not self._valid_ai_turn(session, aid, tid, cid, worker_id, task_lease_generation, versions):
+                return False, "STALE_AI_TURN"
             persona_id = acc.persona_id or "sale_1"
             src_customer_text = str(payload.get("customer_text") or "").strip()
             history_turns: list[str] = []
@@ -805,20 +977,28 @@ class AccountWorkerOrchestrator:
 
                 recent_msgs = (
                     session.query(Message)
-                    .filter(Message.conversation_id == conv.id)
-                    .order_by(Message.created_at.desc())
-                    .limit(24)
+                    .filter(Message.conversation_id == conv.id, Message.account_id == aid)
+                    .order_by(Message.created_at.desc(), Message.id.desc())
+                    .limit(settings.ai_recent_messages_limit)
                     .all()
                 )
-                history_turns = build_conversation_history_with_profile(session, conv.id, recent_msgs)
+                history_turns = build_conversation_history_with_profile(
+                    session, conv.id, recent_msgs, include_profile=False
+                )
                 living_cust_mem = build_living_customer_memory(session, conv)
+                for msg in recent_msgs:
+                    if msg.id == payload.get("last_customer_message_id") and msg.sender_origin == "CUSTOMER":
+                        payload["_inbound_at"] = msg.created_at.isoformat()
+                        break
+            # Never wait on HTTP while holding the conversation, task or database connection.
+            session.rollback()
             ai_orch = StatelessAIOrchestrator()
             if settings.ai_provider_mode in ("direct_9router", "cloud_ai"):
                 try:
                     ok_auto, auto_out, auto_info = ai_orch.execute_autonomous_chat_reply(
                         session,
-                        account_id=acc.id,
-                        entity_id=conv.id if conv else task.id,
+                        account_id=aid,
+                        entity_id=cid,
                         persona_id=persona_id,
                         customer_text=src_customer_text,
                         catalog_adapter=self.catalog_adapter,
@@ -828,31 +1008,37 @@ class AccountWorkerOrchestrator:
                 except Exception as exc:
                     ok_auto, auto_out, auto_info = False, None, f"PROVIDER_EXCEPTION:{type(exc).__name__}"
 
-                if ok_auto and auto_out and auto_out.get("draft_only"):
-                    from app.autosale.inbox_pro import hold_brain_draft
+                if not self._valid_ai_turn(session, aid, tid, cid, worker_id, task_lease_generation, versions):
+                    return False, "STALE_AI_TURN"
+                from app.autosale.inbox_pro import apply_chat_decision, chat_task_context
 
-                    held = conv is not None and hold_brain_draft(
-                        session, conv, auto_out, task.expected_context_v, task.expected_handoff_v
-                    )
-                    task.status = TaskStatus.CANCELLED_STALE.value
-                    task.error_message = "BRAIN_DRAFT_REVIEW" if held else "HANDOFF_NO_LONGER_AI_AUTO"
-                    session.commit()
-                    return False, task.error_message
-                if ok_auto and auto_out and auto_out.get("need_handoff") is True:
-                    handoff_txt = str(auto_out.get("handoff_reason") or "").strip() or "AI đề xuất Sale trực tiếp hỗ trợ khách"
-                    payload["_ai_thought_summary"] = str(auto_out.get("deep_thinking") or auto_out.get("ai_thought_summary") or "").strip()
-                    payload["_ai_updated_context"] = str(auto_out.get("updated_customer_context") or "").strip()
-                    payload["_ai_paused_reason"] = handoff_txt
-                    payload["_ai_thought_skus"] = list(
-                        dict.fromkeys([*(auto_out.get("referenced_skus") or []), *(auto_out.get("sap_ve_skus") or [])])
-                    )
-                    task.payload_json = json.dumps(payload, ensure_ascii=False)
-                    return _handoff_ai_failure(f"AI_EXPLICIT_HANDOFF:{handoff_txt}", opt_out=bool(auto_out.get("opt_out")))
+                if ok_auto and auto_out:
+                    payload["_decision_at"] = utcnow().isoformat()
+                    payload["_used_tools"] = bool(auto_out.get("tools_used"))
+                    terminal = apply_chat_decision(session, conv, auto_out)
+                    if terminal:
+                        task.payload_json = json.dumps(payload, ensure_ascii=False)
+                        task.status = TaskStatus.CANCELLED_STALE.value
+                        task.error_message = terminal[:240]
+                        session.commit()
+                        return False, terminal
                 if not ok_auto or not auto_out:
                     from app.autosale.inbox_pro import humanize_ai_failure_reason
 
-                    if str(auto_info).startswith("BLOCKED_"):
-                        return _handoff_ai_failure(f"AI_HANDOFF_OR_FAIL:{auto_info}")
+                    # Retry generation once, before dispatch. Never retry a trial, follow-up or send.
+                    if (account_lock_generation is None and 0 < ai_orch.retry_delay <= 60
+                            and task.idempotency_key.startswith(("msg:", "msg_batch:"))
+                            and "_trial_mid" not in payload and not payload.get("_ai_retry")
+                            and inspect(session.connection()).has_table(TaskSchedule.__tablename__)):
+                        from app.core.realtime_bus import set_conversation_ai_activity
+
+                        due = utcnow() + timedelta(seconds=ai_orch.retry_delay)
+                        session.merge(TaskSchedule(task_id=tid, due_at=due))
+                        task.payload_json = json.dumps(dict(payload, _ai_retry=True, due_at=due.isoformat()), ensure_ascii=False)
+                        task.status, task.lease_owner, task.lease_until = TaskStatus.PENDING.value, None, None
+                        session.commit()
+                        set_conversation_ai_activity(cid, phase="queued", label="9Router đang bận, chờ thử lại một lần.")
+                        return False, "AI_RETRY_SCHEDULED"
                     reason_stay = f"AI_RETRY_OR_FAIL:{auto_info}"[:240]
                     payload["_ai_paused_reason"] = humanize_ai_failure_reason(reason_stay)
                     task.payload_json = json.dumps(payload, ensure_ascii=False)
@@ -863,16 +1049,11 @@ class AccountWorkerOrchestrator:
 
                 msg_text = str(auto_out["reply_text"])
                 skus_auto = list(auto_out.get("referenced_skus") or [])
-                skus_sap_ve = list(auto_out.get("sap_ve_skus") or [])
                 snap_auto = dict(auto_out.get("catalog_snapshot_map") or {})
                 payload["text"] = msg_text
-                payload["_ai_thought_summary"] = str(auto_out.get("deep_thinking") or auto_out.get("ai_thought_summary") or "").strip()
-                payload["_ai_updated_context"] = str(auto_out.get("updated_customer_context") or "").strip()
-                payload["_ai_thought_skus"] = list(dict.fromkeys([*skus_auto, *skus_sap_ve]))
-                task.payload_json = json.dumps(payload, ensure_ascii=False)
+                payload.update(chat_task_context(auto_out))
                 task.referenced_skus_json = json.dumps(skus_auto)
                 task.catalog_snapshot_json = json.dumps(snap_auto) if skus_auto else None
-                session.flush()
             else:
                 chat_tpls = get_allowed_template_ids(session, persona_id=persona_id, task_type="chat")
                 eff_type = "chat" if chat_tpls else "comment"
@@ -882,8 +1063,8 @@ class AccountWorkerOrchestrator:
                 try:
                     ok_ai, ai_out, ai_info = ai_orch.execute_stateless_workflow(
                         session,
-                        account_id=acc.id,
-                        entity_id=conv.id if conv else task.id,
+                        account_id=aid,
+                        entity_id=cid,
                         task_type=eff_type,
                         persona_id=persona_id,
                         customer_text=src_customer_text,
@@ -893,6 +1074,8 @@ class AccountWorkerOrchestrator:
                 except Exception as exc:
                     ok_ai, ai_out, ai_info = False, None, f"PROVIDER_EXCEPTION:{type(exc).__name__}"
 
+                if not self._valid_ai_turn(session, aid, tid, cid, worker_id, task_lease_generation, versions):
+                    return False, "STALE_AI_TURN"
                 if (not ok_ai or not ai_out) and ai_info == "NO_SELLABLE_CATALOG_ITEMS":
                     from app.content.guardrail import generate_conversational_out_of_stock_reply
 
@@ -935,11 +1118,21 @@ class AccountWorkerOrchestrator:
                         return _handoff_ai_failure(f"GUARDRAIL_BLOCKED:{render_res.failure_reason}")
                     msg_text = render_res.rendered_text
                     payload["text"] = msg_text
-                    task.payload_json = json.dumps(payload, ensure_ascii=False)
                     task.referenced_skus_json = json.dumps(render_res.referenced_skus)
                     task.catalog_snapshot_json = json.dumps(render_res.catalog_snapshot_map)
-                    session.flush()
 
+            payload["external_thread_id"] = ext_thread
+            task.payload_json = json.dumps(payload, ensure_ascii=False)
+            task.expected_context_v, task.expected_handoff_v = versions
+            if account_lock_generation is None:
+                task.status, task.lease_owner, task.lease_until = TaskStatus.PENDING.value, None, None
+                session.commit()
+                return True, "AI_REPLY_PREPARED"
+            # Keep the task leased, release row locks for the source read. Dispatch checks versions again.
+            session.commit()
+
+        if account_lock_generation is None:
+            return False, "STALE_AI_TURN"
         if "_trial_mid" in payload:
             from app.connectors.meta_trial import still_current
 
@@ -950,7 +1143,7 @@ class AccountWorkerOrchestrator:
                 session.commit()
                 return False, "META_TRIAL_STALE"
 
-        validator = self.catalog_adapter.make_task_validator()
+        validator = self.catalog_adapter.make_task_validator(task=task)
         authorized, reason = authorize_dispatch(
             session,
             task_id=task.id,
@@ -960,31 +1153,6 @@ class AccountWorkerOrchestrator:
             pre_send_catalog_validator=validator,
         )
         if not authorized:
-            if (
-                task.origin == TaskOrigin.AI.value
-                and task.conversation_id
-                and str(reason or "").startswith("BLOCKED_CATALOG")
-            ):
-                from app.autosale.inbox_pro import clear_conversation_ai_draft, mark_conversation_unread
-                from app.core.models import HandoffState
-
-                fresh_conv = session.execute(
-                    select(Conversation)
-                    .where(Conversation.id == task.conversation_id)
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
-                ).scalar_one_or_none()
-                if (
-                    fresh_conv is not None
-                    and fresh_conv.handoff_state == HandoffState.AI_AUTO.value
-                    and (task.expected_handoff_v is None or fresh_conv.handoff_version == task.expected_handoff_v)
-                    and (task.expected_context_v is None or fresh_conv.context_version == task.expected_context_v)
-                ):
-                    fresh_conv.handoff_state = HandoffState.WAITING_HUMAN.value
-                    fresh_conv.handoff_version = (fresh_conv.handoff_version or 1) + 1
-                    clear_conversation_ai_draft(session, fresh_conv.id, commit=False)
-                    mark_conversation_unread(session, fresh_conv.id, increment=False, manual=True, commit=False)
-                    session.commit()
             return False, reason
 
         if not msg_text:
@@ -1714,7 +1882,8 @@ class AccountWorkerOrchestrator:
                 )
                 conv.context_version = (conv.context_version or 1) + 1
             clear_conversation_ai_draft(session, conv.id, commit=False)
-            mark_conversation_read(session, conv.id, commit=False)
+            if not payload.get("_ai_requested_sale"):
+                mark_conversation_read(session, conv.id, commit=False)
             session.flush()
 
 
@@ -2060,6 +2229,7 @@ class BackgroundWorkerManager:
         self._last_error: str | None = None
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=30)
         self._last_connector_sync_mono: float = 0.0
+        self._last_meta_poll: dict[str, datetime] = {}
         self._last_pancake_kb_sync_mono: float = 0.0
         self._omni_stop_event = threading.Event()
         self._omni_thread: threading.Thread | None = None
@@ -2126,12 +2296,14 @@ class BackgroundWorkerManager:
                 def _outbound_loop() -> None:
                     from app.core.realtime_bus import wait_connector_outbound
 
-                    while not self._omni_stop_event.is_set():
-                        try:
-                            self._dispatch_pending_connector_outbound_tasks(db_mod.SessionLocal)
-                        except Exception:
-                            pass
-                        wait_connector_outbound(0.5)
+                    running: dict[str, Future[bool]] = {}
+                    with ThreadPoolExecutor(max_workers=128, thread_name_prefix="inbox-ai") as pool:
+                        while not self._omni_stop_event.is_set():
+                            try:
+                                self._dispatch_pending_connector_outbound_tasks(db_mod.SessionLocal, pool, running)
+                            except Exception as exc:
+                                self._last_error = f"INBOX_QUEUE:{type(exc).__name__}"
+                            wait_connector_outbound(0.5)
 
                 t_out = threading.Thread(target=_outbound_loop, name="citilap-connector-outbound", daemon=True)
                 self._omni_outbound_thread = t_out
@@ -2169,65 +2341,28 @@ class BackgroundWorkerManager:
                         pass
                     setattr(self, c_attr, None)
 
-    def _dispatch_pending_connector_outbound_tasks(self, session_factory: Any) -> int:
-        """Dispatch queued P0/AI outbound replies for Meta Fanpage, Zalo & Pancake accounts immediately."""
+    def _dispatch_pending_connector_outbound_tasks(
+        self, session_factory: Any, pool: ThreadPoolExecutor, running: dict[str, Future[bool]],
+    ) -> int:
+        """The dispatcher never waits for slow AI calls. New turns remain in the durable queue."""
         if settings.offline_test_mode:
             return 0
-        dispatched = 0
-        try:
-            with session_factory() as s:
-                if is_stop_all_enabled(s):
-                    return 0
-                active_accs = {
-                    a.id: a
-                    for a in s.query(Account)
-                    .filter(
-                        Account.stop_flag.is_(False),
-                        Account.status == AccountStatus.ACTIVE.value,
-                    )
-                    .all()
-                }
-                pending_tasks = (
-                    s.query(Task)
-                    .filter(
-                        Task.account_id.in_(list(active_accs.keys())),
-                        Task.type == TaskType.MESSENGER_SEND.value,
-                        Task.status == TaskStatus.PENDING.value,
-                    )
-                    .all()
-                    if active_accs
-                    else []
-                )
-                target_ids = list(
-                    dict.fromkeys(
-                        t.account_id
-                        for t in pending_tasks
-                        if is_connector_outbound_target(
-                            channel_type=active_accs[t.account_id].channel_type,
-                            account_id=t.account_id,
-                            external_thread_id=_extract_task_external_thread_id(s, t),
-                        )
-                    )
-                )
-            for aid in target_ids:
-                with session_factory() as s_acc:
-                    has_pending = (
-                        s_acc.query(Task.id)
-                        .filter(
-                            Task.account_id == aid,
-                            Task.type == TaskType.MESSENGER_SEND.value,
-                            Task.status == TaskStatus.PENDING.value,
-                        )
-                        .first()
-                        is not None
-                    )
-                    if has_pending:
-                        res = self.orchestrator.run_account_tick(s_acc, account_id=aid)
-                        if res.get("action") == "EXECUTED_CONNECTOR_REPLY":
-                            dispatched += 1
-        except Exception:
-            pass
-        return dispatched
+        for cid, job in list(running.items()):
+            if job.done():
+                del running[cid]
+                job.result()
+        ready, pending, _ = self.orchestrator._connector_queue(session_factory)
+        for aid, tid, cid in pending:
+            if self._omni_stop_event.is_set() or len(running) >= settings.ai_parallel_conversations_max:
+                break
+            if cid not in running:
+                running[cid] = pool.submit(self.orchestrator._prepare_connector_reply, session_factory, aid, tid, cid)
+        sent = 0
+        for aid, tid in ready:
+            if self._omni_stop_event.is_set():
+                break
+            sent += self.orchestrator._send_ready(session_factory, aid, tid)
+        return sent
 
     def _run_omnichannel_connectors_tick(self, session_factory: Any) -> dict[str, int]:
         """
@@ -2293,16 +2428,23 @@ class BackgroundWorkerManager:
                 if not _try_claim_conn(key):
                     return "meta", 0
                 try:
-                    from app.connectors.meta_graph import sync_meta_page_conversations_to_inbox
+                    from app.connectors.meta_graph import META_CLOCK, sync_meta_page_conversations_to_inbox
 
+                    # Follow the cursor only while the page is busy. Overlap polls for Graph's second precision.
+                    started = utcnow() - timedelta(seconds=META_CLOCK.offset())
+                    previous = self._last_meta_poll.get(mid, started - timedelta(seconds=max(60, min_gap)))
                     with session_factory() as s_meta:
                         r_meta = sync_meta_page_conversations_to_inbox(
                             s_meta,
                             connection_id=mid,
                             limit_conversations=8,
                             limit_messages_per_conv=8,
+                            since_utc=previous - timedelta(seconds=3),
+                            max_pages=16,
                             client=meta_client,
                         )
+                        if r_meta.get("ok") and not r_meta.get("partial_read"):
+                            self._last_meta_poll[mid] = started
                         return "meta", int(r_meta.get("imported_messages") or 0)
                 except Exception:
                     return "meta", 0
@@ -2569,10 +2711,9 @@ class BackgroundWorkerManager:
                     "processed": 0,
                 }
             else:
-                if settings.smart_delay_seconds > 0:
-                    from app.autosale.smart_delay import flush_due_inbound_batches
-
-                    flush_due_inbound_batches(session, now_utc=now)
+                session.rollback()
+                if not self._omni_outbound_thread or not self._omni_outbound_thread.is_alive():
+                    self.orchestrator.process_connector_conversations_parallel(factory, now_utc=now, prepare_only=True)
 
                 accounts = (
                     session.query(Account)
@@ -2679,6 +2820,7 @@ class BackgroundWorkerManager:
                             )
 
                     with factory() as acc_session:
+                        acc_session.info["defer_connector_ai"] = True
                         res = self.orchestrator.run_account_tick(
                             acc_session,
                             account_id=acc_id,

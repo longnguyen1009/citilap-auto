@@ -58,6 +58,7 @@ def make_engine(
 
     if url.startswith("sqlite"):
         connect_args["check_same_thread"] = False
+        connect_args["timeout"] = 30.0
     else:
         target_schema = schema if schema is not None else get_schema_name(url)
         if target_schema:
@@ -83,10 +84,18 @@ def make_engine(
         )
 
     if url.startswith("sqlite"):
+        is_memory = ":memory:" in url
+
         @event.listens_for(eng, "connect")
         def _set_sqlite_pragma(dbapi_connection: Any, connection_record: Any) -> None:
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA busy_timeout=30000")
+            if not is_memory:
+                try:
+                    cursor.execute("PRAGMA journal_mode=WAL")
+                except Exception:
+                    pass
             cursor.close()
     elif url.startswith("postgresql") and target_schema:
         quoted_schema = quote_pg_schema(target_schema)

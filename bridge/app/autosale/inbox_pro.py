@@ -10,8 +10,10 @@ import hashlib
 import io
 import json
 import re
+import threading
 import unicodedata
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -1662,6 +1664,8 @@ def humanize_ai_failure_reason(raw_error: str) -> str:
         return "Cần Sale xử lý · " + raw.split("BLOCKED_SALES_REVIEW:", 1)[-1][:160]
     if "BRAIN_DRAFT_REVIEW" in upper:
         return "AI đã lưu nháp. Sale cần kiểm tra trước khi gửi."
+    if "BLOCKED_EVIDENCE" in upper or "BLOCKED_CATALOG_CHANGED" in upper:
+        return "Chưa gửi · AI chưa đối chiếu được dữ kiện với phiên bản kho hiện tại."
     if "BLOCKED_HALLUCINATED_PRICE" in upper:
         return "Chưa gửi · Không xác minh được giá AI nêu. Sale cần đối chiếu giá kho."
     if "BLOCKED_MODEL_MISMATCH" in upper:
@@ -1720,13 +1724,14 @@ def _compute_ai_activity_from_task(
             "label": "AI đang gửi tin nhắn tới khách...",
             "detail": "",
         }
-    if st in (TaskStatus.CANCELLED_STALE.value, TaskStatus.FAILED.value, TaskStatus.UNCERTAIN.value):
+    if st in (TaskStatus.CANCELLED_STALE.value, TaskStatus.FAILED.value, TaskStatus.UNCERTAIN.value,
+              TaskStatus.BLOCKED_CATALOG_CHANGED.value):
         err_msg = str(task.error_message or "").strip()
         if not err_msg:
             return None
         upper_err = err_msg.upper()
         # Draft and handoff decisions already have dedicated Inbox states, not delivery errors.
-        if upper_err.startswith(("AI_EXPLICIT_HANDOFF:", "BRAIN_DRAFT_REVIEW")):
+        if upper_err.startswith(("AI_EXPLICIT_HANDOFF:", "BRAIN_DRAFT_REVIEW", "AI_WAIT")):
             return None
         # Ignore intentional cancellation caused by human takeover or obsolete context
         if any(
@@ -1874,6 +1879,23 @@ def customer_opted_out(db: Session, conversation_id: str) -> bool:
     ).first() is not None
 
 
+_bg_draft_lock = threading.Lock()
+_bg_draft_pool: ThreadPoolExecutor | None = None
+_in_flight_draft_keys: set[str] = set()
+_draft_locks: dict[str, threading.Lock] = {}
+
+
+def _get_bg_draft_pool() -> ThreadPoolExecutor:
+    global _bg_draft_pool
+    with _bg_draft_lock:
+        if _bg_draft_pool is None:
+            _bg_draft_pool = ThreadPoolExecutor(
+                max_workers=max(1, min(32, int(settings.ai_parallel_conversations_max))),
+                thread_name_prefix="citilap-ai-draft",
+            )
+        return _bg_draft_pool
+
+
 def trigger_ai_for_inbound_conversation(
     db: Session,
     *,
@@ -1881,6 +1903,10 @@ def trigger_ai_for_inbound_conversation(
     customer_text: str,
     catalog_adapter: CatalogAdapter | None = None,
     commit: bool = False,
+    background_draft: bool | None = None,
+    session_factory: Any | None = None,
+    trial: bool = False,
+    draft_versions: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """
     Honor Conversation.handoff_state (`AI_AUTO` vs `AI_DRAFT`) on inbound customer messages across
@@ -1917,6 +1943,9 @@ def trigger_ai_for_inbound_conversation(
     if acc is None or acc.stop_flag or acc.status != AccountStatus.ACTIVE.value:
         return {"ok": False, "action": "SKIPPED_ACCOUNT_INACTIVE"}
 
+    if draft_versions is not None and (conv.handoff_state != HandoffState.AI_DRAFT.value
+                                       or (conv.context_version, conv.handoff_version) != draft_versions):
+        return {"ok": False, "action": "AI_DRAFT_STALE_CONTEXT"}
     clean_text = (customer_text or "").strip()
     if not clean_text:
         return {"ok": False, "action": "SKIPPED_EMPTY_TEXT"}
@@ -1955,7 +1984,54 @@ def trigger_ai_for_inbound_conversation(
         if existing_task is not None:
             return {"ok": True, "action": "AI_AUTO_ALREADY_QUEUED", "task_id": existing_task.id}
 
-        from app.autosale.smart_delay import try_acquire_contact_circuit
+        from app.autosale.smart_delay import (
+            coalesce_pending_ai_conversation_tasks,
+            enqueue_inbound_message_batch,
+            try_acquire_contact_circuit,
+        )
+
+        effective_text = clean_text
+        latest = (
+            db.query(Message.id, Message.sender_origin, Message.content_text)
+            .filter_by(conversation_id=conv.id, account_id=conv.account_id)
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .first()
+        )
+        if latest and (latest.sender_origin != SenderOrigin.CUSTOMER.value or (latest.content_text or "").strip() != clean_text):
+            return {"ok": False, "action": "SKIPPED_STALE_INBOUND"}
+        if not trial and settings.smart_delay_seconds > 0:
+            msg_ref = latest.id if latest else f"inb_{conv.id}_{conv.context_version}"
+            batch_res = enqueue_inbound_message_batch(
+                db,
+                conversation_id=conv.id,
+                account_id=conv.account_id,
+                message_id=msg_ref,
+                content_text=clean_text,
+                delay_seconds=settings.smart_delay_seconds,
+                now_utc=utcnow(),
+                commit=False,
+            )
+            if batch_res.action == "IMMEDIATE":
+                effective_text = batch_res.combined_text
+            elif batch_res.action == "BUFFERED":
+                if commit:
+                    db.commit()
+                else:
+                    db.flush()
+                from app.core.realtime_bus import set_conversation_ai_activity, wake_connector_outbound
+
+                set_conversation_ai_activity(
+                    conv.id,
+                    phase="queued",
+                    label="AI đang gom cụm tin nhắn liên tiếp của khách...",
+                )
+                wake_connector_outbound()
+                return {
+                    "ok": True,
+                    "action": "AI_AUTO_BATCH_BUFFERED",
+                    "task_id": None,
+                    "message_count": batch_res.message_count,
+                }
 
         cb = try_acquire_contact_circuit(
             db,
@@ -1969,6 +2045,11 @@ def trigger_ai_for_inbound_conversation(
         if not cb.allowed:
             return {"ok": False, "action": "SKIPPED_CIRCUIT_BREAKER"}
 
+        if not trial:
+            effective_text = coalesce_pending_ai_conversation_tasks(db, conversation_id=conv.id, latest_text=effective_text)
+        payload = {"customer_text": effective_text}
+        if latest:
+            payload["last_customer_message_id"] = latest.id
         task_id = f"tsk_ai_{uuid.uuid4().hex[:10]}"
         ai_task = Task(
             id=task_id,
@@ -1982,7 +2063,7 @@ def trigger_ai_for_inbound_conversation(
             expected_handoff_v=conv.handoff_version,
             expected_context_v=conv.context_version,
             expected_policy_v=settings.current_policy_version,
-            payload_json=json.dumps({"customer_text": clean_text}, ensure_ascii=False),
+            payload_json=json.dumps(payload, ensure_ascii=False),
             created_at=utcnow(),
         )
         db.add(ai_task)
@@ -2003,8 +2084,55 @@ def trigger_ai_for_inbound_conversation(
     if conv.handoff_state == HandoffState.AI_DRAFT.value:
         from app.core.realtime_bus import (
             clear_conversation_ai_activity,
+            publish_inbox_event,
             set_conversation_ai_activity,
         )
+
+        run_async_draft = (not settings.offline_test_mode) if background_draft is None else bool(background_draft)
+        if run_async_draft and commit:
+            target_cid = conv.id
+            versions = (conv.context_version, conv.handoff_version)
+            draft_key = f"{target_cid}:{versions}"
+            db.commit()
+            with _bg_draft_lock:
+                already_running = draft_key in _in_flight_draft_keys
+                if not already_running:
+                    _in_flight_draft_keys.add(draft_key)
+                draft_lock = _draft_locks.setdefault(target_cid, threading.Lock())
+            if already_running:
+                return {"ok": True, "action": "AI_DRAFT_ALREADY_RUNNING"}
+
+            set_conversation_ai_activity(
+                target_cid,
+                phase="drafting",
+                label="AI đang đọc hội thoại & soạn nháp song song...",
+            )
+            import app.db as _db_mod
+
+            eff_factory = session_factory or _db_mod.SessionLocal
+
+            def _bg_draft_job() -> dict[str, Any]:
+                try:
+                    with draft_lock, eff_factory() as bg_s:
+                        bg_s.info["ai_read_only"] = True
+                        out_bg = trigger_ai_for_inbound_conversation(
+                            bg_s,
+                            conversation_id=target_cid,
+                            customer_text=clean_text,
+                            catalog_adapter=catalog_adapter,
+                            commit=True,
+                            background_draft=False, draft_versions=versions,
+                        )
+                    publish_inbox_event(conv_id=target_cid, source="ai_draft_ready", imported=0)
+                    return out_bg
+                finally:
+                    with _bg_draft_lock:
+                        _in_flight_draft_keys.discard(draft_key)
+                        if not any(k.startswith(target_cid + ":") for k in _in_flight_draft_keys):
+                            _draft_locks.pop(target_cid, None)
+
+            fut = _get_bg_draft_pool().submit(_bg_draft_job)
+            return {"ok": True, "action": "AI_DRAFT_QUEUED_ASYNC", "future": fut}
 
         expected_hv = conv.handoff_version
         expected_cv = conv.context_version
@@ -2015,7 +2143,7 @@ def trigger_ai_for_inbound_conversation(
                 return False
             db.refresh(fresh_c, with_for_update=True)
             return (
-                fresh_c.handoff_state == HandoffState.AI_DRAFT.value
+                not is_stop_all_enabled(db) and fresh_c.handoff_state == HandoffState.AI_DRAFT.value
                 and fresh_c.handoff_version == expected_hv
                 and fresh_c.context_version == expected_cv
             )
@@ -2042,7 +2170,7 @@ def trigger_ai_for_inbound_conversation(
             from app.api.state import catalog_adapter as shared_catalog_adapter
 
             catalog_adapter = shared_catalog_adapter
-        if catalog_adapter.is_stale():
+        if settings.ai_provider_mode not in ("direct_9router", "cloud_ai") and catalog_adapter.is_stale():
             return _fail_ai_draft("SKIPPED_CATALOG_STALE", "Kho dữ liệu đang cũ (CATALOG_STALE), AI chưa thể soạn nháp.")
 
         from app.ai.client import StatelessAIOrchestrator
@@ -2051,24 +2179,30 @@ def trigger_ai_for_inbound_conversation(
         persona_id = (acc.persona_id or "sale_1")
         recent_msgs = (
             db.query(Message)
-            .filter(Message.conversation_id == conv.id)
-            .order_by(Message.created_at.desc())
-            .limit(24)
+            .filter(Message.conversation_id == conv.id, Message.account_id == conv.account_id)
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(settings.ai_recent_messages_limit)
             .all()
         )
-        history_turns = build_conversation_history_with_profile(db, conv.id, recent_msgs)
+        history_turns = build_conversation_history_with_profile(
+            db, conv.id, recent_msgs, include_profile=False
+        )
         ai = StatelessAIOrchestrator()
         if settings.ai_provider_mode in ("direct_9router", "cloud_ai"):
             try:
+                aid, cid = conv.account_id, conv.id
+                memory = build_living_customer_memory(db, conv)
+                if draft_versions is not None:
+                    db.rollback()
                 ok_auto, auto_out, auto_info = ai.execute_autonomous_chat_reply(
                     db,
-                    account_id=conv.account_id,
-                    entity_id=conv.id,
+                    account_id=aid,
+                    entity_id=cid,
                     persona_id=persona_id,
                     customer_text=clean_text,
                     catalog_adapter=catalog_adapter,
                     conversation_history=history_turns,
-                    customer_memory=build_living_customer_memory(db, conv),
+                    customer_memory=memory,
                 )
             except Exception as exc:
                 from app.brain.customer_profiles import record_ai_consultation_thought
@@ -2089,52 +2223,21 @@ def trigger_ai_for_inbound_conversation(
                 )
             if not _is_draft_conv_still_current():
                 return {"ok": False, "action": "AI_DRAFT_STALE_CONTEXT"}
-            if not ok_auto or not auto_out or auto_out.get("need_handoff") is True:
-                from app.brain.customer_profiles import record_ai_consultation_thought
-
-                if ok_auto and auto_out and auto_out.get("opt_out"):
-                    record_customer_opt_out(db, conv.id)
-                    conv.handoff_state = HandoffState.WAITING_HUMAN.value
-                    conv.handoff_version += 1
-
-                handoff_why = (
-                    str(auto_out.get("handoff_reason") or "").strip()
-                    if isinstance(auto_out, dict)
-                    else ""
-                )
-                thought_why = (
-                    str(auto_out.get("deep_thinking") or auto_out.get("ai_thought_summary") or "").strip()
-                    if isinstance(auto_out, dict)
-                    else ""
-                )
-                updated_ctx_why = (
-                    str(auto_out.get("updated_customer_context") or "").strip()
-                    if isinstance(auto_out, dict)
-                    else ""
-                )
-                pause_label = (
-                    handoff_why
-                    or (f"AI chưa thể soạn nháp ({auto_info}).")
-                )
-                try:
-                    record_ai_consultation_thought(
-                        db,
-                        conversation_id=conv.id,
-                        thought_summary=thought_why,
-                        updated_context=updated_ctx_why,
-                        paused_reason=pause_label,
-                        commit=commit,
-                    )
-                except Exception:
-                    pass
-                return _fail_ai_draft(f"AI_DRAFT_FAILED:{auto_info}", pause_label)
+            if not ok_auto or not auto_out:
+                return _fail_ai_draft(f"AI_DRAFT_FAILED:{auto_info}", humanize_ai_failure_reason(auto_info))
+            outcome = apply_chat_decision(db, conv, auto_out)
+            if outcome:
+                if commit:
+                    db.commit()
+                clear_conversation_ai_activity(conv.id, emit_event=True)
+                return {"ok": True, "action": outcome.split(":")[0], "reason": auto_out.get("reason")}
             auto_draft = str(auto_out["reply_text"])
             save_conversation_ai_draft(
                 db,
                 conv.id,
                 draft_text=auto_draft,
                 context_version=expected_cv,
-                commit=commit,
+                commit=False,
             )
             try:
                 from app.brain.customer_profiles import record_ai_consultation_thought
@@ -2151,10 +2254,13 @@ def trigger_ai_for_inbound_conversation(
                     updated_context=str(auto_out.get("updated_customer_context") or "").strip(),
                     referenced_skus=all_ref,
                     reply_preview=auto_draft[:160],
-                    commit=commit,
+                    preview_only=True,
+                    commit=False,
                 )
             except Exception:
                 pass
+            if commit:
+                db.commit()
             clear_conversation_ai_activity(conv.id, emit_event=True)
             return {"ok": True, "action": "AI_DRAFT_GENERATED", "draft_text": auto_draft}
 
@@ -2554,41 +2660,150 @@ def customer_sales_facts(db: Session, conversation_id: str) -> dict[str, Any]:
     return recall(db, conversation_id)
 
 
-def hold_brain_draft(
-    db: Session, conv: Conversation, result: dict[str, Any],
-    expected_cv: int | None, expected_hv: int | None,
-) -> bool:
-    """Lock and verify context after generation. Never send or overwrite a human takeover."""
-    current = db.execute(
-        select(Conversation).where(Conversation.id == conv.id).with_for_update()
-        .execution_options(populate_existing=True)
-    ).scalar_one_or_none()
-    if (current is None or current.handoff_state != HandoffState.AI_AUTO.value
-            or current.context_version != expected_cv or current.handoff_version != expected_hv):
-        return False
-    current.handoff_state = HandoffState.WAITING_HUMAN.value
-    current.handoff_version = (current.handoff_version or 0) + 1
-    save_conversation_ai_draft(db, current.id, draft_text=result["reply_text"], context_version=expected_cv)
-    mark_conversation_unread(db, current.id, increment=False, manual=True)
+def chat_task_context(result: dict[str, Any]) -> dict[str, Any]:
+    """Carry evidence and proposed memory through to the delivery receipt."""
+    return {
+        "_ai_claims": result.get("claims", []),
+        "_ai_requested_sale": bool(result.get("sale_request")),
+        "_ai_incoming": result.get("incoming_versions", {}),
+        "_ai_lesson": result.get("lesson"),
+        "_ai_updated_context": result.get("updated_customer_context") or "",
+        "_ai_thought_summary": result.get("ai_thought_summary") or "",
+        "_ai_thought_skus": list(dict.fromkeys([*result.get("referenced_skus", []), *result.get("sap_ve_skus", [])])),
+    }
+
+
+def apply_chat_decision(db: Session, conv: Conversation, result: dict[str, Any]) -> str | None:
+    """Called under the current turn lock. Return a terminal reason only when no send is requested."""
     from app.brain.customer_profiles import record_ai_consultation_thought
 
-    record_ai_consultation_thought(
-        db, conversation_id=current.id, paused_reason=result["quality"]["summary"],
-        thought_summary=result["quality"]["summary"],
-        updated_context=result.get("updated_customer_context", ""), commit=False,
-    )
-    return True
+    decision = result.get("decision")
+    reason = result.get("reason") or result.get("handoff_reason") or ""
+    request = result.get("sale_request")
+    if request:
+        key = hashlib.sha256(f"{conv.id}:{conv.context_version}".encode()).hexdigest()[:48]
+        db.merge(ConversationInternalNote(
+            id="assist_" + key, conversation_id=conv.id, author="AI nhờ Sale", note_text=request,
+        ))
+        mark_conversation_unread(db, conv.id, increment=False, manual=True)
+    if decision == "wait":
+        clear_conversation_ai_draft(db, conv.id)
+        record_ai_consultation_thought(
+            db, conversation_id=conv.id, thought_summary="Chờ · " + (reason or "AI chọn chưa trả lời lượt này"),
+            updated_context=result.get("updated_customer_context", ""), commit=False,
+            lesson=result.get("lesson"), lesson_source=f"{conv.id}:{conv.context_version}",
+        )
+        return "AI_WAIT"
+    if decision in ("handoff", "opt_out") or result.get("need_handoff"):
+        if decision == "opt_out" or result.get("opt_out"):
+            record_customer_opt_out(db, conv.id)
+        conv.handoff_state = HandoffState.WAITING_HUMAN.value
+        conv.handoff_version += 1
+        clear_conversation_ai_draft(db, conv.id)
+        mark_conversation_unread(db, conv.id, increment=False, manual=True)
+        reason = reason or "AI đề xuất Sale trực tiếp hỗ trợ khách"
+        record_ai_consultation_thought(
+            db, conversation_id=conv.id, paused_reason=reason,
+            thought_summary=result.get("ai_thought_summary", ""),
+            updated_context=result.get("updated_customer_context", ""), commit=False,
+        )
+        return "AI_EXPLICIT_HANDOFF:" + reason
+    if (decision == "draft" or result.get("draft_only")) and conv.handoff_state == HandoffState.AI_AUTO.value:
+        save_conversation_ai_draft(db, conv.id, draft_text=result["reply_text"], context_version=conv.context_version)
+        mark_conversation_unread(db, conv.id, increment=False, manual=True)
+        record_ai_consultation_thought(
+            db, conversation_id=conv.id, thought_summary=reason, reply_preview=result["reply_text"],
+            preview_only=True, commit=False,
+        )
+        return "BRAIN_DRAFT_REVIEW"
+    return None
+
+
+def _sale_context(db: Session, conv: Conversation, since: datetime | None) -> dict[str, Any]:
+    """Only include explicitly shared instructions, linked Group handoffs and dated CRM facts."""
+    from app.ai.client import redact_pii
+    from app.autosale.advisor_memory import after, instruction, timestamp
+    from app.brain.learner import secret_hits
+    from app.core.models import DealPipelineActivity, DealPipelineItem, DiscoveredPost, HuntReply
+
+    events: dict[str, Any] = {}
+    note = instruction(db, conv.id)
+    if note and (not since or after(note.created_at, since)):
+        events["owner_preferences"] = {"source": "Sale", "at": timestamp(note.created_at),
+                                       "scope": "conversation", "instruction": redact_pii(note.note_text)}
+    assist = (db.query(ConversationInternalNote).filter_by(conversation_id=conv.id, author="AI nhờ Sale")
+              .filter(ConversationInternalNote.id.startswith("assist_"))
+              .order_by(ConversationInternalNote.created_at.desc()).first())
+    if assist and (not since or after(assist.created_at, since)):
+        events["sale_request"] = {"at": timestamp(assist.created_at), "request": redact_pii(assist.note_text),
+                                  "status": "requested"}
+    if conv.takeover_acked_at and (not since or after(conv.takeover_acked_at, since)):
+        events["sale_takeover_at"] = timestamp(conv.takeover_acked_at)
+    deal = (db.query(DealPipelineItem).filter_by(account_id=conv.account_id, conversation_id=conv.id)
+            .order_by(DealPipelineItem.updated_at.desc(), DealPipelineItem.id.desc()).first())
+    if not deal:
+        return events
+    if not since or after(deal.stage_entered_at, since):
+        events["crm_stage"] = {"stage": deal.stage_key, "at": timestamp(deal.stage_entered_at)}
+    activity = db.query(DealPipelineActivity).filter_by(deal_id=deal.id)
+    if since:
+        activity = activity.filter(DealPipelineActivity.created_at > since)
+    activity = activity.order_by(DealPipelineActivity.created_at.desc(), DealPipelineActivity.id.desc())
+
+    def details(row: DealPipelineActivity) -> dict[str, Any]:
+        try:
+            data = json.loads(row.detail_json or "{}")
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    quote = activity.filter(or_(
+        and_(DealPipelineActivity.action == "VALUE_UPDATED", DealPipelineActivity.actor == "hunting"),
+        and_(DealPipelineActivity.action == "CREATED", DealPipelineActivity.to_stage == "QUOTED_SPECCARD"),
+    )).first()
+    if quote:
+        data = details(quote)
+        if (isinstance(data.get("sku"), str) and type(data.get("deal_value_vnd")) is int
+                and data["deal_value_vnd"] > 0 and not secret_hits(data["sku"])):
+            events["historical_quote"] = {"source": "CRM", "at": timestamp(quote.created_at),
+                                          "sku": redact_pii(data["sku"])[:80], "price_vnd": data["deal_value_vnd"]}
+    if not deal.discovered_post_id:
+        return events
+    link = activity.filter_by(action="INBOX_LINKED", actor="hunting").first()
+    if not link or details(link).get("conversation_id") != conv.id:
+        return events
+    post = db.get(DiscoveredPost, deal.discovered_post_id)
+    if not post or post.assigned_account_id != conv.account_id:
+        return events
+    note_id = details(link).get("handoff_note_id")
+    if isinstance(note_id, str) and note_id.startswith("hunt_"):
+        ids = [note_id]
+    else:
+        # Older links recorded only the conversation. Reconstruct the exact journey IDs.
+        replies = db.query(HuntReply.id).filter_by(post_id=post.id, account_id=conv.account_id, author_key=post.author_id)
+        ids = ["hunt_" + hashlib.sha256(f"{post.id}:{conv.id}:{rid}".encode()).hexdigest()[:48] for rid, in replies]
+    brief = (db.query(ConversationInternalNote).filter_by(conversation_id=conv.id, author="Săn khách")
+             .filter(ConversationInternalNote.id.in_(ids)).order_by(ConversationInternalNote.created_at.desc()).first())
+    if brief and (not since or after(brief.created_at, since)) and not secret_hits(brief.note_text):
+        events["group_handoff"] = {"source": "Group", "at": timestamp(brief.created_at),
+                                   "text": redact_pii(brief.note_text)[:1000]}
+    turn = activity.filter_by(action="SALE_TURN", actor="hunting").first()
+    if turn:
+        body = details(turn).get("text")
+        if isinstance(body, str) and not secret_hits(body):
+            events["group_sale_reply"] = {"source": "Sale", "at": timestamp(turn.created_at),
+                                          "text": redact_pii(body)[:800], "status": "sale_reported"}
+    return events
 
 
 def build_living_customer_memory(db: Session, conv: Conversation) -> dict[str, Any]:
-    """Return full living conversation memory (`CustomerProfile` + metadata) for autonomous AI chat."""
     from app.autosale.advisor_memory import boundary
     from app.autosale.inbox_control import mode_for
     from app.brain.customer_profiles import get_customer_profile_context
 
     marker = boundary(db, conv.id)
     waiting = bool(marker and not db.query(Message.id).filter(
-        Message.conversation_id == conv.id, Message.sender_origin == "CUSTOMER",
+        Message.conversation_id == conv.id, Message.account_id == conv.account_id, Message.sender_origin == "CUSTOMER",
         Message.created_at > marker.created_at).first())
     return {
         "conversation_id": conv.id,
@@ -2599,9 +2814,10 @@ def build_living_customer_memory(db: Session, conv: Conversation) -> dict[str, A
         "order_code": conv.order_code or "",
         "handoff_state": conv.handoff_state,
         "owner_preferences": marker.note_text if marker else "", "awaiting_new_turn": waiting,
+        **_sale_context(db, conv, marker.created_at if marker else None),
         "v5_mode": mode_for(db, conv.account_id),
         "living_conversation_context": get_customer_profile_context(
-            db, conv.id, since=marker.created_at if marker else None,
+            db, conv.id, since=marker.created_at if marker else None, include_activity=False,
         )[:4200],
     }
 
@@ -2610,35 +2826,26 @@ def build_conversation_history_with_profile(
     db: Session,
     conversation_id: str,
     recent_msgs: list[Message],
+    *,
+    include_profile: bool = True,
 ) -> list[str]:
     """
-    Prepend the FULL living `CustomerProfile` context (preserving line structure up to 3600 chars)
-    and full chronological messages so returning customers are understood instantaneously.
+    Build chronological recent turns for AI consultation.
+    When `include_profile=False` (autonomous chat where `customer_memory.living_conversation_context`
+    already carries the AI-managed profile), skips prepending the profile into the transcript
+    to avoid duplicate token charges.
     """
     turns: list[str] = []
-    from app.autosale.advisor_memory import after, boundary
+    from app.autosale.advisor_memory import format_turn, history_entries
 
-    marker = boundary(db, conversation_id)
-    if marker:
-        recent_msgs = [m for m in recent_msgs if after(m.created_at, marker.created_at)]
-    prof = {} if marker else get_customer_profile_for_inbox(db, conversation_id)
-    prof_text = str(prof.get("profile_text") or "").strip()
-    if prof_text:
-        turns.append(f"[NGỮ CẢNH HỘI THOẠI & HỒ SƠ KHÁCH HÀNG A.I. ĐÃ GHI NHỚ]:\n{prof_text[:3600]}")
-    turn_idx = 0
-    for m in reversed(recent_msgs):
-        txt = (m.content_text or "").strip()
-        if not txt:
-            continue
-        turn_idx += 1
-        orig = str(m.sender_origin or "")
-        if orig == SenderOrigin.CUSTOMER.value:
-            role_lbl = "KHÁCH"
-        elif orig == SenderOrigin.AI.value:
-            role_lbl = "TRỢ LÝ CITILAP"
-        else:
-            role_lbl = "SALE CITILAP"
-        turns.append(f"[{turn_idx}] {role_lbl}: {txt[:900]}")
+    if include_profile:
+        from app.ai.client import redact_pii
+        from app.brain.customer_profiles import get_customer_profile_context
+
+        prof_text = redact_pii(get_customer_profile_context(db, conversation_id, include_activity=False))
+        if prof_text:
+            turns.append(f"[NGỮ CẢNH HỘI THOẠI & HỒ SƠ KHÁCH HÀNG A.I. ĐÃ GHI NHỚ]:\n{prof_text[:3600]}")
+    turns.extend(format_turn(m, status) for m, status in history_entries(db, conversation_id, reversed(recent_msgs)))
     return turns
 
 
@@ -2646,9 +2853,12 @@ def learn_confirmed_reply_from_inbox(
     db: Session,
     *,
     conversation_id: str,
+    customer_message_id: str,
     sent_text: str,
     instruction: str = "",
     original_draft: str = "",
+    owner_edited: bool = False,
+    edit_reason: str = "",
 ) -> dict[str, Any]:
     """
     Ported from Javis OS `chatbot_runtime.learn_from_owner` (2026-11-19):
@@ -2663,29 +2873,28 @@ def learn_confirmed_reply_from_inbox(
     if len(clean_sent) < 12:
         return {"learned": False, "reason": "too_short"}
     has_owner_decision = bool(clean_inst) or (bool(clean_draft) and clean_sent != clean_draft)
-    if not has_owner_decision:
+    if not (owner_edited or has_owner_decision):
         return {"learned": False, "reason": "nothing_new"}
 
-    last_cust = (
-        db.query(Message)
-        .filter(
-            Message.conversation_id == conversation_id,
-            Message.sender_origin == SenderOrigin.CUSTOMER.value,
-        )
-        .order_by(Message.created_at.desc(), Message.id.desc())
-        .first()
-    )
-    cust_q = _MEDIA_MD_TAG_RE.sub("", str(last_cust.content_text if last_cust else "")).strip()
-    prompt_key = cust_q or clean_inst
+    from app.autosale.advisor_memory import after, boundary
+
+    conv = db.get(Conversation, conversation_id)
+    customer = db.get(Message, customer_message_id)
+    marker = boundary(db, conversation_id)
+    if (not conv or not customer or customer.account_id != conv.account_id or customer.conversation_id != conv.id
+            or customer.sender_origin != SenderOrigin.CUSTOMER.value
+            or (marker and not after(customer.created_at, marker.created_at))):
+        return {"learned": False, "reason": "invalid_customer_turn"}
+    prompt_key = _MEDIA_MD_TAG_RE.sub("", customer.content_text or "").strip()
     if len(prompt_key) < 4:
         return {"learned": False, "reason": "no_customer_question"}
 
     from app.autosale.semantic_memory import ingest_pancake_conversations_to_kb
 
-    conv = db.get(Conversation, conversation_id)
-    acc = db.get(Account, conv.account_id) if conv is not None else None
+    acc = db.get(Account, conv.account_id)
     persona = (acc.persona_id if acc and acc.persona_id else None) or "ALL"
-    kb_cid = f"owner_learn_{conversation_id}_{hashlib.sha256((prompt_key + '|' + clean_sent).encode('utf-8')).hexdigest()[:10]}"
+    source = f"{conversation_id}|{customer_message_id}|{clean_sent}"
+    kb_cid = "owner_learn_" + hashlib.sha256(source.encode()).hexdigest()
     try:
         res = ingest_pancake_conversations_to_kb(
             db,
@@ -2699,7 +2908,7 @@ def learn_confirmed_reply_from_inbox(
                 }
             ],
             persona_id=persona,
-            approved_by="owner_inbox_confirmed",
+            approved_by="owner_inbox_confirmed", edit_reason=edit_reason,
             train_ratio=1.0,
         )
         added = int(res.get("kb_examples_added") or 0)

@@ -84,6 +84,7 @@ def ai_hub_page(
     tab: str = "director",
     sku: str = "",
     kb_q: str = "",
+    kb_page: int = 1,
     db: Session = Depends(get_db),
 ) -> Response:
     redir = _authorize_html_or_redirect(request)
@@ -119,7 +120,9 @@ def ai_hub_page(
     )
     followups_total_count = int(db.query(func.count(FollowUpSchedule.id)).scalar() or 0)
     retention_total_count = int(db.query(func.count(PostPurchaseCareSchedule.id)).scalar() or 0)
-    kb_examples_total_count = int(db.query(func.count(KBExample.id)).scalar() or 0)
+    approved = db.query(KBExample).filter_by(is_approved=True)
+    kb_examples_total_count = approved.count()
+    kb_page = max(1, min(kb_page, (kb_examples_total_count + 39) // 40))
     avg_qa_raw = db.query(func.avg(SaleQaAuditReport.overall_score)).scalar()
     qa_avg_score = round(float(avg_qa_raw)) if avg_qa_raw is not None else 0
 
@@ -278,7 +281,7 @@ def ai_hub_page(
         }
 
     kb_examples = (
-        db.query(KBExample).order_by(KBExample.created_at.desc()).limit(40).all()
+        approved.order_by(KBExample.created_at.desc(), KBExample.id).offset((kb_page - 1) * 40).limit(40).all()
         if active_tab == "memory"
         else []
     )
@@ -311,6 +314,10 @@ def ai_hub_page(
             "open_conversations": open_conversations,
             "conv_map": conv_map,
             "kb_examples": kb_examples,
+            "kb_page": kb_page,
+            "pending_lessons": db.query(KBExample).filter_by(
+                category="CHAT_LESSON", is_approved=False, approved_by=None,
+            ).order_by(KBExample.created_at).limit(40).all() if active_tab == "memory" else [],
             "kb_examples_total_count": kb_examples_total_count,
             "kb_query": kb_q.strip(),
             "kb_search_hits": kb_search_hits,
@@ -913,6 +920,21 @@ def search_kb_endpoint(
     return {"ok": True, "query": q, "hits": hits}
 
 
+@router.post("/api/autosale/kb/{kb_id}/approve")
+def approve_chat_lesson(
+    request: Request, kb_id: str, csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read), db: Session = Depends(get_db),
+):
+    verify_admin_form_csrf(request, csrf_token)
+    changed = db.query(KBExample).filter_by(
+        id=kb_id, category="CHAT_LESSON", is_approved=False, approved_by=None,
+    ).update({"is_approved": True, "approved_by": "sale_review"})
+    if not changed:
+        raise HTTPException(status_code=409, detail="Bài học không còn chờ duyệt.")
+    db.commit()
+    return _redirect_flash("/ai-hub?tab=memory", "Đã cho phép AI tham khảo bài học.", kind="ok")
+
+
 @router.post("/api/autosale/kb/{kb_id}/delete")
 def delete_kb_example_endpoint(
     request: Request,
@@ -923,14 +945,19 @@ def delete_kb_example_endpoint(
     db: Session = Depends(get_db),
 ):
     verify_admin_form_csrf(request, csrf_token)
-    row = db.get(KBExample, kb_id)
+    row = db.get(KBExample, kb_id, with_for_update=True)
     if row is None:
         raise HTTPException(status_code=404, detail="KBExample not found")
-    db.delete(row)
+    if row.category == "CHAT_LESSON":
+        row.is_approved, row.approved_by = False, "revoked"
+        row.customer_question = row.sale_answer = ""
+        row.embedding_json, row.keywords_json = "{}", "[]"
+    else:
+        db.delete(row)
     db.commit()
     if "application/json" in (request.headers.get("Accept") or ""):
         return {"ok": True, "deleted_id": kb_id}
-    return _redirect_flash(redirect_to, f"Đã xóa mẫu tri thức {kb_id}.", kind="ok")
+    return _redirect_flash(redirect_to, "Đã gỡ mẫu khỏi bộ nhớ Sale.", kind="ok")
 
 
 # ==================== Feature #7: Active Working Hours Schedule ====================

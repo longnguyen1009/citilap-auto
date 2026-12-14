@@ -286,6 +286,45 @@ def test_native_chatwoot_webhook_normalization_and_endpoint(isolated_client) -> 
     assert r_ign.json()["status"] == "ignored"
 
 
+def test_chatwoot_connected_page_only_queues_approved_threads_once(isolated_client, monkeypatch):
+    from app.core.models import ExternalConnection
+
+    client, factory = isolated_client
+    aid = "acc_fanpage_main"
+    with factory() as db:
+        db.get(Account, aid).messenger_mode = "AI_AUTO"
+        db.add(ExternalConnection(id="conn", connector_type="meta_page", label="Page", external_id="pg",
+                                  account_id=aid, enabled=True, status="CONNECTED", credentials_encrypted=""))
+        db.commit()
+    drafts, wakes = [], []
+    monkeypatch.setattr(settings, "ai_provider_mode", "direct_9router")
+    monkeypatch.setattr("app.core.realtime_bus.wake_connector_outbound", lambda: wakes.append(True))
+    monkeypatch.setattr("app.core.kpi.MessengerAIConsultant.handle_customer_turn",
+                        lambda self, db, **kw: drafts.append(kw["customer_text"]))
+
+    def post(mid):
+        body = json.dumps({"account_id": aid, "inbox_type": "META_API_CHANNEL", "message_type": "incoming",
+                           "external_thread_id": "meta_msg:pg:user", "external_msg_id": mid, "content_text": mid}).encode()
+        sig, ts = _sign_hmac(body, settings.chatwoot_webhook_secret)
+        res = client.post("/api/webhooks/chatwoot", content=body,
+                          headers={"X-Chatwoot-Signature": sig, "X-Chatwoot-Timestamp": ts})
+        assert res.status_code == 200
+        return res.json()
+
+    first = post("first")
+    assert first["handoff_state"] == "AI_DRAFT" and first["created_task_id"] is None
+    with factory() as db:
+        conv = db.get(Conversation, first["conversation_id"])
+        conv.handoff_state = "AI_AUTO"
+        conv.handoff_version += 1
+        db.commit()
+    second = post("second")
+    assert post("second")["action"] == "DUPLICATE_IGNORED"
+    assert drafts == ["first"] and wakes == [True]
+    with factory() as db:
+        assert db.query(Task).filter_by(conversation_id=first["conversation_id"]).one().id == second["created_task_id"]
+
+
 def test_chatwoot_client_check_connection_and_provisioning(db_session: Session) -> None:
     calls: list[tuple[str, str]] = []
 

@@ -1897,6 +1897,9 @@ def sync_zalo_messages_to_inbox(
 
         # Only an AI-origin ledger echo skips the takeover; a HUMAN-origin send keeps the conservative behaviour.
         if is_self and exists is None and matched_own_echo is None and (ledger_hit is None or ledger_hit.get("origin") != "AI"):
+            from app.autosale.smart_delay import cancel_inbound_message_batch
+
+            cancel_inbound_message_batch(db, conversation_id=conv.id)
             # Owner/Sale sent directly from Zalo phone/desktop app -> apply takeover or Javis yield cooldown
             yield_min = get_account_yield_minutes(db, acc_id)
             if yield_min < 0:

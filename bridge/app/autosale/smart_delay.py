@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import inspect, select
+from sqlalchemy import inspect, select, true
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -27,7 +27,9 @@ from app.core.models import (
     Conversation,
     HandoffState,
     InboundMessageBatch,
+    Message,
     MessengerMode,
+    SenderOrigin,
     SyncState,
     Task,
     TaskOrigin,
@@ -113,7 +115,7 @@ def enqueue_inbound_message_batch(
     """
     Buffer an inbound customer message into a sliding-window batch (`extend=True, replace=True`).
     - Bare media-only messages (no text) are skipped from triggering AI.
-    - Messages matching high-intent keywords bypass the delay (`IMMEDIATE`).
+    - Live models receive a uniform delay regardless of message content.
     - Otherwise, messages are coalesced and `due_at` is extended by `delay_seconds`.
     """
     clean_text = (content_text or "").strip()
@@ -136,7 +138,9 @@ def enqueue_inbound_message_batch(
 
     now = _ensure_utc(now_utc)
     safe_delay = max(0, min(60, int(delay_seconds)))
-    immediate = safe_delay == 0 or matches_immediate_keyword(clean_text)
+    immediate = safe_delay == 0 or (
+        settings.ai_provider_mode not in ("direct_9router", "cloud_ai") and matches_immediate_keyword(clean_text)
+    )
 
     if not inspect(db.connection()).has_table(InboundMessageBatch.__tablename__):
         return BatchEnqueueResult(
@@ -147,7 +151,7 @@ def enqueue_inbound_message_batch(
             due_at=now if immediate else now + timedelta(seconds=safe_delay),
         )
 
-    batch = db.get(InboundMessageBatch, conversation_id)
+    batch = db.get(InboundMessageBatch, conversation_id, with_for_update=True, populate_existing=True)
     if batch is None or batch.status != "BUFFERING":
         msg_ids = [message_id]
         combined = clean_text
@@ -216,7 +220,7 @@ def cancel_inbound_message_batch(
     """Cancel any buffered inbound messages (e.g. when a human Sale takes over)."""
     if not inspect(db.connection()).has_table(InboundMessageBatch.__tablename__):
         return False
-    batch = db.get(InboundMessageBatch, conversation_id)
+    batch = db.get(InboundMessageBatch, conversation_id, with_for_update=True, populate_existing=True)
     if batch is None or batch.status != "BUFFERING":
         return False
     batch.status = "CANCELLED"
@@ -228,12 +232,42 @@ def cancel_inbound_message_batch(
     return True
 
 
+def coalesce_pending_ai_conversation_tasks(
+    db: Session,
+    *,
+    conversation_id: str,
+    latest_text: str,
+) -> str:
+    """Combine unanswered inbound turns verbatim. Never cancel human, trial or scheduled sends."""
+    parts = []
+    rows = db.query(Task).filter_by(
+        conversation_id=conversation_id, origin=TaskOrigin.AI.value,
+        type=TaskType.MESSENGER_SEND.value, status=TaskStatus.PENDING.value,
+    ).order_by(Task.created_at, Task.id).with_for_update().populate_existing()
+    for task in rows:
+        try:
+            payload = json.loads(task.payload_json)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(payload, dict) or "_trial_mid" in payload or not payload.get("customer_text"):
+            continue
+        if not task.idempotency_key.startswith(("msg:", "msg_batch:")):
+            continue
+        parts.append(str(payload["customer_text"]))
+        task.status = TaskStatus.CANCELLED_STALE.value
+        task.error_message = "COALESCED_INTO_NEWER_TURN"
+    if latest_text:
+        parts.append(latest_text)
+    return "\n".join(parts)
+
+
 def flush_due_inbound_batches(
     db: Session,
     *,
     now_utc: datetime | None = None,
     limit: int = 20,
     create_ai_tasks: bool = True,
+    account_id: str | None = None,
 ) -> dict[str, Any]:
     """
     Flush all `BUFFERING` batches whose `due_at <= now_utc` into a single coalesced
@@ -241,6 +275,8 @@ def flush_due_inbound_batches(
     `Account.stop_flag == False`, `HUMAN_ACTIVE`, `AI_AUTO`, `SyncState.READY`, and the
     fail-closed per-contact circuit breaker).
     """
+    from app.autosale.inbox_pro import is_conversation_human_yielding
+
     now = _ensure_utc(now_utc)
     if not inspect(db.connection()).has_table(InboundMessageBatch.__tablename__):
         return {"ok": True, "flushed_count": 0, "tasks_created": 0, "items": []}
@@ -269,6 +305,7 @@ def flush_due_inbound_batches(
             .where(
                 InboundMessageBatch.status == "BUFFERING",
                 InboundMessageBatch.due_at <= now,
+                InboundMessageBatch.account_id == account_id if account_id else true(),
             )
             .order_by(InboundMessageBatch.due_at.asc())
             .limit(max(1, min(100, int(limit))))
@@ -285,13 +322,27 @@ def flush_due_inbound_batches(
         acc = db.get(Account, batch.account_id)
         batch.status = "FLUSHED"
         batch.updated_at = now
+        try:
+            ids = json.loads(batch.message_ids_json or "[]")
+        except ValueError:
+            ids = []
+        latest = db.query(Message.id, Message.sender_origin).filter_by(
+            conversation_id=batch.conversation_id, account_id=batch.account_id,
+        ).order_by(Message.created_at.desc(), Message.id.desc()).first()
 
         task_id: str | None = None
         skipped_reason: str | None = None
-        if (
+        if not isinstance(ids, list) or not ids or (latest and (
+            latest.sender_origin != SenderOrigin.CUSTOMER.value or latest.id != ids[-1]
+        )):
+            skipped_reason = "STALE_INBOUND_BATCH"
+        elif is_conversation_human_yielding(db, batch.conversation_id, now_utc=now):
+            skipped_reason = "HUMAN_YIELD_COOLDOWN"
+        elif (
             create_ai_tasks
             and conv is not None
             and acc is not None
+            and conv.account_id == batch.account_id
             and not acc.stop_flag
             and acc.status == AccountStatus.ACTIVE.value
             and acc.messenger_mode == MessengerMode.AI_AUTO.value
@@ -310,11 +361,18 @@ def flush_due_inbound_batches(
             if not cb.allowed:
                 skipped_reason = "CIRCUIT_BREAKER_TRIPPED"
             else:
-                idem_key = f"msg_batch:{conv.id}:{conv.context_version}"
+                idem_key = f"msg:{conv.id}:{conv.context_version}"
                 existing = (
-                    db.execute(select(Task).where(Task.idempotency_key == idem_key)).scalar_one_or_none()
+                    db.query(Task.id).filter(Task.idempotency_key.in_(
+                        (idem_key, f"msg_batch:{conv.id}:{conv.context_version}")
+                    )).first()
                 )
                 if existing is None:
+                    merged_txt = coalesce_pending_ai_conversation_tasks(
+                        db,
+                        conversation_id=conv.id,
+                        latest_text=batch.combined_text,
+                    )
                     task_id = f"tsk_ai_{uuid.uuid4().hex[:10]}"
                     ai_task = Task(
                         id=task_id,
@@ -330,10 +388,11 @@ def flush_due_inbound_batches(
                         expected_policy_v=settings.current_policy_version,
                         payload_json=json.dumps(
                             {
-                                "customer_text": batch.combined_text,
+                                "customer_text": merged_txt,
                                 "external_thread_id": conv.external_thread_id,
                                 "batched_message_count": batch.message_count,
-                                "batched_message_ids": json.loads(batch.message_ids_json or "[]"),
+                                "batched_message_ids": ids,
+                                "last_customer_message_id": ids[-1],
                             },
                             ensure_ascii=False,
                         ),
@@ -359,6 +418,13 @@ def flush_due_inbound_batches(
         )
 
     db.commit()
+    if tasks_created > 0:
+        try:
+            from app.core.realtime_bus import wake_connector_outbound
+
+            wake_connector_outbound()
+        except Exception:
+            pass
     return {
         "ok": True,
         "flushed_count": len(items),

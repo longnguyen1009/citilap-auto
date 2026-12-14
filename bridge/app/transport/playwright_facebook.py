@@ -2365,7 +2365,7 @@ class PersonalMessengerAdapter:
             from app.catalog.adapter import CatalogAdapter
             from app.content.guardrail import get_allowed_template_ids, render_and_validate_ai_output
 
-            eff_adapter = catalog_adapter or CatalogAdapter()
+            catalog_adapter = catalog_adapter or CatalogAdapter()
             acc_row = session.get(Account, task.account_id)
             persona_id = (acc_row.persona_id if acc_row else None) or "sale_1"
             src_customer_text = str(payload.get("customer_text") or "").strip()
@@ -2377,32 +2377,28 @@ class PersonalMessengerAdapter:
                     build_conversation_history_with_profile,
                     build_living_customer_memory,
                 )
-                from app.brain.customer_profiles import record_ai_consultation_thought
-
                 cust_mem = build_living_customer_memory(session, conv)
-                if cust_mem.get("living_conversation_context"):
-                    cust_mem["distilled_profile"] = str(cust_mem["living_conversation_context"])[:3600]
                 recent = (
                     session.query(Message)
-                    .filter(Message.conversation_id == conv.id)
-                    .order_by(Message.created_at.desc())
-                    .limit(24)
+                    .filter(Message.conversation_id == conv.id, Message.account_id == conv.account_id)
+                    .order_by(Message.created_at.desc(), Message.id.desc())
+                    .limit(settings.ai_recent_messages_limit)
                     .all()
                 )
-                history_turns = build_conversation_history_with_profile(session, conv.id, recent)
+                history_turns = build_conversation_history_with_profile(
+                    session, conv.id, recent, include_profile=False
+                )
 
             ai_orch = StatelessAIOrchestrator()
             if ai_orch.mode in ("direct_9router", "cloud_ai"):
-                ok_auto, auto_out, auto_info = ai_orch.execute_autonomous_chat_reply(
-                    session,
-                    account_id=task.account_id,
-                    entity_id=conv.id if conv else task.id,
-                    persona_id=persona_id,
-                    customer_text=src_customer_text,
-                    catalog_adapter=eff_adapter,
-                    conversation_history=history_turns or None,
-                    customer_memory=cust_mem or None,
-                )
+                try:
+                    ok_auto, auto_out, auto_info = ai_orch.execute_autonomous_chat_reply(
+                        session, account_id=task.account_id, entity_id=conv.id if conv else task.id,
+                        persona_id=persona_id, customer_text=src_customer_text, catalog_adapter=catalog_adapter,
+                        conversation_history=history_turns or None, customer_memory=cust_mem or None,
+                    )
+                except Exception as exc:
+                    ok_auto, auto_out, auto_info = False, None, f"PROVIDER_EXCEPTION:{type(exc).__name__}"
                 if conv is not None:
                     session.refresh(conv, with_for_update=True)
                     if (conv.handoff_state != HandoffState.AI_AUTO.value
@@ -2412,74 +2408,29 @@ class PersonalMessengerAdapter:
                         task.error_message = "STALE_CONTEXT_AFTER_AI"
                         session.commit()
                         return False, "STALE_CONTEXT_AFTER_AI"
-                if ok_auto and auto_out and auto_out.get("draft_only"):
-                    from app.autosale.inbox_pro import hold_brain_draft
+                from app.autosale.inbox_pro import apply_chat_decision, chat_task_context
 
-                    held = conv is not None and hold_brain_draft(
-                        session, conv, auto_out, task.expected_context_v, task.expected_handoff_v
-                    )
+                if not ok_auto or not auto_out or conv is None:
                     task.status = TaskStatus.CANCELLED_STALE.value
-                    task.error_message = "BRAIN_DRAFT_REVIEW" if held else "HANDOFF_NO_LONGER_AI_AUTO"
+                    task.error_message = f"AI_SYNTHESIS_FAILED:{auto_info}"[:240]
                     session.commit()
                     return False, task.error_message
-                if not ok_auto or not auto_out or auto_out.get("need_handoff") is True:
-                    reason_tag = (
-                        f"HANDOFF:{auto_out.get('handoff_reason')}"
-                        if (auto_out and auto_out.get("need_handoff") is True)
-                        else f"AI_SYNTHESIS_FAILED:{auto_info}"
-                    )
-                    if conv is not None:
-                        if auto_out and auto_out.get("opt_out"):
-                            from app.autosale.inbox_pro import record_customer_opt_out
-
-                            record_customer_opt_out(session, conv.id)
-                        try:
-                            record_ai_consultation_thought(
-                                session,
-                                conversation_id=conv.id,
-                                thought_summary=str(auto_out.get("deep_thinking") or auto_out.get("ai_thought_summary") or "").strip()
-                                if isinstance(auto_out, dict)
-                                else "",
-                                updated_context=str(auto_out.get("updated_customer_context") or "").strip()
-                                if isinstance(auto_out, dict)
-                                else "",
-                                paused_reason=str(auto_out.get("handoff_reason") or reason_tag).strip()
-                                if isinstance(auto_out, dict)
-                                else reason_tag,
-                                commit=False,
-                            )
-                        except Exception:
-                            pass
-                        conv.handoff_state = HandoffState.WAITING_HUMAN.value
-                        conv.handoff_version = (conv.handoff_version or 0) + 1
+                terminal = apply_chat_decision(session, conv, auto_out)
+                if terminal:
                     task.status = TaskStatus.CANCELLED_STALE.value
-                    task.error_message = reason_tag[:240]
+                    task.error_message = terminal[:240]
                     session.commit()
-                    return False, reason_tag
-
+                    return False, terminal
                 msg_text = str(auto_out["reply_text"])
                 skus_auto = list(auto_out.get("referenced_skus") or [])
-                skus_sap_ve = list(auto_out.get("sap_ve_skus") or [])
                 snap_auto = dict(auto_out.get("catalog_snapshot_map") or {})
                 payload["text"] = msg_text
+                payload.update(chat_task_context(auto_out))
                 if thread_id:
                     payload["external_thread_id"] = thread_id
                 task.payload_json = json.dumps(payload, ensure_ascii=False)
                 task.referenced_skus_json = json.dumps(skus_auto)
                 task.catalog_snapshot_json = json.dumps(snap_auto) if skus_auto else None
-                if conv is not None:
-                    try:
-                        record_ai_consultation_thought(
-                            session,
-                            conversation_id=conv.id,
-                            thought_summary=str(auto_out.get("deep_thinking") or auto_out.get("ai_thought_summary") or "").strip(),
-                            updated_context=str(auto_out.get("updated_customer_context") or "").strip(),
-                            referenced_skus=list(dict.fromkeys([*skus_auto, *skus_sap_ve])),
-                            reply_preview=msg_text[:160],
-                            commit=False,
-                        )
-                    except Exception:
-                        pass
                 session.flush()
             else:
                 chat_tpls = get_allowed_template_ids(session, persona_id=persona_id, task_type="chat")
@@ -2496,7 +2447,7 @@ class PersonalMessengerAdapter:
                     task_type=eff_task_type,
                     persona_id=persona_id,
                     customer_text=src_customer_text,
-                    catalog_adapter=eff_adapter,
+                    catalog_adapter=catalog_adapter,
                     customer_memory=cust_mem or None,
                     conversation_history=history_turns or None,
                 )
@@ -2517,7 +2468,7 @@ class PersonalMessengerAdapter:
                 render_res = render_and_validate_ai_output(
                     ai_output=ai_out,
                     allowed_templates=allowed_tpls,
-                    catalog_adapter=eff_adapter,
+                    catalog_adapter=catalog_adapter,
                     customer_source_text=src_customer_text,
                     max_length=1200,
                 )
@@ -2539,7 +2490,10 @@ class PersonalMessengerAdapter:
                 task.catalog_snapshot_json = json.dumps(render_res.catalog_snapshot_map)
                 session.flush()
 
-        validator = catalog_adapter.make_task_validator() if catalog_adapter is not None else None
+            # Release row locks before refreshing stock. authorize_dispatch verifies the lease again.
+            session.commit()
+
+        validator = catalog_adapter.make_task_validator(task=task) if catalog_adapter is not None else None
         authorized, reason = authorize_dispatch(
             session,
             task_id=task_id,
@@ -2777,6 +2731,19 @@ class PersonalMessengerAdapter:
             account_lock_generation=account_lock_generation,
             external_msg_id=ext_msg_id,
         )
+        if task.origin == TaskOrigin.AI.value and task.conversation_id and "_ai_updated_context" in payload:
+            from app.brain.customer_profiles import record_ai_consultation_thought
+
+            try:
+                record_ai_consultation_thought(
+                    session, conversation_id=task.conversation_id, expected_context_version=task.expected_context_v,
+                    thought_summary=payload.get("_ai_thought_summary", ""),
+                    updated_context=payload["_ai_updated_context"], referenced_skus=payload.get("_ai_thought_skus"),
+                    lesson=payload.get("_ai_lesson"), lesson_source=task.id,
+                    reply_preview=msg_text[:160],
+                )
+            except Exception:
+                session.rollback()  # Delivery already committed. A profile error must never replay it.
         return True, ext_msg_id
 
     def poll_messenger_inbox_slice(

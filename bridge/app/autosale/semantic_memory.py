@@ -19,6 +19,9 @@ from sqlalchemy.orm import Session
 from app.ai.client import process_pancake_chat_export_for_kb, redact_pii, strip_historical_prices
 from app.core.models import KBExample, utcnow
 
+EDIT_REASONS = ("Giọng điệu", "Rút gọn", "Hiểu sai nhu cầu", "Sai dữ kiện", "Hỏi lại điều đã rõ")
+
+
 MAX_KB_CONVERSATIONS_PER_BATCH = 200
 MAX_KB_MESSAGES_PER_CONVERSATION = 200
 MAX_KB_MESSAGE_LENGTH = 4000
@@ -125,6 +128,7 @@ def ingest_pancake_conversations_to_kb(
     conversations: Any,
     persona_id: str = "ALL",
     approved_by: str = "owner_ui",
+    edit_reason: str = "",
     train_ratio: float = 1.0,
 ) -> dict[str, Any]:
     """
@@ -168,6 +172,8 @@ def ingest_pancake_conversations_to_kb(
 
                 vec = _build_sparse_vector(f"{q_txt} {a_txt}")
                 kws = list(Counter(_tokenize_vi(q_txt)).keys())[:10]
+                if approved_by == "owner_inbox_confirmed" and edit_reason in EDIT_REASONS:
+                    kws.append("edit:" + edit_reason)
                 prepared_rows.append(
                     {
                         "id": kb_id,
@@ -226,6 +232,38 @@ def ingest_pancake_conversations_to_kb(
     }
 
 
+def prepare_chat_lesson(value: Any, persona: str) -> dict[str, str] | None:
+    """Only abstract, reviewable advice. No transcript, contact details, offers or private instructions."""
+    from app.brain.learner import injection_in_output, scrub_for_second_brain, secret_hits
+
+    if not isinstance(value, dict) or not persona or persona == "ALL" or len(persona) > 32:
+        return None
+    lesson = {"persona": persona}
+    for key in ("situation", "guidance"):
+        raw = value.get(key)
+        if not isinstance(raw, str) or not raw.strip() or len(raw) > 240:
+            return None
+        text = " ".join(raw.split())
+        if (secret_hits(text) or injection_in_output(text) or scrub_for_second_brain(text) != text
+                or re.search(r"[\d@<>\[\]]|https?://|www\.", text, re.I)):
+            return None
+        lesson[key] = text
+    return lesson
+
+
+def stage_chat_lesson(db: Session, lesson: dict[str, str], source_id: str) -> None:
+    """Quarantine suggestions until approved. Repeated proposals cannot undo a revocation."""
+    situation, guidance, persona = lesson["situation"], lesson["guidance"], lesson["persona"]
+    key = hashlib.sha256(f"{persona}|{situation}|{guidance}".casefold().encode()).hexdigest()[:40]
+    insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    db.execute(insert(KBExample).values(
+        id="chat_" + key, persona_id=persona, category="CHAT_LESSON", is_approved=False,
+        customer_question=situation, sale_answer=guidance,
+        keywords_json=json.dumps([hashlib.sha256(source_id.encode()).hexdigest()]),
+        embedding_json=json.dumps(_build_sparse_vector(situation + " " + guidance)),
+    ).on_conflict_do_nothing(index_elements=["id"]))
+
+
 def retrieve_similar_kb_examples(
     db: Session,
     *,
@@ -235,6 +273,9 @@ def retrieve_similar_kb_examples(
     top_k: int = 3,
     min_similarity: float = 0.05,
     record_usage: bool = True,
+    offset: int = 0,
+    example_id: str | None = None,
+    require_source: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Sparse-token cosine-similarity retrieval over approved CitiLap KB examples.
@@ -244,9 +285,11 @@ def retrieve_similar_kb_examples(
     - When `record_usage=False`, performs pure read-only retrieval and NEVER commits the session.
     """
     q_vec = _build_sparse_vector(query_text)
-    if not q_vec:
+    if not q_vec and not example_id:
         return []
     if not inspect(db.connection()).has_table(KBExample.__tablename__):
+        if require_source:
+            raise LookupError("KB_UNAVAILABLE")
         return []
 
     safe_top_k = max(1, min(10, int(top_k)))
@@ -256,6 +299,8 @@ def retrieve_similar_kb_examples(
     if persona_id and persona_id.strip():
         clean_persona = persona_id.strip()
         query = query.filter(KBExample.persona_id.in_([clean_persona, "ALL"]))
+    if example_id:
+        query = query.filter(KBExample.id == example_id)
     rows = query.all()
 
     scored: list[tuple[float, KBExample]] = []
@@ -265,22 +310,27 @@ def retrieve_similar_kb_examples(
         except Exception:
             r_vec = _build_sparse_vector(f"{row.customer_question} {row.sale_answer}")
         sim = _cosine_similarity(q_vec, r_vec)
-        if sim >= min_similarity:
+        if example_id or sim >= min_similarity:
             scored.append((sim, row))
 
     scored.sort(key=lambda pair: (pair[0], pair[1].id), reverse=True)
-    top = scored[:safe_top_k]
+    top = scored[offset:offset + safe_top_k]
     results: list[dict[str, Any]] = []
     for sim, row in top:
         if record_usage:
             row.usage_count = (row.usage_count or 0) + 1
         safe_q = strip_historical_prices(redact_pii(row.customer_question or ""))[:300]
         safe_a = strip_historical_prices(redact_pii(row.sale_answer or ""))[:300]
+        reason = next((r for r in EDIT_REASONS if json.dumps("edit:" + r, ensure_ascii=False)
+                       in (row.keywords_json or "")), None) if row.approved_by == "owner_inbox_confirmed" else None
         results.append(
             {
                 "id": row.id,
+                "edit_reason": reason,
                 "category": row.category,
                 "similarity": round(sim, 3),
+                "source": "owner_inbox_confirmed" if row.approved_by == "owner_inbox_confirmed" else "approved_kb",
+                "created_at": row.created_at.isoformat(),
                 "customer_question": safe_q,
                 "sale_answer": safe_a,
                 "persona_id": row.persona_id,

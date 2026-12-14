@@ -88,11 +88,12 @@ def test_model_memory_resumes_after_operator_correction(db_session, monkeypatch)
     note = "Khách chuyển sang máy cho mẹ, cần bàn phím dễ đọc."
     store.replace(db, conv.id, conv.context_version, "edit", correction=note)
     prior = build_living_customer_memory(db, conv)
-    assert prior["awaiting_new_turn"] and not prior["living_conversation_context"]
-    assert json.loads(prior["owner_preferences"]) == {"owner_note": note}
+    assert not prior["awaiting_new_turn"] and prior["living_conversation_context"] == "Y7000"
+    assert prior["owner_preferences"]["instruction"] == note
     new = add_turn("new", "Có mẫu nào sáng phím không?", utcnow() + timedelta(seconds=1))
     record_ai_consultation_thought(db, conversation_id=conv.id, updated_context="Ưu tiên đèn bàn phím.")
     current = build_living_customer_memory(db, conv)
     assert not current["awaiting_new_turn"]
     assert current["living_conversation_context"] == "Ưu tiên đèn bàn phím."
-    assert build_conversation_history_with_profile(db, conv.id, [new, old]) == ["[1] KHÁCH: " + new.content_text]
+    history = build_conversation_history_with_profile(db, conv.id, [new, old], include_profile=False)
+    assert [line.partition(" KHÁCH: ")[2] for line in history] == [old.content_text, new.content_text]

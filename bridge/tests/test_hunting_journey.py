@@ -142,6 +142,17 @@ def test_handoff_once_and_no_duplicate_crm_sync(db_session, lead, catalog_fixtur
     assert "0901234567" not in str(view["turns"])
     assert any(t["who"] == "Khách · Inbox" for t in view["turns"])
     assert journey.summary(db, SALE)["linked"] == 1
+    from app.autosale.inbox_pro import build_living_customer_memory
+
+    link = db.query(DealPipelineActivity).filter_by(action="INBOX_LINKED").one()
+    link.detail_json = '{"conversation_id":"in45"}'  # Before V5.1
+    db.add(ConversationInternalNote(id="hunt_wrong", conversation_id=c.id, author="Săn khách", note_text="PRIVATE"))
+    db.commit()
+    ctx = build_living_customer_memory(db, c)
+    assert "12tr" in ctx["group_handoff"]["text"] and "PRIVATE" not in str(ctx)
+    link.detail_json = '{"conversation_id":"other"}'
+    db.commit()
+    assert "group_handoff" not in build_living_customer_memory(db, c)
 
 
 def test_turn_idempotency_and_closing(db_session, lead, catalog_fixture):
@@ -277,6 +288,13 @@ def check_hunt_to_won(db, group_id, catalog):
     conv = inbox(db)
     act(db, post, catalog, "handoff", conversation_id=conv.id)
     assert conv.handoff_state == "HUMAN_ACTIVE"
+    from app.autosale.inbox_pro import build_living_customer_memory
+
+    context = build_living_customer_memory(db, conv)
+    assert "12tr" in context["group_handoff"]["text"]
+    assert context["sale_takeover_at"] and context["historical_quote"]["at"]
+    assert context["historical_quote"]["sku"] == offer["sku"]
+    assert context["historical_quote"]["price_vnd"] == offer["value"]
     db.add(FollowUpSchedule(id="before-won", conversation_id=conv.id, account_id=SALE, due_at=utcnow()))
     db.commit()
     act(db, post, catalog, "stage", expected_stage="QUOTED_SPECCARD", stage="DEPOSIT_BOOKED")
