@@ -111,12 +111,18 @@
       if (!response.ok) throw new Error();
       const html = await response.text();
       const open = new Set(Array.from(body.querySelectorAll("details[open]"), d => d.dataset.huntLog));
-      const focus = document.activeElement?.closest("[data-hunt-log]")?.dataset.huntLog;
+      const active = body.contains(document.activeElement) ? document.activeElement : null;
+      const focus = active?.closest("[data-hunt-log]")?.dataset.huntLog;
+      const post = active?.dataset.carePost;
+      const href = active?.getAttribute("href");
       body.innerHTML = html;
       body.querySelectorAll("details").forEach(d => {
         d.open = open.has(d.dataset.huntLog);
-        if (focus === d.dataset.huntLog) d.querySelector("summary").focus({preventScroll: true});
       });
+      const section = focus && body.querySelector(`[data-hunt-log="${CSS.escape(focus)}"]`);
+      const button = post && (section || body).querySelector(`[data-care-post="${CSS.escape(post)}"]`);
+      const link = href && body.querySelector(`a[href="${CSS.escape(href)}"]`);
+      (button || link || section?.querySelector("summary"))?.focus({preventScroll:true});
       status.textContent = "Cập nhật " + new Date().toLocaleTimeString("vi-VN");
     } catch {
       status.textContent = "Chưa cập nhật được · đang hiển thị dữ liệu lần trước";

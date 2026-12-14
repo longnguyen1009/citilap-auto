@@ -1,8 +1,13 @@
-# Săn khách V4.0–V4.9 · Từ phản hồi Group đến cơ hội CRM
+# Săn khách V4.0–V5.0 · Từ phản hồi Group đến cơ hội CRM
 
 [Tiến độ dự án](55-citilap-auto-roadmap.md) · [Theo dõi bình luận V3.9](hunting-v3-9.md) · [Quyền gửi Inbox V5.0](56-inbox-upgrade.md)
 
 **Điểm vào** — Mở **Săn khách → Ca làm việc → Khách đã phản hồi**, hoặc **Chăm sóc** trên dòng bài. Bảng mới cần bài `COMMENTED` có mã bình luận và phản hồi của đúng tác giả, đúng sale. Bài chỉ được quét, bài chưa xác minh kết quả gửi và bài chưa có phản hồi vẫn dùng màn hình trước.
+
+## V5.0 · Đối soát theo Sale
+
+- Trên bảng ca, chọn số bài cần đối soát để mở đúng danh sách của Sale. Một bài có hai lượt gửi vẫn tính là một bài và hiển thị hai nút riêng.
+- Bảng ca giữ mục đang mở theo ID Sale khi cập nhật, kể cả khi thứ tự Sale thay đổi. Phím Tab tiếp tục từ khách đang chọn nếu khách đó còn trong danh sách.
 
 ## V4.9 · Hạn mức và kết quả theo từng lượt
 

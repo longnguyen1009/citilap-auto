@@ -102,7 +102,8 @@ def finish(db: Session, row: HuntProgress, result: dict[str, Any]) -> None:
 
 
 def board(db: Session, supervisor: Any, running: bool) -> list[dict[str, Any]]:
-    from app.core.models import TaskSchedule
+    from app.core.leads_query import needs_comment_check
+    from app.core.models import DiscoveredPost, TaskSchedule
     from app.hunting import care, journey
 
     stopped = is_stop_all_enabled(db)
@@ -113,6 +114,12 @@ def board(db: Session, supervisor: Any, running: bool) -> list[dict[str, Any]]:
             ~Task.id.in_(db.query(TaskSchedule.task_id).filter(TaskSchedule.due_at > utcnow())),
         )
         .group_by(Task.account_id)
+        .all()
+    )
+    unresolved = dict(
+        db.query(DiscoveredPost.assigned_account_id, func.count(DiscoveredPost.id))
+        .filter(needs_comment_check())
+        .group_by(DiscoveredPost.assigned_account_id)
         .all()
     )
     history: dict[str, list[Any]] = {}
@@ -173,6 +180,7 @@ def board(db: Session, supervisor: Any, running: bool) -> list[dict[str, Any]]:
             dict(
                 account_id=sale.id,
                 disconnected=not state.get("browser_running") and not state.get("browser_starting"),
+                unresolved=unresolved.get(sale.id, 0),
                 priorities=ranked(db, sale.id),
                 replies=care.queue(db, sale.id),
                 deals=journey.summary(db, sale.id),

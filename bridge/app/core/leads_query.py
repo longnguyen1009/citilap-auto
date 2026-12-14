@@ -247,7 +247,7 @@ def _load_comment_tasks(db: Session, posts: list[DiscoveredPost]) -> dict[str, l
     return result
 
 
-def _needs_check():
+def needs_comment_check():
     pending = select(Task).where(Task.type == "GROUP_COMMENT", Task.status == "UNCERTAIN")
     return or_(DiscoveredPost.status == "UNCERTAIN",
                DiscoveredPost.id.in_(pending.with_only_columns(Task.discovered_post_id)),
@@ -387,7 +387,7 @@ def compute_leads_summary_stats(
         "reply_rate_pct": reply_rate_pct,
         "status_counts": {
             "ALL": total_posts_count,
-            "UNCERTAIN": db.query(DiscoveredPost).filter(_needs_check()).count(),
+            "UNCERTAIN": db.query(DiscoveredPost).filter(needs_comment_check()).count(),
             "OVERDUE": db.query(_overdue(now).subquery()).count(),
             "SHADOW_LOGGED": shadow_logged_count,
             "QUEUED": len(queued_post_ids),
@@ -450,7 +450,7 @@ def query_leads_page_data(
         base_q = base_q.filter(DiscoveredPost.id.in_(clean_post_ids[:100]))
         safe_limit = 100
     if clean_status == "UNCERTAIN":
-        base_q = base_q.filter(_needs_check())
+        base_q = base_q.filter(needs_comment_check())
     elif clean_status == "OVERDUE":
         base_q = base_q.filter(DiscoveredPost.id.in_(_overdue(summary["as_of"]).with_only_columns(HuntReply.post_id)))
     elif clean_status == "REPLIED":

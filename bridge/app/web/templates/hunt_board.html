@@ -12,6 +12,9 @@
       <span class="badge {{ 'badge-ok' if sale.browser == 'Đã đăng nhập' else 'badge-info' }}">{{ sale.browser }}</span>
     </div>
     <div style="margin:8px 0">{{ sale.plan }}</div>
+    {% if sale.unresolved %}
+      <p><a class="btn btn-sm" href="/leads?tab=leads&amp;status=UNCERTAIN&amp;account_id={{ sale.account_id|urlencode }}#leads-table-body">{{ sale.unresolved }} bài cần đối soát</a></p>
+    {% endif %}
     {% if sale.disconnected and sale.plan in ("Chờ phiên Facebook", "Quét nền đang tắt") %}
       <a href="/accounts#sale-{{ sale.account_id|urlencode }}">Kiểm tra Chrome của Sale</a>
       <p class="card-desc">Chrome mở riêng có thể đã đăng nhập Facebook. Kiểm tra đúng hồ sơ Sale trong Studio.</p>
@@ -39,7 +42,7 @@
       </section>
     {% endif %}
     {% if sale.priorities %}
-      <details data-hunt-log="priority-{{ loop.index }}" style="margin:8px 0">
+      <details data-hunt-log="priority-{{ sale.account_id|e }}" style="margin:8px 0">
         <summary style="cursor:pointer;color:var(--brand)">Khách ưu tiên · {{ sale.priorities|length }}</summary>
         <ol style="padding-left:20px">
           {% for lead in sale.priorities %}
@@ -56,7 +59,7 @@
       {% set last = sale.events[0] %}
       <p style="margin:6px 0;font-size:13px">Lượt trước · {{ last.read }} bài phân tích · {{ last.expanded }} mở rộng · {{ last.partial }} chưa đủ nội dung</p>
       <small>{{ last.understood or 0 }}/{{ last.photos or 0 }} ảnh có dữ liệu · {{ last.comments or 0 }} bình luận · {{ last.review or 0 }} bài cần kiểm tra</small>
-      <details data-hunt-log="{{ loop.index }}">
+      <details data-hunt-log="log-{{ sale.account_id|e }}">
         <summary style="cursor:pointer;color:var(--brand)">Nhật ký gần đây</summary>
         <ol style="list-style:none;padding:0;margin:0;font-size:12px">
         {% for e in sale.events %}

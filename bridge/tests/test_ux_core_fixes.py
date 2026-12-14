@@ -462,6 +462,9 @@ def test_hunt_review_filters_and_dispatch_fencing(ux_client, catalog_fixture):
             assert item["attempt"]["text"] == "Thử <b>gửi</b>"
             assert [a["task_id"] for a in item["attempts"]] == ["unclear", "earlier"]
             assert html.count("Đối soát Facebook") == 2 and "Nội dung trước" in html
+            board = client.get("/api/leads/shift-board").text
+            assert "1 bài cần đối soát" in board
+            assert "status=UNCERTAIN&amp;account_id=acc_sale_1#leads-table-body" in board
             path = "/api/leads/reconcile/unclear"
             assert client.post(path, data={"task_id": key}).status_code == 403
             assert client.post(path, data={"task_id": "second", "csrf_token": csrf}).json()["result"] == "STALE"

@@ -35,6 +35,7 @@ Số phiên bản thuộc từng phân hệ. Ví dụ, V4.5 của Hộp chat nó
 | V4.6–V4.7 | Lọc quá hạn, khóa gửi lại, đối soát bình luận trên Facebook, ưu tiên nhu cầu mua và gom bài cùng khách giữa các nhóm. | [Hướng dẫn](hunting-v4-5.md) · Đã chạy đối soát trên Chrome của Sale, chưa xác nhận được bình luận. |
 | V4.8 | Đọc thêm bình luận, phân biệt chờ duyệt, chưa tải đủ và bài không truy cập được. | [Hướng dẫn](hunting-v4-5.md) · Kiểm thử Chrome ngoại tuyến và đọc Facebook thật, chưa có biên nhận khớp. |
 | V4.9 | Đối soát từng lượt và theo dõi hạn mức 60 phút, ngày trên Săn khách, Tài khoản, Trang chủ. | [Hướng dẫn](hunting-v4-5.md) · Dùng lịch sử tác vụ, không cần đổi schema. |
+| V5.0 | Mở danh sách cần đối soát theo Sale, giữ tiêu điểm khi cập nhật bảng ca. | [Hướng dẫn](hunting-v4-5.md) · Đã kiểm tra bốn bài và năm lượt trên Chrome. |
 
 **Giới hạn của mục tiêu ban đầu** · Facebook có thể ẩn bài, ảnh hoặc nhánh trả lời. Mỗi lượt có giới hạn. Lịch đọc lại không phải thông báo tức thời. Hai phiên này chưa xác nhận tự viết và đăng status cá nhân, tự gửi tin riêng cho người lạ hoặc tự trả lời mọi bình luận lồng nhau. Chức năng đăng bài hiện có của dự án là luồng riêng. Chế độ AI của Inbox không tự cấp quyền đăng trên Group.
 
