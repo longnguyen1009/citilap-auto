@@ -9,6 +9,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+COMMENT_HOURLY_CAP = 150
+COMMENT_DAILY_CAP = 500
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),
@@ -108,8 +112,8 @@ class Settings(BaseSettings):
 
     # Safety & Rate Limits (F1, F2)
     default_shadow_mode: bool = True
-    default_max_comments_per_hour: int = 3
-    default_max_comments_per_day: int = 8
+    default_max_comments_per_hour: int = Field(default=3, ge=1, le=COMMENT_HOURLY_CAP)
+    default_max_comments_per_day: int = Field(default=8, ge=1, le=COMMENT_DAILY_CAP)
     default_max_posts_per_day: int = 2
     default_min_action_gap_seconds: int = 180
     author_cooldown_days: int = 3

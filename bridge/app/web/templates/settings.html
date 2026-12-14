@@ -329,9 +329,9 @@ toàn tại một nơi duy nhất{% endblock %}
   <section class="card" aria-labelledby="set-safety-heading">
     <div class="card-header">
       <div>
-        <h2 id="set-safety-heading" class="card-title">5. Hạn mức An toàn chống khóa nick Facebook</h2>
-        <p class="card-desc">Các thông số giới hạn tốc độ mặc định giúp nick Facebook Sale bình luận tự nhiên như người
-          thật.</p>
+        <h2 id="set-safety-heading" class="card-title">5. Hạn mức hoạt động Facebook</h2>
+        <p class="card-desc">Hạn mức bình luận mặc định áp dụng khi thêm Sale. Chỉnh từng Sale hiện có trong Tài khoản.
+          Khoảng nghỉ giữa hai thao tác vẫn có hiệu lực.</p>
       </div>
     </div>
 
@@ -339,13 +339,13 @@ toàn tại một nơi duy nhất{% endblock %}
       <div class="field">
         <label for="cfg-cmth">Tối đa bình luận / giờ (mặc định)</label>
         <input type="number" id="cfg-cmth" name="default_max_comments_per_hour"
-          value="{{ cfg.default_max_comments_per_hour }}" min="1" max="15">
+          value="{{ cfg.default_max_comments_per_hour }}" min="1" max="150">
       </div>
 
       <div class="field">
         <label for="cfg-cmtd">Tối đa bình luận / ngày (mặc định)</label>
         <input type="number" id="cfg-cmtd" name="default_max_comments_per_day"
-          value="{{ cfg.default_max_comments_per_day }}" min="1" max="50">
+          value="{{ cfg.default_max_comments_per_day }}" min="1" max="500">
       </div>
 
       <div class="field">

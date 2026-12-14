@@ -286,12 +286,12 @@
 
             <div class="field">
               <label for="edit-cmth-{{ acc.id }}">Tối đa bình luận / giờ</label>
-              <input type="number" id="edit-cmth-{{ acc.id }}" name="max_comments_per_hour" value="{{ acc.max_comments_per_hour }}" min="1" max="10">
+              <input type="number" id="edit-cmth-{{ acc.id }}" name="max_comments_per_hour" value="{{ acc.max_comments_per_hour }}" min="1" max="150">
             </div>
 
             <div class="field">
               <label for="edit-cmtd-{{ acc.id }}">Tối đa bình luận / ngày</label>
-              <input type="number" id="edit-cmtd-{{ acc.id }}" name="max_comments_per_day" value="{{ acc.max_comments_per_day }}" min="1" max="30">
+              <input type="number" id="edit-cmtd-{{ acc.id }}" name="max_comments_per_day" value="{{ acc.max_comments_per_day }}" min="1" max="500">
             </div>
 
             <div class="field">
@@ -376,12 +376,12 @@
 
           <div class="field">
             <label for="add-sale-cmth">Tối đa bình luận / giờ</label>
-            <input type="number" id="add-sale-cmth" name="max_comments_per_hour" value="3" min="1" max="10">
+            <input type="number" id="add-sale-cmth" name="max_comments_per_hour" value="{{ default_hour|default(3) }}" min="1" max="150">
           </div>
 
           <div class="field">
             <label for="add-sale-cmtd">Tối đa bình luận / ngày</label>
-            <input type="number" id="add-sale-cmtd" name="max_comments_per_day" value="8" min="1" max="30">
+            <input type="number" id="add-sale-cmtd" name="max_comments_per_day" value="{{ default_day|default(8) }}" min="1" max="500">
           </div>
 
           <div class="dialog-actions" style="grid-column: 1 / -1; margin-top: 8px;">

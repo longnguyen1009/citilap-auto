@@ -662,8 +662,8 @@ def test_owner_ux_endpoints_edit_draft_settings_diagnostics_and_worker(
             "name": "Sale 1 — Ngọc Anh",
             "persona_id": "sale_1",
             "chatwoot_inbox_id": "111",
-            "max_comments_per_hour": "4",
-            "max_comments_per_day": "10",
+            "max_comments_per_hour": "150",
+            "max_comments_per_day": "500",
             "max_posts_per_day": "2",
             "min_action_gap_seconds": "150",
         },
@@ -671,7 +671,12 @@ def test_owner_ux_endpoints_edit_draft_settings_diagnostics_and_worker(
     assert r_set.status_code == 200
     assert r_set.json()["name"] == "Sale 1 — Ngọc Anh"
     assert r_set.json()["chatwoot_inbox_id"] == 111
-    assert r_set.json()["max_comments_per_day"] == 10
+    assert r_set.json()["max_comments_per_hour"] == 150
+    assert r_set.json()["max_comments_per_day"] == 500
+    for key, value in (("hour", 151), ("day", 501)):
+        assert client.post("/api/accounts/acc_sale_1/settings", data={
+            "name": "Sale", "csrf_token": csrf, f"max_comments_per_{key}": value,
+        }).status_code == 422
 
     # 3. Diagnostics endpoint (/api/system/diagnostics) never leaks secrets
     r_diag = client.get("/api/system/diagnostics")
@@ -1976,6 +1981,8 @@ def test_unified_settings_page_and_one_click_auto_comment_mode(
     # 2. Save settings into isolated temp .env (never touching workspace .env)
     monkeypatch.setattr(cfg_mod, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(settings, "ninerouter_api_key", "existing_secret_key")
+    monkeypatch.setattr(settings, "default_max_comments_per_hour", 3)
+    monkeypatch.setattr(settings, "default_max_comments_per_day", 8)
     r_save = client.post(
         "/api/settings/save",
         headers={"Accept": "application/json"},
@@ -1993,8 +2000,8 @@ def test_unified_settings_page_and_one_click_auto_comment_mode(
             "ninerouter_fallback_model": "cx/gpt-5.6-sol",
             "chatwoot_base_url": "http://127.0.0.1:3000",
             "chatwoot_account_id": "1",
-            "default_max_comments_per_hour": "4",
-            "default_max_comments_per_day": "10",
+            "default_max_comments_per_hour": "150",
+            "default_max_comments_per_day": "500",
             "default_min_action_gap_seconds": "120",
             "author_cooldown_days": "3",
         },
@@ -2003,6 +2010,11 @@ def test_unified_settings_page_and_one_click_auto_comment_mode(
     assert r_save.json()["ok"] is True
     assert settings.ninerouter_api_key == "existing_secret_key"
     written_env = (tmp_path / ".env").read_text(encoding="utf-8")
+    assert "DEFAULT_MAX_COMMENTS_PER_HOUR=150" in written_env
+    assert "DEFAULT_MAX_COMMENTS_PER_DAY=500" in written_env
+    defaults = client.get("/accounts").text
+    assert 'name="max_comments_per_hour" value="150" min="1" max="150"' in defaults
+    assert 'name="max_comments_per_day" value="500" min="1" max="500"' in defaults
     assert "GOOGLE_SHEETS_SPREADSHEET_ID=sheet_test_123" in written_env
     assert "CATALOG_IMPORT_PRICE_MARKUP_VND=4000000" in written_env
 

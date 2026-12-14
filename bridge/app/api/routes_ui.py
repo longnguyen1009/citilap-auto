@@ -521,6 +521,8 @@ def accounts_page(
         "accounts.html",
         {
             "sale_cards": sale_cards,
+            "default_hour": settings.default_max_comments_per_hour,
+            "default_day": settings.default_max_comments_per_day,
             "fanpage_account": fanpage_account,
             "fleet_kpi": fleet_kpi,
             "ext_counts": ext_counts,

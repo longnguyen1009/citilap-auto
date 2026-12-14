@@ -26,7 +26,7 @@ from app.api.auth import (
     verify_admin_form_csrf,
 )
 from app.api.state import catalog_adapter
-from app.config import settings
+from app.config import COMMENT_DAILY_CAP, COMMENT_HOURLY_CAP, settings
 from app.content.guardrail import validate_manual_comment_edit
 from app.core.engine import (
     commit_takeover,
@@ -440,8 +440,8 @@ def update_account_settings_endpoint(
     name: str = Form(...),
     persona_id: str = Form("sale_1"),
     chatwoot_inbox_id: str = Form(""),
-    max_comments_per_hour: int = Form(3),
-    max_comments_per_day: int = Form(8),
+    max_comments_per_hour: int | None = Form(None, ge=1, le=COMMENT_HOURLY_CAP),
+    max_comments_per_day: int | None = Form(None, ge=1, le=COMMENT_DAILY_CAP),
     max_posts_per_day: int = Form(2),
     min_action_gap_seconds: int = Form(180),
     redirect_to: str = Form("/accounts"),
@@ -487,8 +487,8 @@ def update_account_settings_endpoint(
     acc.name = cleaned_name
     acc.persona_id = persona_id
     acc.chatwoot_inbox_id = parsed_inbox_id
-    acc.max_comments_per_hour = max(1, min(10, int(max_comments_per_hour)))
-    acc.max_comments_per_day = max(1, min(30, int(max_comments_per_day)))
+    acc.max_comments_per_hour = max_comments_per_hour or acc.max_comments_per_hour
+    acc.max_comments_per_day = max_comments_per_day or acc.max_comments_per_day
     acc.max_posts_per_day = max(0, min(10, int(max_posts_per_day)))
     acc.min_action_gap_seconds = max(30, min(3600, int(min_action_gap_seconds)))
     db.commit()
@@ -509,6 +509,7 @@ def update_account_settings_endpoint(
             "name": acc.name,
             "persona_id": acc.persona_id,
             "chatwoot_inbox_id": acc.chatwoot_inbox_id,
+            "max_comments_per_hour": acc.max_comments_per_hour,
             "max_comments_per_day": acc.max_comments_per_day,
         }
     return _redirect_with_flash(redirect_to, f"Đã lưu cài đặt chi tiết cho {acc.name}.", kind="ok")
@@ -522,8 +523,8 @@ def add_sale_account_endpoint(
     chatwoot_inbox_id: str = Form(""),
     group_mode: str = Form("SHADOW"),
     messenger_mode: str = Form("AI_DRAFT"),
-    max_comments_per_hour: int = Form(3),
-    max_comments_per_day: int = Form(8),
+    max_comments_per_hour: int | None = Form(None, ge=1, le=COMMENT_HOURLY_CAP),
+    max_comments_per_day: int | None = Form(None, ge=1, le=COMMENT_DAILY_CAP),
     max_posts_per_day: int = Form(2),
     min_action_gap_seconds: int = Form(180),
     redirect_to: str = Form("/accounts"),
@@ -583,8 +584,8 @@ def add_sale_account_endpoint(
         group_mode=clean_group_mode,
         messenger_mode=clean_messenger_mode,
         chatwoot_inbox_id=parsed_inbox_id,
-        max_comments_per_hour=max(1, min(10, int(max_comments_per_hour))),
-        max_comments_per_day=max(1, min(30, int(max_comments_per_day))),
+        max_comments_per_hour=max_comments_per_hour or settings.default_max_comments_per_hour,
+        max_comments_per_day=max_comments_per_day or settings.default_max_comments_per_day,
         max_posts_per_day=max(0, min(10, int(max_posts_per_day))),
         min_action_gap_seconds=max(30, min(3600, int(min_action_gap_seconds))),
         stop_flag=False,
@@ -3893,8 +3894,8 @@ def save_app_settings_endpoint(
     telegram_bot_token: str = Form(""),
     telegram_chat_id: str = Form(""),
     telegram_alert_min_lead_score: int = Form(75),
-    default_max_comments_per_hour: int = Form(3),
-    default_max_comments_per_day: int = Form(8),
+    default_max_comments_per_hour: int | None = Form(None, ge=1, le=COMMENT_HOURLY_CAP),
+    default_max_comments_per_day: int | None = Form(None, ge=1, le=COMMENT_DAILY_CAP),
     default_max_posts_per_day: int = Form(2),
     default_min_action_gap_seconds: int = Form(180),
     author_cooldown_days: int = Form(3),
@@ -3942,8 +3943,8 @@ def save_app_settings_endpoint(
         "META_PAGE_ID": meta_page_id.strip(),
         "TELEGRAM_CHAT_ID": telegram_chat_id.strip(),
         "TELEGRAM_ALERT_MIN_LEAD_SCORE": str(max(1, min(100, int(telegram_alert_min_lead_score)))),
-        "DEFAULT_MAX_COMMENTS_PER_HOUR": str(max(1, min(15, int(default_max_comments_per_hour)))),
-        "DEFAULT_MAX_COMMENTS_PER_DAY": str(max(1, min(50, int(default_max_comments_per_day)))),
+        "DEFAULT_MAX_COMMENTS_PER_HOUR": str(default_max_comments_per_hour or settings.default_max_comments_per_hour),
+        "DEFAULT_MAX_COMMENTS_PER_DAY": str(default_max_comments_per_day or settings.default_max_comments_per_day),
         "DEFAULT_MAX_POSTS_PER_DAY": str(max(0, min(20, int(default_max_posts_per_day)))),
         "DEFAULT_MIN_ACTION_GAP_SECONDS": str(max(30, min(3600, int(default_min_action_gap_seconds)))),
         "AUTHOR_COOLDOWN_DAYS": str(max(1, min(30, int(author_cooldown_days)))),
