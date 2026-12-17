@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from math import ceil
 from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.ai.client import StatelessAIOrchestrator
 from app.catalog.adapter import CatalogAdapter
@@ -65,7 +66,17 @@ class AITokenUsageSummary:
     cache_reported_tokens_in: int = 0
 
 
-def summarize_ai_token_usage(logs: list[AuditLog]) -> AITokenUsageSummary:
+def system_token_usage(db: Session) -> AITokenUsageSummary:
+    workflows = (
+        db.query(AuditLog)
+        .options(load_only(AuditLog.action, AuditLog.details_json))
+        .filter(AuditLog.action.startswith("WORKFLOW_", autoescape=True))
+        .yield_per(500)
+    )
+    return summarize_ai_token_usage(workflows)
+
+
+def summarize_ai_token_usage(logs: Iterable[AuditLog]) -> AITokenUsageSummary:
     """
     Aggregate known AI tokens (including prompt-cache hits) and completeness from `WORKFLOW_*` audit entries ONLY.
     Non-AI operational audit rows (which leave tokens_in/out as NULL or legacy 0) are excluded

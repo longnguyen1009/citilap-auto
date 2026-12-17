@@ -203,16 +203,9 @@
             <td data-label="Ghi chú lỗi">{{ t.error_message or '—' }}</td>
             <td data-label="Đối soát">
               {% if t.status in ['UNCERTAIN', 'QUARANTINED_RESTORE'] %}
-              <form method="post" action="/api/tasks/{{ t.id }}/resolve-uncertain" class="inline-row">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <input type="hidden" name="redirect_to" value="/system">
-                <select name="resolution" aria-label="Kết quả đối soát" style="width: auto; padding: 4px 7px; font-size: 12px;">
-                  <option value="SUCCEEDED">Đã gửi</option>
-                  <option value="FAILED">Chưa gửi</option>
-                  <option value="CANCELLED_STALE">Hủy</option>
-                </select>
-                <button type="submit" class="btn btn-primary btn-sm">Lưu</button>
-              </form>
+              {% with resolution_redirect="/system" %}
+                {% include "_resolve_uncertain.html" %}
+              {% endwith %}
               {% elif t.status in ['PENDING', 'LEASED'] %}
               <form method="post" action="/api/tasks/{{ t.id }}/cancel">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

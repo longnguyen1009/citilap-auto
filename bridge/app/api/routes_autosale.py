@@ -7,7 +7,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.api.auth import (
@@ -37,7 +37,7 @@ from app.autosale.pipeline import (
     serialize_deal,
 )
 from app.autosale.response_sla import get_sla_map_for_conversations
-from app.autosale.reverse_matching import find_reverse_demand_matches
+from app.autosale.reverse_matching import find_reverse_demand_matches, outreach_history, unscheduled_conversations
 from app.autosale.semantic_memory import (
     diagnose_kb_retrieval,
     ingest_pancake_conversations_to_kb,
@@ -61,8 +61,10 @@ from app.core.models import (
     FacebookGroup,
     FollowUpSchedule,
     KBExample,
+    OutboundDispatch,
     PostPurchaseCareSchedule,
     SaleQaAuditReport,
+    Task,
     utcnow,
 )
 from app.core.realtime_bus import publish_realtime_event
@@ -112,6 +114,7 @@ def ai_hub_page(
         bootstrap_retention_for_existing_won_orders,
         get_qa_dashboard_snapshot,
         list_post_purchase_care_schedules,
+        project_care_status,
     )
 
     decisions_total_count = int(db.query(func.count(AIAgentDecision.id)).scalar() or 0)
@@ -199,7 +202,7 @@ def ai_hub_page(
                     }
                 )
         pending_fu = int(
-            db.query(func.count(FollowUpSchedule.id)).filter(FollowUpSchedule.status == "PENDING").scalar() or 0
+            db.query(func.count(FollowUpSchedule.id)).filter(FollowUpSchedule.status == "SCHEDULED").scalar() or 0
         )
         if pending_fu > 0:
             waiting_cards.append(
@@ -239,15 +242,37 @@ def ai_hub_page(
     )
 
     if active_tab == "followup":
-        followups = db.query(FollowUpSchedule).order_by(FollowUpSchedule.due_at.asc()).limit(50).all()
-        open_conversations = (
-            db.query(Conversation)
-            .filter((Conversation.lead_outcome.is_(None)) | (~Conversation.lead_outcome.in_(["WON", "LOST"])))
-            .order_by(Conversation.created_at.desc())
-            .limit(40)
-            .all()
+        urgent = Task.status.in_(["UNCERTAIN", "QUARANTINED_RESTORE", "SENDING"])
+        pending = FollowUpSchedule.status.in_(["SCHEDULED", "DRAFT_CREATED"]) | Task.status.in_(["PENDING", "LEASED"])
+        rows = (
+            db.query(FollowUpSchedule, Task)
+            .outerjoin(Task, Task.idempotency_key == "followup:" + FollowUpSchedule.id)
+            .order_by(case((urgent, 0), (pending, 1), else_=2),
+                      case((pending, FollowUpSchedule.due_at)).asc(),
+                      FollowUpSchedule.updated_at.desc(), FollowUpSchedule.id)
+            .limit(50).all()
         )
-        followup_conv_ids = {f.conversation_id for f in followups if f.conversation_id}
+        dispatches = {
+            d.task_id: d for d in db.query(OutboundDispatch).filter(
+                OutboundDispatch.task_id.in_([t.id for _, t in rows if t])
+            ).order_by(OutboundDispatch.created_at, OutboundDispatch.dispatch_id)
+        }
+        followups = []
+        for schedule, task in rows:
+            dispatch = dispatches.get(task.id) if task else None
+            if task and (task.account_id != schedule.account_id or task.conversation_id != schedule.conversation_id):
+                state = "UNCONFIRMED"
+            elif dispatch and (dispatch.account_id != schedule.account_id or dispatch.source_id != f"br:{dispatch.dispatch_id}"):
+                state = "UNCONFIRMED"
+            elif task and task.status in ("QUARANTINED_RESTORE", "EXPIRED", "BLOCKED_CATALOG_CHANGED"):
+                state = task.status
+            else:
+                state = project_care_status(schedule.status, task, dispatch)
+            followups.append((schedule, state))
+        candidates = unscheduled_conversations(db, limit=40)
+        eligible = outreach_history(db, candidates)
+        open_conversations = [c for c in candidates if c.id in eligible]
+        followup_conv_ids = {f.conversation_id for f, _ in followups if f.conversation_id}
         conv_map = (
             {
                 c.id: c
@@ -598,10 +623,12 @@ def reverse_match_outreach_endpoint(
     if "application/json" in (request.headers.get("Accept") or ""):
         return res
     if not res.get("ok"):
+        if res.get("error") == "CUSTOMER_OPT_OUT":
+            return _redirect_flash(redirect_to, "Khách đã yêu cầu dừng liên hệ. Không tạo nháp.", kind="warn")
         return _redirect_flash(redirect_to, f"Không tạo được nháp hỏi thăm: {res.get('error')}", kind="danger")
     return _redirect_flash(
         redirect_to,
-        f"Đã tạo hồ sơ hỏi thăm chủ động cho '{customer_name}' (SKU {sku}) trong Hộp chat!",
+        f"Nháp hỏi thăm cho SKU {sku} đã có trong Hộp chat.",
         kind="ok",
     )
 
@@ -660,25 +687,29 @@ def get_spec_card_png_endpoint(
 def schedule_followup_endpoint(
     request: Request,
     conversation_id: str = Form(...),
-    step1_hours: int = Form(24),
-    step2_hours: int = Form(72),
+    step1_hours: int = Form(24, ge=1, le=168),
+    step2_hours: int = Form(72, ge=2, le=336),
     redirect_to: str = Form("/ai-hub?tab=followup"),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
     db: Session = Depends(get_db),
 ):
     verify_admin_form_csrf(request, csrf_token)
+    if step2_hours <= step1_hours:
+        raise HTTPException(status_code=422, detail="Mốc 2 phải sau mốc 1.")
     try:
         created = schedule_followups_for_conversation(
             db,
             conversation_id=conversation_id,
-            step1_hours=max(1, int(step1_hours)),
-            step2_hours=max(2, int(step2_hours)),
+            step1_hours=step1_hours,
+            step2_hours=step2_hours,
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if "application/json" in (request.headers.get("Accept") or ""):
         return {"ok": True, "created_count": len(created), "ids": [c.id for c in created]}
+    if not created:
+        return _redirect_flash(redirect_to, "Không thêm lịch. Kiểm tra lịch cũ và yêu cầu dừng liên hệ của khách.", kind="warn")
     return _redirect_flash(
         redirect_to,
         f"Đã lên lịch {len(created)} mốc Follow-up cho hội thoại {conversation_id}.",
@@ -740,6 +771,9 @@ def cancel_single_followup_endpoint(
         return _redirect_flash(redirect_to, f"Không thể hủy lịch {row.id} ở trạng thái {row.status}.", kind="warn")
     if "application/json" in (request.headers.get("Accept") or ""):
         return {"ok": True, "id": row.id, "status": row.status}
+    status = db.query(Task.status).filter_by(idempotency_key=f"followup:{row.id}").scalar()
+    if status and status != "CANCELLED_STALE":
+        return _redirect_flash(redirect_to, "Đã hủy lịch. Tin có thể đã gửi. Kiểm tra kênh gốc trước khi liên hệ lại.", kind="warn")
     return _redirect_flash(redirect_to, f"Đã hủy lịch Follow-up {row.id}.", kind="ok")
 
 
@@ -1324,6 +1358,8 @@ def trigger_single_retention_care_endpoint(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if "application/json" in (request.headers.get("Accept") or "").lower():
         return res
+    if not res.get("processed_count"):
+        return _redirect_flash(redirect_to, "Không tạo nháp. Kiểm tra trạng thái lịch và yêu cầu dừng liên hệ.", kind="warn")
     return _redirect_flash(redirect_to, "Đã đẩy bản nháp chăm sóc sau bán vào Hộp chat để Sale kiểm tra & gửi!", kind="ok")
 
 

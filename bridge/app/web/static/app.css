@@ -2003,6 +2003,8 @@ dialog::backdrop {
   font-size: 12.5px;
 }
 
+#pk-unresolved-send {padding:6px 12px; margin:0; font-size:12px}
+#pk-unresolved-send[hidden] {display:none}
 .pk-chat-main {
   display: flex;
   flex-direction: column;
@@ -3049,6 +3051,7 @@ dialog::backdrop {
   cursor: pointer;
 }
 
+#pk-private-target {overflow-wrap:anywhere; font-size:12px}
 .pk-comment-mode-bar {
   display: flex;
   align-items: center;
@@ -3631,7 +3634,7 @@ dialog::backdrop {
 
 .accounts-fleet-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(360px, 100%), 1fr));
   gap: 14px;
   align-items: start;
 }
@@ -3897,6 +3900,26 @@ dialog::backdrop {
   block-size: var(--ctl-h, 38px);
   padding: 0;
   border-radius: var(--radius-sm);
+}
+
+@media (max-width: 760px) {
+  .topbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 0.6fr) 44px;
+    grid-template-areas: "title title title theme" "sync worker stop stop" "sync permission stop stop";
+    gap: 3px 6px;
+    padding: 5px 10px;
+  }
+  .topbar-left { grid-area: title; gap: 8px; }
+  .topbar .page-subtitle { display: none; }
+  .topbar .page-title { font-size: 15px; }
+  .topbar-actions { display: contents; }
+  .topbar button { min-block-size: 44px; padding-inline: 6px; white-space: normal; }
+  .topbar .theme-toggle-btn { grid-area: theme; justify-self: end; inline-size: 44px; }
+  #global-sync-pill { grid-area: sync; justify-content: center; border-radius: var(--radius-sm); }
+  #global-rt-pill { grid-area: worker; padding: 0 4px; background: none; border: 0; justify-self: center; }
+  #stop-all-state { grid-area: permission; justify-self: center; }
+  .topbar [data-open-dialog="stop-all-dialog"] { grid-area: stop; text-wrap: balance; }
 }
 
 .theme-toggle-btn .ic-sun {
@@ -4201,7 +4224,34 @@ dialog::backdrop {
   .pancake-workspace .pk-crm-panel {max-height:72dvh}
   .pk-work-pane {padding:12px}
 }
+.pk-mobile-back {display:none}
 @media (max-width:760px) {
+  .main-col:has(.pancake-workspace[data-mobile-view]) {block-size:100dvh; overflow:hidden}
+  .main-col:has(.pancake-workspace[data-mobile-view]) > .topbar {flex:none}
+  .content-wrap:has(.pancake-workspace[data-mobile-view]) {flex:1 1 0; padding:0; overflow:hidden}
+  .pancake-workspace[data-mobile-view] {grid-template-rows:minmax(0,1fr); border:0; border-radius:0}
+  [data-mobile-view] > .pk-conv-sidebar,
+  [data-mobile-view] > .pk-chat-main,
+  .pancake-workspace[data-mobile-view] > .pk-crm-panel {block-size:100%; max-height:none; min-height:0}
+  [data-mobile-view]:not([data-mobile-view="list"]) > .pk-conv-sidebar,
+  [data-mobile-view]:not([data-mobile-view="chat"]) > .pk-chat-main,
+  .pancake-workspace[data-mobile-view]:not([data-mobile-view="profile"]) > .pk-crm-panel {display:none}
+  .pancake-workspace[data-mobile-view="profile"] > .pk-crm-panel {display:flex}
+  [data-mobile-view] .pk-mobile-back {display:inline-flex; min-width:44px; min-height:44px; flex:none}
+  #pk-back-list {font-size:21px; justify-content:center; padding:0}
+  #pk-back-chat {position:sticky; top:0; z-index:4; background:var(--surface); justify-content:flex-start; border:0; border-radius:0}
+  [data-mobile-view] #pk-work-tabs {top:44px}
+  [data-mobile-view] #pk-expand-profile-btn {display:none}
+  [data-mobile-view] .pk-conv-sidebar {overflow-y:auto}
+  [data-mobile-view] .pk-conv-list {min-block-size:160px}
+  .pk-chat-main .pk-chat-header {gap:6px; padding:6px 10px}
+  .pk-chat-main .pk-chat-identity {flex:1 1 calc(100% - 54px); overflow-wrap:anywhere}
+  .pk-chat-main .pk-chat-header-actions {margin:0}
+  .pk-chat-main .pk-composer-tools {flex-wrap:nowrap; overflow-x:auto}
+  .pk-composer-tools .pk-tool-btn {flex:none; min-block-size:36px}
+  .pk-chat-main .pk-composer {padding:8px 10px max(8px,env(safe-area-inset-bottom))}
+  .pk-chat-main .pk-send-pref span {display:none}
+  .pk-chat-main .pk-composer-foot button {min-block-size:44px}
   .pk-chat-main .pk-bubble {max-inline-size:94%}
   .pk-chat-main #pk-live-reply-input {font-size:16px}
   .pk-chat-main .pk-chat-header-actions {gap:4px}

@@ -646,6 +646,29 @@ def test_overload_retries_generation_once_before_dispatch(db_session, catalog_fi
     assert db.get(Task, tid).status == {"ok": "SUCCEEDED", "uncertain": "UNCERTAIN"}.get(result, "CANCELLED_STALE")
 
 
+def test_prepare_limit_counts_only_eligible_distinct_conversations(db_session, catalog_fixture, monkeypatch):
+    factory = sessionmaker(bind=db_session.get_bind(), autoflush=False)
+    worker = AccountWorkerOrchestrator(catalog_adapter=catalog_fixture)
+    monkeypatch.setattr("app.autosale.schedule.is_account_in_active_hours", lambda *a, **kw: (True, ""))
+    for cid in ("browser", "A", "B", "C"):
+        db_session.add(Conversation(
+            id=cid, account_id="acc_sale_1", channel_type="PERSONAL",
+            external_thread_id=cid if cid == "browser" else "meta_msg:" + cid,
+        ))
+    db_session.flush()
+    for i, cid in enumerate(["browser"] * 130 + ["A", "A", "B", "C", "C"]):
+        db_session.add(Task(
+            id=str(i), account_id="acc_sale_1", conversation_id=cid, type="MESSENGER_SEND",
+            idempotency_key=str(i), priority=i,
+            payload_json=json.dumps({"text": "ready"} if i == 134 else {"customer_text": "fixture"}),
+        ))
+    db_session.commit()
+    ready, pending, _ = worker._connector_queue(factory, prepare_limit=2)
+    assert not ready and [cid for _, _, cid in pending] == ["A", "B"]
+    ready, pending, _ = worker._connector_queue(factory)
+    assert ready == [("acc_sale_1", "134")] and [cid for _, _, cid in pending] == ["A", "B", "C"]
+
+
 @pytest.mark.parametrize("customers", [50, 100])
 def test_concurrent_customers_parallel_execution_and_burst_coalescing(
     customers: int,

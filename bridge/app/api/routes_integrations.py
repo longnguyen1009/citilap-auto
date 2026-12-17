@@ -6,14 +6,14 @@ import json
 import os
 import re
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, StrictInt, ValidationError
 from sqlalchemy.orm import Session
 
-from app.api.auth import require_admin_json_mutation, require_admin_read
+from app.api.auth import require_admin_json_mutation, require_admin_read, verify_admin_auth
 from app.api.state import catalog_adapter
 from app.config import settings
 from app.core.engine import (
@@ -24,21 +24,20 @@ from app.core.engine import (
     complete_task_dispatch,
     is_stop_all_enabled,
     lease_next_task,
+    release_account_lock,
 )
 from app.core.kpi import MessengerAIConsultant
 from app.core.models import (
     Account,
-    AccountLock,
     AccountStatus,
     AuditLog,
+    ChannelType,
     Conversation,
     DiscoveredPost,
     FacebookGroup,
     HandoffState,
     Message,
     MessengerMode,
-    PublishPlan,
-    PublishPlanStatus,
     SenderOrigin,
     Task,
     TaskStatus,
@@ -127,9 +126,9 @@ class ExtensionGroupsPayload(BaseModel):
 
 class BridgeResultPayload(BaseModel):
     taskId: str
-    workerId: str | None = None
-    taskLeaseGeneration: int | None = None
-    accountLockGeneration: int | None = None
+    workerId: str
+    taskLeaseGeneration: StrictInt
+    accountLockGeneration: StrictInt
     result: dict[str, Any] = {}
 
 
@@ -523,12 +522,31 @@ def extension_sync_groups_endpoint(
     return {"ok": True, "received": len(payload.groups), "added": added}
 
 
-@router.get("/api/bridge/next")
+def _bridge_mutation(request: Request) -> str:
+    if re.fullmatch(r"chrome-extension://[a-p]{32}", request.headers.get("origin", "")):
+        if verify_admin_auth(request) != "header_token":
+            raise HTTPException(status_code=403, detail="EXTENSION_TOKEN_REQUIRED")
+        return "header_token"
+    return require_admin_json_mutation(request)
+
+
+def _release_extension_turn(db: Session, account_id: str, worker_id: str, generation: int) -> None:
+    # One request owns one turn. Release only before handoff or after its matching result.
+    def finished(aid: str, owner: str, gen: int) -> bool:
+        return db.query(Task.id).filter(
+            Task.account_id == aid, Task.lease_owner == owner,
+            Task.status.in_([TaskStatus.LEASED.value, TaskStatus.SENDING.value]),
+        ).first() is None
+
+    release_account_lock(db, account_id, worker_id, generation, fence_callback=finished)
+
+
+@router.post("/api/bridge/next")
 def extension_poll_next_bridge_task(
-    account_id: str = "acc_sale_1",
-    kind: str | None = None,
-    platform: str | None = None,
-    _auth: str = Depends(require_admin_read),
+    account_id: str,
+    kind: Literal["scan", "dm"] | None = None,
+    platform: Literal["facebook"] = "facebook",
+    _auth: str = Depends(_bridge_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     if is_stop_all_enabled(db):
@@ -538,7 +556,35 @@ def extension_poll_next_bridge_task(
     if not acc or acc.stop_flag or acc.status != AccountStatus.ACTIVE.value:
         return {"ok": True, "task": None, "reason": "ACCOUNT_INACTIVE_OR_STOPPED"}
 
-    worker_id = f"ext_worker_{account_id}"
+    from app.core.worker import is_connector_outbound_target
+
+    if acc.channel_type != ChannelType.PERSONAL.value or is_connector_outbound_target(
+        channel_type=acc.channel_type, account_id=account_id
+    ):
+        return {"ok": True, "task": None, "reason": "UNSUPPORTED_ACCOUNT"}
+
+    def supported(task: Task) -> bool:
+        if task.type == TaskType.GROUP_COMMENT:
+            return True
+        conv = db.get(Conversation, task.conversation_id) if task.conversation_id else None
+        if not conv or conv.account_id != account_id or conv.channel_type != ChannelType.PERSONAL:
+            return False
+        try:
+            payload = json.loads(task.payload_json)
+        except (TypeError, ValueError):
+            return False
+        return (
+            isinstance(payload, dict) and "_trial_mid" not in payload
+            and bool(conv.external_thread_id.strip())
+            and payload.get("external_thread_id") == conv.external_thread_id
+            and isinstance(payload.get("text"), str) and bool(payload["text"].strip())
+            and not is_connector_outbound_target(
+                channel_type=conv.channel_type, account_id=account_id, external_thread_id=conv.external_thread_id
+            )
+        )
+
+    types = {"scan": TaskType.GROUP_COMMENT.value, "dm": TaskType.MESSENGER_SEND.value}
+    worker_id = f"ext_worker_{uuid.uuid4().hex}"
     acquired_lock = acquire_account_lock(db, account_id=account_id, worker_id=worker_id)
     if acquired_lock is None:
         return {"ok": True, "task": None, "reason": "ACCOUNT_LOCK_BUSY"}
@@ -546,9 +592,13 @@ def extension_poll_next_bridge_task(
 
     leased = lease_next_task(
         db, account_id=account_id, worker_id=worker_id,
-        allowed_types=[kind.value for kind in TaskType if kind != TaskType.GROUP_REPLY_CHECK],
+        allowed_types=[types[kind]] if kind else list(types.values()),
+        can_lease=supported,
     )
+    if leased is None and kind is None:
+        leased = lease_next_task(db, account_id=account_id, worker_id=worker_id, allowed_types=[types["scan"]])
     if leased is None:
+        _release_extension_turn(db, account_id, worker_id, lock_gen)
         return {"ok": True, "task": None}
 
     validator = catalog_adapter.make_task_validator(task=db.get(Task, leased.task_id))
@@ -561,6 +611,7 @@ def extension_poll_next_bridge_task(
         pre_send_catalog_validator=validator,
     )
     if not authorized:
+        _release_extension_turn(db, account_id, worker_id, lock_gen)
         return {"ok": True, "task": None, "reason": auth_reason}
 
     task_row = db.get(Task, leased.task_id)
@@ -587,27 +638,6 @@ def extension_poll_next_bridge_task(
                     "userId": payload_obj.get("external_thread_id"),
                     "author": payload_obj.get("customer_name"),
                     "text": payload_obj.get("text", ""),
-                },
-            },
-        }
-
-    if task_row.type in (TaskType.GROUP_POST.value, TaskType.PAGE_POST.value):
-        return {
-            "ok": True,
-            "task": {
-                "id": task_row.id,
-                "kind": "post_group",
-                "action": "group_post",
-                "accountId": account_id,
-                "workerId": worker_id,
-                "taskLeaseGeneration": leased.lease_generation,
-                "accountLockGeneration": lock_gen,
-                "options": {
-                    "planId": payload_obj.get("plan_id") or task_row.publish_plan_id,
-                    "targetType": payload_obj.get("target_type", "GROUP"),
-                    "targetId": payload_obj.get("target_id"),
-                    "text": payload_obj.get("text", ""),
-                    "imageUrls": payload_obj.get("image_urls", []),
                 },
             },
         }
@@ -641,21 +671,18 @@ def extension_poll_next_bridge_task(
 @router.post("/api/bridge/result")
 def extension_report_bridge_task_result(
     payload: BridgeResultPayload,
-    _auth: str = Depends(require_admin_json_mutation),
+    _auth: str = Depends(_bridge_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     task = db.get(Task, payload.taskId)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
-    worker_id = payload.workerId or task.lease_owner or f"ext_worker_{task.account_id}"
-    lease_gen = payload.taskLeaseGeneration if payload.taskLeaseGeneration is not None else task.lease_generation
-    acc_lock = db.get(AccountLock, task.account_id)
-    lock_gen = (
-        payload.accountLockGeneration
-        if payload.accountLockGeneration is not None
-        else (acc_lock.lock_generation if acc_lock else 1)
-    )
+    worker_id = payload.workerId
+    if not worker_id.startswith("ext_worker_") or task.type not in (TaskType.GROUP_COMMENT, TaskType.MESSENGER_SEND):
+        raise HTTPException(status_code=409, detail="NOT_EXTENSION_TASK")
+    lease_gen = payload.taskLeaseGeneration
+    lock_gen = payload.accountLockGeneration
 
     res = payload.result or {}
     is_ok = bool(res.get("ok")) and (res.get("sent", True) is not False)
@@ -685,14 +712,7 @@ def extension_report_bridge_task_result(
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    if outcome == TaskStatus.SUCCEEDED:
-        if task.type in (TaskType.GROUP_POST.value, TaskType.PAGE_POST.value) and task.publish_plan_id:
-            pp = db.get(PublishPlan, task.publish_plan_id)
-            if pp is not None:
-                pp.status = PublishPlanStatus.SUBMITTED.value
-                pp.external_post_id = ext_exec_id
-                pp.updated_at = utcnow()
-                db.commit()
+    _release_extension_turn(db, task.account_id, worker_id, lock_gen)
 
     return {"ok": True, "taskId": task.id, "status": outcome.value}
 

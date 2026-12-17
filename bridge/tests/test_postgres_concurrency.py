@@ -208,6 +208,115 @@ def pg_session_factory() -> Generator[tuple[Engine, sessionmaker[Session]], None
             admin_engine.dispose()
 
 
+def test_pg_stale_resume_after_second_stop(pg_session_factory):
+    from app.api.routes_ops import global_realtime_state_endpoint
+    from app.core.engine import set_stop_all, stop_all_state
+
+    _, sessions = pg_session_factory
+    with sessions() as first, sessions() as second:
+        set_stop_all(first, True)
+        before = global_realtime_state_endpoint(db=second, scope="badges")
+        assert before["stop_all"] and before["stop_version"]
+        set_stop_all(first, True)
+        with pytest.raises(ValueError, match="STOP_ALL_CHANGED"):
+            set_stop_all(second, False, expected_version=before["stop_version"])
+        second.rollback()
+        current = global_realtime_state_endpoint(db=second)
+        assert current["stop_all"] and current["badges"] == before["badges"]
+        set_stop_all(second, False, expected_version=current["stop_version"])
+        assert not stop_all_state(first)[0]
+
+
+def test_pg_conflicting_manual_resolutions_have_one_winner(pg_session_factory, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fastapi import HTTPException, Request
+
+    from app.api.auth import CSRF_COOKIE_NAME, issue_csrf_token
+    from app.api.routes_ops import resolve_uncertain_task_endpoint
+    from app.config import settings
+    from app.core.models import AuditLog, OutboundDispatch
+
+    _, sessions = pg_session_factory
+    monkeypatch.setattr(settings, "admin_api_token", "test-resolution")
+    csrf = issue_csrf_token(settings.admin_api_token)
+    with sessions() as db:
+        db.add(Task(id="unclear", account_id="acc_sale_1", type="MESSENGER_SEND", status="UNCERTAIN",
+                    lease_generation=2, idempotency_key="unclear"))
+        db.flush()
+        db.add(OutboundDispatch(dispatch_id="out", task_id="unclear", channel_type="PERSONAL",
+                                account_id="acc_sale_1", source_id="br:out", delivery_status="uncertain"))
+        db.commit()
+    barrier = threading.Barrier(2)
+
+    def decide(result):
+        req = Request({"type": "http", "method": "POST", "path": "/api/tasks/unclear/resolve-uncertain", "headers": [
+            (b"cookie", f"{CSRF_COOKIE_NAME}={csrf}".encode()),
+        ]})
+        with sessions() as db:
+            barrier.wait(timeout=5)
+            try:
+                return resolve_uncertain_task_endpoint(
+                    req, "unclear", result, "UNCERTAIN", 2, redirect_to="/system", csrf_token=csrf, db=db,
+                ).status_code
+            except HTTPException as exc:
+                return exc.status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(decide, ["SUCCEEDED", "FAILED"])) == [303, 409]
+    with sessions() as db:
+        winner = db.get(Task, "unclear").status
+        assert db.query(AuditLog).filter_by(task_id="unclear").one().result == winner
+        assert db.get(OutboundDispatch, "out").delivery_status == {"SUCCEEDED": "sent", "FAILED": "failed"}[winner]
+
+
+def test_pg_private_reply_single_attempt_after_timeout(pg_session_factory, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fastapi import HTTPException
+
+    from app.api.routes_ops import _send_private_comment_reply
+    from app.core.models import Message, SenderOrigin
+
+    _, sessions = pg_session_factory
+    with sessions() as db:
+        db.add(Conversation(id="thread", account_id="acc_sale_1", channel_type="FANPAGE",
+                            external_thread_id="meta_cmt:page:post"))
+        db.flush()
+        db.add(Message(id="comment", account_id="acc_sale_1", channel_type="FANPAGE",
+                       conversation_id="thread", external_msg_id="ext", sender_origin=SenderOrigin.CUSTOMER.value))
+        db.commit()
+    calls = []
+    barrier = threading.Barrier(2)
+
+    def timeout(db, **kw):
+        calls.append(kw["comment_id"])
+        raise TimeoutError
+
+    monkeypatch.setattr("app.connectors.meta_graph.fb_page_private_reply_comment", timeout)
+
+    def send():
+        with sessions() as db:
+            conv = db.get(Conversation, "thread")
+            barrier.wait(timeout=5)
+            try:
+                return _send_private_comment_reply(db, conv, "comment", "page", "test")["uncertain"]
+            except HTTPException as exc:
+                assert exc.status_code == 409
+                return False
+
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(send) for _ in range(2)]
+        assert sorted(f.result() for f in futures) == [False, True]
+    with sessions() as db:
+        assert db.get(AccountLock, "acc_sale_1").lock_owner is None
+        assert db.query(Task).filter_by(conversation_id="thread").one().status == "UNCERTAIN"
+        with pytest.raises(HTTPException) as exc:
+            _send_private_comment_reply(db, db.get(Conversation, "thread"), "comment", "page", "test")
+        assert exc.value.status_code == 409
+    assert calls == ["ext"]
+
+
 def test_pg_acquire_account_lock_absent_row_race(
     pg_session_factory: tuple[Engine, sessionmaker[Session]],
 ) -> None:
@@ -929,3 +1038,33 @@ def test_pg_draft_ramp(pg_session_factory, catalog_fixture, monkeypatch, count, 
         if count > 1:
             assert perf["tools"]["turns"] == count // 2
         print("draft", count, pool or "primary", json.dumps(perf))
+
+
+def test_pg_followup_stop_after_lease(pg_session_factory, catalog_fixture):
+    from app.autosale.followups import process_due_followups, schedule_followups_for_conversation
+    from app.autosale.reverse_matching import outreach_candidates, outreach_history
+    from app.core.models import Message, OutboundDispatch
+
+    _, factory = pg_session_factory
+    with factory() as worker, factory() as inbox:
+        conv = Conversation(id="pg-follow", channel_type="PERSONAL", account_id="acc_sale_1",
+                            external_thread_id="pg-thread", handoff_state="AI_AUTO", sync_state="READY")
+        worker.add(conv)
+        worker.commit()
+        schedule = schedule_followups_for_conversation(worker, conversation_id=conv.id)[0]
+        schedule.due_at = utcnow()
+        worker.commit()
+        process_due_followups(worker, catalog_adapter=catalog_fixture, autonomous_send=True)
+        lock = acquire_account_lock(worker, conv.account_id, "w")
+        lease = lease_next_task(worker, conv.account_id, "w")
+        assert lock and lease
+        inbox.add(Message(id="stop", conversation_id=conv.id, account_id=conv.account_id, channel_type="PERSONAL",
+                          external_msg_id="stop", sender_origin="CUSTOMER", content_text="Đừng nhắn nữa"))
+        inbox.commit()
+        assert conv.id not in outreach_history(worker, outreach_candidates(worker).all())
+        assert authorize_dispatch(
+            worker, task_id=lease.task_id, worker_id="w", task_lease_generation=lease.lease_generation,
+            account_lock_generation=lock.lock_generation, pre_send_catalog_validator=catalog_fixture.make_task_validator(),
+        ) == (False, "INBOX_V5_STOP")
+        assert inbox.get(Task, lease.task_id).status == "CANCELLED_STALE"
+        assert inbox.query(OutboundDispatch).filter_by(task_id=lease.task_id).one().delivery_status == "cancelled"

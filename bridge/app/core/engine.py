@@ -465,6 +465,10 @@ def ensure_stop_all_flag_bootstrapped(
 
 
 def is_stop_all_enabled(session: Session, *, for_share: bool = False) -> bool:
+    return stop_all_state(session, for_share=for_share)[0]
+
+
+def stop_all_state(session: Session, *, for_share: bool = False) -> tuple[bool, str]:
     """
     Fail-closed global STOP_ALL check: missing row or any value other than 'FALSE' denies work.
     """
@@ -476,14 +480,15 @@ def is_stop_all_enabled(session: Session, *, for_share: bool = False) -> bool:
     if for_share:
         stmt = stmt.with_for_update(read=True)
     flag = session.execute(stmt).scalar_one_or_none()
-    return not (
+    stopped = not (
         flag is not None
         and isinstance(flag.value, str)
         and flag.value.upper() == "FALSE"
     )
+    return stopped, flag.updated_at.isoformat() if flag else ""
 
 
-def set_stop_all(session: Session, enabled: bool, actor: str = "admin") -> None:
+def set_stop_all(session: Session, enabled: bool, actor: str = "admin", *, expected_version: str | None = None) -> None:
     # Canonical lock order Level 1: idempotently ensure row exists, then SystemFlag("STOP_ALL") FOR UPDATE
     val = "TRUE" if enabled else "FALSE"
     now = utcnow()
@@ -494,6 +499,8 @@ def set_stop_all(session: Session, enabled: bool, actor: str = "admin") -> None:
         .with_for_update()
         .execution_options(populate_existing=True)
     ).scalar_one()
+    if expected_version is not None and (not expected_version or flag.updated_at.isoformat() != expected_version):
+        raise ValueError("STOP_ALL_CHANGED")
     flag.value = val
     flag.updated_at = now
     session.add(
@@ -912,7 +919,10 @@ def mark_crashed_sending_tasks_uncertain(session: Session) -> int:
     # Also update corresponding OutboundDispatch if any
     session.execute(
         update(OutboundDispatch)
-        .where(OutboundDispatch.delivery_status == "sending")
+        .where(
+            OutboundDispatch.task_id.in_(select(Task.id).where(Task.status == TaskStatus.UNCERTAIN.value)),
+            OutboundDispatch.delivery_status.in_(["queued", "sending"]),
+        )
         .values(delivery_status="uncertain")
     )
     session.commit()
@@ -1007,6 +1017,7 @@ def lease_next_task(
     now: datetime | None = None,
     *,
     only_task_id: str | None = None,
+    can_lease: Callable[[Task], bool] | None = None,
 ) -> LeasedTask | None:
     """
     Atomically claim the highest-priority PENDING task for account_id using SKIP LOCKED.
@@ -1059,7 +1070,7 @@ def lease_next_task(
         .execution_options(populate_existing=True)
     )
     task = session.execute(stmt).scalar_one_or_none()
-    if task is None:
+    if task is None or (can_lease is not None and not can_lease(task)):
         return None
 
     # Fail closed if task payload declares delayed schedule but schedule table/row is missing:
@@ -1126,7 +1137,7 @@ def commit_takeover(
     from app.autosale.smart_delay import cancel_inbound_message_batch
 
     cancel_inbound_message_batch(session, conversation_id=conversation_id)
-    session.execute(
+    cancelled_ids = session.scalars(
         update(Task)
         .where(
             Task.conversation_id == conversation_id,
@@ -1137,7 +1148,14 @@ def commit_takeover(
             status=TaskStatus.CANCELLED_STALE.value,
             error_message=f"Cancelled by commit_takeover at handoff_v={conv.handoff_version}",
         )
-    )
+        .returning(Task.id)
+    ).all()
+    if cancelled_ids:
+        session.execute(
+            update(OutboundDispatch)
+            .where(OutboundDispatch.task_id.in_(cancelled_ids), OutboundDispatch.delivery_status == "queued")
+            .values(delivery_status="cancelled")
+        )
     session.add(
         AuditLog(
             actor=actor,
@@ -1330,72 +1348,60 @@ def authorize_dispatch(
             session.commit()
             return False, "HUNT_VISIT_OBSOLETE"
 
+    def cancel_stale(reason: str, detail: str | None = None) -> tuple[bool, str]:
+        assert task is not None
+        task.status = TaskStatus.CANCELLED_STALE.value
+        task.error_message = detail or reason
+        session.execute(
+            update(OutboundDispatch)
+            .where(OutboundDispatch.task_id == task.id, OutboundDispatch.delivery_status == "queued")
+            .values(delivery_status="cancelled")
+        )
+        session.commit()
+        return False, reason
+
     # 4. Conversation-scoped AI gate (R3-01, R4-03)
     if task.conversation_id:
         if not conv:
-            task.status = TaskStatus.CANCELLED_STALE.value
-            task.error_message = "CONVERSATION_NOT_FOUND"
-            session.commit()
-            return False, "CONVERSATION_NOT_FOUND"
+            return cancel_stale("CONVERSATION_NOT_FOUND")
 
         if task.origin == TaskOrigin.AI.value:
             if acc.messenger_mode != MessengerMode.AI_AUTO.value:
-                task.status = TaskStatus.CANCELLED_STALE.value
-                task.error_message = "MESSENGER_MODE_NOT_AI_AUTO"
-                session.commit()
-                return False, "MESSENGER_MODE_NOT_AI_AUTO"
+                return cancel_stale("MESSENGER_MODE_NOT_AI_AUTO")
 
             if conv.sync_state != SyncState.READY.value:
-                task.status = TaskStatus.CANCELLED_STALE.value
-                task.error_message = f"SYNC_STATE_{conv.sync_state}"
-                session.commit()
-                return False, f"SYNC_STATE_{conv.sync_state}"
+                return cancel_stale(f"SYNC_STATE_{conv.sync_state}")
 
             if conv.handoff_state != HandoffState.AI_AUTO.value:
-                task.status = TaskStatus.CANCELLED_STALE.value
-                task.error_message = f"HANDOFF_STATE_{conv.handoff_state}"
-                session.commit()
-                return False, f"HANDOFF_STATE_{conv.handoff_state}"
+                return cancel_stale(f"HANDOFF_STATE_{conv.handoff_state}")
 
             if (
                 task.expected_handoff_v is not None
                 and conv.handoff_version != task.expected_handoff_v
             ):
-                task.status = TaskStatus.CANCELLED_STALE.value
-                task.error_message = (
-                    f"HANDOFF_VERSION_MISMATCH:{conv.handoff_version}!={task.expected_handoff_v}"
+                return cancel_stale(
+                    "HANDOFF_VERSION_MISMATCH", f"HANDOFF_VERSION_MISMATCH:{conv.handoff_version}!={task.expected_handoff_v}",
                 )
-                session.commit()
-                return False, "HANDOFF_VERSION_MISMATCH"
 
             if (
                 task.expected_context_v is not None
                 and conv.context_version != task.expected_context_v
             ):
-                task.status = TaskStatus.CANCELLED_STALE.value
-                task.error_message = (
-                    f"CONTEXT_VERSION_MISMATCH:{conv.context_version}!={task.expected_context_v}"
+                return cancel_stale(
+                    "CONTEXT_VERSION_MISMATCH", f"CONTEXT_VERSION_MISMATCH:{conv.context_version}!={task.expected_context_v}",
                 )
-                session.commit()
-                return False, "CONTEXT_VERSION_MISMATCH"
 
             if task.expected_policy_v is not None and task.expected_policy_v != policy_v:
-                task.status = TaskStatus.CANCELLED_STALE.value
-                task.error_message = (
-                    f"POLICY_VERSION_MISMATCH:{policy_v}!={task.expected_policy_v}"
+                return cancel_stale(
+                    "POLICY_VERSION_MISMATCH", f"POLICY_VERSION_MISMATCH:{policy_v}!={task.expected_policy_v}",
                 )
-                session.commit()
-                return False, "POLICY_VERSION_MISMATCH"
 
     if task.type == TaskType.MESSENGER_SEND.value and task.origin == TaskOrigin.AI.value:
         from app.autosale.inbox_control import dispatch_block
 
         block = dispatch_block(session, task, conv if task.conversation_id else None)
         if block:
-            task.status = TaskStatus.CANCELLED_STALE.value
-            task.error_message = block
-            session.commit()
-            return False, block
+            return cancel_stale(block)
 
     # 5. Group AI gate (IMP-02 + IMP-03): allowlist AI_AUTO, fresh locked Group permissions,
     #    account assignment, and stable author ID requirement for GROUP_COMMENT

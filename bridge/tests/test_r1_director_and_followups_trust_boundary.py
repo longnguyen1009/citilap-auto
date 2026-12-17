@@ -565,6 +565,45 @@ def test_followup_queued_status_catalog_snapshot_and_truthful_copy(r1_env) -> No
     assert auth_ok is True, f"authorize_dispatch rejected valid follow-up task: {auth_reason}"
 
 
+@pytest.mark.parametrize("change, reason", [
+    ("cancel", "INBOX_V5_FOLLOWUP"), ("account", "INBOX_V5_FOLLOWUP"),
+    ("stop", "INBOX_V5_STOP"), ("context", "CONTEXT_VERSION_MISMATCH"),
+])
+def test_followup_rechecks_after_lease(r1_env, monkeypatch, change, reason):
+    from app.core.models import Message
+
+    session, adapter, _ = r1_env
+    set_stop_all(session, enabled=False, actor="test")
+    conv = _make_conv(session, conv_id="buyer")
+    row = schedule_followups_for_conversation(session, conversation_id=conv.id)[0]
+    row.due_at = utcnow() - timedelta(minutes=1)
+    session.commit()
+    process_due_followups(session, catalog_adapter=adapter, autonomous_send=True)
+    lock = acquire_account_lock(session, account_id=conv.account_id, worker_id="worker")
+    lease = lease_next_task(session, account_id=conv.account_id, worker_id="worker")
+    assert lease and lock
+    if change == "cancel":
+        row.status = "CANCELLED_MANUAL"
+    elif change == "account":
+        session.add(Account(id="acc_sale_2", name="Sale 2", channel_type="PERSONAL", persona_id="sale_2"))
+        session.flush()
+        row.account_id = "acc_sale_2"
+    elif change == "context":
+        conv.context_version += 1
+    else:
+        monkeypatch.setattr(settings, "ai_provider_mode", "direct_9router")
+        session.add(Message(id="stop", conversation_id=conv.id, external_msg_id="stop",
+                            account_id=conv.account_id, channel_type=conv.channel_type,
+                            sender_origin="CUSTOMER", content_text="Đừng nhắn nữa"))
+    session.commit()
+    assert authorize_dispatch(
+        session, task_id=lease.task_id, worker_id="worker", task_lease_generation=lease.lease_generation,
+        account_lock_generation=lock.lock_generation, pre_send_catalog_validator=adapter.make_task_validator(),
+    ) == (False, reason)
+    assert session.get(Task, lease.task_id).status == "CANCELLED_STALE"
+    assert session.query(OutboundDispatch).filter_by(task_id=lease.task_id).one().delivery_status == "cancelled"
+
+
 def test_followup_stale_catalog_blocks_outbound_and_old_prices(r1_env) -> None:
     session, adapter, _tmp = r1_env
     set_stop_all(session, enabled=False, actor="test")
@@ -784,3 +823,18 @@ def test_followup_cancellation_is_durable_across_reschedule_and_director_cycle(r
         .count()
         == 2
     )
+
+
+def test_followups_keep_gap_when_both_due_overnight(r1_env, monkeypatch):
+    from app.autosale import followups
+    from app.core.models import AccountSchedule
+
+    session, _, _ = r1_env
+    conv = _make_conv(session, conv_id="night")
+    session.add(AccountSchedule(account_id=conv.account_id, enabled=True))
+    session.commit()
+    monkeypatch.setattr(followups, "utcnow", lambda: datetime(2026, 12, 16, 16, tzinfo=UTC))
+    first, second = schedule_followups_for_conversation(session, conversation_id=conv.id,
+                                                        step1_hours=1, step2_hours=3)
+    assert first.due_at.hour == 1
+    assert second.due_at - first.due_at == timedelta(hours=2)

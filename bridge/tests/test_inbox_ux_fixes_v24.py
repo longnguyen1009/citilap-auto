@@ -325,7 +325,8 @@ def test_ai_auto_and_ai_draft_trigger_on_handoff_switch(
     # 1. Switch to AI_DRAFT -> generates draft immediately without queueing send task
     r_draft = api_client.post(
         f"/api/chat/{conv.id}/set-handoff",
-        data={"csrf_token": csrf, "handoff_state": HandoffState.AI_DRAFT.value},
+        data={"csrf_token": csrf, "handoff_state": HandoffState.AI_DRAFT.value,
+              "expected_handoff_version": conv.handoff_version},
         headers={**admin_headers, "Accept": "application/json"},
     )
     assert r_draft.status_code == 200
@@ -343,7 +344,8 @@ def test_ai_auto_and_ai_draft_trigger_on_handoff_switch(
     db_session.commit()
     r_auto = api_client.post(
         f"/api/chat/{conv.id}/set-handoff",
-        data={"csrf_token": csrf, "handoff_state": HandoffState.AI_AUTO.value},
+        data={"csrf_token": csrf, "handoff_state": HandoffState.AI_AUTO.value,
+              "expected_handoff_version": r_m.json()["conversation"]["handoff_version"]},
         headers={**admin_headers, "Accept": "application/json"},
     )
     assert r_auto.status_code == 200
@@ -352,6 +354,27 @@ def test_ai_auto_and_ai_draft_trigger_on_handoff_switch(
     assert acc.messenger_mode == MessengerMode.AI_AUTO.value
     ai_tasks = db_session.query(Task).filter(Task.conversation_id == conv.id, Task.origin == TaskOrigin.AI.value).all()
     assert len(ai_tasks) == 1
+
+    url = f"/api/chat/{conv.id}/set-handoff"
+    headers = {**admin_headers, "Accept": "application/json"}
+    old = r_auto.json()["handoff_version"]
+    form = {"csrf_token": csrf, "expected_handoff_version": old}
+    takeover = api_client.post(url, data={**form, "handoff_state": "HUMAN_ACTIVE"}, headers=headers)
+    assert takeover.status_code == 200 and takeover.json()["handoff_version"] == old + 1
+    for state in ("AI_AUTO", "AI_DRAFT", "WAITING_HUMAN"):
+        stale = api_client.post(url, data={**form, "handoff_state": state}, headers=headers)
+        assert stale.status_code == 409
+    assert api_client.post(url, data={"csrf_token": csrf, "handoff_state": "AI_AUTO"}, headers=headers).status_code == 422
+    db_session.refresh(conv)
+    db_session.refresh(ai_tasks[0])
+    assert (conv.handoff_state, conv.handoff_version) == ("HUMAN_ACTIVE", old + 1)
+    assert ai_tasks[0].status == "CANCELLED_STALE"
+    assert db_session.query(Task).filter_by(conversation_id=conv.id).count() == 1
+    for status, warn in [("SENDING", True), ("UNCERTAIN", True), ("QUARANTINED_RESTORE", True), ("SUCCEEDED", False)]:
+        ai_tasks[0].status = status
+        db_session.commit()
+        view = api_client.get(f"/api/chat/{conv.id}/messages", headers=admin_headers).json()
+        assert view["conversation"]["has_unresolved_send"] is warn
 
 
 def test_health_endpoint_stays_200_when_google_sheets_unconfigured(

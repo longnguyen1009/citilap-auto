@@ -353,13 +353,26 @@ def test_imp01_admin_auth_fail_closed_and_csrf_protection(
             assert is_stop_all_enabled(db) is True
 
         # Turn STOP_ALL back off and switch acc_sale_1 to AI_AUTO explicitly via CSRF-protected form
+        state = client.get("/api/realtime/state", headers={"Authorization": basic_auth}).json()
+        assert state["stop_all"] is True
+        for version in ("", "stale"):
+            client.post(
+                "/api/system/stop-all",
+                headers={"Authorization": basic_auth, "Origin": "http://testserver"},
+                data={"enabled": "false", "csrf_token": csrf_token, "stop_version": version},
+                follow_redirects=False,
+            )
+            with SessionFactory() as db:
+                assert is_stop_all_enabled(db) is True
         r_resume_ok = client.post(
             "/api/system/stop-all",
             headers={"Authorization": basic_auth, "Origin": "http://testserver"},
-            data={"enabled": "false", "csrf_token": csrf_token},
+            data={"enabled": "false", "csrf_token": csrf_token, "stop_version": state["stop_version"]},
             follow_redirects=False,
         )
         assert r_resume_ok.status_code == 303
+        with SessionFactory() as db:
+            assert is_stop_all_enabled(db) is False
         r_mode_ok = client.post(
             "/api/accounts/acc_sale_1/mode",
             headers={"Authorization": basic_auth, "Origin": "http://testserver"},

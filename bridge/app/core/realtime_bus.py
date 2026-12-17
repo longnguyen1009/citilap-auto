@@ -6,9 +6,11 @@ and graceful fallback when `settings.redis_url` is unset or `settings.offline_te
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import queue
 import socket
+import ssl
 import threading
 import time
 import uuid
@@ -21,8 +23,8 @@ _INSTANCE_ID = uuid.uuid4().hex[:12]
 _REDIS_CHANNEL = "citilap:realtime"
 
 _BUS_LOCK = threading.Lock()
-_SUBSCRIBERS: dict[int, queue.Queue[dict[str, Any]]] = {}
-_REALTIME_SUBSCRIBERS: dict[int, queue.Queue[dict[str, Any]]] = {}
+_SUBSCRIBERS: dict[int, _Subscriber] = {}
+_REALTIME_SUBSCRIBERS: dict[int, _Subscriber] = {}
 _NEXT_SUB_ID = 1
 _EVENT_SEQ = 0
 _WAKE_EVENT = threading.Event()
@@ -101,25 +103,22 @@ class _RedisRespPubSubBridge:
     def _connect_and_auth(self, redis_url: str, *, timeout: float = 2.0) -> socket.socket:
         host, port, username, password, db_num = _parse_redis_url(redis_url)
         sock = socket.create_connection((host, port), timeout=timeout)
-        sock_file = sock.makefile("rb")
         try:
-            if password:
-                if username:
-                    sock.sendall(_encode_resp_command("AUTH", username, password))
-                else:
-                    sock.sendall(_encode_resp_command("AUTH", password))
-                _read_resp_value(sock_file)
-            if db_num > 0:
-                sock.sendall(_encode_resp_command("SELECT", str(db_num)))
-                _read_resp_value(sock_file)
+            if urlparse(redis_url.strip()).scheme == "rediss":
+                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+            with sock.makefile("rb") as sock_file:
+                if password:
+                    if username:
+                        sock.sendall(_encode_resp_command("AUTH", username, password))
+                    else:
+                        sock.sendall(_encode_resp_command("AUTH", password))
+                    _read_resp_value(sock_file)
+                if db_num > 0:
+                    sock.sendall(_encode_resp_command("SELECT", str(db_num)))
+                    _read_resp_value(sock_file)
         except Exception:
-            try:
-                sock_file.close()
-            except Exception:
-                pass
             sock.close()
             raise
-        sock_file.close()
         return sock
 
     def publish(self, payload: dict[str, Any]) -> bool:
@@ -220,15 +219,41 @@ class _RedisRespPubSubBridge:
 _redis_bridge = _RedisRespPubSubBridge()
 
 
-def _enqueue_payload(q: queue.Queue[dict[str, Any]], payload: dict[str, Any]) -> None:
-    try:
-        q.put_nowait(payload)
-    except queue.Full:
-        try:
-            q.get_nowait()
-            q.put_nowait(payload)
-        except Exception:
-            pass
+class _Subscriber(queue.Queue[dict[str, Any]]):
+    """One async reader, thread-safe writers. Schedule a wakeup only on empty-to-nonempty."""
+
+    def __init__(self, limit: int):
+        super().__init__(maxsize=limit)
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.ready = asyncio.Event()
+        self.lock = threading.Lock()
+
+    def notify(self, payload: dict[str, Any]) -> None:
+        with self.lock:
+            loop = self.loop if self.empty() else None
+            if self.full():
+                while True:
+                    try:
+                        self.get_nowait()
+                    except queue.Empty:
+                        break
+                payload = {"type": "resync", "seq": payload.get("seq")}
+            self.put_nowait(payload)
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(self.ready.set)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
+
+    async def receive(self) -> dict[str, Any]:
+        while True:
+            with self.lock:
+                if not self.empty():
+                    return self.get_nowait()
+                self.loop = asyncio.get_running_loop()
+                self.ready.clear()
+            await self.ready.wait()
 
 
 def _fanout_local(payload: dict[str, Any]) -> None:
@@ -237,10 +262,8 @@ def _fanout_local(payload: dict[str, Any]) -> None:
         inbox_queues = list(_SUBSCRIBERS.values()) if topic in ("", "inbox") else []
         rt_queues = list(_REALTIME_SUBSCRIBERS.values())
 
-    for q in inbox_queues:
-        _enqueue_payload(q, payload)
-    for q in rt_queues:
-        _enqueue_payload(q, payload)
+    for q in inbox_queues + rt_queues:
+        q.notify(payload)
 
 
 def publish_realtime_event(
@@ -299,11 +322,11 @@ def publish_inbox_event(
     return seq
 
 
-def subscribe_inbox_events() -> tuple[int, queue.Queue[dict[str, Any]]]:
+def subscribe_inbox_events() -> tuple[int, _Subscriber]:
     """Register an SSE subscriber queue for `/api/inbox/stream` and return `(sub_id, queue)`."""
     global _NEXT_SUB_ID
     _redis_bridge.ensure_subscriber_started()
-    q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=64)
+    q = _Subscriber(64)
     with _BUS_LOCK:
         sub_id = _NEXT_SUB_ID
         _NEXT_SUB_ID += 1
@@ -317,11 +340,11 @@ def unsubscribe_inbox_events(sub_id: int) -> None:
         _SUBSCRIBERS.pop(sub_id, None)
 
 
-def subscribe_realtime_events() -> tuple[int, queue.Queue[dict[str, Any]]]:
+def subscribe_realtime_events() -> tuple[int, _Subscriber]:
     """Register a unified SSE subscriber queue for `/api/realtime/stream`."""
     global _NEXT_SUB_ID
     _redis_bridge.ensure_subscriber_started()
-    q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=128)
+    q = _Subscriber(128)
     with _BUS_LOCK:
         sub_id = _NEXT_SUB_ID
         _NEXT_SUB_ID += 1

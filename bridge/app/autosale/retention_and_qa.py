@@ -285,7 +285,10 @@ def trigger_or_process_due_care_schedules(
         if row.status not in allowed_statuses:
             db.commit()
             continue
-        if conv is None:
+        from app.autosale.inbox_pro import customer_opted_out, customer_sales_facts
+
+        if (conv is None or row.account_id != conv.account_id or customer_opted_out(db, conv.id)
+                or customer_sales_facts(db, conv.id).get("opt_out")):
             row.status = "CANCELLED"
             row.updated_at = now
             db.commit()
@@ -506,7 +509,7 @@ def _has_valid_care_receipt(dispatch: OutboundDispatch | None) -> bool:
     return bool(cleaned) and cleaned.lower() not in ("none", "null")
 
 
-def _project_care_status(
+def project_care_status(
     stored_status: str,
     task: Task | None,
     dispatch: OutboundDispatch | None,
@@ -613,7 +616,7 @@ def list_post_purchase_care_schedules(
                     matched_dispatch = d
                     break
 
-        projected_status = _project_care_status(r.status, matched_task, matched_dispatch)
+        projected_status = project_care_status(r.status, matched_task, matched_dispatch)
         out.append(
             {
                 "id": r.id,

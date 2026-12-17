@@ -1611,6 +1611,8 @@ class StatelessAIOrchestrator:
             execute_chat_consultant_tool,
             get_active_chat_tool_schemas,
         )
+        from app.brain.sales_brain import memory, reply_context_error, resets_preferences
+
         active_tool_schemas = get_active_chat_tool_schemas()
         self.retry_delay = 0.0
 
@@ -1644,6 +1646,26 @@ class StatelessAIOrchestrator:
             sliced_history.pop(idx)
             remaining = remaining[:-len(text)].rstrip()
         redacted_history = [redact_pii(str(h))[:1100] for h in sliced_history]
+        visible = {line[1:].partition("]")[0].partition(" ")[0] for line in redacted_history if line.startswith("[")}
+        visible.update(header.partition(" ")[0] for header in inbound)
+        earlier = [line for line in prior.get("customer_turns", []) if line[1:].partition(" ")[0] not in visible]
+        older_reset = next((i for i in reversed(range(len(earlier))) if resets_preferences(earlier[i])), None)
+        # Scope the current request only. Do not erase CRM records or Sale instructions.
+        reset_at = next((i for i in range(len(redacted_history) - 1, -1, -1)
+                         if re.match(r"^\[[^]]+\] KHÁCH: ", redacted_history[i])
+                         and resets_preferences(redacted_history[i])), None)
+        reset_lines = [i for i, line in enumerate(redacted_cust.splitlines()) if resets_preferences(line)]
+        if reset_lines or reset_at is not None or older_reset is not None:
+            earlier = [] if reset_lines or reset_at is not None else earlier[older_reset:]
+            if reset_lines:
+                redacted_history = []
+                redacted_cust = "\n".join(redacted_cust.splitlines()[reset_lines[-1]:])
+            elif reset_at is not None:
+                redacted_history = redacted_history[reset_at:]
+            prior = {k: v for k, v in prior.items() if k not in (
+                "living_conversation_context", "historical_quote", "group_handoff", "group_sale_reply", "sale_request",
+            )}
+            active_tool_schemas = [tool for tool in active_tool_schemas if tool["function"]["name"] != "get_chat_history"]
 
         sys_prompt = build_shared_autonomous_system_prompt(persona_id)
         user_payload: dict[str, Any] = {
@@ -1671,6 +1693,8 @@ class StatelessAIOrchestrator:
                 if prior.get(key)
             },
         }
+        if earlier:
+            user_payload["customer_memory"]["earlier_customer_turns"] = earlier
         seen_items: dict[str, CatalogItem] = {}
         # A tiny local catalog fits in one turn. Large/remote catalogs are read only on a tool call.
         if catalog_adapter.source_mode == "csv":
@@ -1837,6 +1861,8 @@ class StatelessAIOrchestrator:
         max_tool_rounds = max(1, min(8, int(settings.ai_max_tool_rounds)))
         max_steps = max_tool_rounds + 2
         correction_used = False
+        stage = "unknown"
+        verification_failed = False
         tools_enabled = True
 
         for step_idx in range(1, max_steps + 1):
@@ -1978,7 +2004,7 @@ class StatelessAIOrchestrator:
 
             from app.autosale.semantic_memory import prepare_chat_lesson
             from app.brain.learner import secret_hits
-            from app.content.guardrail import check_chat_evidence
+            from app.content.guardrail import check_chat_evidence, latest_customer_money_turn
 
             try:
                 obj = json.loads(_strip_json_code_fence(content), object_pairs_hook=_unique_chat_fields)
@@ -2011,6 +2037,8 @@ class StatelessAIOrchestrator:
                 last_err = att_ref["status"] = "INVALID_DECISION"
                 break
             decision = selected.pop()
+            if obj.get("purchase_stage") in ("browse", "buy") and stage != "browse":
+                stage = obj["purchase_stage"]
             writes_reply = decision in ("reply", "draft")
             need_handoff = decision in ("handoff", "opt_out")
             opt_out = decision == "opt_out"
@@ -2039,19 +2067,24 @@ class StatelessAIOrchestrator:
                 if not reply_txt or len(reply_txt) > 2000 or secret_hits(reply_txt):
                     error = "EMPTY_OR_UNSAFE_REPLY"
                 else:
-                    customer_sources = [redacted_cust]
-                    for turn in redacted_history:
+                    customer_sources = []
+                    for turn in [*earlier, *redacted_history]:
                         header, _, received = turn.partition("] KHÁCH: ")
                         if header.startswith("[") and "]" not in header and received:
                             customer_sources.append(received)
+                    customer_sources.extend(redacted_cust.splitlines())
                     error = check_chat_evidence(
                         reply_txt, claims, refs, seen_items, catalog_adapter, installments,
-                        "\n".join(customer_sources), prior.get("historical_quote") or {},
+                        latest_customer_money_turn(customer_sources),
+                        prior.get("historical_quote") or {},
                     )
+                    if not error:
+                        error = reply_context_error(reply_txt, memory(customer_sources), stage)
             if error:
                 last_err = error
                 att_ref["status"] = error.split(":")[0]
                 if correction_used or step_idx == max_steps:
+                    verification_failed = True
                     break
                 correction_used = True
                 fresh = catalog_adapter.prepare_snapshot() if refs else None
@@ -2069,7 +2102,8 @@ class StatelessAIOrchestrator:
                     messages.append({"role": "assistant", "content": content[:8000]})
                 messages.append({"role": "user", "content": json.dumps({
                     "verification_error": error, "current_catalog": rows,
-                    "request": "Chưa gửi. Tự đối chiếu lại, tra thêm nếu cần, sửa claims và nội dung hoặc đổi decision.",
+                    "request": "Chưa gửi. Không hỏi lại dữ kiện đã biết hay thúc khách tham khảo. "
+                               "Tra lại nguồn, nếu vẫn thiếu căn cứ chọn handoff và nêu việc cần xác minh.",
                 }, ensure_ascii=False)})
                 tools_enabled = tools_enabled and step_idx < max_tool_rounds
                 continue
@@ -2087,6 +2121,7 @@ class StatelessAIOrchestrator:
             route = "handoff" if need_handoff else "wait" if decision == "wait" else "draft" if draft else "auto"
             att_ref["decision"] = decision
             att_ref["sales_route"] = route
+            att_ref["purchase_stage"] = stage
             if tool_trace:
                 att_ref["tools_used"] = list(tool_trace)
             if opt_out:
@@ -2109,6 +2144,7 @@ class StatelessAIOrchestrator:
                     "tools_used": list(tool_trace),
                 },
                 "decision": decision,
+                "purchase_stage": stage,
                 "reason": handoff_reason_raw or thought_txt,
                 "sale_request": sale_request,
                 "lesson": prepare_chat_lesson(obj.get("lesson"), persona_id) if inbound and not remaining and not sale_instruction else None,
@@ -2129,13 +2165,33 @@ class StatelessAIOrchestrator:
             }
             break
 
+        # Only exhausted factual checks on a real Inbox turn warrant manual verification.
+        # Provider errors, malformed responses and previews keep their existing failure path.
+        if (verification_failed and correction_used and prior.get("conversation_id") == entity_id
+                and prior.get("handoff_state") in ("AI_AUTO", "AI_DRAFT")
+                and not sale_instruction and not session.info.get("trial_task")
+                and (last_err.startswith(("BLOCKED_HALLUCINATED_PRICE:", "BLOCKED_UNKNOWN_SKU", "BLOCKED_CATALOG_"))
+                     or last_err.startswith("BLOCKED_EVIDENCE:") and last_err.endswith(
+                         ("specs", "status", ".battery", ".installment", ".fields", ".model", ".version", "missing_claim")
+                     ))):
+            subject = {
+                "price_vnd": "giá bán", "specs": "cấu hình", "status": "tồn kho", "installment": "trả góp",
+                "model": "mẫu máy", "version": "dữ liệu kho mới nhất", "BLOCKED_UNKNOWN_SKU": "mã máy",
+            }.get(last_err.split(":")[-1].split(".")[-1], "thông tin máy trong kho")
+            reason = f"Sale cần xác minh {subject} trước khi trả lời."
+            att_ref.update(sales_route="handoff", decision="handoff", purchase_stage=stage)
+            parsed_res = {"decision": "handoff", "need_handoff": True, "reply_text": "",
+                          "purchase_stage": stage,
+                          "reason": reason, "handoff_reason": reason, "referenced_skus": [],
+                          "catalog_snapshot_map": {}, "quality": {"route": "handoff"}}
+            ok_resp = True
         info_out = run_id or last_err
         self._record_audit_log(
             session,
             task_type="chat_autonomous",
             account_id=account_id,
             provider_mode=normalized_mode,
-            ok=ok_resp,
+            ok=ok_resp and run_id is not None,
             info=info_out,
             workflow_run_id=run_id,
             attempts=attempts,

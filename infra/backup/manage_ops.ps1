@@ -22,51 +22,55 @@ function Assert-LastExitCode {
     }
 }
 
+function Assert-CompleteDump([string]$Path) {
+    $headText = (Get-Content -LiteralPath $Path -Encoding UTF8 -TotalCount 25) -join "`n"
+    $tailText = (Get-Content -LiteralPath $Path -Encoding UTF8 -Tail 25) -join "`n"
+    if ($headText -notmatch "(?m)^-- PostgreSQL database cluster dump\s*$" -or
+        $tailText -notmatch "(?m)^-- PostgreSQL database cluster dump complete\s*$") {
+        throw "Incomplete PostgreSQL cluster dump: $Path"
+    }
+}
+
 if ($Action -eq "backup") {
     New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
-    $ts = Get-Date -Format "yyyyMMdd_HHmmss"
+    $ts = Get-Date -Format "yyyyMMdd_HHmmss_fffffff"
     $outFile = Join-Path $BackupDir "citilap_pg_dump_$ts.sql"
     $tmpFile = "$outFile.tmp"
 
-    if (Test-Path $tmpFile) {
-        Remove-Item -Force -Path $tmpFile
-    }
-
     Write-Host "[Backup] Dumping databases (chatwoot, dify, bridge) to temporary file $tmpFile..."
     try {
-        & docker exec $PostgresContainer pg_dumpall --clean --if-exists -U $PostgresUser | Out-File -FilePath $tmpFile -Encoding utf8
-        Assert-LastExitCode -StepName "Backup:pg_dumpall"
-
-        if (-not (Test-Path $tmpFile)) {
-            throw "[Backup] Temporary dump file '$tmpFile' was not created."
+        $previousEncoding = [Console]::OutputEncoding
+        try {
+            [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+            & docker exec $PostgresContainer pg_dumpall --encoding=UTF8 --clean --if-exists -U $PostgresUser |
+                Out-File -LiteralPath $tmpFile -Encoding utf8 -NoClobber
+            Assert-LastExitCode -StepName "Backup:pg_dumpall"
+        } finally {
+            [Console]::OutputEncoding = $previousEncoding
         }
-        $fileInfo = Get-Item $tmpFile
-        if ($fileInfo.Length -le 0) {
-            throw "[Backup] Temporary dump file '$tmpFile' is empty (0 bytes)."
-        }
-        $headText = (Get-Content -Path $tmpFile -TotalCount 25) -join "`n"
-        $tailText = (Get-Content -Path $tmpFile -Tail 25) -join "`n"
-        if ($headText -notmatch "PostgreSQL database cluster dump" -or $tailText -notmatch "PostgreSQL database cluster dump complete") {
-            throw "[Backup] Temporary dump file '$tmpFile' is missing PostgreSQL header/footer completion markers."
-        }
-
-        Move-Item -Path $tmpFile -Destination $outFile -Force
-        Write-Host "[Backup] Completed and verified atomically: $outFile ($($fileInfo.Length) bytes)"
+        Assert-CompleteDump $tmpFile
+        $dumpSize = (Get-Item -LiteralPath $tmpFile).Length
+        Move-Item -LiteralPath $tmpFile -Destination $outFile
+        Write-Host "[Backup] Completed and verified atomically: $outFile ($dumpSize bytes)"
     }
     catch {
-        if (Test-Path $tmpFile) {
-            Remove-Item -Force -Path $tmpFile -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $tmpFile) {
+            Remove-Item -Force -LiteralPath $tmpFile -ErrorAction SilentlyContinue
         }
         throw
     }
 }
 elseif ($Action -eq "restore") {
-    if ([string]::IsNullOrWhiteSpace($RestoreFile) -or -not (Test-Path $RestoreFile)) {
+    if ([string]::IsNullOrWhiteSpace($RestoreFile) -or -not (Test-Path -LiteralPath $RestoreFile -PathType Leaf)) {
         throw "[Restore] RestoreFile '$RestoreFile' does not exist."
     }
-    $restoreInfo = Get-Item $RestoreFile
-    if ($restoreInfo.Length -le 0) {
-        throw "[Restore] RestoreFile '$RestoreFile' is empty (0 bytes)."
+    Assert-CompleteDump $RestoreFile
+    # pg_dumpall --clean drops source roles after dropping databases.
+    $plainRole = [regex]::Escape($PostgresUser)
+    $quotedRole = [regex]::Escape($PostgresUser.Replace('"', '""'))
+    $dropRole = '^DROP ROLE (?:IF EXISTS )?(?:' + $plainRole + '|"' + $quotedRole + '");$'
+    if (Select-String -LiteralPath $RestoreFile -Encoding UTF8 -Pattern $dropRole -Quiet) {
+        throw "[Restore] Dump drops the restore role. Use a clean destination with a separate bootstrap superuser."
     }
 
     $targetDbUrl = if (-not [string]::IsNullOrWhiteSpace($BridgeDatabaseUrl)) {
@@ -80,7 +84,7 @@ elseif ($Action -eq "restore") {
         throw "[Restore] Fail-closed: BridgeDatabaseUrl / DATABASE_URL must be an explicit PostgreSQL URL (postgresql:// or postgresql+psycopg://) so post-restore-quarantine targets the restored PostgreSQL DB."
     }
 
-    Write-Host "[Restore] Step 1: Stopping worker containers and enforcing pre-restore STOP_ALL before restoring SQL..."
+    Write-Host "[Restore] Step 1: Stopping worker containers before restoring SQL..."
     foreach ($container in $WorkerContainers) {
         $running = & docker ps -q --filter "name=^/${container}$"
         Assert-LastExitCode -StepName "Restore:docker-ps-$container"
@@ -91,7 +95,9 @@ elseif ($Action -eq "restore") {
     }
 
     Write-Host "[Restore] Step 2: Restoring PostgreSQL dump from $RestoreFile with ON_ERROR_STOP=1..."
-    Get-Content -Path $RestoreFile -Raw | & docker exec -i $PostgresContainer psql -v ON_ERROR_STOP=1 -U $PostgresUser -d postgres
+    # Windows PowerShell 5.1 otherwise converts Vietnamese text to ASCII on native stdin.
+    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    Get-Content -LiteralPath $RestoreFile -Encoding UTF8 | & docker exec -i $PostgresContainer psql -v ON_ERROR_STOP=1 -U $PostgresUser -d postgres
     Assert-LastExitCode -StepName "Restore:psql-import"
 
     Write-Host "[Restore] Step 3: Enforcing STOP_ALL=TRUE and Post-Restore Quarantine on target PostgreSQL DB..."
@@ -120,7 +126,7 @@ elseif ($Action -eq "restore") {
 
     $activeTasks = (& docker exec $PostgresContainer psql -v ON_ERROR_STOP=1 -U $PostgresUser -d bridge -tAc "SELECT COUNT(*) FROM bridge.tasks WHERE status IN ('PENDING', 'LEASED', 'SENDING');")
     Assert-LastExitCode -StepName "Restore:verify-quarantined-tasks"
-    if ([int](($activeTasks -join "").Trim()) -ne 0) {
+    if (($activeTasks -join "").Trim() -ne "0") {
         throw "[Restore] Verification failed: found active PENDING/LEASED/SENDING tasks remaining after quarantine."
     }
 

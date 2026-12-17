@@ -1,0 +1,16 @@
+{% if t.conversation_id %}
+<a href="/inbox?account_id={{ t.account_id|urlencode }}&amp;focus={{ t.conversation_id|urlencode }}">Mở hội thoại để kiểm tra</a>
+{% endif %}
+<form method="post" action="/api/tasks/{{ t.id }}/resolve-uncertain" class="inline-row">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="redirect_to" value="{{ resolution_redirect }}">
+  <input type="hidden" name="expected_status" value="{{ t.status }}">
+  <input type="hidden" name="expected_generation" value="{{ t.lease_generation }}">
+  <select name="resolution" required aria-label="Kết quả đối soát" style="width: auto; padding: 4px 7px; font-size: 12px;">
+    <option value="" selected disabled>Chọn kết quả đã kiểm tra</option>
+    <option value="SUCCEEDED">Đã gửi</option>
+    <option value="FAILED">Chưa gửi</option>
+    <option value="CANCELLED_STALE">Hủy</option>
+  </select>
+  <button type="submit" class="btn btn-primary btn-sm">Lưu</button>
+</form>

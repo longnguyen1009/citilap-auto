@@ -1,5 +1,4 @@
 # Full Production Docker Compose BOM (Locked Tags per 04-architecture.md §3.3)
-version: "3.9"
 
 services:
   postgres:

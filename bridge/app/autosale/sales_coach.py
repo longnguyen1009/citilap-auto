@@ -11,8 +11,13 @@ from app.core.models import Conversation, KBExample, Message, OutboundDispatch, 
 
 
 def latest_question(db, cid):
+    conv = db.get(Conversation, cid)
+    if not conv:
+        return ""
     marker = boundary(db, cid)
-    query = db.query(Message.content_text).filter(Message.conversation_id == cid, Message.sender_origin == "CUSTOMER")
+    query = db.query(Message.content_text).filter_by(
+        conversation_id=cid, account_id=conv.account_id, sender_origin="CUSTOMER",
+    )
     if marker:
         query = query.filter(Message.created_at > marker.created_at)
     return query.order_by(Message.created_at.desc(), Message.id.desc()).limit(1).scalar() or ""

@@ -13,6 +13,7 @@
   class="pancake-workspace"
   data-csrf="{{ csrf_token }}"
   data-selected-conv="{{ selected_conv_id }}"
+  data-focus-conv="{{ request.query_params.get('focus') or request.query_params.get('conv', '') }}"
   data-channel-filter="{{ channel_filter or '' }}"
   data-account-filter="{{ account_filter or '' }}"
   data-handoff-filter="{{ handoff_filter or '' }}"
@@ -222,6 +223,7 @@
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="redirect_to" value="/inbox">
                 <input type="hidden" name="handoff_state" value="HUMAN_ACTIVE">
+                <input type="hidden" name="expected_handoff_version" value="{{ c.handoff_version }}">
                 <button type="submit" class="btn btn-danger btn-sm">Sale tiếp quản</button>
               </form>
               {% else %}
@@ -229,6 +231,7 @@
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="redirect_to" value="/inbox">
                 <input type="hidden" name="handoff_state" value="AI_DRAFT">
+                <input type="hidden" name="expected_handoff_version" value="{{ c.handoff_version }}">
                 <button type="submit" class="btn btn-ok btn-sm">Trả về AI (Nháp)</button>
               </form>
               {% endif %}
@@ -253,11 +256,13 @@
   <!-- CỘT 2: Luồng tin nhắn & ảnh, Gõ "/" gợi ý nhanh, 1 thanh chuyển chế độ duy nhất -->
   <div class="pk-chat-main">
     <header class="pk-chat-header">
+      <button type="button" class="btn pk-mobile-back" id="pk-back-list" aria-label="Quay lại danh sách hội thoại" title="Danh sách hội thoại">←</button>
       <div class="pk-chat-identity">
         <div class="inline-row" style="gap: 8px; flex-wrap: wrap;">
           <strong id="pk-active-name" style="font-size: 15px;">
-            {% if conv_cards %}{{ conv_cards[0].conv.customer_name or conv_cards[0].conv.external_thread_id }}{% else %}Chọn hội thoại bên trái{% endif %}
+            {% if conv_cards %}{{ conv_cards[0].conv.customer_name or conv_cards[0].conv.external_thread_id }}{% else %}Chọn hội thoại{% endif %}
           </strong>
+          <span id="pk-outside-filter" class="badge badge-warn" role="status" hidden>Ngoài bộ lọc</span>
           <span id="pk-active-channel" class="badge badge-info" {% if not conv_cards %}hidden{% endif %}>
             {% if conv_cards %}{{ conv_cards[0].channel_short }}{% endif %}
           </span>
@@ -317,6 +322,9 @@
       <span id="pk-who-status-sentence">{{ conv_cards[0].who_sentence if conv_cards else '' }}</span>
     </div>
 
+    <div id="pk-unresolved-send" class="alert alert-warn" role="status" hidden>
+      Có tin đang gửi hoặc chưa rõ kết quả. Kiểm tra trên kênh gốc trước khi gửi lại.
+    </div>
     <div id="pk-find-panel" hidden>
       <input type="search" id="pk-find-query" aria-label="Tìm trong tin đã tải" placeholder="Tìm trong tin đã tải…">
       <output id="pk-find-count" aria-live="polite"></output>
@@ -395,6 +403,7 @@
       <span style="font-size: 11.5px; color: var(--muted);">Phản hồi bình luận:</span>
       <button type="button" class="pk-comment-mode-btn is-active" data-pk-reply-mode="comment">💬 Trả lời công khai</button>
       <button type="button" class="pk-comment-mode-btn" data-pk-reply-mode="private_reply" title="Gửi tin nhắn riêng 1-1 vào Messenger khách từ bình luận (giới hạn 1 lần / 7 ngày của Meta)">🔒 Nhắn riêng Messenger (1-1)</button>
+      <span id="pk-private-target" role="status" class="muted" hidden></span>
     </div>
 
     <!-- Khung soạn tin nhắn: 1 bộ công cụ gọn sạch, không trùng lặp -->
@@ -438,7 +447,7 @@
         {% if not selected_conv_id %}disabled{% endif %}
       ></textarea>
       <div class="pk-composer-foot">
-        <label class="pk-send-pref"><input type="checkbox" id="pk-safe-enter"> Dùng Ctrl+Enter để gửi</label>
+        <label class="pk-send-pref" title="Dùng Ctrl+Enter để gửi"><input type="checkbox" id="pk-safe-enter" aria-label="Dùng Ctrl+Enter để gửi"> <span>Dùng </span>Ctrl+Enter<span> để gửi</span></label>
         <div class="inline-row" style="gap: 6px; flex: none;">
           <button
             type="button"
@@ -459,6 +468,7 @@
 
   <!-- CỘT 3: CRM & Copilot gọn sạch (Có thể thu gọn để đọc tin/ảnh rộng toàn màn) -->
   <aside class="pk-crm-panel" aria-label="Thông tin khách hàng và công cụ chốt đơn">
+    <button type="button" class="btn pk-mobile-back" id="pk-back-chat">← Quay lại hội thoại</button>
     <div id="pk-work-tabs" role="tablist" aria-label="Công cụ tư vấn">
       <button type="button" role="tab" id="pk-tab-overview" aria-controls="pk-pane-overview" aria-selected="true" tabindex="0" title="Tổng quan (Alt+1)"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z"/></svg>Tổng quan</button>
       <button type="button" role="tab" id="pk-tab-advice" aria-controls="pk-pane-advice" aria-selected="false" tabindex="-1" title="AI tư vấn (Alt+2)"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 2l2.6 7.4L22 12l-7.4 2.6L12 22l-2.6-7.4L2 12l7.4-2.6z"/></svg>AI tư vấn</button>

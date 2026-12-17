@@ -92,6 +92,8 @@ cd c:\Users\Admin\Desktop\citilap-auto
 ```
 Script tự tạo file `.env` (kèm `ADMIN_API_TOKEN` và `CHATWOOT_WEBHOOK_SECRET` ngẫu nhiên) nếu chưa có, sau đó khởi động Web App tại `http://127.0.0.1:8080/login`.
 
+Nếu cổng đã có tiến trình sử dụng, script giữ nguyên phiên đang chạy và báo PID. Kiểm tra phiên đó trước khi mở Bridge khác. Có thể chọn cổng trống bằng `-Port 8081`.
+
 Hoặc chạy thủ công:
 1. Sao chép `.env.example` sang `.env` và đặt tối thiểu `ADMIN_API_TOKEN` và `CHATWOOT_WEBHOOK_SECRET` (endpoint sẽ **fail closed** với HTTP 503 nếu bỏ trống).
 2. Chạy server:

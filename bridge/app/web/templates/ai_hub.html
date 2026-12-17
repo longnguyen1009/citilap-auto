@@ -737,6 +737,7 @@
       <div class="field">
         <label for="fup-conv">Chọn hội thoại cần lên lịch</label>
         <select id="fup-conv" name="conversation_id" required>
+          <option value="" selected disabled>{{ 'Chọn khách và tài khoản' if open_conversations else 'Chưa có hội thoại phù hợp' }}</option>
           {% for c in open_conversations %}
             <option value="{{ c.id }}">{{ c.customer_name or c.external_thread_id }} ({{ c.account_id }})</option>
           {% endfor %}
@@ -750,7 +751,7 @@
         <label for="fup-s2">Mốc 2 (giờ)</label>
         <input type="number" id="fup-s2" name="step2_hours" value="72" min="2" max="336">
       </div>
-      <div><button type="submit" class="btn btn-ok btn-sm">Lên lịch Follow-up</button></div>
+      <div><button type="submit" class="btn btn-ok btn-sm" {% if not open_conversations %}disabled{% endif %}>Lên lịch Follow-up</button></div>
     </form>
 
     {% if followups %}
@@ -758,18 +759,32 @@
       <table>
         <thead><tr><th>Khách hàng</th><th>Bước</th><th>Đến hạn (UTC)</th><th>Trạng thái</th><th>Nội dung nháp</th><th>Hủy</th></tr></thead>
         <tbody>
-          {% for f in followups %}
+          {% set labels = {
+            'SCHEDULED': 'Đã lên lịch', 'DRAFT_CREATED': 'Đã tạo nháp', 'UNCONFIRMED': 'Chưa đủ bằng chứng gửi',
+            'QUEUED': 'Đang chờ gửi', 'SENDING': 'Đang gửi',
+            'SENT': 'Đã gửi', 'FAILED': 'Gửi thất bại', 'EXPIRED': 'Hết hạn',
+            'UNCERTAIN': 'Chưa rõ kết quả · kiểm tra kênh gốc', 'QUARANTINED_RESTORE': 'Cách ly sau khôi phục',
+            'BLOCKED_CATALOG_CHANGED': 'Đã chặn do kho thay đổi', 'CANCELLED': 'Đã hủy tác vụ',
+            'CANCELLED_CUSTOMER_REPLIED': 'Đã hủy vì khách trả lời', 'CANCELLED_OUTCOME': 'Đã đóng hội thoại',
+            'CANCELLED_MANUAL': 'Đã hủy', 'CANCELLED_HUMAN_ACTIVE': 'Sale đang tiếp quản'
+          } %}
+          {% for f, state in followups %}
           {% set conv = conv_map.get(f.conversation_id) %}
           <tr>
-            <td><strong>{{ conv.customer_name if conv else f.conversation_id }}</strong></td>
+            <td>
+              <a href="/inbox?account_id={{ f.account_id|urlencode }}&amp;focus={{ f.conversation_id|urlencode }}">
+                {{ (conv.customer_name or conv.external_thread_id) if conv else f.conversation_id }}
+              </a>
+              <small>{{ f.account_id }}</small>
+            </td>
             <td>Bước {{ f.step_number }}</td>
             <td><code>{{ f.due_at.strftime('%H:%M %d/%m') if f.due_at else '—' }}</code></td>
-            <td><span class="badge {{ 'badge-ok' if f.status == 'SENT' else ('badge-warn' if f.status == 'QUEUED' else ('badge-info' if f.status in ['SCHEDULED', 'DRAFT_CREATED'] else 'badge-neutral')) }}">
-              {% if f.status == 'SCHEDULED' %}Đã lên lịch{% elif f.status == 'DRAFT_CREATED' %}Đã tạo nháp (Draft){% elif f.status == 'QUEUED' %}Đang chờ gửi (Queued){% elif f.status == 'SENT' %}Đã gửi (Sent){% elif f.status == 'CANCELLED_REPLIED' %}Đã hủy — Khách đã nhắn lại{% elif f.status == 'CANCELLED_CLOSED' %}Đã hủy — Đã đóng{% elif f.status == 'CANCELLED_HUMAN_ACTIVE' %}Đã hủy — Sale đang tiếp quản{% elif f.status == 'CANCELLED_MANUAL' %}Đã hủy thủ công{% else %}{{ f.status }}{% endif %}
+            <td><span class="badge {{ 'badge-ok' if state == 'SENT' else 'badge-warn' if state in ['SENDING', 'UNCERTAIN', 'QUARANTINED_RESTORE', 'UNCONFIRMED'] else 'badge-neutral' }}">
+              {{ labels.get(state, state) }}
             </span></td>
-            <td><div style="max-inline-size: 320px;">{{ f.draft_text or 'Sẽ tự soạn khi đến hạn theo giá kho mới nhất' }}</div></td>
+            <td><div style="max-inline-size: 320px;">{{ f.draft_text or ('Sẽ soạn khi đến hạn' if state == 'SCHEDULED' else '—') }}</div></td>
             <td>
-              {% if f.status in ['SCHEDULED', 'DRAFT_CREATED', 'QUEUED'] %}
+              {% if state in ['SCHEDULED', 'DRAFT_CREATED', 'QUEUED'] %}
               <form method="post" action="/api/autosale/followups/{{ f.id }}/cancel">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="redirect_to" value="/ai-hub?tab=followup">

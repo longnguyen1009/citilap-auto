@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.api.auth import attach_csrf_cookie, ensure_csrf_token
 from app.config import settings
-from app.core.engine import is_stop_all_enabled
+from app.core.engine import stop_all_state
 from app.core.models import (
     Account,
     DiscoveredPost,
@@ -201,7 +201,7 @@ def render_html(
     }
 
     if db is not None:
-        stop_all = is_stop_all_enabled(db)
+        stop_all, stop_version = stop_all_state(db)
         pending_leads = (
             db.query(DiscoveredPost)
             .filter(DiscoveredPost.status == DiscoveredPostStatus.SHADOW_LOGGED.value)
@@ -216,6 +216,7 @@ def render_html(
         shared.update(
             {
                 "stop_all": stop_all,
+                "stop_version": stop_version,
                 "nav_pending_leads": pending_leads,
                 "nav_uncertain_count": uncertain_count,
                 "nav_accounts_count": accounts_count,

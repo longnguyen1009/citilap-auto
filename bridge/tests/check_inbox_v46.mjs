@@ -37,6 +37,7 @@ nodes["#pk-work-tabs"] = {querySelectorAll: () => tabs, parentElement: {}};
 for (const key of ["queue-order","queue-total","grade","grade-label","grade-body"]) nodes["#pk-"+key]=el();
 const editor = el();
 const ctx = {
+  editReason:el(),
   $: id => nodes[id], pkConvList:null, pkReplyInput:el(), pkConvSearch:el(),
   pkAiDraftEditor:editor, pkAiDraftBanner:el(), pkAiDraftTextEl:el(), pkAiDraftLearnWrap:null,
   currentOriginalDraftText:"", currentDraftInstruction:"", selectedConvId:"A", dismissedDraftSig:"",

@@ -1,9 +1,10 @@
 ﻿<#
 .SYNOPSIS
   Khởi động nhanh CitiLap Auto Bridge (Web UI + Playwright Browser Manager) trên Windows.
-  Tự tạo file .env nếu chưa có và tự dọn tiến trình CitiLap cũ đang chiếm cổng.
+  Tự tạo file .env nếu chưa có và giữ nguyên tiến trình đang dùng cổng.
 #>
 param(
+    [ValidateRange(1, 65535)]
     [int]$Port = 8080
 )
 
@@ -12,6 +13,11 @@ $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $EnvFile = Join-Path $RepoRoot ".env"
 $EnvExample = Join-Path $RepoRoot ".env.example"
 $BridgeDir = Join-Path $RepoRoot "bridge"
+
+$listener = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($listener) {
+    throw "Cổng $Port đang được dùng (PID $($listener.OwningProcess)). Kiểm tra phiên đang chạy hoặc chọn cổng khác bằng -Port."
+}
 
 function New-RandomHexToken([int]$Bytes = 24) {
     $buf = New-Object byte[] $Bytes
@@ -57,23 +63,6 @@ if (-not $hasToken) {
     exit 1
 }
 
-# Kiểm tra cổng $Port: nếu tiến trình CitiLap cũ đang chạy thì tắt tự động
-$existingConns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
-if ($existingConns) {
-    foreach ($conn in $existingConns) {
-        $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$($conn.OwningProcess)" -ErrorAction SilentlyContinue
-        if ($proc -and $proc.CommandLine -match "app\.cli\s+serve") {
-            Write-Host "[CitiLap Auto] Đang tắt bản Bridge cũ (PID $($conn.OwningProcess)) trên cổng $Port..." -ForegroundColor Yellow
-            Stop-Process -Id $conn.OwningProcess -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Milliseconds 600
-        } else {
-            $pname = if ($proc) { $proc.Name } else { "unknown" }
-            Write-Host "[LỖI] Cổng $Port đang bị ứng dụng khác chiếm ($pname, PID $($conn.OwningProcess)). Hãy tắt ứng dụng đó hoặc chạy: .\start_citilap.ps1 -Port 8081" -ForegroundColor Red
-            exit 1
-        }
-    }
-}
-
 Write-Host ""
 Write-Host "=================================================================" -ForegroundColor Cyan
 Write-Host "  CitiLap Auto — Bảng Điều Khiển Cục Bộ" -ForegroundColor Cyan
@@ -87,6 +76,7 @@ Write-Host ""
 Push-Location $BridgeDir
 try {
     & uv run python -m app.cli serve --host 127.0.0.1 --port $Port
+    if ($LASTEXITCODE -ne 0) { throw "Bridge kết thúc với mã lỗi $LASTEXITCODE." }
 } finally {
     Pop-Location
 }

@@ -134,6 +134,28 @@ def test_loop0_fullscreen_shell_sync_pill_and_unified_sse(loop1_client) -> None:
     assert '"type": "connected"' in sse.text
 
 
+def test_redis_tls_before_auth(monkeypatch):
+    import ssl
+    from unittest.mock import Mock
+    from app.core import realtime_bus as bus
+
+    raw, secure = Mock(), Mock()
+    monkeypatch.setattr(bus.socket, "create_connection", lambda *args, **kwargs: raw)
+    wrap = Mock(return_value=secure)
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", wrap)
+    secure.makefile.return_value = io.BytesIO(b"+OK\r\n")
+    connect = bus._RedisRespPubSubBridge()._connect_and_auth
+    url = "rediss://:fixture@cache.test"
+    assert connect(url) is secure
+    wrap.assert_called_once_with(raw, server_hostname="cache.test")
+    secure.sendall.assert_called_once()
+    wrap.side_effect = ssl.SSLCertVerificationError()
+    with pytest.raises(ssl.SSLCertVerificationError):
+        connect(url)
+    raw.sendall.assert_not_called()
+    raw.close.assert_called_once()
+
+
 def test_loop0_redis_resp2_codec_and_graceful_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     encoded = _encode_resp_command("PUBLISH", "citilap:realtime", '{"ok":true}')
     assert encoded.startswith(b"*3\r\n$7\r\nPUBLISH\r\n")

@@ -32,7 +32,7 @@ from sqlalchemy.orm import Session
 from app.autosale.followups import process_due_followups, schedule_followups_for_conversation
 from app.autosale.market_radar import compute_market_demand_report
 from app.autosale.multi_sale import fan_out_post_to_multiple_sales
-from app.autosale.reverse_matching import find_reverse_demand_matches
+from app.autosale.reverse_matching import find_reverse_demand_matches, unscheduled_conversations
 from app.autosale.spec_card import generate_spec_card_png, validate_persona_id
 from app.brain import (
     ask_brain_with_reasoning,
@@ -885,13 +885,7 @@ class AISalesDirector:
                 return {"ok": True, "match_count": len(matches), "matches": [m.to_dict() for m in matches]}
 
             if valid_tool == "schedule_or_run_followups":
-                open_convs = (
-                    db.query(Conversation)
-                    .filter((Conversation.lead_outcome.is_(None)) | (~Conversation.lead_outcome.in_(["WON", "LOST"])))
-                    .order_by(Conversation.created_at.desc())
-                    .limit(20)
-                    .all()
-                )
+                open_convs = unscheduled_conversations(db, limit=20)
                 scheduled_cnt = 0
                 for c in open_convs:
                     created = schedule_followups_for_conversation(db, conversation_id=c.id)
@@ -956,7 +950,6 @@ class AISalesDirector:
 
             if valid_tool == "draft_proactive_outreach":
                 sku = str(valid_args["sku"])
-                customer_name = str(valid_args["customer_name"])
                 source_id = str(valid_args["source_id"])
                 account_id = str(valid_args["account_id"])
 
@@ -1007,6 +1000,12 @@ class AISalesDirector:
                 if src_conv is None and src_post is None:
                     return {"ok": False, "error": f"SOURCE_NOT_FOUND:{source_id}"}
 
+                if src_conv is not None:
+                    customer_name = src_conv.customer_name or "Anh/chị"
+                else:
+                    assert src_post is not None
+                    customer_name = src_post.author_name or "Anh/chị"
+
                 # 4. Always render commercial copy strictly from verified CatalogItem (never trust LLM price/spec in message_text)
                 price_str = f"{int(item.price_vnd):,}đ".replace(",", ".")
                 batt_part = f" (pin: {item.battery_test})" if item.battery_test else ""
@@ -1025,6 +1024,11 @@ class AISalesDirector:
                         return {"ok": False, "error": "CONVERSATION_HUMAN_ACTIVE"}
                     if src_conv.account_id != account_id:
                         return {"ok": False, "error": f"ACCOUNT_MISMATCH:{src_conv.account_id}!={account_id}"}
+
+                    from app.autosale.inbox_pro import customer_opted_out, customer_sales_facts
+
+                    if customer_opted_out(db, src_conv.id) or customer_sales_facts(db, src_conv.id).get("opt_out"):
+                        return {"ok": False, "error": "CUSTOMER_OPT_OUT"}
 
                     dedup_source_id = f"br:ai_outreach:{src_conv.id}:{item.sku}"
                     existing_draft = (
@@ -1095,7 +1099,7 @@ class AISalesDirector:
                         channel_type=ChannelType.PERSONAL.value,
                         account_id=account_id,
                         external_thread_id=ext_thread,
-                        customer_name=src_post.author_name or customer_name,
+                        customer_name=customer_name,
                         source_tag=f"src:post_draft:{src_post.id}:{item.sku}",
                         handoff_state=HandoffState.AI_DRAFT.value,
                         handoff_version=1,

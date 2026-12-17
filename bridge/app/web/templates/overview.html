@@ -104,16 +104,9 @@
             <td data-label="Loại">{{ t.type }}</td>
             <td data-label="Trạng thái"><span class="badge badge-danger">{{ t.status }}</span></td>
             <td data-label="Đối soát">
-              <form method="post" action="/api/tasks/{{ t.id }}/resolve-uncertain" class="inline-row">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <input type="hidden" name="redirect_to" value="/">
-                <select name="resolution" aria-label="Kết quả đối soát" style="width: auto; padding: 4px 8px;">
-                  <option value="SUCCEEDED">Đã gửi</option>
-                  <option value="FAILED">Chưa gửi</option>
-                  <option value="CANCELLED_STALE">Hủy</option>
-                </select>
-                <button type="submit" class="btn btn-primary btn-sm">Lưu</button>
-              </form>
+              {% with resolution_redirect="/" %}
+                {% include "_resolve_uncertain.html" %}
+              {% endwith %}
             </td>
           </tr>
           {% endfor %}

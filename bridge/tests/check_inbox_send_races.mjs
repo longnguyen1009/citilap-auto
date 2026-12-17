@@ -20,7 +20,7 @@ function fixture({includeExtended = false} = {}) {
   const sendingConvIds = new Set();
   const convDrafts = new Map();
   const c = {
-    selectedConvId: 'A', loadedConvId: 'A', pkCsrf: 'test', FormData,
+    selectedConvId: 'A', loadedConvId: 'A', privateTargetId: 'm1', commentReplyMode: 'comment', pkCsrf: 'test', FormData,
     sendingConvIds, convDrafts, toasts,
     pkReplyInput: {value: 'draft A', disabled: false, focus() {}},
     pkMediaHidden: {value: ''},

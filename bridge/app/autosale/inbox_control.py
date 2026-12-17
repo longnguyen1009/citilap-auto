@@ -75,6 +75,10 @@ def dispatch_block(db, task, conv):
         return "INBOX_V5_CHANGED"
     if mode == "review":
         return "INBOX_V5_REVIEW"
+    followup = (task.idempotency_key or "").startswith("followup:")
+    care = (task.idempotency_key or "").startswith("care:")
+    if (followup or care) and conv is None:
+        return "INBOX_V5_CONTEXT"
     if conv is None or conv.account_id != task.account_id:
         return "INBOX_V5_CONTEXT" if mode == "pilot" or conv else None
     if customer_opted_out(db, conv.id):
@@ -89,16 +93,20 @@ def dispatch_block(db, task, conv):
         return "INBOX_V5_INVALID"
     if data.get("external_thread_id") and data["external_thread_id"] != conv.external_thread_id:
         return "INBOX_V5_CONTEXT"
-    followup = (task.idempotency_key or "").startswith("followup:")
-    if followup and (mode == "pilot" or conv.lead_outcome in {"WON", "LOST"}):
-        return "INBOX_V5_FOLLOWUP"
-    if mode == "inherit":
-        if followup:
-            from app.autosale.advisor_memory import recall
-            from app.config import settings
+    if followup or care:
+        from app.autosale.advisor_memory import recall
+        from app.core.models import FollowUpSchedule, PostPurchaseCareSchedule
 
-            if settings.ai_provider_mode not in ("direct_9router", "cloud_ai") and recall(db, conv.id).get("opt_out"):
-                return "INBOX_V5_STOP"
+        if mode == "pilot" or (followup and conv.lead_outcome in {"WON", "LOST"}):
+            return "INBOX_V5_FOLLOWUP"
+        schedule = db.get(FollowUpSchedule if followup else PostPurchaseCareSchedule,
+                          task.idempotency_key.partition(":")[2], populate_existing=True)
+        if (not schedule or schedule.status != "QUEUED" or schedule.conversation_id != conv.id
+                or schedule.account_id != task.account_id or data.get("external_thread_id") != conv.external_thread_id):
+            return "INBOX_V5_FOLLOWUP"
+        if recall(db, conv.id).get("opt_out"):
+            return "INBOX_V5_STOP"
+    if mode == "inherit":
         return None
     if (conv.lead_outcome or "OPEN") not in {"OPEN", "QUALIFIED"} or None in (
         task.expected_context_v, task.expected_handoff_v, task.expected_policy_v

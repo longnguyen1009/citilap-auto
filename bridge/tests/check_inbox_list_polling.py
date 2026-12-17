@@ -12,6 +12,7 @@ HTML = """<!doctype html><html><body>
   <div data-pk-conv-item="B" data-conv-name="B"><button data-select-conv="B">B</button></div>
  </div>
  <span id="pk-total-conv-count">2</span>
+ <span id="pk-outside-filter" hidden></span>
  <div id="pk-live-messages"></div>
  <form id="pk-live-reply-form">
   <input type="hidden" id="pk-reply-media-ids" value="">
@@ -31,12 +32,13 @@ MOCKS = """() => {
       if (typeof window.qaLiveHandler === 'function') {
         return await window.qaLiveHandler(u);
       }
-      return new Response(JSON.stringify({ok: true, conversations: qaItems}), {
+      return new Response(JSON.stringify({ok: true, has_more: false, conversations: qaItems}), {
         headers: {'Content-Type': 'application/json'},
       });
     }
     let data = {ok: true};
     if (u.endsWith('/messages')) {
+      if (window.qaDenied) return new Response("", {status: 403});
       const id = u.split('/')[3];
       data = {ok: true, conversation: {id, handoff_state: 'HUMAN_ACTIVE'}, messages: []};
     } else if (u.endsWith('/crm-extras')) data = {ok: true, notes: [], tags: []};
@@ -47,7 +49,7 @@ MOCKS = """() => {
 
 POLL_FN_JS = (
     "(() => {"
-    " const item = qaIntervals.find(i => i.fn && i.fn.name === 'pollInboxRealtime');"
+    " const item = qaIntervals.find(i => i.ms === 2500);"
     " if (!item) throw new Error('pollInboxRealtime interval not registered');"
     " return item.fn;"
     " })()"
@@ -63,6 +65,15 @@ def main():
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.set_content(HTML)
         page.evaluate(MOCKS)
+        page.evaluate("""() => {
+          window.EventSource = class extends EventTarget {
+            constructor() { super(); window.inboxStream = this; }
+            close() {}
+          };
+          window.emit = type => inboxStream.dispatchEvent(
+            new MessageEvent("message", {data:JSON.stringify({type})})
+          );
+        }""")
         page.add_script_tag(path=str(APP_JS))
         page.wait_for_function("document.querySelector('#pk-live-reply-input').disabled === false")
 
@@ -76,10 +87,21 @@ def main():
             "rows => rows.map(row => row.getAttribute('data-pk-conv-item'))"
         )
         assert ids == ["B"], f"Filtered polling retained absent conversation: {ids}"
+        assert not page.locator("#pk-outside-filter").evaluate("el => el.hidden")
         assert page.locator("#pk-live-reply-input").input_value() == "draft A must survive"
         assert page.locator("#pk-reply-media-ids").input_value() == "imgA"
         assert page.locator("#pancake-inbox-root").get_attribute("data-selected-conv") == "A"
         assert page.locator("#pk-total-conv-count").text_content() == "1"
+
+        # Losing access while pinned must block sending without discarding the draft.
+        page.evaluate("window.qaDenied = true")
+        page.evaluate(f"async () => await ({POLL_FN_JS})()")
+        assert page.locator("#pk-live-send-btn").is_disabled()
+        page.evaluate("window.qaDenied = false")
+        page.evaluate(f"async () => await ({POLL_FN_JS})()")
+        assert page.locator("#pk-live-send-btn").is_enabled()
+        assert page.locator("#pk-live-reply-input").input_value() == "draft A must survive"
+        assert page.locator("#pk-reply-media-ids").input_value() == "imgA"
 
         # 2. Empty filtered snapshot removes remaining rows, shows empty state, updates count to 0, preserves draft/media
         page.evaluate("qaItems = []")
@@ -153,8 +175,30 @@ def main():
         page.evaluate("() => { window.qaLiveHandler = null; }")
         page.locator("[data-select-conv='NEW_2']").click()
         page.wait_for_function("document.querySelector('#pancake-inbox-root').getAttribute('data-selected-conv') === 'NEW_2'")
+        assert page.locator("#pk-outside-filter").evaluate("el => el.hidden")
         assert page.locator("#pk-live-reply-input").input_value() == ""
         assert page.locator("#pk-reply-media-ids").input_value() == ""
+
+        # 7. Healthy stream uses one fallback every four ticks. Disconnect restores fast polling.
+        page.evaluate("""() => {
+          window.reads = 0;
+          window.qaLiveHandler = () => {
+            reads++;
+            return Response.json({ok:true, conversations:[{id:"NEW_2"}]});
+          };
+          emit("connected");
+        }""")
+        page.wait_for_function("reads === 1")
+        page.evaluate(f"async () => {{ for (let i=0; i<3; i++) await ({POLL_FN_JS})(); }}")
+        assert page.evaluate("reads") == 1
+        page.evaluate(f"async () => await ({POLL_FN_JS})()")
+        assert page.evaluate("reads") == 2
+        page.evaluate("inboxStream.dispatchEvent(new Event('error'))")
+        page.evaluate(f"async () => await ({POLL_FN_JS})()")
+        assert page.evaluate("reads") == 3
+        page.evaluate("for (let i=0; i<100; i++) emit('resync')")
+        page.wait_for_function("reads === 4")
+        assert page.locator("#pancake-inbox-root").get_attribute("data-selected-conv") == "NEW_2"
 
         assert not errors, errors
         browser.close()

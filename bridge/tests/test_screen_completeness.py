@@ -10,9 +10,10 @@ from sqlalchemy.orm import sessionmaker
 import app.api as api_mod
 import app.db as db_mod
 from app.config import settings
-from app.core.engine import ensure_stop_all_flag_bootstrapped
+from app.core.engine import ensure_stop_all_flag_bootstrapped, mark_crashed_sending_tasks_uncertain
 from app.core.models import (
     Account,
+    AuditLog,
     Base,
     ChannelType,
     ContentTemplate,
@@ -22,6 +23,7 @@ from app.core.models import (
     FacebookGroup,
     HandoffState,
     Message,
+    OutboundDispatch,
     PublishPlan,
     PublishPlanStatus,
     SenderOrigin,
@@ -365,6 +367,59 @@ def test_publish_edit_delete_and_templates_delete(authed_client) -> None:
         headers={"Accept": "application/json"},
     )
     assert dt.status_code == 200 and dt.json()["deleted_template_id"] == "tpl_temp_del"
+
+
+def test_recovery_and_manual_resolution_are_consistent(authed_client) -> None:
+    client, sessions = authed_client
+    with sessions() as db:
+        db.add(Conversation(id="check-thread", account_id="acc_sale_1", channel_type="PERSONAL",
+                            external_thread_id="external-thread"))
+        db.flush()
+        for key, status, delivery in [
+            ("crash", "SENDING", "queued"), ("live", "PENDING", "queued"),
+            ("receipt", "QUARANTINED_RESTORE", "sent"), ("hold", "QUARANTINED_RESTORE", "queued"),
+        ]:
+            db.add(Task(id=key, account_id="acc_sale_1", type="MESSENGER_SEND", status=status,
+                        conversation_id="check-thread",
+                        lease_generation=3, idempotency_key=key))
+            db.flush()
+            db.add(OutboundDispatch(dispatch_id=key, task_id=key, channel_type="PERSONAL",
+                                    account_id="acc_sale_1", source_id=f"br:{key}", delivery_status=delivery))
+        db.commit()
+        assert mark_crashed_sending_tasks_uncertain(db) == 1
+        assert mark_crashed_sending_tasks_uncertain(db) == 0
+        assert db.get(OutboundDispatch, "crash").delivery_status == "uncertain"
+        assert db.get(OutboundDispatch, "live").delivery_status == "queued"
+
+    for url in ("/", "/system?task_status=UNCERTAIN"):
+        html = client.get(url).text
+        assert 'name="expected_status" value="UNCERTAIN"' in html
+        assert 'name="expected_generation" value="3"' in html
+        assert '<option value="" selected disabled>' in html
+        assert '/inbox?account_id=acc_sale_1&amp;focus=check-thread' in html
+    csrf = _extract_csrf(html)
+
+    def resolve(key, status="UNCERTAIN", generation=3, result="FAILED"):
+        return client.post(f"/api/tasks/{key}/resolve-uncertain", follow_redirects=False, data={
+            "csrf_token": csrf, "resolution": result, "expected_status": status, "expected_generation": generation,
+        }).status_code
+
+    assert resolve("live") == 409
+    assert resolve("crash", generation=2) == 409
+    assert resolve("crash", result="SUCCEEDED") == 303
+    assert resolve("crash") == 409
+    assert resolve("receipt", "QUARANTINED_RESTORE") == 409
+    assert resolve("hold", "QUARANTINED_RESTORE") == 303
+    for key, code in (("live", 200), ("crash", 409)):
+        assert client.post(f"/api/tasks/{key}/cancel", headers={"Accept": "application/json"},
+                           data={"csrf_token": csrf}).status_code == code
+    with sessions() as db:
+        assert db.get(Task, "crash").status == "SUCCEEDED"
+        assert db.get(Task, "receipt").status == "QUARANTINED_RESTORE"
+        assert db.get(OutboundDispatch, "crash").delivery_status == "sent"
+        assert db.get(OutboundDispatch, "live").delivery_status == "cancelled"
+        assert db.get(OutboundDispatch, "hold").delivery_status == "failed"
+        assert db.query(AuditLog).filter_by(action="RESOLVE_UNCERTAIN").count() == 2
 
 
 def test_settings_tests_and_system_cancel_canary_audit(authed_client, monkeypatch: pytest.MonkeyPatch) -> None:

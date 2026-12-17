@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.catalog.adapter import CatalogAdapter, CatalogItem, CatalogStatus
 from app.config import settings
 from app.core.models import ContentTemplate, utcnow
+from app.laptop_advisor import PATTERNS, hardware
 
 # F5 & 02-workflows.md §3: Rich Approved Seed Templates for 5 Personas (sale_1..sale_5)
 # Forbidden words rule: never uses "rẻ nhất thị trường", never bashes competitors, never invents battery/policy claims.
@@ -1071,6 +1072,26 @@ def _numbers(text: str) -> set[str]:
     return set(re.findall(r"\d+(?:[.,]\d+)?", text.replace(",", ".")))
 
 
+_STOCK_WORDS = re.compile(
+    r"\b(?:(?P<HET_HANG>hết hàng|hết máy|không còn hàng|đã bán hết)"
+    r"|(?P<SAP_VE>sắp về|đang về|dự kiến về|chưa có sẵn|chưa về kho)"
+    r"|(?P<CON_HANG>còn hàng|có sẵn|sẵn hàng|đang sẵn|còn sẵn|sẵn máy|lấy ngay|giao ngay))\b", re.I,
+)
+_SALE_LABEL = re.compile(
+    r"\b(?:giá(?: bán| máy| hiện tại| ưu đãi)?|bán|chốt giá)\s*(?:(?:là|chỉ|còn)\s*){0,2}[:=]?\s*$", re.I,
+)
+
+
+def latest_customer_money_turn(turns: list[str]) -> str:
+    """Only the latest monetary turn after a reset may support a budget reference."""
+    for turn in reversed(turns):
+        if _amounts(turn):
+            return turn
+        if re.search(r"\b(?:bo|xoa|quen) (?:muc )?ngan sach\b", _fold_vi_simple(turn)):
+            break
+    return ""
+
+
 def check_chat_evidence(
     reply: str, claims: Any, refs: list[str], seen: dict[str, CatalogItem], adapter: CatalogAdapter,
     installments: dict[str, dict[str, Any]], customer: str, old_quote: dict[str, Any],
@@ -1083,12 +1104,14 @@ def check_chat_evidence(
         return "BLOCKED_CATALOG_STALE"
     for code in refs:
         row = current.items_by_sku.get(code) if current else None
-        if not row or row.version != seen[code].version:
+        if not row or code not in seen or row.version != seen[code].version:
             return f"BLOCKED_CATALOG_CHANGED:{code}.version"
 
     cursor = 0
     cited: set[str] = set()
     covered_amounts: list[int] = []
+    stock_spans: list[tuple[int, int, str]] = []
+    spans: list[tuple[int, int]] = []
     for claim in claims:
         if not isinstance(claim, dict):
             return "BLOCKED_EVIDENCE:claim"
@@ -1098,12 +1121,19 @@ def check_chat_evidence(
         if _numbers(reply[cursor:start]):
             return "BLOCKED_EVIDENCE:uncovered_number"
         cursor = start + len(text)
+        spans.append((start, cursor))
         prices = _amounts(text)
+        sale_prices = [int_price for match, int_price in zip(_MONEY.finditer(text), prices)
+                       if _SALE_LABEL.search(reply[:start + match.start()])]
         covered_amounts.extend(prices)
         if "kind" in claim:
             kind = claim["kind"]
             if set(claim) != {"kind", "text"}:
                 return "BLOCKED_EVIDENCE:kind"
+            if sale_prices:
+                return "BLOCKED_EVIDENCE:context"
+            if hardware({"specs": _MONEY.sub(" ", text)}) and not text.rstrip().endswith("?"):
+                return "BLOCKED_EVIDENCE:specs"
             if kind == "non_claim" and not prices:
                 continue
             if kind == "customer" and prices and set(prices) <= set(_amounts(customer)):
@@ -1127,6 +1157,17 @@ def check_chat_evidence(
             return f"BLOCKED_EVIDENCE:{sku}.fields"
         if "status" in fields and claim.get("status") != item.status:
             return f"BLOCKED_EVIDENCE:{sku}.status"
+        if "status" in fields:
+            stock_spans.append((start, cursor, item.status))
+        if sale_prices and ("price_vnd" not in fields or set(sale_prices) != {item.price_vnd}):
+            return f"BLOCKED_HALLUCINATED_PRICE:{sku}.price_vnd"
+        # A single cited SKU can still be paired with another model in the visible catalog.
+        for other in seen.values():
+            name = other.model_name.casefold()
+            if name and name not in item.model_name.casefold() and re.search(
+                r"(?<!\w)" + re.escape(name) + r"(?!\w)", text.casefold()
+            ):
+                return f"BLOCKED_EVIDENCE:{sku}.model"
         if len(refs) > 1:
             # Two configurations can share the same name and price. Require an unambiguous anchor.
             unique_name = sum(seen[s].model_name.casefold() == item.model_name.casefold() for s in refs) == 1
@@ -1153,14 +1194,39 @@ def check_chat_evidence(
             return f"BLOCKED_HALLUCINATED_PRICE:{sku}.price_vnd"
         # Digits in a SKU or a model name are not evidence of a capacity or clock speed.
         detail = _MONEY.sub(" ", text)
+        # Match each component, not just a bag of digits shared by RAM, storage and display.
+        actual = hardware({"specs": detail})
+        expected = hardware({"specs": item.specs_summary if "specs" in fields else "",
+                             "model": item.model_name if "model" in fields else ""})
+        if any(expected.get(key) != value for key, value in actual.items()):
+            return f"BLOCKED_EVIDENCE:{sku}.specs"
+        # hardware() omits conflicting values. Ambiguity must not pass as an absent claim.
+        if any(key not in actual and re.search(pattern, detail, re.I) for key, pattern in PATTERNS.items()):
+            return f"BLOCKED_EVIDENCE:{sku}.specs"
         if not _numbers(detail) <= numbers | _numbers(sku) | (_numbers(item.model_name) if "model" in fields else set()):
             return f"BLOCKED_EVIDENCE:{sku}.specs"
-        quantities = re.findall(r"(\d+(?:[.,]\d+)?)\s*(?:[gmt]b|[mg]?hz|wh|mah)\b", detail, re.I)
-        if not {q.replace(",", ".") for q in quantities} <= numbers:
+        units = r"(\d+(?:[.,]\d+)?)\s*([gmt]b|[mg]?hz|wh|mah)\b"
+        source = " ".join(str(sources[k]) for k in fields if k in ("specs", "battery"))
+        verified = set(re.findall(units, source.lower().replace(",", ".")))
+        for key in ("ram", "ssd", "hz", "vram"):
+            verified.update(re.findall(units, expected.get(key, "").lower()))
+        if not set(re.findall(units, detail.lower().replace(",", "."))) <= verified:
             return f"BLOCKED_EVIDENCE:{sku}.specs"
         cited.add(sku)
     if set(refs) != cited or _numbers(reply[cursor:]) or covered_amounts != _amounts(reply):
         return "BLOCKED_EVIDENCE:missing_claim"
+    # A claim containing only "512" must not validate the surrounding "RAM 512 GB".
+    for pattern in PATTERNS.values():
+        for match in re.finditer(pattern, reply, re.I):
+            if not any(a <= match.start() and match.end() <= b for a, b in spans):
+                return "BLOCKED_EVIDENCE:split_specs"
+    for match in _STOCK_WORDS.finditer(reply):
+        required = match.lastgroup
+        if any(a <= match.start() and match.end() <= b and status == required for a, b, status in stock_spans):
+            continue
+        if len(refs) == 1 and stock_spans and seen[refs[0]].status == required:
+            continue
+        return "BLOCKED_EVIDENCE:status"
     return None
 
 

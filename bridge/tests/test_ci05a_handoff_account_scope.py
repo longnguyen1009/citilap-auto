@@ -20,7 +20,7 @@ def test_conversation_handoff_does_not_enable_account_wide_auto(db_session, monk
     request = Request({"type": "http", "headers": [(b"accept", b"application/json")]})
     routes_ops.set_conversation_handoff_state_endpoint(
         request=request, conversation_id=conv.id, handoff_state=HandoffState.AI_AUTO.value,
-        redirect_to="/inbox", csrf_token=None, _auth="fixture", db=db_session,
+        expected_handoff_version=conv.handoff_version, redirect_to="/inbox", csrf_token=None, _auth="fixture", db=db_session,
     )
     db_session.refresh(account)
     assert account.messenger_mode == account_mode
@@ -106,7 +106,7 @@ def test_set_handoff_rejects_invalid_state_without_mutation_and_prevents_stale_v
         routes_ops.set_conversation_handoff_state_endpoint(
             request=request,
             conversation_id=conv.id,
-            handoff_state="BOGUS_STATE",
+            handoff_state="BOGUS_STATE", expected_handoff_version=2,
             redirect_to="/inbox",
             csrf_token=None,
             _auth="fixture",
@@ -127,7 +127,17 @@ def test_set_handoff_rejects_invalid_state_without_mutation_and_prevents_stale_v
     db_session.commit()
     assert conv.handoff_version == 2  # stale in identity map
 
+    with pytest.raises(HTTPException) as conflict:
+        routes_ops.set_conversation_handoff_state_endpoint(
+            request=request, conversation_id=conv.id, handoff_state=HandoffState.AI_DRAFT.value,
+            expected_handoff_version=2, redirect_to="/inbox", csrf_token=None, _auth="fixture", db=db_session,
+        )
+    assert conflict.value.status_code == 409
+    db_session.refresh(conv)
+    assert conv.handoff_version == 7 and conv.handoff_state == HandoffState.HUMAN_ACTIVE.value
+
     res = routes_ops.set_conversation_handoff_state_endpoint(
+        expected_handoff_version=7,
         request=request,
         conversation_id=conv.id,
         handoff_state=HandoffState.AI_DRAFT.value,

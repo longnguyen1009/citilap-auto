@@ -375,6 +375,61 @@ def test_reverse_matching_excludes_closed_human_active_and_inactive_accounts(r3a
             assert "đã test kỹ tại shop" not in m.suggested_message.lower()
 
 
+def test_outreach_history_consent_budget_and_query_count(r3a_env):
+    from sqlalchemy import event
+
+    from app.autosale.inbox_pro import record_customer_opt_out
+
+    session, adapter, _ = r3a_env
+    engine = session.get_bind()
+    reads = []
+
+    def count_reads(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            reads.append(statement)
+
+    event.listen(engine, "before_cursor_execute", count_reads)
+    try:
+        for n in range(8):
+            cid = f"buyer_{n}"
+            session.add(Conversation(id=cid, account_id="acc_sale_1", external_thread_id=cid,
+                                     channel_type="PERSONAL", handoff_state="AI_DRAFT"))
+            session.flush()
+            turns = ["Đừng nhắn nữa", "ThinkPad T14 15tr5", "văn phòng", "máy cũ", "ThinkPad", "12tr"]
+            if n != 1:
+                turns.append("Đồng ý nhận tin")
+            for k, body in enumerate(turns):
+                mid = f"{cid}_{k}"
+                session.add(Message(id=mid, conversation_id=cid, external_msg_id=mid,
+                                    account_id="acc_sale_1", channel_type="PERSONAL",
+                                    sender_origin="CUSTOMER", content_text=body))
+            if n == 2:
+                record_customer_opt_out(session, cid)
+            session.commit()
+            if n in (0, 7):
+                reads.clear()
+                matches = find_reverse_demand_matches(session, catalog_adapter=adapter, min_score=1)
+                if n == 0:
+                    baseline = len(reads)
+                else:
+                    assert len(reads) == baseline
+        found = {m.source_id: m for m in matches}
+        assert found["buyer_0"].customer_budget_vnd == 12_000_000
+        assert "buyer_1" not in found and "buyer_2" not in found
+        director = AISalesDirector(catalog_adapter=adapter)
+        for cid in ("buyer_1", "buyer_2"):
+            result = director.execute_tool(
+                session, tool_name="draft_proactive_outreach", autonomy_level="FULL_AUTO",
+                arguments={"sku": "TP-T14-OK", "customer_name": "A", "source_id": cid,
+                           "account_id": "acc_sale_1", "message_text": "Hi"},
+            )
+            assert result == {"ok": False, "error": "CUSTOMER_OPT_OUT"}
+            assert not session.query(Message).filter(Message.conversation_id == cid,
+                                                      Message.sender_origin != "CUSTOMER").first()
+    finally:
+        event.remove(engine, "before_cursor_execute", count_reads)
+
+
 def test_draft_proactive_outreach_guards_dedup_original_thread_and_post_draft(r3a_env) -> None:
     session, adapter, _tmp = r3a_env
     director = AISalesDirector(catalog_adapter=adapter)
@@ -453,7 +508,7 @@ def test_draft_proactive_outreach_guards_dedup_original_thread_and_post_draft(r3
         tool_name="draft_proactive_outreach",
         arguments={
             "sku": "TP-T14-OK",
-            "customer_name": "Chị B",
+            "customer_name": "Tên sai",
             "source_id": "conv_open_orig",
             "account_id": "acc_sale_1",
             "message_text": "Giảm sốc chỉ còn 5.000.000đ pin 10 tiếng!",  # LLM hallucinated price/spec
@@ -467,6 +522,7 @@ def test_draft_proactive_outreach_guards_dedup_original_thread_and_post_draft(r3
     assert c_open.handoff_state == HandoffState.AI_DRAFT.value  # Unchanged!
     msgs = session.query(Message).filter(Message.conversation_id == "conv_open_orig").all()
     assert len(msgs) == 1
+    assert "Chị B" in msgs[0].content_text and "Tên sai" not in msgs[0].content_text
     assert "11.500.000đ" in msgs[0].content_text
     assert "5.000.000đ" not in msgs[0].content_text
 

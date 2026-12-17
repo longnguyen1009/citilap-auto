@@ -1933,7 +1933,7 @@ def test_multigroup_round_robin_bulk_import_add_sale_and_realtime_live_feed(
 def test_desktop_studio_auto_login_and_port_finder(isolated_client) -> None:
     """Verify native Windows desktop app /desktop-launch is fail-closed and issues session cookie."""
     from app.api.routes_ui import set_desktop_launch_token
-    from app.desktop import find_available_port
+    from app.desktop import bind_desktop_socket
 
     client, _SessionFactory = isolated_client
 
@@ -1950,15 +1950,25 @@ def test_desktop_studio_auto_login_and_port_finder(isolated_client) -> None:
     # 3. Valid token issues session cookie and redirects to /
     from app.api.auth import SESSION_COOKIE_NAME
 
-    r_ok = client.get("/desktop-launch?token=secret_desktop_tok_123", follow_redirects=False)
+    url = "/desktop-launch?token=secret_desktop_tok_123"
+    assert client.get(url, follow_redirects=False).status_code == 403
+    local = TestClient(api_mod.app, client=("127.0.0.1", 12345))
+    assert local.get("/desktop-launch?token=á", follow_redirects=False).status_code == 403
+    r_ok = local.get(url, follow_redirects=False)
+    assert local.get(url, follow_redirects=False).status_code == 403
+    assert r_ok.headers["referrer-policy"] == "no-referrer"
     assert r_ok.status_code == 303
     assert r_ok.headers["location"] == "/"
     assert f"{SESSION_COOKIE_NAME}=" in (r_ok.headers.get("set-cookie") or "")
     set_desktop_launch_token(None)
 
     # 4. Port finder returns a valid localhost TCP port
-    port = find_available_port(preferred=0)
-    assert 1024 <= port <= 65535
+    with bind_desktop_socket(0) as occupied:
+        occupied.listen()
+        port = occupied.getsockname()[1]
+        with bind_desktop_socket(port) as fallback:
+            assert fallback.getsockname()[0] == "127.0.0.1"
+            assert fallback.getsockname()[1] != port
 
 
 def test_unified_settings_page_and_one_click_auto_comment_mode(

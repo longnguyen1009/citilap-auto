@@ -142,6 +142,12 @@ def schedule_followups_for_conversation(
         valid_due = calculate_next_valid_send_time(
             db, account_id=conv.account_id, base_utc=raw_due
         )
+        if created and valid_due <= created[0].due_at:
+            # Both reminders can shift to the same opening hour after a break.
+            valid_due = calculate_next_valid_send_time(
+                db, account_id=conv.account_id,
+                base_utc=created[0].due_at + timedelta(hours=step2_hours - step1_hours),
+            )
         item = FollowUpSchedule(
             id=f"fup_{uuid.uuid4().hex[:10]}",
             conversation_id=conv.id,

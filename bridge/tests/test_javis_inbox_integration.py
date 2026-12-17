@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 from fastapi.testclient import TestClient
 from PIL import Image
+from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 import app.api as api_mod
@@ -20,9 +21,11 @@ from app.autosale.inbox_pro import (
     cache_inbound_remote_image,
     compute_conversation_who_state,
     get_account_yield_minutes,
+    get_conversation_yield_map,
     get_conversation_yield_until,
     is_conversation_human_yielding,
     is_likely_channel_auto_greeting,
+    record_human_yield_window,
     save_uploaded_media_asset,
     set_account_yield_minutes,
     sniff_image_mime,
@@ -84,6 +87,28 @@ def _seed_inbox_account(
     db.add(acc)
     db.commit()
     return acc
+
+
+def test_inbox_yield_batch_matches_single_reads_in_one_query(db_session: Session) -> None:
+    ids = ["long" * 16, "a:b", "not-set"] + [str(i) for i in range(297)]
+    for cid in ids[:2]:
+        record_human_yield_window(db_session, cid, minutes=10)
+    expected = {cid: get_conversation_yield_until(db_session, cid) for cid in ids[:3]}
+    calls = []
+
+    def count(*args):
+        calls.append(1)
+
+    conn = db_session.connection()
+    event.listen(conn, "before_cursor_execute", count)
+    try:
+        assert get_conversation_yield_map(db_session, []) == {}
+        result = get_conversation_yield_map(db_session, ids)
+    finally:
+        event.remove(conn, "before_cursor_execute", count)
+    assert len(calls) == 1
+    assert {cid: result[cid] for cid in ids[:3]} == expected
+    assert result["a:b"] and result[ids[0]] and result["not-set"] is None
 
 
 def test_who_state_and_flexible_human_yield_cooldown(db_session: Session) -> None:
@@ -566,11 +591,24 @@ def test_inbox_api_delta_sync_guided_draft_profile_yield_and_private_reply(
             private_calls: list[tuple[str, str]] = []
             monkeypatch.setattr(
                 "app.connectors.meta_graph.fb_page_private_reply_comment",
-                lambda db, *, comment_id, message, page_ref=None: (
+                lambda db, *, comment_id, message, page_ref, account_id: (
                     private_calls.append((comment_id, message))
                     or {"ok": True, "message_id": "mid_priv_1", "recipient_id": "psid_priv_1"}
                 ),
             )
+            url = f"/api/chat/{conv.id}/human-reply"
+            private = {"csrf_token": csrf, "reply_text": "Riêng tư", "reply_mode": "private_reply"}
+            for target in ("", m1.id):
+                assert client.post(url, headers=headers, data={**private, "private_target_id": target}).status_code == 409
+            private["private_target_id"] = m2.id
+            assert client.post(url, headers=headers, data={**private, "reply_mode": "comment"}).status_code == 400
+            assert client.post(url, headers=headers, data={**private, "reply_text": "x" * 1901}).status_code == 400
+            conv.external_thread_id = "meta_msg:page_api_1:customer"
+            db_session.commit()
+            assert client.post(url, headers=headers, data=private).status_code == 400
+            conv.external_thread_id = "meta_cmt:page_api_1:post_9:cmt_55"
+            db_session.commit()
+            assert not private_calls
             r_priv = client.post(
                 f"/api/chat/{conv.id}/human-reply",
                 headers=headers,
@@ -578,6 +616,7 @@ def test_inbox_api_delta_sync_guided_draft_profile_yield_and_private_reply(
                     "csrf_token": csrf,
                     "reply_text": "Dạ anh nhắn SĐT 0988123456 bên em gửi ship COD toàn quốc, được kiểm tra máy thoải mái trước khi thanh toán ạ!",
                     "reply_mode": "private_reply",
+                    "private_target_id": m2.id,
                     "learn_reply": "true",
                     "draft_instruction": "báo ship cod đồng kiểm",
                 },
@@ -586,6 +625,8 @@ def test_inbox_api_delta_sync_guided_draft_profile_yield_and_private_reply(
             assert r_priv["delivery_status"] == "sent"
             assert r_priv["reply_mode"] == "private_reply"
             assert private_calls and private_calls[0][0] == "ext_m_2"
+            assert client.post(url, headers=headers, data=private).status_code == 409
+            assert len(private_calls) == 1
             assert r_priv["learned"]["learned"] is True
 
             # Verify learned KB entry redacted phone PII!

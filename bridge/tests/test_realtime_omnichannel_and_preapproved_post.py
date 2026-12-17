@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +17,7 @@ import app.api.routes_ops as ops_mod
 import app.api.routes_ui as ui_mod
 import app.api.state as state_mod
 import app.db as db_mod
+from app.core import realtime_bus as bus
 from app.catalog.adapter import CatalogAdapter
 from app.config import settings
 from app.core.engine import (
@@ -308,6 +312,49 @@ def test_pancake_and_zalo_two_way_chatwoot_sync_and_echo_filter(rt_env, monkeypa
         assert dispatched_pancake == [
             ("1263399453516317_cust99", "Dạ CitiLap đang sẵn ThinkPad T14 Gen 2 pin tốt mời anh xem ạ!")
         ]
+
+
+@pytest.mark.parametrize("tabs", [5, 20, 50])
+async def test_idle_sse_does_not_occupy_executor(tabs, monkeypatch):
+    streams = [
+        endpoint(once=False).body_iterator
+        for _ in range(tabs)
+        for endpoint in (ops_mod.inbox_sse_stream_endpoint, ops_mod.unified_realtime_sse_stream_endpoint)
+    ]
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "run_in_executor", lambda *_: pytest.fail("SSE occupied executor"))
+    for stream in streams:
+        assert "connected" in await anext(stream)
+    reads = [asyncio.create_task(anext(s)) for s in streams]
+    await asyncio.sleep(0)
+    producer = threading.Thread(target=bus.publish_inbox_event, kwargs={"conv_id": "fixture"})
+    producer.start()
+    producer.join(timeout=1)
+    messages = await asyncio.wait_for(asyncio.gather(*reads), 2)
+    assert all(json.loads(m.removeprefix("data: "))["conv_id"] == "fixture" for m in messages)
+    for stream in streams:
+        await stream.aclose()
+    assert not bus._SUBSCRIBERS and not bus._REALTIME_SUBSCRIBERS
+
+
+@pytest.mark.parametrize("endpoint,limit", [
+    (ops_mod.inbox_sse_stream_endpoint, 64),
+    (ops_mod.unified_realtime_sse_stream_endpoint, 128),
+])
+async def test_sse_overflow_resync_and_cancel(endpoint, limit):
+    stream = endpoint(once=False).body_iterator
+    await anext(stream)
+    for i in range(limit + 1):
+        bus.publish_inbox_event(conv_id=str(i))
+    assert "resync" in await anext(stream)
+    bus.publish_inbox_event(conv_id="newest")
+    assert "newest" in await anext(stream)
+    waiting = asyncio.create_task(anext(stream))
+    await asyncio.sleep(0)
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    assert not bus._SUBSCRIBERS and not bus._REALTIME_SUBSCRIBERS
 
 
 def test_realtime_state_and_pancake_style_inbox_endpoints(rt_env) -> None:

@@ -295,11 +295,30 @@ await check('Load error on switch clears A stream and AI draft and keeps send di
   assert.equal(h.pending.filter(p => p.url.includes('/human-reply')).length, 0);
 });
 
+await check('Stale takeover response refreshes version without replaying the change', async () => {
+  const h = buildHarness();
+  const load = version => h.findReq('/api/chat/A/messages').resolve(okJson({
+    ok: true, conversation: {id: 'A', handoff_state: 'HUMAN_ACTIVE', handoff_version: version}, messages: [],
+  }));
+  load(3);
+  await h.flushMicrotasks();
+  const click = h.handoffDraft.dispatch('click');
+  const req = h.findReq('/api/chat/A/set-handoff');
+  assert.equal(req.opts.body.get('expected_handoff_version'), '3');
+  req.resolve({ok: false, status: 409, json: async () => ({detail: 'stale'})});
+  await click;
+  load(5);
+  await h.flushMicrotasks();
+  assert(!h.pending.some(p => p.url.includes('set-handoff')));
+  h.handoffDraft.dispatch('click');
+  assert.equal(h.findReq('/api/chat/A/set-handoff').opts.body.get('expected_handoff_version'), '5');
+});
+
 await check('Stale AI suggest, handoff, and CRM extras for A do not overwrite B', async () => {
   const h = buildHarness();
   h.findReq('/api/chat/A/messages').resolve(okJson({
     ok: true,
-    conversation: {id: 'A', customer_name: 'Khach A', handoff_state: 'HUMAN_ACTIVE', ai_draft_text: ''},
+    conversation: {id: 'A', customer_name: 'Khach A', handoff_state: 'HUMAN_ACTIVE', handoff_version: 8, ai_draft_text: ''},
     messages: [{id: 'mA1', sender_origin: 'CUSTOMER', content_text: 'Hi A'}],
   }));
   const crmA = h.findReq('/api/chat/A/crm-extras');
@@ -310,6 +329,7 @@ await check('Stale AI suggest, handoff, and CRM extras for A do not overwrite B'
   const handoffP = h.handoffDraft.dispatch('click');
   const aiReqA = h.findReq('/api/chat/A/ai-suggest');
   const hoReqA = h.findReq('/api/chat/A/set-handoff');
+  assert.equal(hoReqA.opts.body.get('expected_handoff_version'), '8');
 
   // Switch to B and finish loading B cleanly
   h.btnSelectB.onclick();

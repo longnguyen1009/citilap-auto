@@ -324,11 +324,12 @@ def _graph_post(
     as_json: bool = False,
     params: dict[str, Any] | None = None,
     client: httpx.Client | None = None,
+    retry_rate_limit: bool = True,
 ) -> dict[str, Any]:
     url = f"{GRAPH_BASE}/{path.lstrip('/')}"
     own = client is None
     cli = client or httpx.Client(timeout=25.0)
-    max_attempts = 2 if own else 1
+    max_attempts = 2 if own and retry_rate_limit else 1
     try:
         for attempt in range(max_attempts):
             if as_json:
@@ -342,8 +343,10 @@ def _graph_post(
             except Exception:
                 return {
                     "error": {"message": f"HTTP {resp.status_code}: {resp.text[:200]}"},
-                    "_transport_uncertain": resp.status_code >= 500,
+                    "_transport_uncertain": resp.is_success or resp.status_code == 408 or resp.status_code >= 500,
                 }
+            if resp.status_code == 408 or resp.status_code >= 500:
+                return {"error": data.get("error") or {"message": f"HTTP {resp.status_code}"}, "_transport_uncertain": True}
             err_obj = data.get("error") if isinstance(data.get("error"), dict) else None
             err_code = err_obj.get("code") if err_obj else None
             try:
@@ -1241,7 +1244,8 @@ def fb_page_private_reply_comment(
     *,
     comment_id: str,
     message: str,
-    page_ref: str | None = None,
+    page_ref: str,
+    account_id: str,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """
@@ -1250,13 +1254,17 @@ def fb_page_private_reply_comment(
     Meta allows one private reply per comment within 7 days; enforces `STOP_ALL` & `_guard_meta_write`.
     """
     clean_cid = (comment_id or "").strip()
-    clean_msg = (message or "").strip()[:1900]
-    if not clean_cid or not clean_msg:
-        return {"ok": False, "error": "Thiếu comment_id hoặc nội dung nhắn riêng."}
-    inferred_ref = page_ref or (clean_cid.split("_", 1)[0] if "_" in clean_cid else None)
-    conn, creds, err = _resolve_meta_page_conn(db, inferred_ref)
-    if err or conn is None:
-        return {"ok": False, "error": err}
+    clean_msg = (message or "").strip()
+    if not clean_cid or not clean_msg or len(clean_msg) > 1900:
+        return {"ok": False, "error": "Mã bình luận hoặc độ dài tin nhắn riêng không hợp lệ."}
+    conn = db.query(ExternalConnection).filter_by(
+        connector_type="meta_page", external_id=page_ref, account_id=account_id, enabled=True,
+    ).populate_existing().one_or_none()
+    if not conn or not account_id or db.get(Account, account_id, populate_existing=True) is None:
+        return {"ok": False, "error": "Không tìm thấy kết nối đúng Fanpage và tài khoản."}
+    creds = decrypt_credentials_dict(conn.credentials_encrypted)
+    if str(creds.get("page_id") or conn.external_id) != page_ref or not creds.get("page_token"):
+        return {"ok": False, "error": "Thông tin kết nối Fanpage không khớp."}
     blocked = _guard_meta_write(db, conn)
     if blocked:
         return {"ok": False, "error": blocked, "blocked_by_stop_all": blocked == "STOP_ALL_ACTIVE"}
@@ -1270,16 +1278,18 @@ def fb_page_private_reply_comment(
         as_json=True,
         params={"access_token": str(creds.get("page_token") or "")},
         client=client,
+        retry_rate_limit=False,
     )
+    if res.get("_transport_uncertain"):
+        return {"ok": False, "uncertain": True, "error": "Chưa xác nhận được kết quả từ Meta."}
     if res.get("error"):
-        out: dict[str, Any] = {"ok": False, "error": _explain_meta_error(res)}
-        if res.get("_transport_uncertain"):
-            out["uncertain"] = True
-        return out
-    mid = str(res.get("message_id") or "").strip()
+        return {"ok": False, "error": _explain_meta_error(res)}
+    mid = res["message_id"].strip() if isinstance(res.get("message_id"), str) else ""
     recip_id = str(res.get("recipient_id") or "").strip()
-    if mid and recip_id:
-        acc_id = conn.account_id or _ensure_fanpage_account(db, page_id=page_id, page_name=conn.label or page_id).id
+    if not mid:
+        return {"ok": False, "uncertain": True, "error": "Meta chưa xác nhận mã tin nhắn."}
+    if recip_id:
+        acc_id = account_id
         dm_thread = f"meta_msg:{page_id}:{recip_id}"
         dm_conv = (
             db.query(Conversation)

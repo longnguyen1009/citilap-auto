@@ -32,6 +32,7 @@ from app.core.models import (
     ChannelType,
     Conversation,
     ConversationInboxState,
+    ConversationSlaState,
     ConversationInternalNote,
     ConversationTagAssignment,
     CustomerProfile,
@@ -909,7 +910,9 @@ def find_matching_recent_outbound_message(
 
 def _has_inbox_state_table(db: Session) -> bool:
     try:
-        return bool(inspect(db.connection()).has_table(ConversationInboxState.__tablename__))
+        if not db.info.get("has_inbox_state_table"):
+            db.info["has_inbox_state_table"] = inspect(db.connection()).has_table(ConversationInboxState.__tablename__)
+        return bool(db.info["has_inbox_state_table"])
     except Exception:
         return False
 
@@ -1120,17 +1123,53 @@ def get_inbox_states_map(db: Session, conversation_ids: list[str]) -> dict[str, 
         .filter(ConversationInboxState.conversation_id.in_(conversation_ids))
         .all()
     )
-    out: dict[str, dict[str, Any]] = {}
-    for r in rows:
-        out[r.conversation_id] = {
-            "is_unread": bool(r.is_unread),
-            "unread_count": int(r.unread_count or 0),
-            "marked_unread_manually": bool(r.marked_unread_manually),
-            "ai_draft_text": (r.ai_draft_text or "").strip(),
-            "ai_draft_context_version": r.ai_draft_context_version,
-            "ai_draft_updated_at": format_inbox_vn_timestamp(r.ai_draft_updated_at),
-        }
-    return out
+    return {r.conversation_id: _inbox_state(r) for r in rows}
+
+
+def _inbox_state(r: ConversationInboxState) -> dict[str, Any]:
+    return {
+        "is_unread": bool(r.is_unread),
+        "unread_count": int(r.unread_count or 0),
+        "marked_unread_manually": bool(r.marked_unread_manually),
+        "ai_draft_text": (r.ai_draft_text or "").strip(),
+        "ai_draft_context_version": r.ai_draft_context_version,
+        "ai_draft_updated_at": format_inbox_vn_timestamp(r.ai_draft_updated_at),
+    }
+
+
+def inbox_window_metadata(db: Session, ids: list[str]) -> tuple[
+    dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, list[dict[str, str]]]
+]:
+    """Join tags only after paging so multiple tags never displace a conversation."""
+    from app.autosale.response_sla import evaluate_conversation_sla
+
+    states: dict[str, dict[str, Any]] = {}
+    slas: dict[str, dict[str, Any]] = {}
+    tags: dict[str, list[dict[str, str]]] = {}
+    if not ids:
+        return states, slas, tags
+    models: list[type[ConversationInboxState] | type[ConversationSlaState]] = []
+    if _has_inbox_state_table(db):
+        models.append(ConversationInboxState)
+    if inspect(db.connection()).has_table(ConversationSlaState.__tablename__):
+        models.append(ConversationSlaState)
+    rows = db.query(Conversation.id, ConversationTagAssignment, *models).outerjoin(
+        ConversationTagAssignment, ConversationTagAssignment.conversation_id == Conversation.id
+    ).filter(Conversation.id.in_(ids))
+    for model in models:
+        rows = rows.outerjoin(model, model.conversation_id == Conversation.id)
+    now = utcnow()
+    for row in rows:
+        cid, tag = row[0], row[1]
+        state = row._mapping.get(ConversationInboxState)
+        sla = row._mapping.get(ConversationSlaState)
+        if state and cid not in states:
+            states[cid] = _inbox_state(state)
+        if sla and cid not in slas:
+            slas[cid] = evaluate_conversation_sla(sla, now_utc=now)
+        if tag:
+            tags.setdefault(cid, []).append({"key": tag.tag_key, "label": tag.tag_label, "color": tag.tag_color})
+    return states, slas, tags
 
 
 def fold_vietnamese_search_text(text: str | None) -> str:
@@ -1254,22 +1293,10 @@ def fetch_latest_messages_and_counts(
     if not conv_ids:
         return {}, {}
 
-    agg_rows = (
-        db.query(
-            Message.conversation_id,
-            func.count(Message.id),
-        )
-        .filter(Message.conversation_id.in_(conv_ids))
-        .group_by(Message.conversation_id)
-        .all()
-    )
-    msg_count_by_conv: dict[str, int] = {str(cid): int(cnt or 0) for cid, cnt in agg_rows}
-    if not msg_count_by_conv:
-        return {}, {}
-
     latest_subq = (
         db.query(
             Message.conversation_id.label("cid"),
+            func.count().label("total"),
             func.max(Message.created_at).label("max_dt"),
         )
         .filter(Message.conversation_id.in_(conv_ids))
@@ -1277,13 +1304,14 @@ def fetch_latest_messages_and_counts(
         .subquery()
     )
     last_msg_by_conv: dict[str, Message] = {}
-    for m_row in (
-        db.query(Message)
+    msg_count_by_conv: dict[str, int] = {}
+    for m_row, total in (
+        db.query(Message, latest_subq.c.total)
         .join(
             latest_subq,
             and_(
                 Message.conversation_id == latest_subq.c.cid,
-                Message.created_at == latest_subq.c.max_dt,
+                Message.created_at.is_not_distinct_from(latest_subq.c.max_dt),
             ),
         )
         .order_by(Message.created_at.desc(), Message.id.desc())
@@ -1291,18 +1319,7 @@ def fetch_latest_messages_and_counts(
     ):
         if m_row.conversation_id not in last_msg_by_conv:
             last_msg_by_conv[m_row.conversation_id] = m_row
-
-    # Handle edge-case rows whose `created_at` is NULL across all messages
-    missing_cids = [cid for cid in msg_count_by_conv if cid not in last_msg_by_conv]
-    if missing_cids:
-        for m_row in (
-            db.query(Message)
-            .filter(Message.conversation_id.in_(missing_cids))
-            .order_by(Message.id.desc())
-            .all()
-        ):
-            if m_row.conversation_id not in last_msg_by_conv:
-                last_msg_by_conv[m_row.conversation_id] = m_row
+            msg_count_by_conv[m_row.conversation_id] = int(total)
 
     return last_msg_by_conv, msg_count_by_conv
 
@@ -1386,16 +1403,6 @@ def _get_connection_filter_state(db: Session) -> dict[str, Any]:
             disabled_thread_prefixes.extend(_disabled_thread_prefixes_for_connection(ctype_s, ext_s))
 
     disabled_account_ids -= enabled_account_ids
-    paused_connector_acc_ids = {
-        str(row[0])
-        for row in db.query(Account.id)
-        .filter(
-            Account.status == AccountStatus.PAUSED.value,
-            or_(*[Account.id.like(f"{pfx}%") for pfx, _ in _CONNECTOR_ACCOUNT_PREFIXES]),
-        )
-        .all()
-        if row[0]
-    }
     return {
         "types_with_conns": types_with_conns,
         "enabled_account_ids": enabled_account_ids,
@@ -1403,13 +1410,17 @@ def _get_connection_filter_state(db: Session) -> dict[str, Any]:
         "disabled_account_ids": disabled_account_ids,
         "disabled_source_tags": disabled_source_tags,
         "disabled_thread_prefixes": list(dict.fromkeys(disabled_thread_prefixes)),
-        "paused_connector_acc_ids": paused_connector_acc_ids,
     }
 
 
 def _apply_active_connection_filter(db: Session, query: Any) -> Any:
     state = _get_connection_filter_state(db)
-    excluded_acc_ids = set(state["disabled_account_ids"]) | set(state["paused_connector_acc_ids"])
+    paused = select(Account.id).where(
+        Account.status == AccountStatus.PAUSED.value,
+        or_(*[Account.id.like(f"{pfx}%") for pfx, _ in _CONNECTOR_ACCOUNT_PREFIXES]),
+    )
+    query = query.filter(~Conversation.account_id.in_(paused))
+    excluded_acc_ids = state["disabled_account_ids"]
     if excluded_acc_ids:
         query = query.filter(not_(Conversation.account_id.in_(excluded_acc_ids)))
 
@@ -1452,7 +1463,7 @@ def _apply_active_connection_filter(db: Session, query: Any) -> Any:
 def list_active_inbox_accounts(db: Session) -> list[dict[str, str]]:
     """Return active Page / Channel accounts eligible for the Inbox Page/Account filter dropdown."""
     state = _get_connection_filter_state(db)
-    excluded_acc_ids = set(state["disabled_account_ids"]) | set(state["paused_connector_acc_ids"])
+    excluded_acc_ids = state["disabled_account_ids"]
     types_with_conns: set[str] = state["types_with_conns"]
     enabled_by_type: dict[str, set[str]] = state["enabled_account_ids_by_type"]
     enabled_acc_ids: set[str] = state["enabled_account_ids"]
@@ -2415,16 +2426,30 @@ def set_account_yield_minutes(db: Session, account_id: str, yield_minutes: int, 
     return yield_minutes
 
 
+def get_conversation_yield_map(db: Session, conversation_ids: list[str]) -> dict[str, datetime | None]:
+    from app.core.models import SystemFlag
+
+    keys = {cid: _flag_key("yield_until", cid) for cid in conversation_ids if cid}
+    if not keys:
+        return {}
+    values = dict(db.query(SystemFlag.key, SystemFlag.value).filter(SystemFlag.key.in_(keys.values())).all())
+    return {cid: _parse_yield_until(values.get(key)) for cid, key in keys.items()}
+
+
 def get_conversation_yield_until(db: Session, conversation_id: str) -> datetime | None:
     from app.core.models import SystemFlag
 
     if not conversation_id:
         return None
     row = db.get(SystemFlag, _flag_key("yield_until", conversation_id))
-    if row is None or not (row.value or "").strip():
+    return _parse_yield_until(row.value if row else None)
+
+
+def _parse_yield_until(value: str | None) -> datetime | None:
+    if not value:
         return None
     try:
-        parsed = datetime.fromisoformat(row.value.strip().replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
     except ValueError:
         return None
     return normalize_utc_datetime(parsed)
@@ -2797,14 +2822,17 @@ def _sale_context(db: Session, conv: Conversation, since: datetime | None) -> di
 
 
 def build_living_customer_memory(db: Session, conv: Conversation) -> dict[str, Any]:
-    from app.autosale.advisor_memory import boundary
+    from app.autosale.advisor_memory import boundary, format_turn
     from app.autosale.inbox_control import mode_for
     from app.brain.customer_profiles import get_customer_profile_context
 
     marker = boundary(db, conv.id)
-    waiting = bool(marker and not db.query(Message.id).filter(
-        Message.conversation_id == conv.id, Message.account_id == conv.account_id, Message.sender_origin == "CUSTOMER",
-        Message.created_at > marker.created_at).first())
+    customer = db.query(Message).filter_by(
+        conversation_id=conv.id, account_id=conv.account_id, sender_origin=SenderOrigin.CUSTOMER.value,
+    )
+    if marker:
+        customer = customer.filter(Message.created_at > marker.created_at)
+    turns = customer.order_by(Message.created_at.desc(), Message.id.desc()).limit(8).all()
     return {
         "conversation_id": conv.id,
         "channel_type": conv.channel_type,
@@ -2813,9 +2841,10 @@ def build_living_customer_memory(db: Session, conv: Conversation) -> dict[str, A
         "lead_outcome": conv.lead_outcome or "OPEN",
         "order_code": conv.order_code or "",
         "handoff_state": conv.handoff_state,
-        "owner_preferences": marker.note_text if marker else "", "awaiting_new_turn": waiting,
+        "owner_preferences": marker.note_text if marker else "", "awaiting_new_turn": bool(marker and not turns),
         **_sale_context(db, conv, marker.created_at if marker else None),
         "v5_mode": mode_for(db, conv.account_id),
+        "customer_turns": [format_turn(m, "received")[:400] for m in reversed(turns)],
         "living_conversation_context": get_customer_profile_context(
             db, conv.id, since=marker.created_at if marker else None, include_activity=False,
         )[:4200],

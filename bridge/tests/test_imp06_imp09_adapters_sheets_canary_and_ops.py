@@ -546,7 +546,10 @@ def test_imp09_gitignore_init_db_sql_and_backup_restore_script_contract(tmp_path
     assert "Assert-LastExitCode" in ps1_text
     assert "$LASTEXITCODE -ne 0" in ps1_text
     assert "$outFile.tmp" in ps1_text
-    assert "Move-Item -Path $tmpFile -Destination $outFile -Force" in ps1_text
+    assert "Move-Item -LiteralPath $tmpFile -Destination $outFile" in ps1_text
+    assert "Destination $outFile -Force" not in ps1_text
+    assert ps1_text.index("Assert-CompleteDump $RestoreFile") < ps1_text.index("docker stop $container")
+    assert ps1_text.index("Dump drops the restore role") < ps1_text.index("docker stop $container")
     assert "ON_ERROR_STOP=1" in ps1_text
     assert "post-restore-quarantine --set-stop-all --database-url $targetDbUrl" in ps1_text
     assert "docker stop $container" in ps1_text

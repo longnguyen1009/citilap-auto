@@ -62,8 +62,21 @@ class SalesBrainTests(unittest.TestCase):
         self.assertEqual(context("học văn phòng")["shortlist"][0]["sku"], "t14")
         self.assertNotIn("gaming", context("không chơi game")["facts"]["needs"])
 
+    def test_needs_across_turns(self):
+        prior = brain.memory(["làm văn phòng", "chơi game"])
+        facts = brain.memory(["không chơi game nữa", "chỉ cần RAM 16GB", "chị cần SSD 512GB"], prior)
+        self.assertEqual(prior["needs"], ["office", "gaming"])
+        self.assertEqual(facts["needs"], ["office"])
+        self.assertEqual(brain.memory(["chỉ dùng lập trình"], prior)["needs"], ["code"])
+        self.assertEqual(brain.reply_context_error("SSD bao nhiêu?", facts, "unknown"), "REPEATED_QUESTION:ssd")
+        self.assertIsNone(brain.reply_context_error("Không cần đặt cọc.", facts, "browse"))
+        self.assertIsNone(brain.reply_context_error("Ngân sách vẫn là 18 triệu?", {"target": 18000000}, "buy"))
+
     def test_intents(self):
         for text, expected in [
+            ("chỉ tham khảo giá", "browse"), ("mình muốn mua máy này", "close"),
+            ("chưa muốn mua", "pause"), ("không lấy máy này", "pause"),
+            ("nếu muốn mua thì giá bao nhiêu?", "price"), ("giữ giúp anh", "close"),
             ("cho xin địa chỉ", "visit"), ("bên khác rẻ hơn", "price_objection"),
             ("máy zin không", "trust"), ("để mình suy nghĩ", "pause"), ("chốt nhé", "close"),
             ("cho gặp nhân viên", "human"), ("ship COD?", "delivery"), ("bao nhiêu", "price"),

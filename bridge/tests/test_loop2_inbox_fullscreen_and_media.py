@@ -9,13 +9,16 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 import app.api as api_mod
-from app.autosale.inbox_pro import fetch_latest_messages_and_counts
+from app.autosale.inbox_pro import fetch_latest_messages_and_counts, inbox_window_metadata
 from app.config import settings
 from app.core.models import (
     Account,
     AccountStatus,
     ChannelType,
     Conversation,
+    ConversationInboxState,
+    ConversationSlaState,
+    ConversationTagAssignment,
     HandoffState,
     Message,
     MessengerMode,
@@ -140,7 +143,7 @@ def test_fetch_latest_messages_and_counts_handles_multi_and_null_timestamps(
                 external_msg_id="e2",
                 sender_origin=SenderOrigin.HUMAN_CHATWOOT.value,
                 content_text="Tin giua",
-                created_at=now - timedelta(minutes=10),
+                created_at=now - timedelta(minutes=1),  # Same timestamp, smaller id.
             ),
             Message(
                 id="m_s1_new",
@@ -174,6 +177,19 @@ def test_fetch_latest_messages_and_counts_handles_multi_and_null_timestamps(
     assert last_map[c2.id].id == "m_s2_null_1"
     assert count_map.get(c3.id, 0) == 0
     assert c3.id not in last_map
+
+    db_session.add_all([
+        ConversationInboxState(conversation_id=c1.id, is_unread=True, unread_count=2, ai_draft_text=" Nháp "),
+        ConversationSlaState(conversation_id=c1.id, account_id=acc.id, last_response_seconds=42),
+        *(ConversationTagAssignment(id=k, conversation_id=c1.id, tag_key=k, tag_label=k) for k in ("A", "B")),
+    ])
+    db_session.flush()
+    states, slas, tags = inbox_window_metadata(db_session, [c1.id, c3.id])
+    assert states.keys() == slas.keys() == tags.keys() == {c1.id}
+    assert states[c1.id]["unread_count"] == 2
+    assert states[c1.id]["ai_draft_text"] == "Nháp"
+    assert slas[c1.id]["last_response_seconds"] == 42
+    assert sorted(t["key"] for t in tags[c1.id]) == ["A", "B"]
 
 
 def test_inbox_live_pagination_beyond_60_and_ssr_who_parity(

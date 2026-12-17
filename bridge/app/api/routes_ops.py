@@ -8,14 +8,14 @@ import json
 import re
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.ai.client import process_pancake_chat_export_for_kb
@@ -37,6 +37,7 @@ from app.core.engine import (
     record_group_negative_feedback,
     set_account_stop_flag,
     set_stop_all,
+    stop_all_state,
 )
 from app.core.kpi import (
     MessengerAIConsultant,
@@ -58,6 +59,7 @@ from app.core.models import (
     HandoffState,
     Message,
     MessengerMode,
+    OutboundDispatch,
     PublishPlanStatus,
     SenderOrigin,
     SyncState,
@@ -231,13 +233,18 @@ def launch_account_browser_profile_endpoint(
 def toggle_stop_all_endpoint(
     request: Request,
     enabled: bool = Form(...),
+    stop_version: str = Form(""),
     redirect_to: str = Form("/"),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
     db: Session = Depends(get_db),
 ):
     verify_admin_form_csrf(request, csrf_token)
-    set_stop_all(db, enabled=enabled, actor="admin_ui")
+    try:
+        set_stop_all(db, enabled=enabled, actor="admin_ui", expected_version=None if enabled else stop_version)
+    except ValueError:
+        db.rollback()
+        return _redirect_with_flash(redirect_to, "Trạng thái đã đổi. Kiểm tra lại trước khi cho phép gửi.", kind="warn")
     msg = (
         "Đã bật chế độ Tạm dừng toàn hệ thống."
         if enabled
@@ -836,6 +843,8 @@ def resolve_uncertain_task_endpoint(
     request: Request,
     task_id: str,
     resolution: str = Form(...),
+    expected_status: str = Form(...),
+    expected_generation: int = Form(..., ge=0),
     redirect_to: str = Form("/system"),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
@@ -851,8 +860,31 @@ def resolve_uncertain_task_endpoint(
         TaskStatus.CANCELLED_STALE.value,
     ):
         raise HTTPException(status_code=400, detail="Invalid resolution status")
-    task.status = resolution
-    task.completed_at = utcnow()
+    if expected_status not in (TaskStatus.UNCERTAIN.value, TaskStatus.QUARANTINED_RESTORE.value):
+        raise HTTPException(400, "Chỉ đối soát tác vụ chưa rõ kết quả hoặc bị cách ly sau khôi phục.")
+    changed = db.scalar(
+        update(Task)
+        .where(Task.id == task_id, Task.status == expected_status, Task.lease_generation == expected_generation)
+        .values(status=resolution, completed_at=utcnow(), error_message=None)
+        .returning(Task.id)
+    )
+    if not changed:
+        db.rollback()
+        raise HTTPException(409, "Tác vụ đã thay đổi. Tải lại trang để kiểm tra kết quả.")
+    delivery = {
+        TaskStatus.SUCCEEDED.value: "sent",
+        TaskStatus.FAILED.value: "failed",
+        TaskStatus.CANCELLED_STALE.value: "cancelled",
+    }[resolution]
+    for dispatch in db.scalars(select(OutboundDispatch).where(OutboundDispatch.task_id == task_id).with_for_update()):
+        if dispatch.delivery_status not in ("queued", "sending", "uncertain", delivery):
+            db.rollback()
+            raise HTTPException(409, "Kết quả khác với xác nhận đã lưu. Kiểm tra lại trên kênh gốc.")
+        dispatch.delivery_status = delivery
+    db.add(AuditLog(
+        actor="admin_ui", action="RESOLVE_UNCERTAIN", account_id=task.account_id, task_id=task_id,
+        result=resolution, details_json=json.dumps({"previous_status": expected_status, "generation": expected_generation}),
+    ))
     db.commit()
     return _redirect_with_flash(redirect_to, f"Đã đối soát tác vụ {task.id} → {resolution}.", kind="ok")
 
@@ -1970,6 +2002,7 @@ def set_conversation_handoff_state_endpoint(
     request: Request,
     conversation_id: str,
     handoff_state: str = Form(...),
+    expected_handoff_version: int = Form(..., ge=0),
     redirect_to: str = Form("/inbox"),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
@@ -1995,21 +2028,32 @@ def set_conversation_handoff_state_endpoint(
     )
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    conflict = "Quyền trả lời đã thay đổi. Kiểm tra chế độ hiện tại trước khi thao tác lại."
+    if conv.handoff_version != expected_handoff_version:
+        raise HTTPException(409, conflict)
     ai_res: dict[str, Any] = {}
     if handoff_state == HandoffState.HUMAN_ACTIVE.value:
         commit_takeover(db, conversation_id=conv.id, actor="chat_ui_operator")
     else:
         from app.autosale.smart_delay import cancel_inbound_message_batch
 
+        # SQLite ignores FOR UPDATE. Check the displayed version in the write itself.
+        changed = db.scalar(
+            update(Conversation)
+            .where(Conversation.id == conversation_id, Conversation.handoff_version == expected_handoff_version)
+            .values(handoff_state=handoff_state, handoff_version=expected_handoff_version + 1)
+            .returning(Conversation.id)
+        )
+        if not changed:
+            db.rollback()
+            raise HTTPException(409, conflict)
         cancel_inbound_message_batch(db, conversation_id=conv.id)
-        conv.handoff_state = handoff_state
-        conv.handoff_version = (conv.handoff_version or 0) + 1
         db.commit()
         if handoff_state in (HandoffState.AI_DRAFT.value, HandoffState.AI_AUTO.value):
             last_msg = (
                 db.query(Message)
                 .filter(Message.conversation_id == conv.id)
-                .order_by(Message.created_at.desc())
+                .order_by(Message.created_at.desc(), Message.id.desc())
                 .first()
             )
             if last_msg is not None and last_msg.sender_origin == SenderOrigin.CUSTOMER.value:
@@ -2024,12 +2068,15 @@ def set_conversation_handoff_state_endpoint(
                         commit=True,
                     )
                 except Exception as exc:
+                    db.rollback()
                     ai_res = {
                         "ok": False,
                         "action": f"AI_TRIGGER_ERROR:{type(exc).__name__}",
                         "error": f"AI chưa thể tạo gợi ý ({type(exc).__name__}).",
                     }
     db.refresh(conv)
+    if conv.handoff_version != expected_handoff_version + 1:
+        raise HTTPException(409, conflict)
     if "application/json" in (request.headers.get("Accept") or "").lower():
         ai_error = str(ai_res.get("error") or "")
         if not ai_error and ai_res.get("ok") is False and ai_res.get("action"):
@@ -2260,6 +2307,68 @@ def _resolve_conversation_inbox_type(conv: Conversation) -> str:
     return "FANPAGE_NATIVE"
 
 
+def _send_private_comment_reply(
+    db: Session, conv: Conversation, target_id: str, page_id: str, text: str,
+) -> dict[str, Any]:
+    from app.connectors.meta_graph import fb_page_private_reply_comment
+    from app.core.engine import acquire_account_lock, complete_task_dispatch, release_account_lock
+
+    owner = f"private_{uuid.uuid4().hex}"
+    account_id = conv.account_id
+    lock = acquire_account_lock(db, account_id, owner, ttl_seconds=120)
+    if not lock:
+        raise HTTPException(409, "Tài khoản đang bận hoặc đã dừng. Chưa gửi tin riêng.")
+    try:
+        db.refresh(conv)
+        latest = (
+            db.query(Message.id, Message.external_msg_id)
+            .filter_by(account_id=account_id, conversation_id=conv.id, sender_origin=SenderOrigin.CUSTOMER.value)
+            .order_by(Message.created_at.desc(), Message.id.desc()).first()
+        )
+        if (conv.account_id != account_id or conv.channel_type != ChannelType.FANPAGE.value
+                or not (conv.external_thread_id or "").startswith(f"meta_cmt:{page_id}:")
+                or not latest or latest.id != target_id or not latest.external_msg_id):
+            raise HTTPException(409, "Bình luận đã thay đổi. Kiểm tra người nhận rồi chọn lại Nhắn riêng.")
+
+        key = f"meta_private:{account_id}:{latest.external_msg_id}"
+        task = db.query(Task).filter_by(idempotency_key=key).first()
+        if task and task.status != TaskStatus.FAILED.value:
+            raise HTTPException(409, "Bình luận này đã có lần gửi. Kiểm tra Messenger trước khi tiếp tục.")
+        if not task:
+            task = Task(id=owner, account_id=account_id, conversation_id=conv.id,
+                        origin=TaskOrigin.HUMAN.value, type=TaskType.MESSENGER_SEND.value, idempotency_key=key)
+            db.add(task)
+        task.status = TaskStatus.SENDING.value
+        task.sending_started_at = utcnow()
+        task.completed_at = task.error_message = None
+        task.lease_owner = owner
+        task.lease_generation = generation = (task.lease_generation or 0) + 1
+        task.lease_until = lock.lock_until
+        db.commit()
+        try:
+            result = fb_page_private_reply_comment(
+                db, comment_id=latest.external_msg_id, message=text, page_ref=page_id, account_id=account_id,
+            )
+        except Exception:
+            db.rollback()
+            result = {"ok": False, "uncertain": True, "error": "Chưa xác nhận được kết quả từ Meta."}
+        outcome = TaskStatus.SUCCEEDED if result.get("ok") else (
+            TaskStatus.UNCERTAIN if result.get("uncertain") else TaskStatus.FAILED
+        )
+        complete_task_dispatch(
+            db, task.id, outcome, worker_id=owner, task_lease_generation=generation,
+            account_lock_generation=lock.lock_generation, error_message=result.get("error"),
+        )
+        return result
+    finally:
+        db.rollback()
+        # Synchronous HTTP only. No browser context survives this call.
+        release_account_lock(
+            db, account_id, owner, lock.lock_generation,
+            fence_callback=lambda a, w, g: (a, w, g) == (account_id, owner, lock.lock_generation),
+        )
+
+
 @router.post("/api/chat/{conversation_id}/human-reply")
 def send_human_reply_from_chat_ui_endpoint(
     request: Request,
@@ -2268,6 +2377,7 @@ def send_human_reply_from_chat_ui_endpoint(
     media_asset_ids_csv: str = Form(""),
     sender_name: str = Form(""),
     reply_mode: str = Form("default"),
+    private_target_id: str = Form(""),
     learn_reply: bool = Form(False),
     edit_reason: str = Form(""),
     draft_instruction: str = Form(""),
@@ -2323,9 +2433,15 @@ def send_human_reply_from_chat_ui_endpoint(
 
     # Javis OS `private_reply` mode: send 1-on-1 Messenger DM to the author of a Fanpage comment (`meta_cmt:`)
     ext_tid = conv.external_thread_id or ""
-    private_reply = (reply_mode or "").strip().lower() == "private_reply" and ext_tid.startswith("meta_cmt:")
+    mode = reply_mode.strip().lower()
+    private_reply = mode == "private_reply"
+    if mode not in {"default", "comment", "private_reply"} or (private_target_id and not private_reply):
+        raise HTTPException(400, "Chế độ trả lời không hợp lệ.")
+    if private_reply and (conv.channel_type != ChannelType.FANPAGE.value
+                          or not re.fullmatch(r"meta_cmt:[^:\s]+:.+", ext_tid)):
+        raise HTTPException(400, "Chỉ nhắn riêng từ bình luận Fanpage.")
     last_cust = None
-    if learn_reply or private_reply:
+    if learn_reply:
         last_cust = (
             db.query(Message.id, Message.external_msg_id)
             .filter_by(account_id=conv.account_id, conversation_id=conv.id, sender_origin=SenderOrigin.CUSTOMER.value)
@@ -2333,24 +2449,14 @@ def send_human_reply_from_chat_ui_endpoint(
             .first()
         )
     if private_reply:
-        from app.connectors.meta_graph import fb_page_private_reply_comment
-
         if media_ids:
             raise HTTPException(
                 status_code=400,
                 detail="Nhắn riêng từ bình luận Fanpage (Private Reply) của Meta chỉ hỗ trợ tin nhắn chữ lần đầu.",
             )
-        cmt_parts = ext_tid.split(":", 2)
-        page_ref_priv = cmt_parts[1] if len(cmt_parts) >= 2 else conv.account_id.removeprefix("acc_meta_")
-        target_cmt_id = cmt_parts[2] if len(cmt_parts) == 3 else ""
-        if last_cust and last_cust.external_msg_id:
-            target_cmt_id = last_cust.external_msg_id
-        priv_res = fb_page_private_reply_comment(
-            db,
-            comment_id=target_cmt_id,
-            message=(reply_text or "").strip(),
-            page_ref=page_ref_priv,
-        )
+        if len(effective_text) > 1900:
+            raise HTTPException(400, "Tin nhắn riêng tối đa 1.900 ký tự.")
+        priv_res = _send_private_comment_reply(db, conv, private_target_id, ext_tid.split(":", 2)[1], effective_text)
         if not priv_res.get("ok"):
             priv_status = (
                 "blocked"
@@ -2854,15 +2960,13 @@ def list_inbox_conversations_live_endpoint(
         fetch_latest_messages_and_counts,
         find_matched_message_snippets_by_conv,
         format_inbox_vn_timestamp,
-        get_conversation_yield_until,
+        get_conversation_yield_map,
         get_effective_ai_activities_map,
-        get_inbox_states_map,
+        inbox_window_metadata,
         normalize_utc_datetime,
         query_inbox_conversations_window,
         summarize_who_counts,
     )
-    from app.autosale.response_sla import get_sla_map_for_conversations
-    from app.core.models import ConversationTagAssignment
 
     accounts = db.query(Account).all()
     accounts_map = {a.id: (a.name or a.id) for a in accounts}
@@ -2881,18 +2985,8 @@ def list_inbox_conversations_live_endpoint(
     has_more = len(raw_convs) > safe_limit
     convs = raw_convs[:safe_limit]
     conv_ids = [c.id for c in convs]
-    sla_map = get_sla_map_for_conversations(db, conv_ids)
-    inbox_states_map = get_inbox_states_map(db, conv_ids)
-    tags_by_conv: dict[str, list[dict[str, str]]] = {}
-    if conv_ids:
-        for t_row in (
-            db.query(ConversationTagAssignment)
-            .filter(ConversationTagAssignment.conversation_id.in_(conv_ids))
-            .all()
-        ):
-            tags_by_conv.setdefault(t_row.conversation_id, []).append(
-                {"key": t_row.tag_key, "label": t_row.tag_label, "color": t_row.tag_color}
-            )
+    inbox_states_map, sla_map, tags_by_conv = inbox_window_metadata(db, conv_ids)
+    yield_map = get_conversation_yield_map(db, conv_ids)
     last_msg_by_conv, msg_count_by_conv = fetch_latest_messages_and_counts(db, conv_ids)
     ai_activity_map = get_effective_ai_activities_map(db, conv_ids, last_msg_by_conv)
 
@@ -2929,7 +3023,7 @@ def list_inbox_conversations_live_endpoint(
             is_unread=bool(ist.get("is_unread")),
             ai_draft_text=str(ist.get("ai_draft_text") or ""),
             stop_all=stop_all_now,
-            yield_until=get_conversation_yield_until(db, c.id),
+            yield_until=yield_map.get(c.id),
         )
         items.append(
             {
@@ -3000,7 +3094,6 @@ def inbox_sse_stream_endpoint(
 ) -> StreamingResponse:
     """Server-Sent Events (SSE) stream notifying `/inbox` immediately on new messages/webhooks."""
     import asyncio
-    import queue as queue_mod
     from app.core.realtime_bus import (
         get_latest_inbox_seq,
         subscribe_inbox_events,
@@ -3022,10 +3115,12 @@ def inbox_sse_stream_endpoint(
                 return
             while True:
                 try:
-                    evt = await asyncio.to_thread(q.get, True, 15.0)
-                    yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
-                except queue_mod.Empty:
+                    async with asyncio.timeout(15):
+                        evt = await q.receive()
+                except TimeoutError:
                     yield ": keepalive\n\n"
+                else:
+                    yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
         finally:
             unsubscribe_inbox_events(sub_id)
 
@@ -3047,7 +3142,6 @@ def unified_realtime_sse_stream_endpoint(
 ) -> StreamingResponse:
     """Unified SSE stream across sync, leads, publish, inbox, worker, and accounts."""
     import asyncio
-    import queue as queue_mod
     from app.core.realtime_bus import (
         get_latest_inbox_seq,
         subscribe_realtime_events,
@@ -3072,10 +3166,12 @@ def unified_realtime_sse_stream_endpoint(
                 return
             while True:
                 try:
-                    evt = await asyncio.to_thread(q.get, True, 15.0)
-                    yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
-                except queue_mod.Empty:
+                    async with asyncio.timeout(15):
+                        evt = await q.receive()
+                except TimeoutError:
                     yield ": keepalive\n\n"
+                else:
+                    yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
         finally:
             unsubscribe_realtime_events(sub_id)
 
@@ -3123,112 +3219,111 @@ def trigger_7d_sync_endpoint(
 def global_realtime_state_endpoint(
     _auth: str = Depends(require_admin_read),
     db: Session = Depends(get_db),
+    scope: Literal["all", "badges", "overview", "accounts", "system", "ai_hub", "publish"] = "all",
 ) -> dict[str, Any]:
-    """Fast real-time state & per-screen change signatures so every UI screen auto-updates live."""
+    """Return common badges and only the signatures needed by the visible screen."""
     import hashlib
     from sqlalchemy import func
     from app.core.models import AIAgentDecision, ExternalConnection, KBExample, PublishPlan
 
-    stop_all = is_stop_all_enabled(db)
-    w_status = worker_manager.status()
-
-    accounts = db.query(Account).order_by(Account.id).all()
-    personal_cnt = sum(1 for a in accounts if a.channel_type == ChannelType.PERSONAL.value)
-    acc_digest_parts = [
-        f"{a.id}:{a.status}:{int(bool(a.stop_flag))}:{a.group_mode}:{a.messenger_mode}:{a.comments_sent_today}:{a.posts_sent_today}:{a.chatwoot_inbox_id or 0}"
-        for a in accounts
-    ]
-    for a in accounts:
-        if a.channel_type == ChannelType.PERSONAL.value:
-            st = supervisor.get_account_session_state(a.id)
-            acc_digest_parts.append(f"{a.id}:pw:{st.get('login_state')}:{int(bool(st.get('browser_running')))}")
-
-    pending_leads = (
-        db.query(func.count(DiscoveredPost.id))
-        .filter(DiscoveredPost.status == DiscoveredPostStatus.SHADOW_LOGGED.value)
-        .scalar()
-        or 0
-    )
-    total_leads = db.query(func.count(DiscoveredPost.id)).scalar() or 0
-    commented_leads = (
-        db.query(func.count(DiscoveredPost.id))
-        .filter(DiscoveredPost.status == DiscoveredPostStatus.COMMENTED.value)
-        .scalar()
-        or 0
-    )
-    replied_leads = (
-        db.query(func.count(DiscoveredPost.id))
-        .filter(DiscoveredPost.has_customer_reply.is_(True))
-        .scalar()
-        or 0
-    )
-    newest_lead_row = db.query(DiscoveredPost.id, DiscoveredPost.status).order_by(DiscoveredPost.created_at.desc()).first()
-
-    uncertain_cnt = (
-        db.query(func.count(Task.id))
-        .filter(Task.status.in_([TaskStatus.UNCERTAIN.value, TaskStatus.QUARANTINED_RESTORE.value]))
-        .scalar()
-        or 0
-    )
-    tasks_total = db.query(func.count(Task.id)).scalar() or 0
-    tasks_pending = (
-        db.query(func.count(Task.id))
-        .filter(Task.status.in_([TaskStatus.PENDING.value, TaskStatus.LEASED.value, TaskStatus.SENDING.value]))
-        .scalar()
-        or 0
-    )
-    latest_task_row = db.query(Task.id, Task.status).order_by(Task.created_at.desc()).first()
-
-    plans = db.query(PublishPlan.id, PublishPlan.status, PublishPlan.external_post_id, PublishPlan.updated_at).order_by(PublishPlan.created_at.desc()).limit(30).all()
-    plans_digest = "|".join(f"{pid}:{pst}:{ext or ''}:{upd.isoformat() if upd else ''}" for pid, pst, ext, upd in plans)
-
-    convs_cnt = db.query(func.count(Conversation.id)).scalar() or 0
-    waiting_human_cnt = (
-        db.query(func.count(Conversation.id))
-        .filter(Conversation.handoff_state == HandoffState.WAITING_HUMAN.value)
-        .scalar()
-        or 0
-    )
-    msgs_cnt = db.query(func.count(Message.id)).scalar() or 0
-    latest_msg_row = db.query(Message.id).order_by(Message.created_at.desc()).first()
-    latest_msg_id = latest_msg_row[0] if latest_msg_row else ""
-    convs_state_rows = db.query(Conversation.id, Conversation.handoff_state, Conversation.lead_outcome, Conversation.chatwoot_conversation_id).order_by(Conversation.created_at.desc()).limit(30).all()
-    convs_digest = "|".join(f"{cid}:{hs}:{lo or ''}:{cwid or 0}" for cid, hs, lo, cwid in convs_state_rows)
-
-    conns_rows = db.query(ExternalConnection.id, ExternalConnection.status, ExternalConnection.enabled, ExternalConnection.perm_level, ExternalConnection.last_synced_at).all()
-    conns_digest = "|".join(f"{cid}:{cst}:{int(bool(en))}:{pl}:{ls.isoformat() if ls else ''}" for cid, cst, en, pl, ls in conns_rows)
-    kb_cnt = db.query(func.count(KBExample.id)).filter(KBExample.is_approved.is_(True)).scalar() or 0
-    groups_cnt = db.query(func.count(FacebookGroup.id)).scalar() or 0
-
-    ai_decisions_cnt = db.query(func.count(AIAgentDecision.id)).scalar() or 0
-    latest_ai_dec = (
-        db.query(AIAgentDecision.id, AIAgentDecision.status)
-        .order_by(AIAgentDecision.created_at.desc())
-        .first()
-    )
-
     def _sig(raw: str) -> str:
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
-    acc_sig = _sig("|".join(acc_digest_parts) + f"|g:{groups_cnt}|stop:{int(stop_all)}")
-    leads_sig = _sig(
-        f"{total_leads}:{pending_leads}:{commented_leads}:{replied_leads}:{tasks_pending}:{groups_cnt}:"
-        f"{newest_lead_row[0] if newest_lead_row else ''}:{newest_lead_row[1] if newest_lead_row else ''}:"
-        f"{latest_task_row[0] if latest_task_row else ''}:{latest_task_row[1] if latest_task_row else ''}:{acc_sig}"
-    )
-    publish_sig = _sig(f"{plans_digest}|{tasks_pending}|{latest_task_row[1] if latest_task_row else ''}|{acc_sig}")
-    inbox_sig = _sig(f"{convs_cnt}:{waiting_human_cnt}:{msgs_cnt}:{latest_msg_id}:{convs_digest}")
-    connections_sig = _sig(f"{conns_digest}|kb:{kb_cnt}")
-    ai_hub_sig = _sig(
-        f"{ai_decisions_cnt}:{latest_ai_dec[0] if latest_ai_dec else ''}:"
-        f"{latest_ai_dec[1] if latest_ai_dec else ''}:{kb_cnt}:{int(stop_all)}"
-    )
-    system_sig = _sig(f"{tasks_total}:{tasks_pending}:{uncertain_cnt}:{latest_task_row[0] if latest_task_row else ''}:{latest_task_row[1] if latest_task_row else ''}:{int(bool(w_status.get('running')))}:{w_status.get('ticks_completed', 0)}")
-    overview_sig = _sig(f"{acc_sig}|{leads_sig}|{inbox_sig}|{uncertain_cnt}|{ai_hub_sig}")
+    stop_all, stop_version = stop_all_state(db)
+    w_status = worker_manager.status()
+    signatures = {}
+    pending = DiscoveredPost.status == DiscoveredPostStatus.SHADOW_LOGGED.value
+    uncertain = Task.status.in_([TaskStatus.UNCERTAIN.value, TaskStatus.QUARANTINED_RESTORE.value])
+    waiting = Conversation.handoff_state == HandoffState.WAITING_HUMAN.value
+
+    if scope in ("all", "overview", "accounts", "publish"):
+        accounts = db.query(Account).order_by(Account.id).all()
+        personal_cnt = sum(1 for a in accounts if a.channel_type == ChannelType.PERSONAL.value)
+        acc_digest_parts = [
+            f"{a.id}:{a.status}:{int(bool(a.stop_flag))}:{a.group_mode}:{a.messenger_mode}:{a.comments_sent_today}:{a.posts_sent_today}:{a.chatwoot_inbox_id or 0}"
+            for a in accounts
+        ]
+        for a in accounts:
+            if a.channel_type == ChannelType.PERSONAL.value:
+                st = supervisor.get_account_session_state(a.id)
+                acc_digest_parts.append(f"{a.id}:pw:{st.get('login_state')}:{int(bool(st.get('browser_running')))}")
+        groups_cnt = db.query(func.count(FacebookGroup.id)).scalar() or 0
+        acc_sig = _sig("|".join(acc_digest_parts) + f"|g:{groups_cnt}|stop:{int(stop_all)}")
+        signatures["accounts"] = acc_sig
+    else:
+        personal_cnt = db.query(func.count(Account.id)).filter(Account.channel_type == ChannelType.PERSONAL.value).scalar()
+
+    if scope in ("all", "overview", "system", "publish"):
+        tasks_total, tasks_pending, uncertain_cnt = db.query(
+            func.count(Task.id),
+            func.count(Task.id).filter(Task.status.in_([TaskStatus.PENDING.value, TaskStatus.LEASED.value, TaskStatus.SENDING.value])),
+            func.count(Task.id).filter(uncertain),
+        ).one()
+        latest_task_row = db.query(Task.id, Task.status).order_by(Task.created_at.desc(), Task.id.desc()).first()
+        if scope in ("all", "system"):
+            signatures["system"] = _sig(f"{tasks_total}:{tasks_pending}:{uncertain_cnt}:{latest_task_row[0] if latest_task_row else ''}:{latest_task_row[1] if latest_task_row else ''}:{int(bool(w_status.get('running')))}:{w_status.get('ticks_completed', 0)}")
+    else:
+        uncertain_cnt = db.query(func.count(Task.id)).filter(uncertain).scalar()
+
+    if scope in ("all", "overview"):
+        total_leads, pending_leads, commented_leads, replied_leads = db.query(
+            func.count(DiscoveredPost.id), func.count(DiscoveredPost.id).filter(pending),
+            func.count(DiscoveredPost.id).filter(DiscoveredPost.status == DiscoveredPostStatus.COMMENTED.value),
+            func.count(DiscoveredPost.id).filter(DiscoveredPost.has_customer_reply.is_(True)),
+        ).one()
+        newest_lead_row = db.query(DiscoveredPost.id, DiscoveredPost.status).order_by(
+            DiscoveredPost.created_at.desc(), DiscoveredPost.id.desc()
+        ).first()
+        signatures["leads"] = _sig(
+            f"{total_leads}:{pending_leads}:{commented_leads}:{replied_leads}:{tasks_pending}:{groups_cnt}:"
+            f"{newest_lead_row[0] if newest_lead_row else ''}:{newest_lead_row[1] if newest_lead_row else ''}:"
+            f"{latest_task_row[0] if latest_task_row else ''}:{latest_task_row[1] if latest_task_row else ''}:{acc_sig}"
+        )
+
+        convs_cnt, waiting_human_cnt = db.query(
+            func.count(Conversation.id), func.count(Conversation.id).filter(waiting)
+        ).one()
+        msgs_cnt = db.query(func.count(Message.id)).scalar() or 0
+        latest_msg_row = db.query(Message.id).order_by(Message.created_at.desc()).first()
+        latest_msg_id = latest_msg_row[0] if latest_msg_row else ""
+        convs_state_rows = db.query(Conversation.id, Conversation.handoff_state, Conversation.lead_outcome, Conversation.chatwoot_conversation_id).order_by(Conversation.created_at.desc()).limit(30).all()
+        convs_digest = "|".join(f"{cid}:{hs}:{lo or ''}:{cwid or 0}" for cid, hs, lo, cwid in convs_state_rows)
+        signatures["inbox"] = _sig(f"{convs_cnt}:{waiting_human_cnt}:{msgs_cnt}:{latest_msg_id}:{convs_digest}")
+    else:
+        pending_leads = db.query(func.count(DiscoveredPost.id)).filter(pending).scalar()
+        waiting_human_cnt = db.query(func.count(Conversation.id)).filter(waiting).scalar()
+
+    if scope in ("all", "publish"):
+        plans = db.query(PublishPlan.id, PublishPlan.status, PublishPlan.external_post_id, PublishPlan.updated_at).order_by(PublishPlan.created_at.desc()).limit(30).all()
+        plans_digest = "|".join(f"{pid}:{pst}:{ext or ''}:{upd.isoformat() if upd else ''}" for pid, pst, ext, upd in plans)
+        signatures["publish"] = _sig(f"{plans_digest}|{tasks_pending}|{latest_task_row[1] if latest_task_row else ''}|{acc_sig}")
+
+    if scope in ("all", "overview", "ai_hub"):
+        kb_cnt = db.query(func.count(KBExample.id)).filter(KBExample.is_approved.is_(True)).scalar() or 0
+        ai_decisions_cnt = db.query(func.count(AIAgentDecision.id)).scalar() or 0
+        latest_ai_dec = (
+            db.query(AIAgentDecision.id, AIAgentDecision.status)
+            .order_by(AIAgentDecision.created_at.desc())
+            .first()
+        )
+        signatures["ai_hub"] = _sig(
+            f"{ai_decisions_cnt}:{latest_ai_dec[0] if latest_ai_dec else ''}:"
+            f"{latest_ai_dec[1] if latest_ai_dec else ''}:{kb_cnt}:{int(stop_all)}"
+        )
+
+    if scope == "all":
+        conns_rows = db.query(ExternalConnection.id, ExternalConnection.status, ExternalConnection.enabled, ExternalConnection.perm_level, ExternalConnection.last_synced_at).all()
+        conns_digest = "|".join(f"{cid}:{cst}:{int(bool(en))}:{pl}:{ls.isoformat() if ls else ''}" for cid, cst, en, pl, ls in conns_rows)
+        signatures["connections"] = _sig(f"{conns_digest}|kb:{kb_cnt}")
+    if scope in ("all", "overview"):
+        signatures["overview"] = _sig(
+            f"{acc_sig}|{signatures['leads']}|{signatures['inbox']}|{uncertain_cnt}|{signatures['ai_hub']}"
+        )
 
     return {
         "ok": True,
         "stop_all": stop_all,
+        "stop_version": stop_version,
         "worker": {
             "running": bool(w_status.get("running")),
             "interval_seconds": w_status.get("interval_seconds", 30),
@@ -3242,16 +3337,7 @@ def global_realtime_state_endpoint(
             "nav_accounts_count": int(personal_cnt),
             "waiting_human_count": int(waiting_human_cnt),
         },
-        "signatures": {
-            "overview": overview_sig,
-            "accounts": acc_sig,
-            "leads": leads_sig,
-            "publish": publish_sig,
-            "inbox": inbox_sig,
-            "connections": connections_sig,
-            "ai_hub": ai_hub_sig,
-            "system": system_sig,
-        },
+        "signatures": signatures if scope == "all" else {k: v for k, v in signatures.items() if k == scope},
     }
 
 
@@ -4636,6 +4722,15 @@ def get_conversation_messages_endpoint(
     conv_acc_inactive_reason = _resolve_account_inactive_reason(conv_acc_obj)
 
     msg_delivery_map: dict[str, tuple[str, str | None]] = {}
+    unresolved_send = db.scalar(
+        select(Task.id)
+        .where(
+            Task.conversation_id == conv.id,
+            Task.type == TaskType.MESSENGER_SEND.value,
+            Task.status.in_([TaskStatus.SENDING.value, TaskStatus.UNCERTAIN.value, TaskStatus.QUARANTINED_RESTORE.value]),
+        )
+        .limit(1)
+    )
     conv_tasks = (
         db.query(Task)
         .filter(Task.conversation_id == conv.id)
@@ -4712,6 +4807,8 @@ def get_conversation_messages_endpoint(
             "account_id": conv.account_id,
             "account_name": conv_acc_name,
             "handoff_state": conv.handoff_state,
+            "handoff_version": conv.handoff_version,
+            "has_unresolved_send": unresolved_send is not None,
             "context_version": int(conv.context_version or 0),
             "source_tag": conv.source_tag,
             "lead_outcome": conv.lead_outcome,
@@ -5037,14 +5134,23 @@ def cancel_pending_task_endpoint(
     task = db.get(Task, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
-    if task.status not in (TaskStatus.PENDING.value, TaskStatus.LEASED.value):
+    cancelled = db.scalar(
+        update(Task)
+        .where(Task.id == task_id, Task.status.in_([TaskStatus.PENDING.value, TaskStatus.LEASED.value]))
+        .values(status=TaskStatus.CANCELLED_STALE.value, completed_at=utcnow(), error_message="CANCELLED_BY_ADMIN_UI")
+        .returning(Task.id)
+    )
+    if not cancelled:
+        db.rollback()
         err = f"Chỉ có thể hủy tác vụ đang PENDING/LEASED (hiện tại: {task.status})."
         if "application/json" in (request.headers.get("Accept") or ""):
             raise HTTPException(status_code=409, detail=err)
         return _redirect_with_flash(redirect_to, err, kind="warn")
-    task.status = TaskStatus.CANCELLED_STALE.value
-    task.completed_at = utcnow()
-    task.error_message = "CANCELLED_BY_ADMIN_UI"
+    db.execute(
+        update(OutboundDispatch)
+        .where(OutboundDispatch.task_id == task_id, OutboundDispatch.delivery_status == "queued")
+        .values(delivery_status="cancelled")
+    )
     db.commit()
     if "application/json" in (request.headers.get("Accept") or ""):
         return {"ok": True, "task_id": task.id, "status": task.status}

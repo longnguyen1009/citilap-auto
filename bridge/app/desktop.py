@@ -9,7 +9,6 @@ import socket
 import sys
 import threading
 import time
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -25,32 +24,20 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 ICON_PATH = REPO_ROOT / "assets" / "citilap_studio.ico"
 
 
-def find_available_port(preferred: int = 8080, host: str = "127.0.0.1") -> int:
-    """Return `preferred` if bindable on localhost, otherwise an OS-assigned free port."""
-    for candidate in (preferred, 0):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                sock.bind((host, candidate))
-                return int(sock.getsockname()[1])
-            except OSError:
-                if candidate == 0:
-                    raise
-    return preferred
-
-
-def wait_for_server_ready(base_url: str, timeout_seconds: float = 20.0) -> bool:
-    """Poll `/health` until the embedded FastAPI server is ready to serve the desktop window."""
-    deadline = time.monotonic() + timeout_seconds
-    health_url = f"{base_url.rstrip('/')}/health"
-    while time.monotonic() < deadline:
+def bind_desktop_socket(preferred: int = 8080) -> socket.socket:
+    """Keep ownership until Uvicorn takes over, including when another app owns 8080."""
+    sock = socket.socket()
+    try:
+        if sys.platform == "win32":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         try:
-            with urllib.request.urlopen(health_url, timeout=1.5) as resp:
-                if resp.status == 200:
-                    return True
-        except Exception:
-            time.sleep(0.15)
-    return False
+            sock.bind(("127.0.0.1", preferred))
+        except OSError:
+            sock.bind(("127.0.0.1", 0))
+        return sock
+    except Exception:
+        sock.close()
+        raise
 
 
 def _apply_windows_dark_titlebar_and_icon(window_title: str, icon_path: Path) -> None:
@@ -122,8 +109,8 @@ def run_desktop_app() -> None:
 
     import webview  # type: ignore[import-untyped]
 
-    host = "127.0.0.1"
-    port = find_available_port(preferred=8080, host=host)
+    listener = bind_desktop_socket()
+    host, port = listener.getsockname()
     base_url = f"http://{host}:{port}"
 
     launch_token = secrets.token_urlsafe(32)
@@ -135,16 +122,24 @@ def run_desktop_app() -> None:
         port=port,
         log_config=None,
         access_log=False,
+        proxy_headers=False,
     )
     server = uvicorn.Server(uvi_config)
     server_thread = threading.Thread(
         target=server.run,
+        kwargs={"sockets": [listener]},
         name="citilap-studio-backend",
         daemon=True,
     )
     server_thread.start()
 
-    if not wait_for_server_ready(base_url, timeout_seconds=25.0):
+    deadline = time.monotonic() + 25
+    while not server.started and server_thread.is_alive() and time.monotonic() < deadline:
+        server_thread.join(timeout=0.1)
+    if not server.started or not server_thread.is_alive():
+        set_desktop_launch_token(None)
+        server.should_exit = True
+        listener.close()
         raise RuntimeError(f"CitiLap Auto backend did not become ready on {base_url}")
 
     window_title = "Trang chủ · CitiLap Auto"
@@ -176,15 +171,13 @@ def run_desktop_app() -> None:
     window.events.shown += _on_shown
     window.events.closed += _on_closed
 
-    webview.start(gui="edgechromium", debug=False)
-
-    # Ensure clean shutdown if main loop exits
     try:
-        worker_manager.stop()
-    except Exception:
-        pass
-    server.should_exit = True
-    server_thread.join(timeout=3.0)
+        webview.start(gui="edgechromium", debug=False)
+    finally:
+        set_desktop_launch_token(None)
+        _on_closed()
+        server_thread.join(timeout=3.0)
+        listener.close()
 
 
 if __name__ == "__main__":

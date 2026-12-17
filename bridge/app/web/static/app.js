@@ -1826,7 +1826,7 @@
         const detail = ev && ev.detail ? ev.detail : {};
         if (detail.topic === "worker") {
           pollLiveFeed();
-        } else if (detail.topic === "leads") {
+        } else if (detail.topic === "leads" || detail.type === "resync") {
           pollLiveFeed();
           const pid = detail.data && detail.data.post_id ? String(detail.data.post_id) : "";
           refreshLeadsListInPlace(pid);
@@ -2799,6 +2799,7 @@
   if (pkRoot) {
     const pkCsrf = pkRoot.getAttribute("data-csrf") || "";
     const pkConvList = $("#pk-conv-list");
+    const outsideFilter = $("#pk-outside-filter");
     const pkNameEl = $("#pk-active-name");
     const pkChannelEl = $("#pk-active-channel");
     const pkHandoffEl = $("#pk-active-handoff");
@@ -2869,6 +2870,7 @@
     const pkTotalConvCountEl = $("#pk-total-conv-count");
     const pkConvSearch = $("#pk-conv-search");
     const handoffBtns = $$("[data-pk-set-handoff]");
+    const unresolvedSend = $("#pk-unresolved-send");
 
     if (pkOperatorNameInp) {
       try {
@@ -2904,12 +2906,14 @@
     let aiSuggestGen = 0;
     let aiSuggestInFlightConv = "";
     let handoffReqGen = 0;
+    let displayedHandoffVersion = null;
     let crmExtrasGen = 0;
     let slashQueryGen = 0;
     let isSavingNote = false;
     let currentDraftInstruction = "";
     let currentOriginalDraftText = "";
     let commentReplyMode = "comment";
+    let privateTargetId = "";
     let loadedCustProfileVersion = null;
     let isUploadingQuickMedia = false;
     let lightboxItems = [];
@@ -3021,10 +3025,42 @@
       pkReplyInput.dispatchEvent(new Event("input", { bubbles: true }));
       pkReplyInput.focus();
     });
+    const backList = $("#pk-back-list");
+    const backChat = $("#pk-back-chat");
+    const compactInbox = backList && window.matchMedia?.("(max-width: 760px)");
+    const inMobileList = () => compactInbox?.matches && pkRoot.dataset.mobileView === "list";
+    const mobileView = (view) => {
+      if (!compactInbox?.matches) return;
+      pkRoot.dataset.mobileView = view;
+      if (view === "list") {
+        const row = findConvRow(selectedConvId);
+        (row?.querySelector("[data-select-conv]") || pkConvSearch)?.focus({ preventScroll: true });
+      } else if (view === "chat") {
+        backList.focus({ preventScroll: true });
+      } else {
+        backChat.focus({ preventScroll: true });
+      }
+    };
+    if (compactInbox) {
+      pkRoot.dataset.mobileView = pkRoot.getAttribute("data-focus-conv") ? "chat" : "list";
+      backList.addEventListener("click", () => mobileView("list"));
+      backChat.addEventListener("click", () => mobileView("chat"));
+      const desktopHint = pkReplyInput.placeholder;
+      const syncMobileControls = () => {
+        pkReplyInput.placeholder = compactInbox.matches ? "Nhập tin nhắn hoặc gõ / để chọn mẫu…" : desktopHint;
+        if (compactInbox.matches) pkToggleCrmBtn.removeAttribute("aria-pressed");
+        else pkToggleCrmBtn.setAttribute("aria-pressed", String(!pkRoot.classList.contains("is-crm-collapsed")));
+      };
+      syncMobileControls();
+      compactInbox.addEventListener("change", () => {
+        syncMobileControls();
+        if (compactInbox.matches) pkRoot.dataset.mobileView = selectedConvId ? "chat" : "list";
+      });
+    }
     const applyCrmCollapsedState = (collapsed) => {
       pkRoot.classList.toggle("is-crm-collapsed", Boolean(collapsed));
       if (pkToggleCrmBtn) {
-        pkToggleCrmBtn.setAttribute("aria-pressed", collapsed ? "false" : "true");
+        if (!compactInbox?.matches) pkToggleCrmBtn.setAttribute("aria-pressed", collapsed ? "false" : "true");
         pkToggleCrmBtn.textContent = collapsed ? "◫ Mở Hồ sơ" : "◫ Hồ sơ";
       }
     };
@@ -3035,6 +3071,7 @@
         }
       } catch (_) {}
       pkToggleCrmBtn.addEventListener("click", () => {
+        if (compactInbox?.matches) return mobileView("profile");
         const nextCollapsed = !pkRoot.classList.contains("is-crm-collapsed");
         applyCrmCollapsedState(nextCollapsed);
         try {
@@ -3080,14 +3117,17 @@
         if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing || document.querySelector("dialog[open]")) return;
         if (/^[1-5]$/.test(ev.key)) {
           ev.preventDefault();
-          applyCrmCollapsedState(false);
+          if (compactInbox?.matches) mobileView("profile");
+          else applyCrmCollapsedState(false);
           selectTool(tabs[Number(ev.key) - 1]);
           workTabs.scrollIntoView({block:"nearest"});
         } else if (ev.key.toLowerCase() === "k") {
           ev.preventDefault();
+          mobileView("list");
           pkConvSearch?.focus();
         } else if (ev.key.toLowerCase() === "r") {
           ev.preventDefault();
+          if (selectedConvId) mobileView("chat");
           pkReplyInput?.focus();
         }
       });
@@ -3278,14 +3318,28 @@
       if (!pkCommentModeBar) return;
       if (!selectedConvId || !isFanpageComment) {
         pkCommentModeBar.hidden = true;
-        commentReplyMode = "comment";
-        if (pkSendBtn) pkSendBtn.textContent = "Gửi ngay";
+        if (pkSendBtn) pkSendBtn.textContent = commentReplyMode === "private_reply" ? "Nhắn riêng 1-1" : "Gửi ngay";
         return;
       }
       pkCommentModeBar.hidden = false;
+      // Older saved drafts did not record whether the reply was public or private.
+      const draft = convDrafts.get(selectedConvId);
+      if (draft && draft.privateTargetId === undefined) {
+        commentReplyMode = "private_reply";
+        privateTargetId = draft.privateTargetId = "";
+      }
+      const preview = $("#pk-private-target");
+      if (preview) {
+        const latest = loadedMessages.findLast(m => m.sender_origin === "CUSTOMER");
+        preview.hidden = commentReplyMode !== "private_reply";
+        preview.textContent = privateTargetId && latest?.id === privateTargetId
+          ? "Nhắn riêng cho tác giả bình luận “" + String(latest.content_text || "").slice(0, 90) + "”"
+          : "Kiểm tra bình luận mới nhất rồi chọn lại cách trả lời.";
+      }
       for (const b of pkCommentModeBtns) {
         const m = b.getAttribute("data-pk-reply-mode") || "comment";
         b.classList.toggle("is-active", m === commentReplyMode);
+        b.setAttribute("aria-pressed", String(m === commentReplyMode));
       }
       if (pkSendBtn) {
         pkSendBtn.textContent = commentReplyMode === "private_reply" ? "Nhắn riêng 1-1" : "Gửi ngay";
@@ -3295,6 +3349,9 @@
     for (const mb of pkCommentModeBtns) {
       mb.addEventListener("click", () => {
         commentReplyMode = mb.getAttribute("data-pk-reply-mode") || "comment";
+        privateTargetId = commentReplyMode === "private_reply"
+          ? loadedMessages.findLast(m => m.sender_origin === "CUSTOMER")?.id || "" : "";
+        saveCurrentDraft(selectedConvId);
         syncCommentModeBarUi(true);
       });
     }
@@ -3457,10 +3514,11 @@
       WAITING_HUMAN: { label: "Cần Sale!", cls: "badge badge-danger" },
     };
 
-    const syncHandoffButtonsUi = (state) => {
+    const syncHandoffButtonsUi = (state, version = null) => {
+      displayedHandoffVersion = Number.isSafeInteger(version) && version >= 0 ? version : null;
       for (const b of handoffBtns) {
         const target = b.getAttribute("data-pk-set-handoff") || "";
-        b.disabled = !selectedConvId;
+        b.disabled = !selectedConvId || displayedHandoffVersion === null;
         const isMatch = Boolean(selectedConvId) && target === state;
         b.classList.toggle("btn-primary", isMatch);
         b.classList.toggle("is-active", isMatch);
@@ -3791,6 +3849,7 @@
         });
         if (myGen !== loadingConvGen || convId !== selectedConvId) return;
         if (!res.ok) {
+          if ([401, 403, 404].includes(res.status)) loadedConvId = "";
           if (loadedConvId !== convId) {
             clearAiDraftBanner();
             renderStreamStatusMessage("Không thể tải tin nhắn hội thoại này. Vui lòng thử lại.", {
@@ -3845,7 +3904,8 @@
           }
         }
         if (pkNameEl) pkNameEl.textContent = c.customer_name || convId;
-        syncHandoffButtonsUi(c.handoff_state || "");
+        syncHandoffButtonsUi(c.handoff_state || "", c.handoff_version);
+        if (unresolvedSend) unresolvedSend.hidden = !c.has_unresolved_send;
         syncWhoStatusUi(c);
         syncYieldSelectUi(c.yield_minutes);
         syncCommentModeBarUi(Boolean(c.is_fanpage_comment));
@@ -3865,7 +3925,7 @@
         if (pendingAutoMarkReadConvId === convId) {
           pendingAutoMarkReadConvId = "";
         }
-        if (shouldMarkRead && convId === selectedConvId) {
+        if (shouldMarkRead && convId === selectedConvId && !inMobileList()) {
           const row = findConvRow(convId);
           const rowUnread = Boolean(
             row && (row.classList.contains("is-unread") || row.getAttribute("data-conv-unread") === "1")
@@ -4052,7 +4112,7 @@
           }
         }
         if (!text && mediaOut.length === 0) continue;
-        draftsObj[cid] = { text, media: mediaOut };
+        draftsObj[cid] = { text, media: mediaOut, privateTargetId: draft.privateTargetId };
       }
       return { v: 1, drafts: draftsObj };
     };
@@ -4146,7 +4206,7 @@
           }
         }
         if (!text && mediaPairs.length === 0) continue;
-        convDrafts.set(cleanCid, { text, media: mediaPairs });
+        convDrafts.set(cleanCid, { text, media: mediaPairs, privateTargetId: entry.privateTargetId });
         loadedCount += 1;
       }
     };
@@ -4161,7 +4221,8 @@
         convDrafts.delete(convId);
       } else {
         convDrafts.delete(convId);
-        convDrafts.set(convId, { text, media });
+        const target = commentReplyMode === "private_reply" ? privateTargetId : null;
+        convDrafts.set(convId, { text, media, privateTargetId: target });
         while (convDrafts.size > MAX_PERSISTED_DRAFTS) {
           const oldestKey = convDrafts.keys().next().value;
           if (oldestKey === undefined) break;
@@ -4184,7 +4245,7 @@
         convDrafts.delete(convId);
       } else {
         convDrafts.delete(convId);
-        convDrafts.set(convId, { text: nextText, media: nextMedia });
+        convDrafts.set(convId, { ...saved, text: nextText, media: nextMedia });
       }
       persistDraftsToStorage();
     };
@@ -4236,6 +4297,8 @@
 
     const restoreDraftForConv = (convId) => {
       const saved = convId ? convDrafts.get(convId) : null;
+      commentReplyMode = saved?.privateTargetId != null ? "private_reply" : "comment";
+      privateTargetId = typeof saved?.privateTargetId === "string" ? saved.privateTargetId : "";
       if (pkReplyInput) {
         pkReplyInput.value = saved ? saved.text : "";
       }
@@ -4327,6 +4390,8 @@
 
     const activateConvItem = (convId, { autoMarkRead = true } = {}) => {
       if (!convId) return;
+      if (autoMarkRead) mobileView("chat");
+      if (outsideFilter) outsideFilter.hidden = true;
       const prevConvId = selectedConvId;
       const isSwitching = prevConvId !== convId;
       if (isSwitching && prevConvId) {
@@ -4357,8 +4422,9 @@
         aiSuggestGen += 1;
         aiSuggestInFlightConv = "";
         handoffReqGen += 1;
+        displayedHandoffVersion = null;
+        if (unresolvedSend) unresolvedSend.hidden = true;
         slashQueryGen += 1;
-        commentReplyMode = "comment";
         clearAiDraftBanner();
         syncWhoStatusUi(null);
         renderStreamStatusMessage("Đang tải tin nhắn...");
@@ -5162,6 +5228,10 @@
       const targetConvId = selectedConvId;
       if (!targetConvId || !isConvReadyForSend(targetConvId)) return;
       if (sendingConvIds.has(targetConvId)) return;
+      if (replyMode === "private_reply" && !privateTargetId) {
+        showToast("Chọn lại Nhắn riêng trên bình luận cần trả lời.");
+        return;
+      }
       const rawText = overrideText !== null ? String(overrideText) : (pkReplyInput ? pkReplyInput.value : "");
       const text = rawText.trim();
       const mediaCsv = overrideText === null && pkMediaHidden ? pkMediaHidden.value.trim() : "";
@@ -5174,6 +5244,7 @@
       fd.set("reply_text", text);
       fd.set("media_asset_ids_csv", mediaCsv);
       fd.set("reply_mode", replyMode || "comment");
+      if (replyMode === "private_reply") fd.set("private_target_id", privateTargetId);
       if (learnReply) fd.set("learn_reply", "true");
       if (learnReply && reason) fd.set("edit_reason", reason);
       if (draftInstruction) fd.set("draft_instruction", draftInstruction);
@@ -5290,15 +5361,6 @@
       });
     }
 
-    if (pkSendBtn) {
-      pkSendBtn.addEventListener("click", (e) => {
-        if (commentReplyMode === "private_reply") {
-          e.preventDefault();
-          submitExtendedHumanReply({ replyMode: "private_reply", clearComposerOnSuccess: true });
-        }
-      });
-    }
-
     if (pkReplyInput && pkReplyForm) {
       pkReplyInput.addEventListener("paste", (e) => {
         const cd = e.clipboardData;
@@ -5395,16 +5457,15 @@
           if (safeEnter?.checked && !e.ctrlKey && !e.metaKey) return;
           e.preventDefault();
           if (e.repeat) return;
-          if (commentReplyMode === "private_reply") {
-            submitExtendedHumanReply({ replyMode: "private_reply", clearComposerOnSuccess: true });
-            return;
-          }
           pkReplyForm.requestSubmit();
         }
       });
 
       pkReplyForm.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (commentReplyMode === "private_reply") {
+          return submitExtendedHumanReply({ replyMode: "private_reply", clearComposerOnSuccess: true });
+        }
         const targetConvId = selectedConvId;
         if (!targetConvId || !pkReplyInput) return;
         if (!isConvReadyForSend(targetConvId)) return;
@@ -5792,13 +5853,14 @@
     for (const hBtn of handoffBtns) {
       hBtn.addEventListener("click", async () => {
         const targetConvId = selectedConvId;
-        if (!targetConvId) return;
+        if (!isConvReadyForSend(targetConvId) || displayedHandoffVersion === null) return;
         const nextState = hBtn.getAttribute("data-pk-set-handoff") || "HUMAN_ACTIVE";
         handoffReqGen += 1;
         const myGen = handoffReqGen;
         const fd = new FormData();
         fd.set("csrf_token", pkCsrf);
         fd.set("handoff_state", nextState);
+        fd.set("expected_handoff_version", String(displayedHandoffVersion));
         try {
           const res = await fetch(`/api/chat/${encodeURIComponent(targetConvId)}/set-handoff`, {
             method: "POST",
@@ -5815,8 +5877,13 @@
           }
           if (myGen !== handoffReqGen || targetConvId !== selectedConvId) return;
           if (data && data.conversation_id && data.conversation_id !== selectedConvId) return;
+          if (res.status === 409 || (res.ok && data?.ok && data.handoff_version < displayedHandoffVersion)) {
+            showToast("Quyền trả lời đã thay đổi. Đang tải lại chế độ hiện tại.");
+            loadSelectedConversation(targetConvId, false, { incremental: true });
+            return;
+          }
           if (res && res.ok && data && data.ok) {
-            syncHandoffButtonsUi(data.handoff_state);
+            syncHandoffButtonsUi(data.handoff_state, data.handoff_version);
             if (data.ai_draft_text) {
               renderAiDraftBanner(targetConvId, data.ai_draft_text, { forceEditor: true });
               showToast("Đã chuyển sang AI nháp & tự động soạn sẵn gợi ý trả lời!");
@@ -6193,13 +6260,12 @@
                   }
                 }
               }
-              if (validItems.length > 0 && (!selectedConvId || ((filterChangedPendingReselect || !inboxHasMoreConvs) && !keepIds.has(selectedConvId)))) {
-                filterChangedPendingReselect = false;
+              if (validItems.length > 0 && (!selectedConvId || (filterChangedPendingReselect && !keepIds.has(selectedConvId)))) {
                 activateConvItem(validItems[0].id, { autoMarkRead: false });
                 loadCrmExtrasForConv(validItems[0].id);
-              } else {
-                filterChangedPendingReselect = false;
               }
+              filterChangedPendingReselect = false;
+              if (outsideFilter) outsideFilter.hidden = !selectedConvId || inboxHasMoreConvs || keepIds.has(selectedConvId);
             }
           }
         }
@@ -6446,12 +6512,16 @@
       document.addEventListener("visibilitychange", () => { if (!document.hidden) loadStockAlerts(); });
     }
     setInterval(() => {
-      if (selectedConvId && !document.hidden) {
+      if (selectedConvId && !document.hidden && !inMobileList()) {
         sendPresenceHeartbeat(false);
       }
     }, 10000);
+    let streamOnline = false;
+    let fallbackTicks = 0;
     setInterval(() => {
-      if (!document.hidden) pollInboxRealtime();
+      if (document.hidden || (streamOnline && ++fallbackTicks < 4)) return;
+      fallbackTicks = 0;
+      return pollInboxRealtime();
     }, 2500);
 
     if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
@@ -6460,31 +6530,35 @@
       });
     }
 
-    // Server-Sent Events (SSE) push stream for real-time updates (<50ms parallel fetch)
+    // Keep a periodic snapshot even with SSE, and resume frequent polling on disconnect.
     if (typeof EventSource === "function") {
       try {
         let ssePollTimer = null;
         let ssePendingSameConv = false;
-        let sseConnectedOnce = false;
         const inboxSse = new EventSource("/api/inbox/stream");
-        inboxSse.addEventListener("open", () => {
-          if (sseConnectedOnce) pollInboxRealtime();
-          sseConnectedOnce = true;
-        });
+        inboxSse.addEventListener("error", () => { streamOnline = false; });
         inboxSse.addEventListener("message", (ev) => {
           let payload = null;
           try {
             payload = JSON.parse(ev.data || "{}");
-            if (payload && payload.type === "connected") return;
+            if (payload && payload.type === "connected") {
+              streamOnline = true;
+              fallbackTicks = 0;
+              if (!document.hidden) pollInboxRealtime();
+              return;
+            }
           } catch (_) {}
+          if (document.hidden) return;
           const evtCid = payload && payload.conv_id ? String(payload.conv_id) : "";
           if (!evtCid || (selectedConvId && evtCid === selectedConvId)) {
             ssePendingSameConv = true;
           }
+          if (ssePollTimer !== null) return;
           const runSseRefresh = () => {
             ssePollTimer = null;
             const refreshActive = ssePendingSameConv;
             ssePendingSameConv = false;
+            if (document.hidden) return;
             if (refreshActive && selectedConvId && !isLoadingConv) {
               pollInboxRealtime({ skipActiveConvReload: true });
               loadSelectedConversation(selectedConvId, false, {
@@ -6496,7 +6570,6 @@
             }
           };
           if (typeof setTimeout === "function") {
-            if (ssePollTimer && typeof clearTimeout === "function") clearTimeout(ssePollTimer);
             ssePollTimer = setTimeout(runSseRefresh, 40);
           } else {
             runSseRefresh();
@@ -6541,14 +6614,18 @@
     globalSyncPill.title = `Lịch sử 7 ngày: ${convs} hội thoại · ${msgs} tin nhắn (bấm để đồng bộ lại ngay)`;
   };
 
-  if (globalSyncPill) {
+  const refreshSyncStatus = () => {
+    if (!globalSyncPill) return;
     fetch("/api/sync/status", { headers: { Accept: "application/json" }, cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d && d.ok && d.sync) renderGlobalSyncStatus(d.sync);
       })
       .catch(() => {});
+  };
 
+  if (globalSyncPill) {
+    refreshSyncStatus();
     globalSyncPill.addEventListener("click", async () => {
       const topbar = $("header.topbar");
       const csrfVal = (topbar && topbar.getAttribute("data-global-csrf")) || "";
@@ -6609,6 +6686,7 @@
       if (!currentEl) return;
       try {
         const res = await fetch(window.location.href, {
+          signal: AbortSignal.timeout(10000),
           headers: { Accept: "text/html" },
           cache: "no-store",
         });
@@ -6618,6 +6696,7 @@
         const freshEl = doc.querySelector(`[data-realtime-region="${regionKey}"]`);
         if (freshEl && !isUserBusyEditing()) {
           currentEl.replaceChildren(...Array.from(freshEl.childNodes).map((n) => document.importNode(n, true)));
+          return true;
         }
       } catch (_) {
         /* ignore transient swap error */
@@ -6628,6 +6707,7 @@
       if (!$("#accounts-live-root")) return;
       try {
         const res = await fetch("/api/health", {
+          signal: AbortSignal.timeout(10000),
           headers: { Accept: "application/json" },
           cache: "no-store",
         });
@@ -6649,27 +6729,62 @@
             bar.style.width = (cap ? Math.min(100, Math.floor(100 * used / cap)) : 0) + "%";
           }
         }
+        return true;
       } catch (_) {
         /* ignore */
       }
     };
 
+    const stopDialog = $("#stop-all-dialog");
+    const syncStopState = (stopped, version) => {
+      if (!stopDialog || typeof stopped !== "boolean" || !version) return;
+      const form = stopDialog.querySelector('form[method="post"]');
+      const changed = form.elements.stop_version.value !== version || form.elements.enabled.value !== String(!stopped);
+      const badge = $("#stop-all-state");
+      if (!changed && !badge.classList.contains("badge-warn")) return;
+      if (changed && stopDialog.open) {
+        stopDialog.close();
+        showToast("Trạng thái đã đổi. Vui lòng xác nhận lại.");
+      }
+      form.elements.stop_version.value = version;
+      form.elements.enabled.value = String(!stopped);
+      badge.textContent = stopped ? "STOP_ALL" : "Cho phép gửi";
+      badge.className = stopped ? "badge badge-danger" : "badge badge-ok";
+      const trigger = $('[data-open-dialog="stop-all-dialog"]');
+      const confirm = form.querySelector("button");
+      confirm.disabled = false;
+      trigger.className = "btn btn-sm " + (stopped ? "btn-ok" : "btn-danger");
+      confirm.className = "btn " + (stopped ? "btn-ok" : "btn-danger");
+      trigger.textContent = stopped ? "Bật chạy lại" : "Tạm dừng khẩn cấp";
+      confirm.textContent = stopped ? "Xác nhận cho chạy" : "Xác nhận tạm dừng ngay";
+      $("#stop-all-dialog-title").textContent = stopped ? "Cho phép hệ thống gửi trở lại?" : "Tạm dừng khẩn cấp toàn hệ thống?";
+      $("#resume-description").hidden = !stopped;
+      $("#stop-description").hidden = stopped;
+    };
+
+    const region = document.querySelector("[data-realtime-region]:not([data-json-live='1'])");
+    const scope = $("#accounts-live-root") ? "accounts" : region?.dataset.realtimeRegion || "badges";
+    let pollingState = false;
     const pollGlobalState = async () => {
+      if (pollingState || document.hidden) return;
+      pollingState = true;
       try {
-        const res = await fetch("/api/realtime/state", {
+        const res = await fetch("/api/realtime/state?scope=" + encodeURIComponent(scope), {
           headers: { Accept: "application/json" },
           cache: "no-store",
+          signal: AbortSignal.timeout(10000),
         });
-        if (!res.ok) return;
+        if (!res.ok) throw new Error("state");
         const data = await res.json();
-        if (!data || !data.ok) return;
+        if (!data || !data.ok) throw new Error("state");
 
+        syncStopState(data.stop_all, data.stop_version);
         const w = data.worker || {};
-        if (rtDot) rtDot.classList.toggle("active", !data.stop_all);
+        if (rtDot) rtDot.classList.toggle("active", Boolean(w.running));
         if (rtText) {
           rtText.textContent = w.running
             ? `Auto Quét (${w.next_tick_in_seconds ?? 0}s)`
-            : "Real-Time";
+            : "Worker tắt";
         }
 
         const b = data.badges || {};
@@ -6695,21 +6810,32 @@
         const sigs = data.signatures || {};
         for (const [key, sigVal] of Object.entries(sigs)) {
           const prev = knownSignatures[key];
-          knownSignatures[key] = sigVal;
           if (prev && prev !== sigVal) {
             if (key === "accounts") {
-              await refreshAccountQuotasInPlace();
-            } else {
-              await hotSwapRealtimeRegion(key);
+              if (!await refreshAccountQuotasInPlace()) continue;
+            } else if (!await hotSwapRealtimeRegion(key)) {
+              continue;
             }
           }
+          knownSignatures[key] = sigVal;
         }
       } catch (_) {
-        /* ignore transient polling error */
+        if (rtText) rtText.textContent = "Mất kết nối";
+        if (rtDot) rtDot.classList.remove("active");
+        if (stopDialog) {
+          const badge = $("#stop-all-state");
+          badge.textContent = "Chưa xác minh";
+          badge.className = "badge badge-warn";
+          const form = stopDialog.querySelector('form[method="post"]');
+          form.querySelector("button").disabled = form.elements.enabled.value === "false";
+        }
+      } finally {
+        pollingState = false;
       }
     };
 
     pollGlobalState();
+    document.addEventListener("visibilitychange", pollGlobalState);
     setInterval(pollGlobalState, 5000);
 
     // Unified global SSE stream across sync, worker, leads, publish & inbox
@@ -6720,6 +6846,10 @@
           try {
             const payload = JSON.parse(ev.data || "{}");
             if (!payload || typeof payload !== "object") return;
+            if (payload.type === "resync") {
+              refreshSyncStatus();
+              pollGlobalState();
+            }
             if (payload.type === "connected" && payload.data && payload.data.sync) {
               renderGlobalSyncStatus(payload.data.sync);
               return;

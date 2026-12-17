@@ -167,6 +167,11 @@ def test_overview_studio_layout_and_sql_leaderboard(
     assert "Hộp chat cần Sale tiếp nhận" in html
     assert "Chị Hoa Chờ Sale" in html
     assert "/inbox?conv=conv_l5_wait" in html
+    inbox = client.get("/inbox?conv=conv_l5_wait")
+    assert 'data-selected-conv="conv_l5_wait"' in inbox.text
+    assert 'data-focus-conv="conv_l5_wait"' in inbox.text
+    assert client.get("/inbox?conv=conv_l5_wait&account_id=acc_sale_2").status_code == 404
+    assert client.get("/inbox?conv=conv_l5_wait&focus=other").status_code == 400
     assert "1 <small" in html or "1 chờ duyệt" in html or "chờ duyệt" in html
 
     # Legacy test contracts preserved
@@ -182,6 +187,47 @@ def test_overview_studio_layout_and_sql_leaderboard(
     assert "2 chat" in html
 
 
+def test_followup_tab_tracks_delivery_and_requires_selection(loop5_client, db_session):
+    from app.core.models import FollowUpSchedule, OutboundDispatch, Task
+
+    client, csrf = loop5_client
+    db_session.add(Account(id="sales60", name="Sale", channel_type="PERSONAL", persona_id="sale_1"))
+    db_session.flush()
+    for cid in ("scheduled60", "open60", "draft_post:60"):
+        db_session.add(Conversation(id=cid, external_thread_id=cid, account_id="sales60", channel_type="PERSONAL"))
+    db_session.flush()
+    db_session.add(FollowUpSchedule(id="f60", account_id="sales60", conversation_id="scheduled60",
+                                    due_at=utcnow(), status="QUEUED"))
+    task = Task(id="t60", account_id="sales60", conversation_id="scheduled60", type="MESSENGER_SEND",
+                idempotency_key="followup:f60", status="PENDING")
+    db_session.add(task)
+    db_session.flush()
+    dispatch = OutboundDispatch(dispatch_id="d60", task_id=task.id, account_id="sales60",
+                                channel_type="PERSONAL", source_id="br:d60", delivery_status="queued")
+    db_session.add(dispatch)
+    db_session.commit()
+    page = client.get("/ai-hub?tab=followup").text
+    assert '<option value="" selected disabled>' in page
+    assert 'value="open60"' in page and 'value="scheduled60"' not in page and 'value="draft_post:60"' not in page
+    for first, second in ((0, 72), (72, 72), (72, 24), (169, 300), (24, 337)):
+        response = client.post("/api/autosale/followups/schedule", data={
+            "csrf_token": csrf, "conversation_id": "open60", "step1_hours": first, "step2_hours": second,
+        })
+        assert response.status_code == 422
+    assert not db_session.query(FollowUpSchedule).filter_by(conversation_id="open60").first()
+    assert "/inbox?account_id=sales60&amp;focus=scheduled60" in page
+    assert "/followups/f60/cancel" in page
+    for status, label in [("UNCERTAIN", "Chưa rõ kết quả"), ("SUCCEEDED", "Chưa đủ bằng chứng gửi")]:
+        task.status = status
+        db_session.commit()
+        page = client.get("/ai-hub?tab=followup").text
+        assert label in page and "/followups/f60/cancel" not in page
+    dispatch.delivery_status = "sent"
+    dispatch.external_msg_id = "receipt"
+    db_session.commit()
+    assert "Đã gửi" in client.get("/ai-hub?tab=followup").text
+
+
 def test_ai_hub_3group_studio_lazy_tabs_and_bulk_decisions(
     loop5_client: tuple[TestClient, str],
     db_session: Session,
@@ -192,6 +238,12 @@ def test_ai_hub_3group_studio_lazy_tabs_and_bulk_decisions(
     rt_res = client.get("/api/realtime/state")
     assert rt_res.status_code == 200
     assert "ai_hub" in rt_res.json()["signatures"]
+    full = rt_res.json()
+    for scope in ("badges", "accounts", "overview", "publish", "ai_hub", "system"):
+        scoped = client.get("/api/realtime/state", params={"scope": scope}).json()
+        assert scoped["badges"] == full["badges"]
+        assert scoped["signatures"] == ({} if scope == "badges" else {scope: full["signatures"][scope]})
+    assert client.get("/api/realtime/state?scope=unknown").status_code == 422
 
     # Render all 10 tabs cleanly with 3-group navigation & /brain link
     all_tabs = (

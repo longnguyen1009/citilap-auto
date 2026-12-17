@@ -15,7 +15,7 @@ import app.ai.client as ai_client_mod
 from app.ai.client import StatelessAIOrchestrator, parse_dify_workflow_envelope
 from app.catalog.adapter import CatalogAdapter
 from app.config import settings
-from app.core.kpi import compute_business_kpi_report, summarize_ai_token_usage
+from app.core.kpi import compute_business_kpi_report, summarize_ai_token_usage, system_token_usage
 from app.core.models import (
     AuditLog,
     Conversation,
@@ -574,3 +574,6 @@ def test_offline_heuristic_records_non_billable_zero_tokens_and_kpi_unknown_cost
     summary = summarize_ai_token_usage(db_session.query(AuditLog).all())
     assert summary.workflow_runs_total == 3
     assert summary.missing_usage_count == 1
+    db_session.add_all(AuditLog(actor="test", action="EVENT", result="ok") for _ in range(40))
+    db_session.commit()
+    assert system_token_usage(db_session) == summary

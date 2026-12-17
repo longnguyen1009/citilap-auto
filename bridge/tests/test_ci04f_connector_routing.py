@@ -222,7 +222,7 @@ def test_routes_ops_human_reply_and_ai_handoff_tick_custom_canonical_account(db_
         db_session.commit()
         r_ho = client.post(
             f"/api/chat/{conv.id}/set-handoff",
-            data={"csrf_token": csrf, "handoff_state": "AI_AUTO"},
+            data={"csrf_token": csrf, "handoff_state": "AI_AUTO", "expected_handoff_version": conv.handoff_version},
             headers=headers,
         )
         assert r_ho.status_code == 200 and r_ho.json()["ok"] is True

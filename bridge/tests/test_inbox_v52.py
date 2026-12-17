@@ -56,7 +56,7 @@ def claim(stock, sku, text, *fields):
     return {"text": text, "sku": sku, "version": stock.get_snapshot().items_by_sku[sku].version, "fields": list(fields)}
 
 
-def ask(db, c, stock, respond):
+def ask(db, c, stock, respond, latest="ok", history=(), memory=None):
     calls = []
 
     def provider(req):
@@ -65,8 +65,8 @@ def ask(db, c, stock, respond):
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result)}}]})
 
     result = StatelessAIOrchestrator(http_transport=httpx.MockTransport(provider)).execute_autonomous_chat_reply(
-        db, account_id=c.account_id, entity_id=c.id, persona_id="sale_3", customer_text="ok",
-        catalog_adapter=stock, conversation_history=["[m52] KHÁCH: ok"],
+        db, account_id=c.account_id, entity_id=c.id, persona_id="sale_3", customer_text=latest,
+        catalog_adapter=stock, conversation_history=[*history, f"[m52] KHÁCH: {latest}"], customer_memory=memory,
     )
     return *result, calls
 
@@ -120,6 +120,150 @@ def test_negative_battery_and_fail_closed(db_session, chat, stock):
     assert ok and out["referenced_skus"] == ["D"]
 
 
+@pytest.mark.parametrize("text", ["RAM 512 GB / SSD 8 GB", "SSD 512 TB", "Màn 512 Hz", "RAM 8 GB và RAM 512 GB"])
+def test_specs_require_correct_component_and_unit(stock, text):
+    items = stock.get_snapshot().items_by_sku
+    assert check_chat_evidence(text, [claim(stock, "A", text, "specs")], ["A"], items, stock, {}, "", {})
+
+
+def test_single_sku_cannot_lend_price_or_digits_to_another_product(stock):
+    items = stock.get_snapshot().items_by_sku
+    body = "Model B giá 10.500.000đ"
+    for text, span, field in [(body, body, "price_vnd"), ("RAM 512 GB", "512", "specs"),
+                              ("512 TB", "512 TB", "specs")]:
+        assert check_chat_evidence(text, [claim(stock, "A", span, field)], ["A"], items, stock, {}, "", {})
+    correct = "RAM 8GB SSD 512 GB"
+    assert not check_chat_evidence(correct, [claim(stock, "A", correct, "specs")], ["A"], items, stock, {}, "", {})
+
+
+def test_stock_words_must_match_claim_and_row(stock):
+    items = stock.get_snapshot().items_by_sku
+    for sku, text in [("C", "Model C đang về"), ("A", "Model A có sẵn")]:
+        source = dict(claim(stock, sku, text, "status"), status=items[sku].status)
+        assert not check_chat_evidence(text, [source], [sku], items, stock, {}, "", {})
+        wrong = "còn hàng" if sku == "C" else "sắp về"
+        for body in (wrong, text + " và " + wrong):
+            assert check_chat_evidence(body, [dict(source, text=body)], [sku], items, stock, {}, "", {})
+        assert check_chat_evidence(text + ". " + wrong, [source], [sku], items, stock, {}, "", {})
+    for body in ("Bên em có sẵn hàng", "RAM 512GB", "Máy hết hàng"):
+        assert check_chat_evidence(body, [dict(text=body, kind="non_claim")], [], items, stock, {}, "", {})
+
+
+def test_budget_and_old_quote_cannot_substitute_for_current_price(stock):
+    for kind in ("customer", "historical_quote"):
+        for span in ("11tr", "Giá bán 11tr"):
+            assert check_chat_evidence("Giá bán 11tr", [dict(kind=kind, text=span)], [], {}, stock, {},
+                                       "11tr", {"price_vnd": 11000000})
+
+
+def test_latest_budget_supersedes_earlier_turn(db_session, chat, stock):
+    def respond(_):
+        return {"decision": "reply", "reply_text": "Ngân sách 15tr",
+                "claims": [{"kind": "customer", "text": "15tr"}]}
+
+    history = ["[m51] KHÁCH: 15tr"]
+    ok, _, reason, _ = ask(db_session, chat, stock, respond, latest="Giảm xuống 11tr", history=history)
+    assert not ok and reason == "BLOCKED_EVIDENCE:context"
+    assert not ask(db_session, chat, stock, respond, latest="Mua cho người khác", history=history)[0]
+    assert ask(db_session, chat, stock, respond, latest="ok", history=history)[0]
+
+
+def test_new_buyer_excludes_old_quote_and_memory(db_session, chat, stock):
+    memory = {"historical_quote": {"price_vnd": 15000000}, "living_conversation_context": "Máy cũ",
+              "owner_preferences": "Nhắn ngắn", "v5_mode": "review"}
+    history = ["[m49] KHÁCH: 15tr", "[m50] KHÁCH: Mua cho người khác", "[m51] KHÁCH: 11tr"]
+    ok, out, _, calls = ask(db_session, chat, stock, lambda _: {
+        "decision": "reply", "reply_text": "Tầm 11tr", "claims": [{"kind": "customer", "text": "11tr"}],
+    }, history=history, memory=memory)
+    assert ok and out["draft_only"]
+    payload = json.loads(calls[0][1]["content"])
+    assert payload["chronological_transcript"] == history[1:]
+    assert payload["customer_memory"] == {"owner_preferences": "Nhắn ngắn"}
+    assert memory["historical_quote"]["price_vnd"] == 15000000
+
+
+def test_customer_preferences_beyond_window_are_scoped_and_corrected(db_session, chat, stock):
+    db = db_session
+    for i, (account, sender, text) in enumerate([
+        (chat.account_id, "CUSTOMER", "Mình cần RAM 16GB, tầm 18tr, làm văn phòng"),
+        (chat.account_id, "CUSTOMER", "Còn dùng Docker, cần RAM 32GB"),
+        (chat.account_id, "CUSTOMER", "Không chơi game"),
+        (chat.account_id, "AI", "Ngân sách 40tr"),
+        ("acc_sale_1", "CUSTOMER", "Tầm 80tr"),
+    ]):
+        db.add(Message(id=f"pref{i}", conversation_id=chat.id, account_id=account, channel_type="FANPAGE",
+                       external_msg_id=f"pref{i}", sender_origin=sender, content_text=text))
+    db.commit()
+    mem = build_living_customer_memory(db, chat)
+    assert "40tr" not in str(mem) and "80tr" not in str(mem)
+    for question in ("Ngân sách anh bao nhiêu?", "Anh dùng máy làm gì?", "Anh cần RAM bao nhiêu?"):
+        ok, result, _, calls = ask(db, chat, stock, lambda n: {
+            "decision": "reply", "reply_text": question if n == 1 else "Anh có cần máy nhẹ không?",
+        }, memory=mem)
+        earlier = json.loads(calls[0][1]["content"])["customer_memory"]["earlier_customer_turns"]
+        assert "18tr" in str(earlier) and "RAM 32GB" in str(earlier)
+        assert not any(line.startswith("[m52 ") for line in earlier)
+        assert ok and len(calls) == 2 and result["reply_text"] == "Anh có cần máy nhẹ không?"
+        assert "REPEATED_QUESTION" in calls[1][-1]["content"]
+
+
+def test_older_reset_drops_old_needs_and_quote(db_session, chat, stock):
+    mem = {"customer_turns": ["[a received] KHÁCH: tầm 20tr", "[b received] KHÁCH: mua cho người khác"],
+           "historical_quote": {"price_vnd": 20000000}, "living_conversation_context": "khách cần gaming"}
+    ok, _, _, calls = ask(db_session, chat, stock, lambda _: {
+        "decision": "reply", "reply_text": "Ngân sách anh bao nhiêu?",
+    }, memory=mem)
+    assert ok and len(calls) == 1
+    assert json.loads(calls[0][1]["content"])["customer_memory"] == {
+        "earlier_customer_turns": ["[b received] KHÁCH: mua cho người khác"],
+    }
+
+
+def test_browse_and_buy_require_different_responses(db_session, chat, stock):
+    ok, result, _, calls = ask(db_session, chat, stock, lambda n: {
+        "decision": "reply", "purchase_stage": "browse",
+        "reply_text": "Anh chốt đơn nhé!" if n == 1 else "Anh cứ tham khảo thêm nhé.",
+    }, latest="Anh đang tham khảo, chưa muốn mua")
+    assert ok and result["purchase_stage"] == "browse" and len(calls) == 2
+    assert "BROWSE_NO_PRESSURE" in calls[1][-1]["content"]
+    ok, result, _, calls = ask(db_session, chat, stock, lambda _: {
+        "decision": "handoff", "purchase_stage": "buy", "reason": "Sale xác nhận giữ máy và nhận cọc",
+    }, latest="Anh chốt con này, giữ giúp anh")
+    assert ok and result["purchase_stage"] == "buy" and result["need_handoff"]
+    assert not result["reply_text"] and len(calls) == 1
+
+
+def test_browse_correction_cannot_bypass_or_trigger_handoff(db_session, chat, stock):
+    mem = build_living_customer_memory(db_session, chat)
+    ok, result, reason, calls = ask(db_session, chat, stock, lambda n: {
+        "decision": "reply", "purchase_stage": "browse" if n == 1 else "buy",
+        "reply_text": "Anh đặt cọc nhé!",
+    }, latest="Anh chỉ tham khảo", memory=mem)
+    assert not ok and not result and reason == "BROWSE_NO_PRESSURE" and len(calls) == 2
+
+
+def test_unverified_specs_escalate_only_after_correction(db_session, chat, stock, monkeypatch):
+    calls = []
+
+    def respond(req):
+        calls.append(req)
+        text = "RAM 512 GB"
+        answer = {"decision": "reply", "reply_text": text, "claims": [claim(stock, "A", text, "specs")]}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(answer)}}]})
+
+    monkeypatch.setattr(StatelessAIOrchestrator, "_make_http_client",
+                        lambda self: httpx.Client(transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr("app.connectors.meta_graph.fb_page_send_messenger_reply", lambda *a, **kw: pytest.fail("sent"))
+    queued = trigger_ai_for_inbound_conversation(db_session, conversation_id=chat.id, customer_text="ok", commit=True)
+    AccountWorkerOrchestrator(catalog_adapter=stock).run_account_tick(db_session, account_id=chat.account_id)
+    db_session.refresh(chat)
+    assert len(calls) == 2 and chat.handoff_state == "WAITING_HUMAN"
+    task = db_session.get(Task, queued["task_id"])
+    assert task.status == "CANCELLED_STALE" and "Sale cần xác minh cấu hình" in task.error_message
+    assert db_session.get(ConversationInboxState, chat.id).is_unread
+    assert not db_session.query(Message).filter_by(sender_origin="AI").count()
+
+
 def test_copilot_values_and_context_must_match(stock):
     from app.autosale.copilot import calculate_installment
     items = stock.get_snapshot().items_by_sku
@@ -128,6 +272,7 @@ def test_copilot_values_and_context_must_match(stock):
     body = f'{plan["monthly_vnd"]}đ mỗi tháng'
     source = dict(claim(stock, "A", body, "installment"), months=plan["months"])
     assert not check_chat_evidence(body, [source], ["A"], items, stock, {"A": ref}, "", {})
+    assert check_chat_evidence("Giá bán " + body, [source], ["A"], items, stock, {"A": ref}, "", {})
     assert check_chat_evidence(body, [dict(source, months=6)], ["A"], items, stock, {"A": ref}, "", {})
     for kind in ("customer", "historical_quote"):
         body = "11.000.000đ"
@@ -197,25 +342,30 @@ def test_no_send_and_only_explicit_handoff(db_session, chat, stock, monkeypatch,
         assert not memory["living_conversation_context"]
 
 
-@pytest.mark.parametrize("sku,new_status", [("A", "CON_HANG"), ("C", "HET_HANG")])
-def test_changed_stock_stops_dispatch_without_handoff(db_session, chat, stock, monkeypatch, sku, new_status, tmp_path):
+@pytest.mark.parametrize("sku,change", [
+    ("A", {"specs_summary": "RAM 32 GB"}), ("A", {"price_vnd": 10600000}),
+    ("A", {"status": "HET_HANG"}), ("C", {"status": "HET_HANG"}),
+])
+def test_changed_stock_stops_dispatch_without_handoff(db_session, chat, stock, monkeypatch, sku, change, tmp_path):
     text = f"Model {sku} đang về" if sku == "C" else "Model A RAM 8 GB"
     source = (dict(claim(stock, sku, text, "status"), status="SAP_VE") if sku == "C"
               else claim(stock, sku, text, "specs"))
     ok, answer, reason, _ = ask(db_session, chat, stock, lambda _: {
         "decision": "reply", "reply_text": text, "claims": [source]})
     assert ok, reason
+    row = stock.get_snapshot().items_by_sku[sku].commercial_fingerprint() | change
     stock.csv_path = tmp_path / "changed.csv"
     stock.csv_path.write_text(
         "sku,model_name,specs_summary,price_vnd,status,source_updated_at\n"
-        f"{sku},Model {sku},RAM 32 GB,10500000,{new_status},{utcnow().isoformat()}\n", encoding="utf8")
+        f"{sku},Model {sku},{row['specs_summary']},{row['price_vnd']},{row['status']},{utcnow().isoformat()}\n",
+        encoding="utf8")
     assert not stock.is_stale() and stock.get_snapshot().items_by_sku[sku].version == source["version"]
     monkeypatch.setattr(StatelessAIOrchestrator, "execute_autonomous_chat_reply", lambda *a, **kw: (True, answer, "ok"))
     monkeypatch.setattr("app.connectors.meta_graph.fb_page_send_messenger_reply", lambda *a, **kw: pytest.fail("sent"))
     result = trigger_ai_for_inbound_conversation(db_session, conversation_id=chat.id, customer_text="ok", commit=True)
     AccountWorkerOrchestrator(catalog_adapter=stock).run_account_tick(db_session, account_id=chat.account_id)
     assert db_session.get(Task, result["task_id"]).status == "BLOCKED_CATALOG_CHANGED"
-    assert stock.get_snapshot().items_by_sku[sku].specs_summary == "RAM 32 GB"
+    assert stock.get_snapshot().items_by_sku[sku].commercial_fingerprint() == row
     assert chat.handoff_state == "AI_AUTO"
 
 

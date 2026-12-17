@@ -1,20 +1,27 @@
 """Feature #1: Reverse Demand Matching — Match newly available/in-stock SKUs to past customers who asked."""
 from __future__ import annotations
 
+import json
 import re
+from collections import deque
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.autosale.advisor_memory import after, note_id
+from app.brain.sales_brain import contact_preference
 from app.catalog.adapter import CatalogAdapter, CatalogItem
 from app.content.guardrail import extract_verified_customer_budget_vnd
 from app.core.models import (
     Account,
     AccountStatus,
     Conversation,
+    ConversationInternalNote,
+    ConversationTagAssignment,
     DiscoveredPost,
+    FollowUpSchedule,
     HandoffState,
     Message,
     utcnow,
@@ -155,6 +162,56 @@ def _score_item_against_demand(
     return min(100, score), reasons
 
 
+def outreach_candidates(db: Session):
+    opted_out = db.query(ConversationTagAssignment.id).filter_by(tag_key="opt-out").filter(
+        ConversationTagAssignment.conversation_id == Conversation.id
+    ).exists()
+    return db.query(Conversation).populate_existing().filter(
+        ~opted_out,
+        (Conversation.lead_outcome.is_(None)) | (~Conversation.lead_outcome.in_(["WON", "LOST"])),
+        ~Conversation.external_thread_id.startswith("proactive_", autoescape=True),
+        ~Conversation.external_thread_id.startswith("draft_post:", autoescape=True),
+    )
+
+
+def unscheduled_conversations(db: Session, limit: int) -> list[Conversation]:
+    scheduled = db.query(FollowUpSchedule.id).filter(FollowUpSchedule.conversation_id == Conversation.id).exists()
+    return (outreach_candidates(db).filter(~scheduled)
+            .order_by(Conversation.created_at.desc(), Conversation.id.desc()).limit(limit).all())
+
+
+def outreach_history(db: Session, convs: list[Conversation]) -> dict[str, deque[str]]:
+    """Read consent since reset and retain at most five recent buyer turns per thread."""
+    if not convs:
+        return {}
+    ids = {c.id: note_id(c.id) for c in convs}
+    markers = {
+        note.conversation_id: note
+        for note in db.query(ConversationInternalNote).populate_existing().filter(
+            ConversationInternalNote.id.in_(ids.values()), ConversationInternalNote.author == "CitiLap Brain"
+        )
+        if ids.get(note.conversation_id) == note.id
+    }
+    stopped = {cid for cid, note in markers.items() if json.loads(note.note_text).get("opt_out")}
+    recent: dict[str, deque[str]] = {cid: deque(maxlen=5) for cid in ids}
+    turns = db.query(Message.conversation_id, Message.created_at, Message.content_text).join(
+        Conversation, Conversation.id == Message.conversation_id
+    ).filter(
+        Message.conversation_id.in_(ids.keys()), Message.account_id == Conversation.account_id,
+        Message.sender_origin == "CUSTOMER",
+    ).order_by(Message.conversation_id, Message.created_at, Message.id).yield_per(128)
+    for cid, ts, body in turns:
+        if cid in markers and not after(ts, markers[cid].created_at):
+            continue
+        preference = contact_preference(body or "")
+        if preference is True:
+            stopped.add(cid)
+        elif preference is False:
+            stopped.discard(cid)
+        recent[cid].appendleft(body or "")
+    return {cid: texts for cid, texts in recent.items() if cid not in stopped}
+
+
 def find_reverse_demand_matches(
     db: Session,
     *,
@@ -235,7 +292,7 @@ def find_reverse_demand_matches(
                 best_item = it
                 best_reasons = rs
         if best_item is not None and best_score >= min_score:
-            cust_name = p.author_name or p.author_id or "Anh/chị"
+            cust_name = p.author_name or "Anh/chị"
             batt_part = f" (pin: {best_item.battery_test})" if best_item.battery_test else ""
             msg = (
                 f"Chào {cust_name}, bên CitiLap hiện đang sẵn hàng "
@@ -263,31 +320,25 @@ def find_reverse_demand_matches(
 
     # 2. Past open, non-WON/non-LOST, non-HUMAN_ACTIVE Conversations on active accounts
     convs = (
-        db.query(Conversation)
+        outreach_candidates(db)
         .filter(
             Conversation.created_at >= cutoff,
-            (Conversation.lead_outcome.is_(None)) | (~Conversation.lead_outcome.in_(["WON", "LOST"])),
             Conversation.handoff_state != HandoffState.HUMAN_ACTIVE.value,
             Conversation.account_id.in_(active_account_ids),
-            ~Conversation.external_thread_id.like("proactive_%"),
-            ~Conversation.external_thread_id.like("draft_post:%"),
         )
-        .order_by(Conversation.created_at.desc())
+        .order_by(Conversation.created_at.desc(), Conversation.id.desc())
         .limit(100)
         .all()
     )
+    recent = outreach_history(db, convs)
     for c in convs:
-        cust_msgs = (
-            db.query(Message)
-            .filter(Message.conversation_id == c.id, Message.sender_origin == "CUSTOMER")
-            .order_by(Message.created_at.desc())
-            .limit(5)
-            .all()
-        )
-        combined_text = " ".join(m.content_text or "" for m in cust_msgs).strip()
+        if c.id not in recent:
+            continue
+        combined_text = " ".join(recent[c.id]).strip()
         if not combined_text:
             continue
-        budget = extract_verified_customer_budget_vnd(combined_text)
+        budget = next((amount for text in recent[c.id]
+                       if (amount := extract_verified_customer_budget_vnd(text)) is not None), None)
         best_item = None
         best_score = 0
         best_reasons = []
@@ -298,7 +349,7 @@ def find_reverse_demand_matches(
                 best_item = it
                 best_reasons = rs
         if best_item is not None and best_score >= min_score:
-            cust_name = c.customer_name or c.external_thread_id or "Anh/chị"
+            cust_name = c.customer_name or "Anh/chị"
             batt_part = f" (pin: {best_item.battery_test})" if best_item.battery_test else ""
             msg = (
                 f"Chào {cust_name}, CitiLap hiện đang sẵn hàng {best_item.model_name} "

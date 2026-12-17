@@ -18,7 +18,7 @@ from sqlalchemy import inspect, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 import app.db as db_mod
 from app.catalog.adapter import CatalogAdapter
@@ -604,6 +604,7 @@ class AccountWorkerOrchestrator:
 
     def _connector_queue(
         self, session_factory: Any, account_id: str | None = None, now_utc: datetime | None = None,
+        *, prepare_limit: int | None = None,
     ) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]], int]:
         """Return ready sends and at most one pending AI turn per conversation, in priority order."""
         from app.autosale.schedule import is_account_in_active_hours
@@ -622,6 +623,7 @@ class AccountWorkerOrchestrator:
             batches = flush_due_inbound_batches(db, now_utc=now_utc, limit=100, account_id=account_id)
             rows = (
                 db.query(Task, Account.channel_type, Conversation.external_thread_id)
+                .options(load_only(Task.account_id, Task.origin, Task.conversation_id, Task.payload_json))
                 .join(Account, Task.account_id == Account.id)
                 .outerjoin(Conversation, Task.conversation_id == Conversation.id)
                 .filter(Account.status == AccountStatus.ACTIVE.value, Account.stop_flag.is_(False),
@@ -633,7 +635,7 @@ class AccountWorkerOrchestrator:
                 rows = rows.filter(~Task.id.in_(select(TaskSchedule.task_id).where(TaskSchedule.due_at > utcnow())))
             scheduled: dict[str, bool] = {}
             selected: set[str] = set()
-            for task, channel, thread in rows.order_by(Task.priority, Task.created_at, Task.id):
+            for task, channel, thread in rows.order_by(Task.priority, Task.created_at, Task.id).yield_per(128):
                 aid = task.account_id
                 payload = _task_payload(task)
                 if "_trial_mid" in payload or not is_connector_outbound_target(
@@ -649,7 +651,10 @@ class AccountWorkerOrchestrator:
                     if cid and cid not in selected and str(payload.get("customer_text") or "").strip():
                         selected.add(cid)
                         pending.append((aid, task.id, cid))
-                else:
+                        # Apply the cap after routing, active hours and conversation deduplication.
+                        if prepare_limit is not None and len(pending) >= prepare_limit:
+                            break
+                elif prepare_limit is None:
                     ready.append((aid, task.id))
             return ready, pending, int(batches["tasks_created"])
 
@@ -714,14 +719,13 @@ class AccountWorkerOrchestrator:
         now_utc: datetime | None = None, prepare_only: bool = False,
     ) -> dict[str, Any]:
         """One bounded sweep for a standalone worker. Dispatch each completed answer immediately."""
-        ready, pending, flushed = self._connector_queue(session_factory, account_id, now_utc)
         cap = max(1, min(128, max_workers or settings.ai_parallel_conversations_max))
+        ready, pending, flushed = self._connector_queue(
+            session_factory, account_id, now_utc, prepare_limit=cap if prepare_only else None,
+        )
         prepared = dispatched = 0
-        if prepare_only:
-            pending = pending[:cap]
-        else:
-            for aid, tid in ready:
-                dispatched += self._send_ready(session_factory, aid, tid)
+        for aid, tid in ready:
+            dispatched += self._send_ready(session_factory, aid, tid)
         with session_factory() as db:
             memory_db = ":memory:" in str(getattr(db.get_bind(), "url", ""))
         if memory_db or len(pending) <= 1:

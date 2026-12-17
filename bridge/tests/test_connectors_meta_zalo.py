@@ -212,6 +212,50 @@ def test_meta_oauth_flow_and_token_wizard_with_health_check(db_session: Session)
         assert hc["healthy"] is True
 
 
+def test_private_reply_checks_page_and_receipt(db_session: Session) -> None:
+    from app.connectors.meta_graph import fb_page_private_reply_comment
+    from app.core.models import Account
+
+    with _mock_meta_client() as client:
+        connect_meta_page(db_session, page_id="100200300", app_id="9988776655",
+                          app_secret="b" * 32, token="short_user_tok", client=client)
+    conn = db_session.query(ExternalConnection).filter_by(external_id="100200300").one()
+    account = db_session.get(Account, conn.account_id)
+    calls = []
+    responses = iter([
+        httpx.Response(503, json={"error": {"message": "busy"}}),
+        httpx.Response(200, json={}),
+        httpx.Response(200, json={"message_id": "mid", "recipient_id": "rid"}),
+    ])
+
+    def post(request):
+        assert request.url.path.endswith("/100200300/messages")
+        calls.append(json.loads(request.content)["recipient"]["comment_id"])
+        return next(responses)
+
+    with httpx.Client(transport=httpx.MockTransport(post)) as client:
+        def send(page="100200300", acc=account.id):
+            return fb_page_private_reply_comment(db_session, page_ref=page, account_id=acc,
+                                                 comment_id="comment", message="test", client=client)
+
+        assert not send(page=conn.label)["ok"]
+        assert not send(acc="another")["ok"]
+        set_stop_all(db_session, True)
+        assert send()["blocked_by_stop_all"]
+        set_stop_all(db_session, False)
+        account.stop_flag = True
+        db_session.commit()
+        assert not send()["ok"]
+        account.stop_flag = False
+        db_session.commit()
+        assert not calls
+        assert send()["uncertain"]
+        assert send()["uncertain"]
+        assert send()["message_id"] == "mid"
+        assert calls == ["comment"] * 3
+        assert db_session.query(Message).filter_by(external_msg_id="mid").one().content_text == "test"
+
+
 def test_meta_webhook_signature_messenger_echo_and_comments_ingestion(db_session: Session) -> None:
     app_secret = "b" * 32
     with _mock_meta_client() as client:

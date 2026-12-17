@@ -282,7 +282,7 @@ export async function pollBridge({ max = 5, accountId } = {}) {
   for (let i = 0; i < max; i++) {
     let task = null;
     try {
-      const res = await api("GET", `/api/bridge/next?account_id=${encodeURIComponent(acc)}`);
+      const res = await api("POST", `/api/bridge/next?account_id=${encodeURIComponent(acc)}&platform=facebook`);
       task = res.task;
     } catch {
       break;

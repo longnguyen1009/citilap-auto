@@ -28,7 +28,7 @@ from app.api.state import catalog_adapter, seed_initial_demo_data
 from app.api.templating import POST_STATUS_LABELS, humanize_task_error, render_html
 from app.config import settings
 from app.core.engine import QuotaUsage, is_stop_all_enabled, quota_by_account
-from app.core.kpi import compute_business_kpi_report, summarize_ai_token_usage
+from app.core.kpi import compute_business_kpi_report, system_token_usage
 from app.core.models import (
     AIAgentDecision,
     Account,
@@ -65,14 +65,17 @@ def set_desktop_launch_token(token: str | None) -> None:
 
 
 @router.get("/desktop-launch", response_model=None)
-def desktop_launch_auto_login(request: Request, token: str = "") -> Response:
+async def desktop_launch_auto_login(request: Request, token: str = "") -> Response:
     """Fail-closed localhost-only bootstrap for the native Windows CitiLap Studio desktop window."""
-    if not _DESKTOP_LAUNCH_TOKEN or not token:
-        raise HTTPException(status_code=403, detail="Desktop launch token invalid")
-    if not hmac.compare_digest(token, _DESKTOP_LAUNCH_TOKEN):
+    global _DESKTOP_LAUNCH_TOKEN
+    if (not request.client or request.client.host != "127.0.0.1" or not _DESKTOP_LAUNCH_TOKEN
+            or not token.isascii() or not hmac.compare_digest(token, _DESKTOP_LAUNCH_TOKEN)):
         raise HTTPException(status_code=403, detail="Desktop launch token invalid")
     secret = require_admin_secret()
-    resp = RedirectResponse(url="/", status_code=303)
+    # No await between comparison and consumption on the desktop server's single event loop.
+    _DESKTOP_LAUNCH_TOKEN = None
+    resp = RedirectResponse(url="/", status_code=303,
+                            headers={"Referrer-Policy": "no-referrer", "Cache-Control": "no-store"})
     resp.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=issue_session_cookie_value(settings.admin_username, secret),
@@ -798,19 +801,26 @@ def inbox_chatwoot_hub_page(
         ensure_inbox_pro_defaults,
         fetch_latest_messages_and_counts,
         find_matched_message_snippets_by_conv,
-        get_conversation_yield_until,
-        get_inbox_states_map,
+        get_conversation_yield_map,
+        inbox_window_metadata,
         list_active_inbox_accounts,
         list_media_library,
         query_inbox_conversations_window,
         summarize_who_counts,
     )
-    from app.autosale.response_sla import get_sla_map_for_conversations
     from app.core.engine import is_stop_all_enabled
-    from app.core.models import ConversationTagAssignment, QuickReplyShortcut
+    from app.core.models import QuickReplyShortcut
 
     search_q = q.strip()
     clean_account_id = account_id.strip()
+    # Older overview links carry only the conversation ID.
+    legacy_id = request.query_params.get("conv")
+    if legacy_id:
+        if focus and focus != legacy_id:
+            raise HTTPException(status_code=400, detail="Hai mã hội thoại không khớp.")
+        focus = legacy_id
+        if not clean_account_id:
+            clean_account_id = db.query(Conversation.account_id).filter_by(id=focus).scalar() or ""
     page_limit = 60
     raw_conversations = query_inbox_conversations_window(
         db,
@@ -837,22 +847,12 @@ def inbox_chatwoot_hub_page(
 
     ensure_inbox_pro_defaults(db)
     vietqr_cfg = get_vietqr_bank_config(db)
-    sla_map = get_sla_map_for_conversations(db, [c.id for c in conversations])
+    conv_ids = [c.id for c in conversations]
+    inbox_states_map, sla_map, tags_by_conv = inbox_window_metadata(db, conv_ids)
     sla_breached_count = sum(1 for v in sla_map.values() if v["status"] == "BREACHED")
     sla_breaching_count = sum(1 for v in sla_map.values() if v["status"] == "BREACHING")
 
-    conv_ids = [c.id for c in conversations]
-    inbox_states_map = get_inbox_states_map(db, conv_ids)
-    tags_by_conv: dict[str, list[dict[str, str]]] = {}
-    if conv_ids:
-        for t_row in (
-            db.query(ConversationTagAssignment)
-            .filter(ConversationTagAssignment.conversation_id.in_(conv_ids))
-            .all()
-        ):
-            tags_by_conv.setdefault(t_row.conversation_id, []).append(
-                {"key": t_row.tag_key, "label": t_row.tag_label, "color": t_row.tag_color}
-            )
+    yield_map = get_conversation_yield_map(db, conv_ids)
     media_lib = list_media_library(db)
     quick_replies = db.query(QuickReplyShortcut).order_by(QuickReplyShortcut.shortcut.asc()).all()
     last_msg_by_conv, msg_count_by_conv = fetch_latest_messages_and_counts(db, conv_ids)
@@ -892,7 +892,7 @@ def inbox_chatwoot_hub_page(
             is_unread=bool(ist.get("is_unread")),
             ai_draft_text=str(ist.get("ai_draft_text") or ""),
             stop_all=stop_all_now,
-            yield_until=get_conversation_yield_until(db, c.id),
+            yield_until=yield_map.get(c.id),
         )
         conv_cards.append(
             {
@@ -1243,8 +1243,8 @@ def system_page(
         .order_by(Account.id)
         .all()
     )
-    all_audit_logs = db.query(AuditLog).order_by(AuditLog.created_at.desc()).all()
-    ai_usage = summarize_ai_token_usage(all_audit_logs)
+    recent_audit_logs = db.query(AuditLog).order_by(AuditLog.created_at.desc(), AuditLog.id.desc()).limit(30).all()
+    ai_usage = system_token_usage(db)
 
     return render_html(
         request,
@@ -1258,7 +1258,7 @@ def system_page(
             "ai_usage": ai_usage,
             "tasks": tasks,
             "task_status_filter": clean_ts,
-            "recent_audit_logs": all_audit_logs[:30],
+            "recent_audit_logs": recent_audit_logs,
             "groups": groups,
             "personal_accounts": personal_accounts,
             "diagnostics": build_system_diagnostics(db),

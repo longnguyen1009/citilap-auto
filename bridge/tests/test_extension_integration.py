@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.api import app
 from app.config import settings
 from app.core.engine import set_stop_all
-from app.core.models import Account, GroupMode, Task, TaskStatus
+from app.core.models import Account, Conversation, GroupMode, Task, TaskStatus
 from app.db import get_db
 from app.transport.playwright_facebook import (
     clean_facebook_url,
@@ -235,11 +235,38 @@ def test_extension_bridge_endpoints_and_ui(db_session: Session, monkeypatch: obj
             first_task_id = r_leads_auto.json()["items"][0]["created_task_id"]
         assert first_task_id is not None
 
-        r_next = client.get("/api/bridge/next?account_id=acc_sale_1", headers=_admin_headers())
+        url = "/api/bridge/next?account_id=acc_sale_1"
+        headers = {**_admin_headers(), "Origin": "chrome-extension://" + "a" * 32}
+        assert client.get(url, headers=headers).status_code == 405
+        assert client.post(url, headers={**_admin_headers(), "Origin": "https://other.test"}).status_code == 403
+        assert client.post(url + "&platform=zalo", headers=headers).status_code == 422
+        db_session.add(Conversation(id="api_thread", channel_type="PERSONAL", account_id=acc.id,
+                                    external_thread_id="meta_msg:42"))
+        db_session.flush()
+        for task_type in ("MESSENGER_SEND", "PAGE_POST", "GROUP_SCAN"):
+            db_session.add(Task(
+                id=task_type, type=task_type, priority=0, idempotency_key=task_type, account_id=acc.id,
+                conversation_id="api_thread", payload_json='{"external_thread_id":"meta_msg:42","text":"fixture"}',
+            ))
+        db_session.commit()
+        assert client.post(url + "&kind=dm", headers=headers).json()["task"] is None
+        r_next = client.post(url, headers=headers)
         assert r_next.status_code == 200
         next_task = r_next.json()["task"]
         assert next_task is not None
         assert next_task["id"] == first_task_id
+        for task_type in ("MESSENGER_SEND", "PAGE_POST", "GROUP_SCAN"):
+            assert db_session.get(Task, task_type).status == TaskStatus.PENDING.value
+        assert client.post(url, headers=headers).json()["reason"] == "ACCOUNT_LOCK_BUSY"
+        assert client.post("/api/bridge/result", headers=headers, json={"taskId": first_task_id}).status_code == 422
+        stale = client.post("/api/bridge/result", headers=headers, json={
+            "taskId": first_task_id, "workerId": next_task["workerId"],
+            "taskLeaseGeneration": next_task["taskLeaseGeneration"],
+            "accountLockGeneration": next_task["accountLockGeneration"] + 1,
+            "result": {"ok": True, "sent": True},
+        })
+        assert stale.status_code == 409
+        assert client.post(url, headers=headers).json()["reason"] == "ACCOUNT_LOCK_BUSY"
 
         r_res = client.post(
             "/api/bridge/result",
@@ -255,6 +282,7 @@ def test_extension_bridge_endpoints_and_ui(db_session: Session, monkeypatch: obj
         # A successful click without a Facebook comment ID is unresolved.
         assert r_res.status_code == 200
         assert r_res.json()["status"] == TaskStatus.UNCERTAIN.value
+        assert client.post(url, headers=headers).json() == {"ok": True, "task": None}
         db_session.expire_all()
         t_db = db_session.get(Task, first_task_id)
         assert t_db is not None and t_db.status == TaskStatus.UNCERTAIN.value
@@ -349,7 +377,7 @@ def test_shadow_approval_inbox_handoff_messenger_observe_f4_publish_and_pancake_
         acc.group_mode = GroupMode.AI_AUTO.value
         db_session.commit()
 
-        r_next = client.get("/api/bridge/next?account_id=acc_sale_1", headers=_admin_headers())
+        r_next = client.post("/api/bridge/next?account_id=acc_sale_1", headers=_admin_headers())
         assert r_next.status_code == 200
         task_payload = r_next.json()["task"]
         assert task_payload is not None

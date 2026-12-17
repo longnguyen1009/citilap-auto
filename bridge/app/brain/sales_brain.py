@@ -47,8 +47,10 @@ PLAYBOOK = {
 INTENTS = (
     ("human", r"gap (?:nguoi that|quan ly|nhan vien)|noi chuyen voi sale"),
     ("service", r"bao hanh may da mua|may (?:bi|loi)|doi tra|khieu nai|da mua"),
-    ("pause", r"suy nghi|can nhac|de (?:minh|anh|em) xem|chua chot|chua mua"),
-    ("close", r"\b(?:chot (?:nhe|don|luon|phuong an|con|may)|gui (?:stk|qr)|muon coc|dat coc luon|lay con nay)\b"),
+    ("browse", r"\b(?:tham khao|xem truoc|chua can gap)\b"),
+    ("pause", r"suy nghi|can nhac|de (?:minh|anh|em) xem|\b(?:chua|khong|ko|k) (?:muon )?(?:chot|mua|lay|coc)\b"),
+    ("close", r"\b(?:chot (?:nhe|don|luon|phuong an|con|may)|gui (?:stk|qr)|muon coc|dat coc luon|"
+              r"lay (?:con|may) nay|giu (?:may )?giup (?:anh|chi|em|minh)|^(?:(?:anh|chi|em|minh|toi) )?muon mua)\b"),
     ("trust", r"\b(?:zin|sua main|sua chua|chai pin|thay man|test may|may dung|video|anh that)\b"),
     ("price_objection", r"mac qua|dat qua|gia (?:hoi )?cao|re hon|bot (?:di|duoc)|fix|giam gia|ben khac"),
     ("compare", r"so sanh|khac nhau|nen chon|hon con"),
@@ -115,17 +117,27 @@ def resets_preferences(raw: str) -> bool:
     ))
 
 
+def contact_preference(raw: str) -> bool | None:
+    """True means stop, False means explicit consent, None preserves prior choice."""
+    if remembers_stop(raw):
+        return True
+    if re.search(r"cho phep lien he lai|dong y nhan tin|tiep tuc tu van", fold(raw)):
+        return False
+    return None
+
+
 def memory(turns: Iterable[str], prior: Record | None = None) -> Record:
     """Reduce customer turns oldest first. Persist no raw conversation or contact data."""
     state = dict(prior or {})
+    if "needs" in state:
+        state["needs"] = list(state["needs"])
     for raw in turns:
         t = fold(raw).strip()
         if not t:
             continue
-        if remembers_stop(raw):
-            state["opt_out"] = True
-        elif re.search(r"cho phep lien he lai|dong y nhan tin|tiep tuc tu van", t):
-            state["opt_out"] = False
+        preference = contact_preference(raw)
+        if preference is not None:
+            state["opt_out"] = preference
         if resets_preferences(raw):
             state = {key: state[key] for key in ("opt_out",) if key in state}
             state["fresh_start"] = True
@@ -203,14 +215,47 @@ def memory(turns: Iterable[str], prior: Record | None = None) -> Record:
                 state["target"] = amount
                 if amount > state.get("ceiling", amount) and re.search(r"nang len|co the len", prefix):
                     state.pop("ceiling", None)
-        needs = [name for name, (pattern, _) in NEEDS.items() if re.search(pattern, t)]
-        if needs:
-            state["needs"] = needs
-        if re.search(r"khong (?:can )?choi game", t):
-            state["needs"] = [n for n in state.get("needs", []) if n != "gaming"]
+        if re.search(r"\b(?:doi nhu cau|bo nhu cau cu)\b", t):
+            state.pop("needs", None)
+        elif re.search(r"\bchỉ (?:dùng|cần|làm) (?:để )?", raw.lower()) and any(
+            re.search(pattern, t) for pattern, _ in NEEDS.values()
+        ):
+            state.pop("needs", None)
+        for clause in re.split(r"[,;.]|\b(?:nhung|thay vao do)\b", t):
+            for name, (pattern, _) in NEEDS.items():
+                match = re.search(pattern, clause)
+                if not match:
+                    continue
+                needs = state.setdefault("needs", [])
+                if re.search(r"\b(?:khong|ko|k|bo) (?:(?:con|can|dung|lam|de) )*$", clause[:match.start()]):
+                    state["needs"] = [n for n in needs if n != name]
+                elif name not in needs:
+                    needs.append(name)
         if re.search(r"\b(?:tgp|tdp|cuda|srgb|dci-p3|fps|vram)\b", t):
             state["technical"] = True
     return state
+
+
+def reply_context_error(reply: str, facts: Record, stage: str) -> str | None:
+    """Check the proposed reply, leaving intent and wording to the model."""
+    text = fold(reply)
+    if stage == "browse" and re.search(
+        r"\b(?:chot (?:don|ngay|luon)|(?:dat|chuyen) coc|(?:xin|gui|cho)(?: em)? (?:so dien thoai|sdt))\b",
+        re.sub(r"\b(?:khong|chua) (?:can|phai) (?:dat|chuyen) coc\b", "", text),
+    ):
+        return "BROWSE_NO_PRESSURE"
+    known = {
+        "budget": (facts.get("target") or facts.get("ceiling"), r"(?:ngan sach|tam tien|muc gia)"),
+        "needs": (facts.get("needs"), r"(?:nhu cau|dung (?:may )?(?:lam|de lam))"),
+        "models": (facts.get("models"), r"(?:quan tam|muon xem|tim) (?:mau|dong|ma)(?: may)?"),
+        "ram": (facts.get("requirements", {}).get("ram"), r"(?:can |muon )?ram"),
+        "ssd": (facts.get("requirements", {}).get("ssd"), r"(?:can |muon )?ssd"),
+    }
+    for key, (value, pattern) in known.items():
+        if value and re.search(r"\b" + pattern + r" (?:cua |chinh |anh |chi |ban |minh |em |tam |khoang |la )*"
+                               r"(?:bao nhieu|may trieu|may gb|gi|nao)\b", text):
+            return "REPEATED_QUESTION:" + key
+    return None
 
 
 def compatible(wanted: list[str], name: str) -> bool:
@@ -280,8 +325,6 @@ def plan(state: Record, latest: str, stock: list[Record], outcome: str = "",
         intent = "service"
     if intent == "consult" and state.get("models") and re.search(r"con (?:do|nay|hom truoc)|con ko", t):
         intent = "stock"
-    if intent == "consult" and re.search(r"\b(?:tham khao|xem truoc|chua can gap)\b", t):
-        intent = "browse"
     if intent == "price" and re.search(r"tgp|tdp|fps|vram|srgb|can nang|bao nhieu kg", t) and not re.search(
         r"\bgia\b|nhieu tien", t
     ):

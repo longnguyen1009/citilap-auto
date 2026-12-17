@@ -379,3 +379,33 @@ def test_ai_hub_retention_template_renders_queued_sent_cancelled_and_unknown_hon
     assert "CUSTOM_PENDING_STATUS" in html
     assert html.count("Đã hủy") == 1
     assert "Đã xếp gửi" not in html
+
+
+@pytest.mark.parametrize("after_queue", [True, False])
+def test_care_respects_customer_stop_before_and_after_queue(db_session, after_queue):
+    from app.autosale.inbox_control import dispatch_block
+    from app.core.models import Message
+
+    set_stop_all(db_session, enabled=False, actor="fixture")
+    account = db_session.get(Account, "acc_sale_1")
+    account.messenger_mode = "AI_AUTO"
+    conv = Conversation(id="buyers", account_id=account.id, channel_type=account.channel_type,
+                        external_thread_id="buyers", handoff_state="AI_AUTO", sync_state="READY", lead_outcome="WON")
+    row = PostPurchaseCareSchedule(id="care-stop", account_id=account.id, conversation_id=conv.id,
+                                   milestone_type="DAY_3_CHECKIN", due_at=utcnow(), status="SCHEDULED")
+    db_session.add_all([conv, row])
+    db_session.commit()
+    if after_queue:
+        trigger_or_process_due_care_schedules(db_session, autonomous_send=True, force_schedule_id=row.id)
+        task = db_session.query(Task).filter_by(conversation_id=conv.id).one()
+        assert dispatch_block(db_session, task, conv) is None
+    db_session.add(Message(id="m-stop", conversation_id=conv.id, account_id=account.id,
+                           channel_type=conv.channel_type, external_msg_id="m-stop",
+                           sender_origin="CUSTOMER", content_text="Đừng liên hệ nữa"))
+    db_session.commit()
+    if after_queue:
+        assert dispatch_block(db_session, task, conv) == "INBOX_V5_STOP"
+    else:
+        trigger_or_process_due_care_schedules(db_session, autonomous_send=True, force_schedule_id=row.id)
+        assert row.status == "CANCELLED"
+        assert not db_session.query(Task).filter_by(conversation_id=conv.id).first()
