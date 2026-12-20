@@ -257,7 +257,7 @@ def test_pg_conflicting_manual_resolutions_have_one_winner(pg_session_factory, m
             barrier.wait(timeout=5)
             try:
                 return resolve_uncertain_task_endpoint(
-                    req, "unclear", result, "UNCERTAIN", 2, redirect_to="/system", csrf_token=csrf, db=db,
+                    req, "unclear", result, "UNCERTAIN", 2, external_msg_id="receipt" if result == "SUCCEEDED" else "", redirect_to="/system", csrf_token=csrf, db=db,
                 ).status_code
             except HTTPException as exc:
                 return exc.status_code
@@ -1068,3 +1068,42 @@ def test_pg_followup_stop_after_lease(pg_session_factory, catalog_fixture):
         ) == (False, "INBOX_V5_STOP")
         assert inbox.get(Task, lease.task_id).status == "CANCELLED_STALE"
         assert inbox.query(OutboundDispatch).filter_by(task_id=lease.task_id).one().delivery_status == "cancelled"
+
+
+def test_pg_100_customers_duplicate_page_events(pg_session_factory):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.connectors.meta_graph import claim_page_inbound
+    from app.core.models import PageInboundReceipt
+
+    _, factory = pg_session_factory
+    with factory() as db:
+        db.add_all(Conversation(id=f"v6-{n}", account_id="acc_sale_1", channel_type="FANPAGE",
+                                external_thread_id=f"thread-{n}") for n in range(100))
+        db.commit()
+
+    def claim(n):
+        with factory() as db:
+            won = claim_page_inbound(db, "page", f"mid-{n}", f"v6-{n}")
+            db.commit()
+            return won
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        assert sum(pool.map(claim, [i // 2 for i in range(200)])) == 100
+    with factory() as db:
+        assert db.query(PageInboundReceipt).count() == 100
+
+
+def test_pg_stale_reader_cannot_clear_manual_unread(pg_session_factory):
+    from app.autosale.inbox_pro import mark_conversation_read, mark_conversation_unread
+
+    _, factory = pg_session_factory
+    with factory() as reader, factory() as other:
+        reader.add(Conversation(id="tabs", account_id="acc_sale_1", channel_type="FANPAGE",
+                                external_thread_id="two-tabs", context_version=2))
+        reader.commit()
+        version = mark_conversation_unread(reader, "tabs", commit=True)["unread_version"]
+        mark_conversation_unread(other, "tabs", manual=True, commit=True)
+        result = mark_conversation_read(reader, "tabs", expected_context_version=2,
+                                        expected_unread_version=version, commit=True)
+        assert result["stale"] and result["is_unread"]

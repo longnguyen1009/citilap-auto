@@ -195,12 +195,12 @@ def test_pancake_per_chat_ai_toggle(db_session, monkeypatch: pytest.MonkeyPatch)
             "page_id": "pk_page_1",
             "conversation_id": "conv_pk_99",
             "sender": {"id": "cust_1", "name": "Khách Pancake"},
-            "message": {"id": "m_pk_off_1", "text": "Còn máy Dell không shop?"},
+            "message": {"id": "m_pk_off_1", "inserted_at": utcnow().isoformat(), "text": "Còn máy Dell không shop?"},
         },
     )
     assert triggered == []
 
-    # Re-enable AI for this chat -> next message triggers AI
+    # Re-enable AI. Undated history must not trigger an automatic reply.
     set_pancake_chat_ai_enabled(thread_key, True)
     ingest_pancake_webhook_payload(
         db_session,
@@ -209,6 +209,16 @@ def test_pancake_per_chat_ai_toggle(db_session, monkeypatch: pytest.MonkeyPatch)
             "conversation_id": "conv_pk_99",
             "sender": {"id": "cust_1", "name": "Khách Pancake"},
             "message": {"id": "m_pk_on_2", "text": "Alo shop tư vấn giúp mình"},
+        },
+    )
+    assert triggered == []
+    ingest_pancake_webhook_payload(
+        db_session,
+        {
+            "page_id": "pk_page_1",
+            "conversation_id": "conv_pk_99",
+            "sender": {"id": "cust_1", "name": "Khách Pancake"},
+            "message": {"id": "m_pk_on_3", "inserted_at": utcnow().isoformat(), "text": "Còn máy Dell không?"},
         },
     )
     assert len(triggered) == 1

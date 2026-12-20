@@ -810,6 +810,7 @@ def inbox_chatwoot_hub_page(
     )
     from app.core.engine import is_stop_all_enabled
     from app.core.models import QuickReplyShortcut
+    from app.core.message_semantics import conversation_context_map
 
     search_q = q.strip()
     clean_account_id = account_id.strip()
@@ -848,6 +849,7 @@ def inbox_chatwoot_hub_page(
     ensure_inbox_pro_defaults(db)
     vietqr_cfg = get_vietqr_bank_config(db)
     conv_ids = [c.id for c in conversations]
+    context_map = conversation_context_map(db, conv_ids)
     inbox_states_map, sla_map, tags_by_conv = inbox_window_metadata(db, conv_ids)
     sla_breached_count = sum(1 for v in sla_map.values() if v["status"] == "BREACHED")
     sla_breaching_count = sum(1 for v in sla_map.values() if v["status"] == "BREACHING")
@@ -894,6 +896,7 @@ def inbox_chatwoot_hub_page(
             stop_all=stop_all_now,
             yield_until=yield_map.get(c.id),
         )
+        sem = context_map.get(c.id)
         conv_cards.append(
             {
                 "conv": c,
@@ -904,6 +907,8 @@ def inbox_chatwoot_hub_page(
                 "messages_count": msg_count_by_conv.get(c.id, 0),
                 "channel_short": ch_short,
                 "is_pancake": is_pancake,
+                "peer_kind": sem.peer_kind if sem is not None else "PERSON",
+                "peer_display_name": sem.display_name if sem is not None else (c.customer_name or ""),
                 "chatwoot_thread_url": cw_url,
                 "is_unread": bool(ist.get("is_unread")),
                 "unread_count": int(ist.get("unread_count") or 0),

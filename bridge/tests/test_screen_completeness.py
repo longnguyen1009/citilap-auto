@@ -399,14 +399,16 @@ def test_recovery_and_manual_resolution_are_consistent(authed_client) -> None:
         assert '/inbox?account_id=acc_sale_1&amp;focus=check-thread' in html
     csrf = _extract_csrf(html)
 
-    def resolve(key, status="UNCERTAIN", generation=3, result="FAILED"):
+    def resolve(key, status="UNCERTAIN", generation=3, result="FAILED", receipt=""):
         return client.post(f"/api/tasks/{key}/resolve-uncertain", follow_redirects=False, data={
-            "csrf_token": csrf, "resolution": result, "expected_status": status, "expected_generation": generation,
+            "csrf_token": csrf, "resolution": result, "external_msg_id": receipt, "expected_status": status, "expected_generation": generation,
         }).status_code
 
     assert resolve("live") == 409
     assert resolve("crash", generation=2) == 409
-    assert resolve("crash", result="SUCCEEDED") == 303
+    assert resolve("crash", result="SUCCEEDED") == 422
+    assert resolve("crash", result="SUCCEEDED", receipt="verified-1") == 303
+    assert resolve("hold", "QUARANTINED_RESTORE", result="SUCCEEDED", receipt="verified-1") == 409
     assert resolve("crash") == 409
     assert resolve("receipt", "QUARANTINED_RESTORE") == 409
     assert resolve("hold", "QUARANTINED_RESTORE") == 303
@@ -417,6 +419,7 @@ def test_recovery_and_manual_resolution_are_consistent(authed_client) -> None:
         assert db.get(Task, "crash").status == "SUCCEEDED"
         assert db.get(Task, "receipt").status == "QUARANTINED_RESTORE"
         assert db.get(OutboundDispatch, "crash").delivery_status == "sent"
+        assert db.get(OutboundDispatch, "crash").external_msg_id == "verified-1"
         assert db.get(OutboundDispatch, "live").delivery_status == "cancelled"
         assert db.get(OutboundDispatch, "hold").delivery_status == "failed"
         assert db.query(AuditLog).filter_by(action="RESOLVE_UNCERTAIN").count() == 2

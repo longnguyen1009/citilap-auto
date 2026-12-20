@@ -30,7 +30,7 @@ from app.connectors import (
     sync_zalo_messages_to_inbox,
     verify_zalo_push_token,
 )
-from app.core.models import ChannelType, Conversation, Message
+from app.core.models import ChannelType, Conversation, ConversationContext, Message, MessageContent
 from app.core.realtime_bus import (
     get_latest_inbox_seq,
     publish_inbox_event,
@@ -290,3 +290,103 @@ def test_option_c_connections_ui_and_zalo_oa_tiktok_oauth_and_webhooks(db_sessio
         assert ok_sig.json()["ingested"] == 1
     finally:
         app.dependency_overrides.clear()
+
+
+def test_zalo_rollback_replays_cursor(db_session, monkeypatch, tmp_path):
+    import threading
+    from unittest.mock import Mock
+
+    import pytest
+
+    from app.connectors.zalo_mcp import zalo_live_pool
+
+    cid = register_zalo_connection_record(db_session, label="Cursor", home_dir=str(tmp_path), own_id="98822")["connection_id"]
+    client = Mock(epoch=2, since_seq=9, _io_lock=threading.Lock())
+    client.call_tool.return_value = {"messages": [{"threadId": "123", "msgId": "evt", "text": "Hi"}], "cursor": 10}
+    monkeypatch.setattr(zalo_live_pool, "_get_or_create_client", lambda **kwargs: client)
+    monkeypatch.setattr(zalo_live_pool, "_refresh_thread_names", lambda *args, **kw: {})
+    monkeypatch.setattr(settings, "ai_provider_mode", "direct_9router")
+    with monkeypatch.context() as patch:
+        patch.setattr(db_session, "commit", Mock(side_effect=RuntimeError("disk full")))
+        with pytest.raises(RuntimeError, match="disk full"):
+            sync_zalo_messages_to_inbox(db_session, connection_id=cid)
+        db_session.rollback()
+    assert client.since_seq == 9
+    assert sync_zalo_messages_to_inbox(db_session, connection_id=cid)["imported_messages"] == 1
+    assert client.since_seq == 10
+    assert sync_zalo_messages_to_inbox(db_session, connection_id=cid)["imported_messages"] == 0
+
+    client.call_tool.return_value = {"error": "offline", "cursor": 11}
+    assert not sync_zalo_messages_to_inbox(db_session, connection_id=cid)["ok"]
+    assert client.since_seq == 10
+
+
+def test_zalo_history_stored_without_stale_replies(db_session, monkeypatch, tmp_path):
+    from time import time
+    from unittest.mock import Mock
+
+    from app.autosale import inbox_pro
+
+    trigger = Mock()
+    monkeypatch.setattr(inbox_pro, "trigger_ai_for_inbound_conversation", trigger)
+    cid = register_zalo_connection_record(db_session, label="History", home_dir=str(tmp_path), own_id="98823")["connection_id"]
+    now = time()
+    for i, ts in enumerate([now - 7200, "invalid", now + 7200, now, now - 30]):
+        msg = {"threadId": str(min(i, 3)), "msgId": str(i+1), "text": "Hi", "ts": ts}
+        assert sync_zalo_messages_to_inbox(db_session, connection_id=cid, raw_messages=[msg])["imported_messages"] == 1
+        assert trigger.call_count == int(i >= 3)
+
+
+def test_zalo_group_identity_media_and_group_send_type(db_session, monkeypatch, tmp_path):
+    from app.connectors import zalo_mcp
+
+    cid = register_zalo_connection_record(db_session, label="Group", home_dir=str(tmp_path), own_id="98824")["connection_id"]
+    synced = sync_zalo_messages_to_inbox(
+        db_session,
+        connection_id=cid,
+        raw_messages=[
+            {
+                "threadId": "group-1",
+                "threadType": 1,
+                "threadName": "Nhóm thanh lý",
+                "senderId": "member-1",
+                "senderName": "Anh Tuấn",
+                "msgId": "group-msg-1",
+                "msgType": "image",
+                "content": {"title": "Máy đẹp", "href": "https://zdn.vn/one.jpg"},
+            },
+            {
+                "threadId": "group-1",
+                "threadType": 1,
+                "threadName": "Nhóm thanh lý",
+                "senderId": "member-2",
+                "senderName": "Chị Lan",
+                "msgId": "group-msg-2",
+                "attachments": [
+                    {"type": "image", "url": "https://cdn.example/1.jpg"},
+                    {"type": "image", "url": "https://cdn.example/2.jpg"},
+                ],
+                "text": "Hai ảnh",
+            },
+        ],
+    )
+    assert synced["imported_messages"] == 2
+    conv = db_session.query(Conversation).filter(Conversation.external_thread_id == f"zalo:{cid}:group-1").one()
+    context = db_session.get(ConversationContext, conv.id)
+    assert conv.customer_name == "Nhóm thanh lý"
+    assert context is not None and context.peer_kind == "GROUP" and context.thread_type == "1"
+    rows = db_session.query(Message).filter(Message.conversation_id == conv.id).order_by(Message.external_msg_id).all()
+    metas = {m.external_msg_id: db_session.get(MessageContent, m.id) for m in rows}
+    assert metas["group-msg-1"].sender_name == "Anh Tuấn"
+    assert metas["group-msg-1"].content_kind == "IMAGE"
+    assert metas["group-msg-2"].content_kind == "IMAGE_LIST"
+
+    captured = {}
+    monkeypatch.setattr(settings, "ai_provider_mode", "direct_9router")
+    monkeypatch.setattr(
+        zalo_mcp.zalo_live_pool,
+        "send_message_live",
+        lambda **kwargs: captured.update(kwargs) or {"ok": True, "data": {"msgId": "sent-group-1"}},
+    )
+    sent = zalo_mcp.zalo_send_message(db_session, thread_id="group-1", thread_type=1, message="Chào nhóm", connection_id=cid)
+    assert sent["ok"] is True and captured["thread_type"] == 1

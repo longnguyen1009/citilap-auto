@@ -28,12 +28,16 @@
       <div class="pk-sidebar-header-row">
         <span class="pk-sidebar-heading">Kênh bán hàng</span>
         <div class="pk-dock-icons">
-          <button type="button" id="pk-sync-now-btn" class="btn btn-sm pk-icon-btn" title="Đồng bộ nhanh tin nhắn mới (Zalo, Meta, Pancake, Chatwoot)">↻</button>
+          <button type="button" id="pk-sync-now-btn" class="btn btn-sm pk-icon-btn" title="Đồng bộ nhanh tin nhắn mới (Zalo, Meta, Pancake)">↻</button>
           <a href="/connections" class="btn btn-sm pk-icon-btn" title="Mở trung tâm Kết nối Page / Zalo / Pancake">⇄</a>
           <button type="button" class="btn btn-sm pk-icon-btn" data-open-dialog="inbox-tech-config-dialog" title="Cấu hình kênh, ánh xạ Chatwoot &amp; Webhook">⚙</button>
         </div>
       </div>
 
+      <details id="pk-channel-health">
+        <summary aria-live="polite">Đang kiểm tra đồng bộ…</summary>
+        <div style="max-height: 9rem; overflow: auto; overflow-wrap: anywhere"></div>
+      </details>
       <div class="pk-dock-row">
         <nav class="pk-channel-tabs" aria-label="Lọc theo kênh chat">
           <a href="/inbox" data-pk-channel-tab="" class="pk-filter-chip {{ 'is-active' if not channel_filter and not who_filter else '' }}">
@@ -174,6 +178,7 @@
           data-conv-source="{{ c.source_tag or 'trực tiếp' }}"
           data-conv-cw-url="{{ item.chatwoot_thread_url }}"
           data-conv-cw-id="{{ c.chatwoot_conversation_id or '' }}"
+          data-conv-peer-kind="{{ item.peer_kind or 'PERSON' }}"
           data-conv-unread="{{ '1' if item.is_unread else '0' }}"
         >
           <button type="button" class="pk-conv-select-btn" data-select-conv="{{ c.id }}">
@@ -191,6 +196,7 @@
               </div>
               <div class="pk-conv-tags">
                 <span class="pk-tag pk-tag-{{ item.channel_short|lower }}">{{ item.channel_short }}</span>
+                {% if item.peer_kind == 'GROUP' %}<span class="pk-tag pk-tag-group">Nhóm</span>{% elif item.peer_kind == 'COMMENT' %}<span class="pk-tag pk-tag-comment">Bình luận</span>{% endif %}
                 {% set acc_disp = item.account_name or accounts_map.get(c.account_id, c.account_id) %}
                 {% if acc_disp %}
                   <span class="pk-conv-acc-name" data-conv-acc-pill title="{{ acc_disp }}">{{ acc_disp }}</span>

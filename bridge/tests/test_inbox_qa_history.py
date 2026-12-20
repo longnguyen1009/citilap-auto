@@ -172,3 +172,33 @@ def test_cursor_datetime_overflow_is_validation_error(api_client, admin_headers,
             f"/api/chat/{conv.id}/messages", params={"before": cursor}, headers=admin_headers,
         )
         assert response.status_code == 400
+
+
+def test_delta_burst_and_late_tie(api_client, admin_headers, db_session):
+    account, conv = _seed_meta_conv(db_session, conv_id="qa_burst")
+    stamp = datetime(2026, 12, 1, tzinfo=UTC)
+
+    def add(i):
+        db_session.add(Message(
+            id=f"burst_{i:03}", conversation_id=conv.id, account_id=account.id,
+            channel_type=conv.channel_type, external_msg_id=f"external_{i}",
+            created_at=stamp, content_text=str(i),
+        ))
+
+    add(1)
+    db_session.commit()
+    url = f"/api/chat/{conv.id}/messages"
+    cursor = api_client.get(url, headers=admin_headers).json()["latest_cursor"]
+    for i in [0, *range(2, 204)]:
+        add(i)
+    db_session.commit()
+    received = []
+    for page in range(3):
+        result = api_client.get(url, headers=admin_headers, params={
+            "after": cursor, "overlap": 2 if page == 0 else 0,
+        }).json()
+        received.extend(int(m["content_text"]) for m in result["messages"])
+        assert result["has_more"] == (page < 2)
+        cursor = result["next_cursor"]
+    assert cursor is None
+    assert received == list(range(204))

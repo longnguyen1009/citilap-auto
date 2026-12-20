@@ -227,80 +227,32 @@
   }
 
   function reconcileDeliveryUpdates(existing, updates) {
-    const prev = Array.isArray(existing) ? existing : [];
-    const list = Array.isArray(updates) ? updates : [];
-    if (!list.length || !prev.length) return prev;
-    const byId = new Map();
-    for (const u of list) {
-      if (u && u.id) byId.set(String(u.id), u);
-    }
-    if (!byId.size) return prev;
-    return prev.map((m) => {
-      if (!m || !m.id) return m;
-      const patch = byId.get(String(m.id));
-      if (!patch) return m;
-      return {
-        ...m,
-        delivery_status: patch.delivery_status !== undefined ? patch.delivery_status : m.delivery_status,
-        delivery_error: patch.delivery_error !== undefined ? patch.delivery_error : m.delivery_error,
-      };
+    const patches = Array.isArray(updates) ? Object.fromEntries(updates.map(u => [u.id, u])) : updates;
+    if (!patches || !Object.keys(patches).length) return existing;
+    return existing.map(m => {
+      const patch = patches[m.id];
+      if (!patch || (m.delivery_status === patch.delivery_status && m.delivery_error === patch.delivery_error)) return m;
+      return {...m, delivery_status: patch.delivery_status, delivery_error: patch.delivery_error};
     });
   }
 
   function mergeMessagesById(existing, incoming, mode) {
-    const prev = Array.isArray(existing) ? existing : [];
-    const next = Array.isArray(incoming) ? incoming : [];
-    const msgKey = (m, fallbackIdx) => (m && m.id ? `id:${m.id}` : `anon:${fallbackIdx}:${(m && m.created_at) || ""}:${(m && m.content_text) || ""}`);
-    if (mode === "replace") {
-      const seen = new Set();
-      const out = [];
-      next.forEach((m, idx) => {
-        if (!m || typeof m !== "object") return;
-        const k = msgKey(m, idx);
-        if (m.id && seen.has(k)) return;
-        seen.add(k);
-        out.push(m);
-      });
-      return out;
-    }
-    if (mode === "prepend") {
-      const incomingById = new Map();
-      const olderUnique = [];
-      next.forEach((m, idx) => {
-        if (!m || typeof m !== "object") return;
-        const k = msgKey(m, idx);
-        if (m.id && incomingById.has(k)) return;
-        incomingById.set(k, m);
-        olderUnique.push(m);
-      });
-      const existingIds = new Set(prev.filter((m) => m && m.id).map((m) => `id:${m.id}`));
-      const head = olderUnique.filter((m) => !(m.id && existingIds.has(`id:${m.id}`)));
-      const tail = prev.map((m) => (m && m.id ? (incomingById.get(`id:${m.id}`) || m) : m));
-      return [...head, ...tail];
-    }
-    // mode === "poll": keep all already-loaded older messages, update overlapping in place, append newly arrived
-    const incomingById = new Map();
-    for (const m of next) {
-      if (m && m.id) incomingById.set(`id:${m.id}`, m);
-    }
-    const existingIds = new Set();
-    const merged = prev.map((m) => {
-      if (m && m.id) {
-        const k = `id:${m.id}`;
-        existingIds.add(k);
-        return incomingById.get(k) || m;
+    const rows = new Map();
+    const add = messages => {
+      for (const m of messages) {
+        if (m && typeof m === "object") rows.set(m.id || m, m);
       }
-      return m;
+    };
+    if (mode === "prepend") add(incoming);
+    if (mode !== "replace") add(existing);
+    if (mode !== "prepend") add(incoming);
+    const merged = [...rows.values()];
+    // Server emits UTC ISO with microseconds. Date.parse loses sub-millisecond ties.
+    if (mode === "poll") merged.sort((a, b) => {
+      if (!a.created_at || !b.created_at) return 0;
+      if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     });
-    for (const m of next) {
-      if (!m || typeof m !== "object") continue;
-      if (m.id) {
-        const k = `id:${m.id}`;
-        if (existingIds.has(k)) continue;
-        existingIds.add(k);
-      }
-      merged.push(m);
-    }
     return merged;
   }
 
@@ -2285,6 +2237,7 @@
 
     const modalDeliveryLabels = {
       queued: "Đang xếp hàng gửi",
+      sending: "Đang gửi, chờ xác nhận",
       sent: "Đã gửi",
       blocked: "Bị chặn gửi",
       failed: "Gửi thất bại",
@@ -2341,7 +2294,7 @@
         if (myGen !== convRequestGen || myOlderGen !== modalOlderGen || !convDialog.open || targetConvId !== activeConvId) return;
         if (!data || data.ok !== true || !data.conversation) return;
         const retId = data.conversation.id !== undefined && data.conversation.id !== null ? String(data.conversation.id) : "";
-        if (retId && retId !== targetConvId) return;
+        if (retId !== targetConvId) return;
         modalMessages = mergeMessagesById(modalMessages, data.messages || [], "prepend");
         modalHasMore = Boolean(data.has_more);
         modalNextCursor = data.next_cursor || "";
@@ -2900,8 +2853,16 @@
     let pendingAutoMarkReadConvId = "";
     let livePollGen = 0;
     let appliedLivePollGen = 0;
-    let lastRenderedMsgSig = "";
+    let renderedMessages = null;
     let loadingConvGen = 0;
+    let activeRead = null;
+    let historyRead = null;
+    const startRead = () => typeof AbortController === "function" ? new AbortController() : null;
+    const readSignal = controller => {
+      if (typeof AbortSignal === "undefined" || !AbortSignal.timeout) return controller?.signal;
+      const timeout = AbortSignal.timeout(15000);
+      return controller && AbortSignal.any ? AbortSignal.any([controller.signal, timeout]) : timeout;
+    };
     let isLoadingConv = false;
     let aiSuggestGen = 0;
     let aiSuggestInFlightConv = "";
@@ -3533,6 +3494,7 @@
 
     const deliveryStatusLabels = {
       queued: "Đang xếp hàng gửi",
+      sending: "Đang gửi, chờ xác nhận",
       sent: "Đã gửi",
       blocked: "Bị chặn gửi",
       failed: "Gửi thất bại",
@@ -3542,7 +3504,7 @@
 
     const renderStreamStatusMessage = (text, { isError = false, retryConvId = "" } = {}) => {
       if (!pkMsgsBox) return;
-      lastRenderedMsgSig = "";
+      renderedMessages = null;
       pkMsgsBox.replaceChildren();
       const wrap = document.createElement("div");
       wrap.style.textAlign = "center";
@@ -3574,11 +3536,13 @@
       olderLoadGen += 1;
       const myGen = olderLoadGen;
       isLoadingOlder = true;
-      renderMessagesIntoStream(loadedMessages, false, loadedConvMeta);
+      historyRead = startRead();
+      const button = pkMsgsBox.querySelector("[data-pk-load-older]");
+      if (button) button.disabled = true;
       try {
         const res = await fetch(
           `/api/chat/${encodeURIComponent(targetConvId)}/messages?before=${encodeURIComponent(cursor)}`,
-          { headers: { Accept: "application/json" }, cache: "no-store" }
+          { headers: { Accept: "application/json" }, cache: "no-store", signal: readSignal(historyRead) }
         );
         if (myGen !== olderLoadGen || targetConvId !== selectedConvId) return;
         if (!res.ok) {
@@ -3589,11 +3553,11 @@
         if (myGen !== olderLoadGen || targetConvId !== selectedConvId) return;
         if (!data || data.ok !== true || !data.conversation) return;
         const retId = data.conversation.id !== undefined && data.conversation.id !== null ? String(data.conversation.id) : "";
-        if (retId && retId !== targetConvId) return;
+        if (retId !== targetConvId) return;
         loadedMessages = mergeMessagesById(loadedMessages, data.messages || [], "prepend");
         loadedHasMore = Boolean(data.has_more);
         loadedOldestCursor = data.next_cursor || "";
-        loadedConvMeta = data.conversation;
+        isLoadingOlder = false;
         renderMessagesIntoStream(loadedMessages, false, loadedConvMeta, { preserveScrollOnPrepend: true });
       } catch (_) {
         if (myGen === olderLoadGen && targetConvId === selectedConvId) {
@@ -3602,9 +3566,8 @@
       } finally {
         if (myGen === olderLoadGen) {
           isLoadingOlder = false;
-          if (targetConvId === selectedConvId && loadedConvId === targetConvId) {
-            renderMessagesIntoStream(loadedMessages, false, loadedConvMeta);
-          }
+          const current = pkMsgsBox.querySelector("[data-pk-load-older]");
+          if (current) current.disabled = false;
         }
       }
     };
@@ -3612,18 +3575,28 @@
     const renderMessagesIntoStream = (msgs, forceScroll = false, convMeta = null, { preserveScrollOnPrepend = false } = {}) => {
       if (!pkMsgsBox) return;
       const list = Array.isArray(msgs) ? msgs : [];
-      const sig = `${loadedHasMore ? "1" : "0"}:${loadedOldestCursor}:${isLoadingOlder ? "1" : "0"}|` + list
-        .map((m) => `${m.id}:${m.sender_name || ""}:${m.delivery_status || ""}:${m.delivery_error || ""}:${m.content_text || ""}`)
-        .join("|");
-      if (!forceScroll && !preserveScrollOnPrepend && sig === lastRenderedMsgSig) return;
-      lastRenderedMsgSig = sig;
+      const prior = renderedMessages;
+      const samePrefix = prior && !preserveScrollOnPrepend && prior.length <= list.length &&
+        prior.every((m, i) => {
+          const n = list[i];
+          return m === n || (m.id === n.id && m.created_at === n.created_at &&
+            m.sender_origin === n.sender_origin && m.sender_name === n.sender_name &&
+            m.delivery_status === n.delivery_status && m.delivery_error === n.delivery_error &&
+            m.content_text === n.content_text);
+        });
+      if (samePrefix && prior.length === list.length) {
+        if (forceScroll) pkMsgsBox.scrollTop = pkMsgsBox.scrollHeight;
+        return;
+      }
+      const appendFrom = samePrefix ? prior.length : 0;
+      renderedMessages = list;
 
       const prevScrollHeight = pkMsgsBox.scrollHeight || 0;
       const prevScrollTop = pkMsgsBox.scrollTop || 0;
       const clientH = pkMsgsBox.clientHeight || 0;
       const wasNearBottom = clientH <= 0 || (prevScrollHeight - prevScrollTop - clientH) < 80;
 
-      pkMsgsBox.replaceChildren();
+      if (!appendFrom) pkMsgsBox.replaceChildren();
       if (list.length === 0) {
         const p = document.createElement("p");
         p.style.color = "var(--muted)";
@@ -3633,7 +3606,7 @@
         pkMsgsBox.appendChild(p);
         return;
       }
-      if (loadedHasMore && loadedOldestCursor) {
+      if (!appendFrom && loadedHasMore && loadedOldestCursor) {
         const loadWrap = document.createElement("div");
         loadWrap.className = "pk-load-older-wrap";
         loadWrap.style.textAlign = "center";
@@ -3643,7 +3616,7 @@
         loadBtn.className = "btn btn-sm";
         loadBtn.setAttribute("data-pk-load-older", "");
         loadBtn.disabled = isLoadingOlder;
-        loadBtn.textContent = isLoadingOlder ? "Đang tải tin cũ..." : "Xem tin nhắn cũ hơn";
+        loadBtn.textContent = "Xem tin nhắn cũ hơn";
         loadBtn.addEventListener("click", loadOlderMessages);
         loadWrap.appendChild(loadBtn);
         pkMsgsBox.appendChild(loadWrap);
@@ -3672,7 +3645,9 @@
       let prevEpochMs = NaN;
       let prevHasErr = false;
 
-      for (const m of list) {
+      // Read one preceding bubble for grouping when only appending.
+      for (let i = Math.max(0, appendFrom - 1); i < list.length; i++) {
+        const m = list[i];
         const origin = m.sender_origin || "CUSTOMER";
         const who = (m.sender_name && m.sender_name.trim())
           ? m.sender_name.trim()
@@ -3685,6 +3660,14 @@
         const dLabel = dStatus ? (deliveryStatusLabels[dStatus] || dStatus) : "";
         const hasErr = Boolean(dStatus && (dStatus === "blocked" || dStatus === "failed" || dStatus === "uncertain"));
 
+        if (i < appendFrom) {
+          prevDayLabel = dayLabel;
+          prevOrigin = origin;
+          prevWho = who;
+          prevEpochMs = epochMs;
+          prevHasErr = hasErr;
+          continue;
+        }
         if (prevDayLabel && dayLabel && dayLabel !== prevDayLabel) {
           const divWrap = document.createElement("div");
           divWrap.className = "pk-day-divider";
@@ -3833,23 +3816,34 @@
       }
     };
 
-    const loadSelectedConversation = async (convId, forceScroll = false, { autoMarkRead = false, incremental = false } = {}) => {
+    const loadSelectedConversation = async (convId, forceScroll = false, { autoMarkRead = false } = {}) => {
       if (!convId) return;
       loadingConvGen += 1;
       const myGen = loadingConvGen;
+      const readAtStart = markReadGen;
       isLoadingConv = true;
-      const useDelta = Boolean(incremental && loadedConvId === convId && loadedMessages.length > 0 && loadedLatestCursor);
-      const reqUrl = useDelta
-        ? `/api/chat/${encodeURIComponent(convId)}/messages?after=${encodeURIComponent(loadedLatestCursor)}`
+      activeRead?.abort();
+      activeRead = startRead();
+      const cursor = loadedConvId === convId ? loadedLatestCursor : "";
+      const reqUrl = cursor
+        ? `/api/chat/${encodeURIComponent(convId)}/messages?after=${encodeURIComponent(cursor)}&overlap=20`
         : `/api/chat/${encodeURIComponent(convId)}/messages`;
       try {
         const res = await fetch(reqUrl, {
           headers: { Accept: "application/json" },
           cache: "no-store",
+          signal: readSignal(activeRead),
         });
         if (myGen !== loadingConvGen || convId !== selectedConvId) return;
         if (!res.ok) {
-          if ([401, 403, 404].includes(res.status)) loadedConvId = "";
+          if ([401, 403, 404].includes(res.status)) {
+            loadedConvId = "";
+            loadedMessages = [];
+            loadedLatestCursor = "";
+            olderLoadGen += 1;
+            isLoadingOlder = false;
+            historyRead?.abort();
+          }
           if (loadedConvId !== convId) {
             clearAiDraftBanner();
             renderStreamStatusMessage("Không thể tải tin nhắn hội thoại này. Vui lòng thử lại.", {
@@ -3876,33 +3870,15 @@
         const c = data.conversation;
         const retId = c.id !== undefined && c.id !== null ? String(c.id) : "";
         if (retId !== convId) return;
-        const isFirstLoad = loadedConvId !== convId;
         loadedConvId = convId;
         loadedConvMeta = c;
-        if (isFirstLoad) {
-          loadedMessages = mergeMessagesById([], data.messages || [], "replace");
+        if (!loadedMessages.length && !data.delta) {
           loadedHasMore = Boolean(data.has_more);
           loadedOldestCursor = data.next_cursor || "";
-          loadedLatestCursor = data.latest_cursor ? String(data.latest_cursor) : "";
-        } else if (data.delta === true) {
-          loadedMessages = reconcileDeliveryUpdates(loadedMessages, data.delivery_updates || []);
-          if (Array.isArray(data.messages) && data.messages.length > 0) {
-            loadedMessages = mergeMessagesById(loadedMessages, data.messages, "poll");
-          }
-          if (data.latest_cursor) {
-            loadedLatestCursor = String(data.latest_cursor);
-          }
-        } else {
-          const wasEmpty = loadedMessages.length === 0;
-          loadedMessages = mergeMessagesById(loadedMessages, data.messages || [], "poll");
-          if (wasEmpty) {
-            loadedHasMore = Boolean(data.has_more);
-            loadedOldestCursor = data.next_cursor || "";
-          }
-          if (data.latest_cursor) {
-            loadedLatestCursor = String(data.latest_cursor);
-          }
         }
+        if (data.messages?.length) loadedMessages = mergeMessagesById(loadedMessages, data.messages, "poll");
+        loadedMessages = reconcileDeliveryUpdates(loadedMessages, data.delivery_updates);
+        if (data.latest_cursor) loadedLatestCursor = String(data.latest_cursor);
         if (pkNameEl) pkNameEl.textContent = c.customer_name || convId;
         syncHandoffButtonsUi(c.handoff_state || "", c.handoff_version);
         if (unresolvedSend) unresolvedSend.hidden = !c.has_unresolved_send;
@@ -3921,11 +3897,14 @@
         renderAiActivityBar(c.ai_activity || null);
         renderAiDraftBanner(convId, c.ai_draft_text || "");
         syncComposerControls();
+        if (data.delta && data.has_more && loadedLatestCursor !== cursor && data.next_cursor === loadedLatestCursor) {
+          return loadSelectedConversation(convId, false, { autoMarkRead });
+        }
         const shouldMarkRead = Boolean(autoMarkRead || pendingAutoMarkReadConvId === convId);
         if (pendingAutoMarkReadConvId === convId) {
           pendingAutoMarkReadConvId = "";
         }
-        if (shouldMarkRead && convId === selectedConvId && !inMobileList()) {
+        if (shouldMarkRead && readAtStart === markReadGen && !document.hidden && convId === selectedConvId && !inMobileList()) {
           const row = findConvRow(convId);
           const rowUnread = Boolean(
             row && (row.classList.contains("is-unread") || row.getAttribute("data-conv-unread") === "1")
@@ -3934,7 +3913,7 @@
             const lastSeenMsg = loadedMessages.length ? loadedMessages[loadedMessages.length - 1] : null;
             const lastSeenId = lastSeenMsg && lastSeenMsg.id ? String(lastSeenMsg.id) : "";
             const ctxVer = typeof c.context_version === "number" ? c.context_version : null;
-            markConvReadOnServer(convId, { expectedContextVersion: ctxVer, lastSeenMessageId: lastSeenId });
+            markConvReadOnServer(convId, { expectedContextVersion: ctxVer, lastSeenMessageId: lastSeenId, unreadVersion: c.unread_version });
           }
         }
       } catch (_) {
@@ -3954,7 +3933,7 @@
       }
     };
 
-    const markConvReadOnServer = async (convId, { expectedContextVersion = null, lastSeenMessageId = "" } = {}) => {
+    const markConvReadOnServer = async (convId, { expectedContextVersion = null, lastSeenMessageId = "", unreadVersion = "" } = {}) => {
       if (!convId || convId !== selectedConvId) return;
       markReadGen += 1;
       const myMarkGen = markReadGen;
@@ -3963,6 +3942,7 @@
       if (expectedContextVersion !== null && expectedContextVersion !== undefined) {
         fd.set("expected_context_version", String(expectedContextVersion));
       }
+      if (unreadVersion) fd.set("expected_unread_version", unreadVersion);
       if (lastSeenMessageId) {
         fd.set("last_seen_message_id", lastSeenMessageId);
       }
@@ -4009,16 +3989,19 @@
           body: fd,
           headers: { Accept: "application/json" },
         });
-        if (res.ok) {
+        const data = res.ok && await res.json();
+        if (data?.ok && data.conversation_id === convId && data.is_unread) {
           const row = findConvRow(convId);
-          setConvRowUnreadUi(convId, true, 0);
+          setConvRowUnreadUi(convId, true, data.unread_count || 1);
           if (row && pkConvList && pkConvList.firstChild !== row && typeof pkConvList.prepend === "function") {
             pkConvList.prepend(row);
           }
           showToast("Đã đánh dấu chưa đọc & đẩy hội thoại lên đầu danh sách!");
+        } else {
+          showToast("Không thể đánh dấu chưa đọc. Tải lại hội thoại để kiểm tra.");
         }
       } catch (_) {
-        /* ignore */
+        showToast("Chưa xác nhận được dấu chưa đọc. Kiểm tra kết nối.");
       }
     };
 
@@ -4416,9 +4399,10 @@
         loadedHasMore = false;
         loadedOldestCursor = "";
         loadedLatestCursor = "";
+        historyRead?.abort();
         isLoadingOlder = false;
         olderLoadGen += 1;
-        lastRenderedMsgSig = "";
+        renderedMessages = null;
         aiSuggestGen += 1;
         aiSuggestInFlightConv = "";
         handoffReqGen += 1;
@@ -5271,7 +5255,7 @@
         const validPayload = Boolean(
           res && res.ok && !jsonParseFailed && data && typeof data === "object" && data.ok === true
         );
-        const allowedStatuses = new Set(["sent", "queued", "blocked", "failed", "uncertain", "recorded_only", "ignored"]);
+        const allowedStatuses = new Set(["sent", "queued", "sending", "blocked", "failed", "uncertain", "recorded_only", "ignored"]);
         const rawDeliveryStatus = validPayload && typeof data.delivery_status === "string"
           ? data.delivery_status.trim()
           : "";
@@ -5302,6 +5286,8 @@
                 ? `Đã gửi tin nhắn riêng 1-1 từ bình luận Fanpage${learnNote}!`
                 : `Đã gửi tin nhắn tới kênh khách${learnNote}.`
             );
+          } else if (st === "sending") {
+            showToast("Đang gửi, chờ kênh xác nhận. Không gửi lại.");
           } else if (st === "failed") {
             showToast(`Gửi tin nhắn thất bại${detail ? `: ${detail}` : ""} — giữ nguyên bản nháp.`);
           } else if (st === "blocked") {
@@ -5505,14 +5491,14 @@
           const validPayload = Boolean(
             res && res.ok && !jsonParseFailed && data && typeof data === "object" && data.ok === true
           );
-          const allowedStatuses = new Set(["sent", "queued", "blocked", "failed", "uncertain", "recorded_only", "ignored"]);
+          const allowedStatuses = new Set(["sent", "queued", "sending", "blocked", "failed", "uncertain", "recorded_only", "ignored"]);
           const rawDeliveryStatus = validPayload && typeof data.delivery_status === "string"
             ? data.delivery_status.trim()
             : "";
           const deliveryStatus = allowedStatuses.has(rawDeliveryStatus) ? rawDeliveryStatus : "";
           if (validPayload && deliveryStatus) {
             const dispatchDetail = (data.dispatch_detail || data.error || "");
-            const shouldClearSubmittedDraft = deliveryStatus !== "failed";
+            const shouldClearSubmittedDraft = deliveryStatus !== "failed" && deliveryStatus !== "blocked";
             if (shouldClearSubmittedDraft) {
               pruneSentDraftForConv(targetConvId, submittedRawText, text, submittedMediaIds);
               if (selectedConvId === targetConvId) {
@@ -5534,6 +5520,8 @@
             if (deliveryStatus === "sent") {
               const cwNote = data.chatwoot_synced === false ? " (chưa đồng bộ Chatwoot)" : "";
               showToast(`Đã gửi tin nhắn tới kênh khách${cwNote}.`);
+            } else if (deliveryStatus === "sending") {
+              showToast("Đang gửi, chờ kênh xác nhận. Không gửi lại.");
             } else if (deliveryStatus === "uncertain") {
               showToast("Trạng thái gửi KHÔNG CHẮC CHẮN (UNCERTAIN) — kiểm tra trực tiếp kênh khách, không tự gửi lại.");
             } else if (deliveryStatus === "blocked") {
@@ -5839,7 +5827,9 @@
               `Đã đồng bộ đa kênh (Meta: +${data.meta_imported || 0} · Pancake: +${data.pancake_imported || 0} · Zalo: +${data.zalo_imported || 0})!`
             );
           } else {
-            showToast("Đã làm mới danh sách hội thoại.");
+            showToast(data?.errors?.length
+              ? "Chưa đồng bộ đủ · " + data.errors.join(", ")
+              : "Không đồng bộ được. Kiểm tra kết nối.");
           }
         } catch (_) {
           showToast("Lỗi kết nối khi đồng bộ đa kênh.");
@@ -5879,7 +5869,7 @@
           if (data && data.conversation_id && data.conversation_id !== selectedConvId) return;
           if (res.status === 409 || (res.ok && data?.ok && data.handoff_version < displayedHandoffVersion)) {
             showToast("Quyền trả lời đã thay đổi. Đang tải lại chế độ hiện tại.");
-            loadSelectedConversation(targetConvId, false, { incremental: true });
+            loadSelectedConversation(targetConvId, false);
             return;
           }
           if (res && res.ok && data && data.ok) {
@@ -5896,7 +5886,7 @@
               clearAiDraftBanner();
               showToast(`Đã chuyển hội thoại sang chế độ ${data.handoff_state}.`);
             }
-            loadSelectedConversation(targetConvId, false, { incremental: true });
+            loadSelectedConversation(targetConvId, false);
           } else {
             showToast((data && (data.detail || data.error)) || "Không thể cập nhật trạng thái trực hội thoại.");
           }
@@ -6094,6 +6084,33 @@
       }
     };
 
+    const healthBox = $("#pk-channel-health");
+    const renderHealth = (channels) => {
+      if (!healthBox) return;
+      const summary = healthBox.querySelector("summary");
+      const body = healthBox.querySelector("div");
+      const names = { meta: "Facebook", pk: "Pancake", zalo: "Zalo" };
+      const labels = { OK: "Đã quét", ERROR: "Lỗi quét", PARTIAL: "Chưa đủ tin",
+        STALE: "Quét chậm", STARTING: "Đang kết nối", OFFLINE: "Tạm ngừng" };
+      const list = Array.isArray(channels) ? channels : [];
+      const issues = list.filter(c => c.state !== "OK").length;
+      const title = !channels ? "Mất kết nối Inbox" : !list.length ? "Chưa có dữ liệu quét kênh"
+        : issues ? `${issues}/${list.length} kênh cần kiểm tra` : `${list.length} kênh đang đồng bộ`;
+      if (summary.textContent !== title) summary.textContent = title;
+      body.replaceChildren();
+      for (const [kind, name] of Object.entries(names)) {
+        const matches = list.filter(c => c.kind === kind);
+        if (!matches.length) matches.push({ state: "UNKNOWN" });
+        for (const c of matches) {
+          const line = document.createElement("div");
+          line.textContent = [name, c.label, labels[c.state] || "Chưa ghi nhận",
+            c.age != null && `Lần thành công cách đây ${c.age}s`,
+            c.duration_ms != null && `Lượt quét ${c.duration_ms} ms`].filter(Boolean).join(" · ");
+          body.appendChild(line);
+        }
+      }
+    };
+
     const pollInboxRealtime = async ({ skipActiveConvReload = false } = {}) => {
       livePollGen += 1;
       const myPollGen = livePollGen;
@@ -6109,6 +6126,7 @@
         if (whoFilter) params.set("who", whoFilter);
         if (inboxListLimit > 60) params.set("limit", String(inboxListLimit));
         const res = await fetch(`/api/inbox/live?${params.toString()}`, {
+          signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(12000) : undefined,
           headers: { Accept: "application/json" },
           cache: "no-store",
         });
@@ -6127,6 +6145,7 @@
             && data.ok === true
             && Array.isArray(data.conversations)
           );
+          if (myPollGen === livePollGen) renderHealth(validSnapshot ? data.channel_health || [] : null);
           if (validSnapshot && myPollGen >= appliedLivePollGen) {
             const validItems = [];
             const keepIds = new Set();
@@ -6269,13 +6288,12 @@
             }
           }
         }
+        if (!res?.ok && myPollGen === livePollGen) renderHealth(null);
         if (!skipActiveConvReload && selectedConvId && !isLoadingConv && myPollGen === livePollGen) {
-          await loadSelectedConversation(selectedConvId, loadedConvId !== selectedConvId, {
-            incremental: loadedConvId === selectedConvId,
-          });
+          await loadSelectedConversation(selectedConvId, loadedConvId !== selectedConvId);
         }
       } catch (_) {
-        /* ignore transient polling error */
+        if (myPollGen === livePollGen) renderHealth(null);
       }
     };
 
@@ -6535,6 +6553,8 @@
       try {
         let ssePollTimer = null;
         let ssePendingSameConv = false;
+        let sseRefreshing = false;
+        let sseDirty = false;
         const inboxSse = new EventSource("/api/inbox/stream");
         inboxSse.addEventListener("error", () => { streamOnline = false; });
         inboxSse.addEventListener("message", (ev) => {
@@ -6553,20 +6573,31 @@
           if (!evtCid || (selectedConvId && evtCid === selectedConvId)) {
             ssePendingSameConv = true;
           }
-          if (ssePollTimer !== null) return;
-          const runSseRefresh = () => {
+          sseDirty = true;
+          if (ssePollTimer !== null || sseRefreshing) return;
+          const runSseRefresh = async () => {
             ssePollTimer = null;
+            if (document.hidden) return;
+            sseRefreshing = true;
+            sseDirty = false;
             const refreshActive = ssePendingSameConv;
             ssePendingSameConv = false;
-            if (document.hidden) return;
-            if (refreshActive && selectedConvId && !isLoadingConv) {
-              pollInboxRealtime({ skipActiveConvReload: true });
-              loadSelectedConversation(selectedConvId, false, {
-                incremental: loadedConvId === selectedConvId,
-              });
-              loadCrmExtrasForConv(selectedConvId);
-            } else {
-              pollInboxRealtime();
+            try {
+              const list = pollInboxRealtime({ skipActiveConvReload: true });
+              if (refreshActive && selectedConvId && !isLoadingConv) {
+                const current = loadSelectedConversation(selectedConvId, false);
+                loadCrmExtrasForConv(selectedConvId);
+                await current;
+              } else if (refreshActive && isLoadingConv) {
+                ssePendingSameConv = true;
+                sseDirty = true;
+              }
+              await list;
+            } finally {
+              sseRefreshing = false;
+              if (sseDirty && !document.hidden) {
+                ssePollTimer = setTimeout(runSseRefresh, isLoadingConv ? 500 : 40);
+              }
             }
           };
           if (typeof setTimeout === "function") {

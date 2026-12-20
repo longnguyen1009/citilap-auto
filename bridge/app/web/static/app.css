@@ -1588,6 +1588,20 @@ dialog::backdrop {
   background: rgba(255, 255, 255, 0.015);
 }
 
+#pk-channel-health {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+#pk-channel-health summary {
+  cursor: pointer;
+}
+
+#pk-channel-health[open] summary {
+  font-weight: 600;
+}
+
 .pk-sidebar-header-row {
   display: flex;
   align-items: center;
@@ -4273,3 +4287,5 @@ dialog::backdrop {
 #pk-stock-list .btn {margin:3px 4px 0 0}
 .sales-tile meter {accent-color:var(--brand)}
 .sales-tile summary {cursor:pointer;font-weight:650}
+.pk-tag-group { border-color: #9b6cff; color: #d1b9ff; }
+.pk-tag-comment { border-color: #d68b43; color: #ffc27b; }

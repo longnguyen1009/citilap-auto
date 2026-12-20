@@ -123,7 +123,7 @@ await check('Honest delivery status toasts for queued, sent, blocked, failed, un
   const cases = [
     [{ok: true, delivery_status: 'queued', created_task_id: 't1'}, 'hàng đợi', ''],
     [{ok: true, delivery_status: 'sent', created_task_id: 't2'}, 'Đã gửi tin nhắn tới kênh khách', ''],
-    [{ok: true, delivery_status: 'blocked', dispatch_detail: 'STOP_ALL', created_task_id: 't3'}, 'chặn gửi', ''],
+    [{ok: true, delivery_status: 'blocked', dispatch_detail: 'STOP_ALL', created_task_id: 't3'}, 'chặn gửi', 'draft A'],
     [{ok: true, delivery_status: 'failed', dispatch_detail: 'META_500', created_task_id: 't4'}, 'thất bại', 'draft A'],
     [{ok: true, delivery_status: 'uncertain', dispatch_detail: 'TIMEOUT', created_task_id: 't5'}, 'UNCERTAIN', ''],
   ];

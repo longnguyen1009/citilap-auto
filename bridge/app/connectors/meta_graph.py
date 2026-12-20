@@ -1571,6 +1571,19 @@ def _apply_external_meta_takeover(
     return transitioned
 
 
+def claim_page_inbound(db: Session, page_id: str, message_id: str, conversation_id: str) -> bool:
+    """Reserve the same Page + native message ID in the import transaction."""
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+    from app.core.models import PageInboundReceipt
+
+    insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    key = hashlib.sha256(f"{page_id}\0{message_id}".encode()).hexdigest()
+    stmt = insert(PageInboundReceipt).values(event_key=key, conversation_id=conversation_id)
+    return db.scalar(stmt.on_conflict_do_nothing().returning(PageInboundReceipt.event_key)) is not None
+
+
 def sync_meta_page_conversations_to_inbox(
     db: Session,
     *,
@@ -1593,6 +1606,7 @@ def sync_meta_page_conversations_to_inbox(
         mark_conversation_unread,
         trigger_ai_for_inbound_conversation,
     )
+    from app.core.message_semantics import classify_message_content, initial_handoff_state, upsert_conversation_context, upsert_message_content
 
     conn, creds, err = _resolve_meta_page_conn(db, connection_id)
     if err or conn is None:
@@ -1603,6 +1617,7 @@ def sync_meta_page_conversations_to_inbox(
         return {"ok": False, "error": "Thiếu page_id hoặc page_token của Fanpage."}
 
     acc_id = conn.account_id or _ensure_fanpage_account(db, page_id=page_id, page_name=conn.label or page_id).id
+    acc = db.get(Account, acc_id)
     fields = (
         f"id,updated_time,senders,messages.limit({max(1, min(50, int(limit_messages_per_conv)))})"
         "{id,message,from,created_time,attachments{id,mime_type,name,file_url,image_data,video_data}}"
@@ -1622,6 +1637,7 @@ def sync_meta_page_conversations_to_inbox(
     after_cursor: str | None = None
     last_cursor_used: str | None = None
     partial_read = False
+    page_cap = False
     for page_idx in range(safe_pages):
         q_params: dict[str, Any] = {
             "platform": "messenger",
@@ -1639,7 +1655,10 @@ def sync_meta_page_conversations_to_inbox(
                 return {"ok": False, "error": _explain_meta_error(res)}
             partial_read = True
             break
-        page_rows = [r for r in (res.get("data") or []) if isinstance(r, dict)]
+        if not isinstance(res.get("data"), list) or not all(isinstance(r, dict) for r in res["data"]):
+            partial_read = True
+            break
+        page_rows = res["data"]
         if not page_rows:
             break
         reached_cutoff = False
@@ -1657,7 +1676,11 @@ def sync_meta_page_conversations_to_inbox(
         next_after = str(cursors.get("after") or "").strip() if paging.get("next") else ""
         if next_after:
             last_cursor_used = next_after
-        if reached_cutoff or not next_after or next_after == after_cursor:
+        if reached_cutoff:
+            break
+        if not next_after or next_after == after_cursor or page_idx + 1 == safe_pages:
+            page_cap = bool(next_after and page_idx + 1 == safe_pages)
+            partial_read |= bool(paging.get("next"))
             break
         after_cursor = next_after
 
@@ -1693,6 +1716,7 @@ def sync_meta_page_conversations_to_inbox(
             )
             .first()
         )
+        new_thread = conv is None
         if conv is None and only_thread is not None:
             continue
         if conv is None:
@@ -1703,7 +1727,7 @@ def sync_meta_page_conversations_to_inbox(
                 external_thread_id=ext_thread,
                 customer_name=(customer_name or f"Khách Messenger {customer_psid[-6:]}")[:200],
                 source_tag=f"src:meta_messenger:{page_id}",
-                handoff_state=HandoffState.AI_DRAFT.value,
+                handoff_state=initial_handoff_state(acc.messenger_mode if acc is not None else None),
                 handoff_version=1,
                 context_version=1,
                 sync_state=SyncState.READY.value,
@@ -1714,10 +1738,46 @@ def sync_meta_page_conversations_to_inbox(
         elif customer_name and conv.customer_name and conv.customer_name.startswith("Khách Messenger "):
             conv.customer_name = customer_name[:200]
 
-        raw_msgs = (c_row.get("messages") or {}).get("data") if isinstance(c_row.get("messages"), dict) else []
+        upsert_conversation_context(
+            db,
+            conversation_id=conv.id,
+            peer_kind="PERSON",
+            thread_type="messenger",
+            native_thread_id=customer_psid,
+            display_name=customer_name or conv.customer_name or customer_psid,
+            provider="meta",
+            evidence={"page_id": page_id, "participant_id": customer_psid},
+        )
+
+        bundle = c_row.get("messages") or {}
+        raw_msgs = list(bundle.get("data") or []) if isinstance(bundle, dict) else []
+        # Follow only Graph cursors, never fetch a URL returned in paging.next.
+        if only_thread is None and cutoff_utc is not None and isinstance(bundle, dict):
+            cursors_seen: set[str] = set()
+            while (bundle.get("paging") or {}).get("next"):
+                if raw_msgs and isinstance(raw_msgs[-1], dict):
+                    oldest, valid = _parse_meta_created_time_utc(raw_msgs[-1].get("created_time"))
+                    if valid and oldest < cutoff_utc:
+                        break
+                after = str((bundle["paging"].get("cursors") or {}).get("after") or "")
+                thread = str(c_row.get("id") or "")
+                if (not after or after in cursors_seen or len(cursors_seen) >= safe_pages
+                        or not re.fullmatch(r"[A-Za-z0-9_:-]+", thread)):
+                    partial_read = True
+                    break
+                cursors_seen.add(after)
+                bundle = _graph_get(f"{thread}/messages", {
+                    "access_token": page_token, "after": after, "limit": 50,
+                    "fields": "id,message,from,created_time,attachments{id,mime_type,name,file_url,image_data,video_data}",
+                }, client=client)
+                if bundle.get("error") or not isinstance(bundle.get("data"), list):
+                    partial_read = True
+                    break
+                raw_msgs.extend(bundle["data"])
         prepared_msgs: list[tuple[int, datetime, bool, dict[str, Any]]] = []
         for orig_idx, m_obj in enumerate(reversed(raw_msgs or [])):
             if not isinstance(m_obj, dict):
+                partial_read = True
                 continue
             parsed_ts, ts_ok = _parse_meta_created_time_utc(m_obj.get("created_time"))
             prepared_msgs.append((orig_idx, parsed_ts, ts_ok, m_obj))
@@ -1776,19 +1836,27 @@ def sync_meta_page_conversations_to_inbox(
                     human_takeovers += 1
                 latest_customer_text_by_conv.pop(conv.id, None)
 
+            if exists is None and not is_self and not claim_page_inbound(db, page_id, mid, conv.id):
+                latest_customer_text_by_conv.pop(conv.id, None)
+                continue
             if exists is None:
-                db.add(
-                    Message(
-                        # Graph timestamps can tie. Preserve import order in the secondary sort key.
-                        id=f"msg_meta_{time.time_ns()}_{uuid.uuid4().hex[:10]}",
-                        conversation_id=conv.id,
-                        channel_type=ChannelType.FANPAGE.value,
-                        account_id=acc_id,
-                        external_msg_id=mid,
-                        sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if is_self else SenderOrigin.CUSTOMER.value,
-                        content_text=text,
-                        created_at=msg_ts,
-                    )
+                stored_message = Message(
+                    id=f"msg_meta_{time.time_ns()}_{uuid.uuid4().hex[:10]}",
+                    conversation_id=conv.id,
+                    channel_type=ChannelType.FANPAGE.value,
+                    account_id=acc_id,
+                    external_msg_id=mid,
+                    sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if is_self else SenderOrigin.CUSTOMER.value,
+                    content_text=text,
+                    created_at=msg_ts,
+                )
+                db.add(stored_message)
+                upsert_message_content(
+                    db,
+                    message_id=stored_message.id,
+                    classification=classify_message_content(m_obj, text),
+                    sender_id=from_id,
+                    sender_name=customer_name if not is_self else "",
                 )
                 conv.context_version = (conv.context_version or 1) + 1
                 db.flush()
@@ -1816,13 +1884,18 @@ def sync_meta_page_conversations_to_inbox(
                 # A known newer message also supersedes a newly imported older message with identical text.
                 latest_customer_text_by_conv.pop(conv.id, None)
 
+        if new_thread and conv.id not in touched_convs:
+            # No message belonged to this newly flushed shell (e.g. Pancake won the claim).
+            db.delete(conv)
+            db.flush()
         if not all_ts_valid:
             latest_customer_text_by_conv.pop(conv.id, None)
 
     if only_thread is None:
         for cid in touched_convs:
             refresh_customer_profile(db, conversation_id=cid, on_sync=True)
-        conn.last_synced_at = datetime.now(UTC)
+        if not partial_read:
+            conn.last_synced_at = datetime.now(UTC)
     db.commit()
 
     queued = None
@@ -1863,6 +1936,7 @@ def sync_meta_page_conversations_to_inbox(
         "page_id": page_id,
         "imported_messages": imported,
         "partial_read": partial_read,
+        "page_cap": page_cap,
         "human_takeovers": human_takeovers,
         **({"task_id": queued} if only_thread is not None else {}),
         "conversations_updated": len(touched_convs),
@@ -1884,6 +1958,7 @@ def audit_meta_page_missed_messages(
     into Inbox WITHOUT triggering AI auto-replies on old messages.
     """
     from app.autosale.inbox_pro import mark_conversation_unread
+    from app.core.message_semantics import initial_handoff_state
 
     conn, creds, err = _resolve_meta_page_conn(db, connection_id)
     if err or conn is None:
@@ -1891,6 +1966,7 @@ def audit_meta_page_missed_messages(
     page_id = str(creds.get("page_id") or conn.external_id or "")
     page_token = str(creds.get("page_token") or "")
     acc_id = conn.account_id or _ensure_fanpage_account(db, page_id=page_id, page_name=conn.label or page_id).id
+    acc = db.get(Account, acc_id)
 
     res = _graph_get(
         f"{page_id}/conversations",
@@ -1979,7 +2055,7 @@ def audit_meta_page_missed_messages(
                         external_thread_id=ext_thread,
                         customer_name=(customer_name or f"Khách Messenger {customer_psid[-6:]}")[:200],
                         source_tag=f"src:meta_reconcile:{page_id}",
-                        handoff_state=HandoffState.AI_DRAFT.value,
+                        handoff_state=initial_handoff_state(acc.messenger_mode if acc is not None else None),
                         handoff_version=1,
                         context_version=1,
                         sync_state=SyncState.READY.value,
@@ -2258,6 +2334,7 @@ def ingest_meta_webhook_payload(
         trigger_ai_for_inbound_conversation,
     )
     from app.core.models import AuditLog
+    from app.core.message_semantics import classify_message_content, initial_handoff_state, upsert_conversation_context, upsert_message_content
 
     ingested_messages = 0
     ingested_comments = 0
@@ -2280,6 +2357,7 @@ def ingest_meta_webhook_payload(
         if conn is None or not conn.enabled:
             continue
         acc_id = conn.account_id or _ensure_fanpage_account(db, page_id=page_id, page_name=conn.label or page_id).id
+        acc = db.get(Account, acc_id)
 
         # 1. Messenger private messages & echoes
         for event in entry.get("messaging") or []:
@@ -2317,6 +2395,7 @@ def ingest_meta_webhook_payload(
                 )
                 .first()
             )
+            new_thread = conv is None
             if conv is None:
                 conv = Conversation(
                     id=f"conv_meta_{uuid.uuid4().hex[:10]}",
@@ -2325,7 +2404,7 @@ def ingest_meta_webhook_payload(
                     external_thread_id=ext_thread,
                     customer_name=f"Khách Messenger {customer_psid[-6:]}",
                     source_tag=f"src:meta_messenger:{page_id}",
-                    handoff_state=HandoffState.HUMAN_ACTIVE.value if is_echo else HandoffState.AI_DRAFT.value,
+                    handoff_state=initial_handoff_state(acc.messenger_mode if acc is not None else None, is_echo=is_echo),
                     handoff_version=1,
                     context_version=1,
                     sync_state=SyncState.READY.value,
@@ -2333,6 +2412,16 @@ def ingest_meta_webhook_payload(
                 )
                 db.add(conv)
                 db.flush()
+            upsert_conversation_context(
+                db,
+                conversation_id=conv.id,
+                peer_kind="PERSON",
+                thread_type="messenger",
+                native_thread_id=customer_psid,
+                display_name=conv.customer_name or customer_psid,
+                provider="meta",
+                evidence={"page_id": page_id, "participant_id": customer_psid},
+            )
             exists = (
                 db.query(Message)
                 .filter(
@@ -2361,18 +2450,30 @@ def ingest_meta_webhook_payload(
                     human_takeovers += 1
                 latest_webhook_customer_text.pop(conv.id, None)
 
+            if exists is None and not is_echo and not claim_page_inbound(db, page_id, mid, conv.id):
+                latest_webhook_customer_text.pop(conv.id, None)
+                if new_thread:
+                    db.delete(conv)
+                    db.flush()
+                continue
             if exists is None:
-                db.add(
-                    Message(
-                        id=f"msg_meta_{uuid.uuid4().hex[:10]}",
-                        conversation_id=conv.id,
-                        channel_type=ChannelType.FANPAGE.value,
-                        account_id=acc_id,
-                        external_msg_id=mid,
-                        sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if is_echo else SenderOrigin.CUSTOMER.value,
-                        content_text=text,
-                        created_at=utcnow(),
-                    )
+                stored_message = Message(
+                    id=f"msg_meta_{uuid.uuid4().hex[:10]}",
+                    conversation_id=conv.id,
+                    channel_type=ChannelType.FANPAGE.value,
+                    account_id=acc_id,
+                    external_msg_id=mid,
+                    sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if is_echo else SenderOrigin.CUSTOMER.value,
+                    content_text=text,
+                    created_at=utcnow(),
+                )
+                db.add(stored_message)
+                upsert_message_content(
+                    db,
+                    message_id=stored_message.id,
+                    classification=classify_message_content(msg_obj, text),
+                    sender_id=sender_id,
+                    sender_name="",
                 )
                 conv.context_version = (conv.context_version or 1) + 1
                 db.flush()
@@ -2440,7 +2541,11 @@ def ingest_meta_webhook_payload(
                         external_thread_id=ext_thread,
                         customer_name=f"[Bình luận] {author_name}",
                         source_tag=f"src:meta_comment:{post_id[:48]}",
-                        handoff_state=HandoffState.HUMAN_ACTIVE.value if conn.comment_mode == "inbox_only" else HandoffState.AI_DRAFT.value,
+                        handoff_state=(
+                            HandoffState.HUMAN_ACTIVE.value
+                            if conn.comment_mode == "inbox_only"
+                            else initial_handoff_state(acc.messenger_mode if acc is not None else None)
+                        ),
                         handoff_version=1,
                         context_version=1,
                         sync_state=SyncState.READY.value,
@@ -2448,6 +2553,16 @@ def ingest_meta_webhook_payload(
                     )
                     db.add(conv)
                     db.flush()
+                upsert_conversation_context(
+                    db,
+                    conversation_id=conv.id,
+                    peer_kind="COMMENT",
+                    thread_type="comment",
+                    native_thread_id=parent_key,
+                    display_name=author_name,
+                    provider="meta",
+                    evidence={"page_id": page_id, "post_id": post_id, "author_id": author_id},
+                )
 
                 exists = (
                     db.query(Message)
@@ -2459,17 +2574,23 @@ def ingest_meta_webhook_payload(
                     .first()
                 )
                 if exists is None:
-                    db.add(
-                        Message(
-                            id=f"msg_cmt_{uuid.uuid4().hex[:10]}",
-                            conversation_id=conv.id,
-                            channel_type=ChannelType.FANPAGE.value,
-                            account_id=acc_id,
-                            external_msg_id=cmt_id,
-                            sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if is_page_self else SenderOrigin.CUSTOMER.value,
-                            content_text=cmt_text,
-                            created_at=utcnow(),
-                        )
+                    stored_message = Message(
+                        id=f"msg_cmt_{uuid.uuid4().hex[:10]}",
+                        conversation_id=conv.id,
+                        channel_type=ChannelType.FANPAGE.value,
+                        account_id=acc_id,
+                        external_msg_id=cmt_id,
+                        sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if is_page_self else SenderOrigin.CUSTOMER.value,
+                        content_text=cmt_text,
+                        created_at=utcnow(),
+                    )
+                    db.add(stored_message)
+                    upsert_message_content(
+                        db,
+                        message_id=stored_message.id,
+                        classification=classify_message_content(val, cmt_text),
+                        sender_id=author_id,
+                        sender_name=author_name,
                     )
                     conv.context_version = (conv.context_version or 1) + 1
                     db.flush()

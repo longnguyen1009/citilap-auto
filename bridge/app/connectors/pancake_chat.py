@@ -52,6 +52,7 @@ from app.core.models import (
     SyncState,
     utcnow,
 )
+from app.core.message_semantics import classify_message_content, initial_handoff_state, normalize_thread_kind, upsert_conversation_context, upsert_message_content
 
 DEFAULT_PANCAKE_API_BASE = "https://pages.fm/api"
 ALLOWED_PANCAKE_ACTIONS = ("reply_inbox", "reply_comment")
@@ -110,10 +111,10 @@ def list_pancake_chat_ai_overrides() -> dict[str, bool]:
         return _read_pancake_ai_map()
 
 
-def _parse_pancake_timestamp(raw_ts: Any) -> datetime:
-    """Parse Pancake ISO-8601 or unix (sec/ms) timestamp into UTC datetime, falling back to utcnow()."""
+def _parse_pancake_timestamp(raw_ts: Any) -> datetime | None:
+    """Parse Pancake ISO-8601 or unix (sec/ms) timestamp into UTC datetime."""
     if raw_ts is None or raw_ts == "":
-        return utcnow()
+        return None
     if isinstance(raw_ts, (int, float)):
         val = float(raw_ts)
         if val > 1e12:
@@ -122,11 +123,11 @@ def _parse_pancake_timestamp(raw_ts: Any) -> datetime:
             try:
                 return datetime.fromtimestamp(val, tz=UTC)
             except (OverflowError, OSError, ValueError):
-                return utcnow()
-        return utcnow()
+                return None
+        return None
     s = str(raw_ts).strip()
     if not s:
-        return utcnow()
+        return None
     try:
         num = float(s)
         if num > 1e12:
@@ -139,7 +140,7 @@ def _parse_pancake_timestamp(raw_ts: Any) -> datetime:
         dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
         return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
     except (ValueError, OverflowError):
-        return utcnow()
+        return None
 
 
 def _extract_pancake_ad_context(item: dict[str, Any]) -> tuple[str, str]:
@@ -781,6 +782,19 @@ def _extract_customer_from_conv(item: dict[str, Any]) -> tuple[str, str]:
     return customer_id, customer_name or "Khách Pancake"
 
 
+
+def _pancake_peer_kind(item: dict[str, Any]) -> str:
+    """Use explicit Pancake participant/type fields. Customer name never decides group status."""
+    explicit = normalize_thread_kind(item.get("is_group")) or normalize_thread_kind(
+        item.get("conversation_type") or item.get("thread_type") or item.get("chat_type")
+    )
+    if explicit:
+        return explicit
+    members = item.get("participants") or item.get("members") or item.get("customers")
+    if isinstance(members, list) and len(members) > 1:
+        return "GROUP"
+    return "PERSON"
+
 def pancake_list_conversations(
     db: Session,
     *,
@@ -803,6 +817,7 @@ def pancake_list_conversations(
     per_page = min(50, safe_limit)
     max_pages = max(1, (safe_limit + per_page - 1) // per_page)
 
+    partial_read = False
     raw_convs: list[Any] = []
     seen_conv_ids: set[str] = set()
     for page_num in range(1, max_pages + 1):
@@ -828,10 +843,14 @@ def pancake_list_conversations(
         if not ok:
             if page_num == 1:
                 return {"ok": False, "error": _explain_pancake_error(data, status, "Không đọc được hội thoại Pancake")}
+            partial_read = True
             break
 
-        page_items = data.get("conversations") or data.get("data") or []
-        if not isinstance(page_items, list) or not page_items:
+        page_items = data.get("conversations", data.get("data"))
+        if not isinstance(page_items, list):
+            partial_read = True
+            break
+        if not page_items:
             break
         added_this_page = 0
         for it in page_items:
@@ -874,6 +893,7 @@ def pancake_list_conversations(
                 "customer_name": cust_name,
                 "snippet": str(item.get("snippet") or item.get("last_message") or "")[:300],
                 "type": str(item.get("type") or "INBOX"),
+                "peer_kind": _pancake_peer_kind(item),
                 "platform": str(item.get("platform") or item.get("page_platform") or "facebook"),
                 "unread_count": int(item.get("unread_count") or 0),
                 "tags": [t for t in tag_names if t],
@@ -893,6 +913,7 @@ def pancake_list_conversations(
             "label": conn.label,
             "count": len(convs),
             "conversations": convs,
+            "partial_read": partial_read,
         }
     )
 
@@ -958,18 +979,27 @@ def _normalize_pancake_message(raw_msg: dict[str, Any], *, page_id: str) -> dict
         is_page = True
 
     role = "sale" if is_page else "customer"
+    native_mid = str(raw_msg.get("facebook_message_id") or raw_msg.get("mid") or "").strip()
+    if native_mid.lower() in ("null", "none", "undefined", "0"):
+        native_mid = ""
+    if not native_mid and mid.startswith(("m_", "mid.")):
+        native_mid = mid
     if not mid:
         digest = hashlib.sha256(f"{role}|{from_id}|{text}|{raw_msg.get('inserted_at', '')}".encode("utf-8")).hexdigest()[:16]
         mid = f"pkmsg_{digest}"
 
     return {
         "id": mid,
+        "native_mid": native_mid,
         "sender_role": role,
         "sender_name": from_name or ("Sale CitiLap" if role == "sale" else "Khách hàng"),
         "text": text,
         "raw_caption": raw_caption,
         "inserted_at": str(raw_msg.get("inserted_at") or raw_msg.get("created_at") or ""),
         "attachments_count": att_count,
+        "msgType": ",".join(str(a.get("type") or a.get("mime_type") or "") for a in attachments if isinstance(a, dict))[:120],
+        "attachments": attachments[:10],
+        "sender_id": from_id,
     }
 
 
@@ -1009,10 +1039,12 @@ def pancake_get_messages(
     if not ok:
         return {"ok": False, "error": _explain_pancake_error(data, status, "Không đọc được tin nhắn Pancake")}
 
-    raw_msgs = data.get("messages") or data.get("data") or []
+    raw_msgs = data.get("messages", data.get("data"))
+    if not isinstance(raw_msgs, list):
+        return {"ok": False, "error": "PANCAKE_INVALID_MESSAGES"}
     safe_limit = max(1, min(100, int(limit)))
     normalized: list[dict[str, Any]] = []
-    for m in (raw_msgs if isinstance(raw_msgs, list) else [])[:safe_limit]:
+    for m in raw_msgs[:safe_limit]:
         if isinstance(m, dict):
             norm = _normalize_pancake_message(m, page_id=page_id)
             if norm is not None:
@@ -1282,22 +1314,29 @@ def sync_pancake_to_inbox_and_kb(
         return conv_res
 
     conversations = conv_res.get("conversations") or []
+    partial_read = bool(conv_res.get("partial_read"))
+    # Expand the next poll when every slot could have been filled since the previous scan.
+    oldest = _parse_pancake_timestamp(conversations[-1].get("updated_at")) if conversations else None
+    last = conn.last_synced_at
+    widen = bool(len(conversations) >= effective_conv_limit and effective_conv_limit < 100
+                 and oldest and (not last or oldest >= last.replace(tzinfo=UTC)))
     convs_synced = 0
     msgs_imported = 0
     kb_batch: list[dict[str, Any]] = []
     touched_conv_ids: list[str] = []
-    latest_customer_text_by_conv: dict[str, str] = {}
+    latest_customer_text_by_conv: dict[str, tuple[str, datetime | None]] = {}
 
     from app.autosale.inbox_pro import (
         find_matching_recent_outbound_message,
         mark_conversation_unread,
+        can_reply_to_import,
         trigger_ai_for_inbound_conversation,
     )
 
     for c_item in conversations:
         if cutoff_utc is not None and c_item.get("updated_at"):
             conv_upd_ts = _parse_pancake_timestamp(c_item.get("updated_at"))
-            if conv_upd_ts < cutoff_utc:
+            if conv_upd_ts is not None and conv_upd_ts < cutoff_utc:
                 continue
         p_cid = str(c_item["id"])
         cust_id = str(c_item.get("customer_id") or "")
@@ -1313,10 +1352,15 @@ def sync_pancake_to_inbox_and_kb(
             client=client,
         )
         if not msg_res.get("ok"):
+            partial_read = True
             continue
         p_msgs = msg_res.get("messages") or []
         if not p_msgs:
             continue
+        if len(p_msgs) >= limit_messages_per_conv and limit_messages_per_conv < 100:
+            first = _parse_pancake_timestamp(p_msgs[0].get("inserted_at"))
+            if first and (not last or first >= last.replace(tzinfo=UTC)):
+                widen = True
 
         local_conv = (
             db.query(Conversation)
@@ -1326,6 +1370,8 @@ def sync_pancake_to_inbox_and_kb(
         ad_ref_id = str(c_item.get("ad_ref_id") or "").strip()
         src_tag = f"src:pancake:{page_id}|ad:{ad_ref_id}"[:128] if ad_ref_id else f"src:pancake:{page_id}"
         now = utcnow()
+        new_thread = local_conv is None
+        before = msgs_imported
         if local_conv is None:
             local_conv = Conversation(
                 id=f"conv_{uuid.uuid4().hex[:10]}",
@@ -1334,7 +1380,7 @@ def sync_pancake_to_inbox_and_kb(
                 external_thread_id=ext_thread,
                 customer_name=cust_name,
                 source_tag=src_tag,
-                handoff_state=HandoffState.AI_DRAFT.value,
+                handoff_state=initial_handoff_state(acc.messenger_mode),
                 sync_state=SyncState.READY.value,
                 created_at=now,
             )
@@ -1344,14 +1390,12 @@ def sync_pancake_to_inbox_and_kb(
             if cust_name and cust_name != "Khách Pancake":
                 local_conv.customer_name = cust_name
 
-        c_tags = [str(t) for t in (c_item.get("tags") or []) if str(t).strip()]
-        if c_tags:
-            _sync_pancake_tags_to_conversation(
-                db,
-                conversation_id=local_conv.id,
-                tag_names=c_tags,
-                tag_colors=c_item.get("tag_colors") if isinstance(c_item.get("tag_colors"), dict) else None,
-            )
+        peer_kind = str(c_item.get("peer_kind") or "PERSON")
+        upsert_conversation_context(
+            db, conversation_id=local_conv.id, peer_kind=peer_kind, thread_type="group" if peer_kind == "GROUP" else "dm",
+            native_thread_id=p_cid, display_name=cust_name, provider="pancake",
+            evidence={"page_id": page_id, "customer_id": cust_id},
+        )
 
         kb_turns: list[dict[str, str]] = []
         last_role = ""
@@ -1360,9 +1404,11 @@ def sync_pancake_to_inbox_and_kb(
             role = str(pm["sender_role"])
             text = str(pm["text"])
             mid = str(pm["id"])
+            latest_customer_text_by_conv.pop(local_conv.id, None)
             last_role = role
             last_sale_was_ai_echo = False
-            msg_ts = _parse_pancake_timestamp(pm.get("inserted_at"))
+            sent_at = _parse_pancake_timestamp(pm.get("inserted_at"))
+            msg_ts = sent_at or utcnow()
             if cutoff_utc is not None and pm.get("inserted_at") and msg_ts < cutoff_utc:
                 continue
             # Coalesce consecutive bubbles from the same speaker so multi-message chats pair cleanly for KB learning
@@ -1388,26 +1434,34 @@ def sync_pancake_to_inbox_and_kb(
                     existing_pk = matched_local
             if existing_pk is not None and role == "sale" and existing_pk.sender_origin == SenderOrigin.AI.value:
                 last_sale_was_ai_echo = True
+            if existing_pk is None and role == "customer" and pm.get("native_mid"):
+                from app.connectors.meta_graph import claim_page_inbound
+
+                if not claim_page_inbound(db, page_id, pm["native_mid"], local_conv.id):
+                    continue
             if existing_pk is None:
-                db.add(
-                    Message(
-                        id=f"msg_{uuid.uuid4().hex[:10]}",
-                        conversation_id=local_conv.id,
-                        channel_type=local_conv.channel_type,
-                        account_id=acc.id,
-                        external_msg_id=ext_msg_id,
-                        sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if role == "sale" else SenderOrigin.CUSTOMER.value,
-                        content_text=text,
-                        source_id=src_id,
-                        created_at=msg_ts,
-                    )
+                stored_message = Message(
+                    id=f"msg_{uuid.uuid4().hex[:10]}",
+                    conversation_id=local_conv.id,
+                    channel_type=local_conv.channel_type,
+                    account_id=acc.id,
+                    external_msg_id=ext_msg_id,
+                    sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if role == "sale" else SenderOrigin.CUSTOMER.value,
+                    content_text=text,
+                    source_id=src_id,
+                    created_at=msg_ts,
+                )
+                db.add(stored_message)
+                upsert_message_content(
+                    db, message_id=stored_message.id, classification=classify_message_content(pm, text),
+                    sender_id=str(pm.get("sender_id") or pm.get("from_id") or ""), sender_name=str(pm.get("sender_name") or ""),
                 )
                 local_conv.context_version = (local_conv.context_version or 1) + 1
                 if role != "sale":
                     from app.autosale.closing_suite import capture_customer_phones_from_text
 
                     mark_conversation_unread(db, local_conv.id, increment=True, commit=False)
-                    latest_customer_text_by_conv[local_conv.id] = text
+                    latest_customer_text_by_conv[local_conv.id] = (text, sent_at)
                     capture_customer_phones_from_text(
                         db,
                         text=text,
@@ -1420,6 +1474,20 @@ def sync_pancake_to_inbox_and_kb(
                     )
                 msgs_imported += 1
 
+        if new_thread and msgs_imported == before:
+            db.delete(local_conv)
+            db.flush()
+            continue
+
+        c_tags = [str(t) for t in (c_item.get("tags") or []) if str(t).strip()]
+        if c_tags:
+            _sync_pancake_tags_to_conversation(
+                db,
+                conversation_id=local_conv.id,
+                tag_names=c_tags,
+                tag_colors=c_item.get("tag_colors") if isinstance(c_item.get("tag_colors"), dict) else None,
+            )
+
         # Respect human Sale takeover only when the latest sale reply was NOT an AI-origin echo
         if last_role == "sale" and not last_sale_was_ai_echo:
             local_conv.handoff_state = HandoffState.HUMAN_ACTIVE.value
@@ -1429,7 +1497,8 @@ def sync_pancake_to_inbox_and_kb(
         if kb_turns:
             kb_batch.append({"conversation_id": f"pk_{page_id}_{p_cid}", "messages": kb_turns[:200]})
 
-    conn.last_synced_at = utcnow()
+    if not partial_read:
+        conn.last_synced_at = utcnow()
     conn.updated_at = utcnow()
     db.commit()
 
@@ -1438,7 +1507,9 @@ def sync_pancake_to_inbox_and_kb(
 
         publish_inbox_event(source="pancake_poll", imported=msgs_imported)
 
-    for cid, cust_txt in latest_customer_text_by_conv.items():
+    for cid, (cust_txt, sent_at) in latest_customer_text_by_conv.items():
+        if partial_read or not can_reply_to_import(db, cid, sent_at):
+            continue
         conv_chk = db.get(Conversation, cid)
         if conv_chk is not None and not get_pancake_chat_ai_enabled(conv_chk.external_thread_id):
             continue
@@ -1492,6 +1563,8 @@ def sync_pancake_to_inbox_and_kb(
             "page_id": page_id,
             "conversations_synced": convs_synced,
             "messages_imported": msgs_imported,
+            "partial_read": partial_read,
+            "widen": widen,
             "chatwoot_conversations_mirrored": cw_mirrored,
             "kb_examples_added": int(kb_summary.get("kb_examples_added", 0)),
             "kb_skipped_duplicates": int(kb_summary.get("skipped_duplicates", 0)),
@@ -1530,6 +1603,7 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
         mark_conversation_read,
         mark_conversation_unread,
         record_human_yield_window,
+        can_reply_to_import,
         trigger_ai_for_inbound_conversation,
     )
     from app.core.models import Task, TaskOrigin, TaskStatus
@@ -1568,10 +1642,12 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
     )
     ext_thread = f"pancake:{page_id}:{conv_id}"
     now = utcnow()
-    msg_ts = _parse_pancake_timestamp(norm.get("inserted_at"))
+    sent_at = _parse_pancake_timestamp(norm.get("inserted_at"))
+    msg_ts = sent_at or utcnow()
     _ad_note, ad_ref_id = _extract_pancake_ad_context(payload)
     wh_source_tag = f"src:pancake:{page_id}|ad:{ad_ref_id}"[:128] if ad_ref_id else f"src:pancake:{page_id}"
     local_conv = db.query(Conversation).filter(Conversation.external_thread_id == ext_thread).first()
+    new_thread = local_conv is None
     if local_conv is None:
         local_conv = Conversation(
             id=f"conv_{uuid.uuid4().hex[:10]}",
@@ -1580,7 +1656,7 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
             external_thread_id=ext_thread,
             customer_name=cust_name,
             source_tag=wh_source_tag,
-            handoff_state=HandoffState.HUMAN_ACTIVE.value if norm["sender_role"] == "sale" else HandoffState.AI_DRAFT.value,
+            handoff_state=initial_handoff_state(acc.messenger_mode, is_echo=norm["sender_role"] == "sale"),
             handoff_version=1,
             context_version=1,
             sync_state=SyncState.READY.value,
@@ -1588,6 +1664,15 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
         )
         db.add(local_conv)
         db.flush()
+
+    conversation = payload.get("conversation")
+    peer_kind = _pancake_peer_kind(conversation if isinstance(conversation, dict) else payload)
+    upsert_conversation_context(
+        db, conversation_id=local_conv.id, peer_kind=peer_kind,
+        thread_type="group" if peer_kind == "GROUP" else "dm", native_thread_id=conv_id,
+        display_name=cust_name, provider="pancake",
+        evidence={"page_id": page_id, "customer_id": str(payload.get("customer_id") or "")},
+    )
 
     ext_msg_id = f"pk_{page_id}_{norm['id']}"[:128]
     src_id = f"pancake:{page_id}:{norm['id']}"[:128]
@@ -1614,6 +1699,15 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
         db.commit()
         return {"ok": True, "ingested": 0, "duplicate": True, "conversation_id": local_conv.id}
 
+    if norm["sender_role"] == "customer" and norm.get("native_mid"):
+        from app.connectors.meta_graph import claim_page_inbound
+
+        if not claim_page_inbound(db, page_id, norm["native_mid"], local_conv.id):
+            if new_thread:
+                db.delete(local_conv)
+            db.commit()
+            return {"ok": True, "ingested": 0, "duplicate": True}
+
     if norm["sender_role"] == "sale":
         from app.autosale.smart_delay import cancel_inbound_message_batch
 
@@ -1639,18 +1733,21 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
         clear_conversation_ai_draft(db, local_conv.id, commit=False)
         mark_conversation_read(db, local_conv.id, commit=False)
 
-    db.add(
-        Message(
-            id=f"msg_{uuid.uuid4().hex[:10]}",
-            conversation_id=local_conv.id,
-            channel_type=local_conv.channel_type,
-            account_id=acc.id,
-            external_msg_id=ext_msg_id,
-            sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if norm["sender_role"] == "sale" else SenderOrigin.CUSTOMER.value,
-            content_text=norm["text"],
-            source_id=src_id,
-            created_at=msg_ts,
-        )
+    stored_message = Message(
+        id=f"msg_{uuid.uuid4().hex[:10]}",
+        conversation_id=local_conv.id,
+        channel_type=local_conv.channel_type,
+        account_id=acc.id,
+        external_msg_id=ext_msg_id,
+        sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if norm["sender_role"] == "sale" else SenderOrigin.CUSTOMER.value,
+        content_text=norm["text"],
+        source_id=src_id,
+        created_at=msg_ts,
+    )
+    db.add(stored_message)
+    upsert_message_content(
+        db, message_id=stored_message.id, classification=classify_message_content(norm, norm["text"]),
+        sender_id=str(norm.get("sender_id") or ""), sender_name=str(norm.get("sender_name") or ""),
     )
     local_conv.context_version = (local_conv.context_version or 1) + 1
     if norm["sender_role"] != "sale":
@@ -1675,6 +1772,7 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
         norm["sender_role"] != "sale"
         and int(norm.get("attachments_count") or 0) == 0
         and get_pancake_chat_ai_enabled(local_conv.external_thread_id)
+        and can_reply_to_import(db, local_conv.id, sent_at)
     ):
         raw_cap = str(norm.get("raw_caption") or norm["text"]).strip()
         if raw_cap:

@@ -50,6 +50,7 @@ from app.core.models import (
     SyncState,
     utcnow,
 )
+from app.core.message_semantics import normalize_thread_kind, classify_message_content, upsert_conversation_context, upsert_message_content
 from app.db import SessionLocal
 
 QR_TIMEOUT_SECONDS = 180
@@ -269,6 +270,7 @@ class ZaloMcpLiveClient:
         self.last_error = ""
         self.since_seq = 0
         self.thread_names: dict[str, str] = {}
+        self.thread_types: dict[str, int] = {}
         self.thread_names_at = 0.0
 
     def is_alive(self) -> bool:
@@ -492,6 +494,7 @@ class ZaloMcpLivePool:
                 else (raw.get("threads") or raw.get("data") or [] if isinstance(raw, dict) else [])
             )
             mapping: dict[str, str] = {}
+            type_mapping: dict[str, int] = {}
             for row in rows:
                 if not isinstance(row, dict):
                     continue
@@ -499,9 +502,14 @@ class ZaloMcpLivePool:
                 tname = str(row.get("name") or row.get("dName") or row.get("title") or "").strip()
                 if tid and tname:
                     mapping[tid] = tname[:160]
+                kind = normalize_thread_kind(row.get("threadType") or row.get("thread_type") or row.get("type"))
+                if tid and kind is not None:
+                    type_mapping[tid] = 1 if kind == "GROUP" else 0
             if mapping:
                 client.thread_names = mapping
                 client.thread_names_at = now
+            if type_mapping:
+                client.thread_types = type_mapping
         except Exception:
             pass
         return client.thread_names
@@ -511,6 +519,8 @@ class ZaloMcpLivePool:
         client.ensure_initialized()
         all_items: list[dict[str, Any]] = []
         since = client.since_seq
+        next_cursor = None
+        has_more = False
         epoch_before = client.epoch
 
         for _ in range(self.MAX_POLL_PAGES):
@@ -523,12 +533,10 @@ class ZaloMcpLivePool:
                 epoch_before = client.epoch
                 data = client.call_tool("zalo_get_messages", {"limit": 100}, timeout=20.0)
 
-            batch = (
-                data
-                if isinstance(data, list)
-                else (data.get("messages") or data.get("data") or [] if isinstance(data, dict) else [])
-            )
-            dict_batch = [m for m in batch if isinstance(m, dict)]
+            dict_batch = data.get("messages", data.get("data")) if isinstance(data, dict) else data
+            if (isinstance(data, dict) and (data.get("error") or data.get("ok") is False)
+                    or not isinstance(dict_batch, list) or not all(isinstance(m, dict) for m in dict_batch)):
+                return {"ok": False, "error": "ZALO_INVALID_BATCH"}
             all_items.extend(dict_batch)
 
             next_cursor = None
@@ -540,7 +548,6 @@ class ZaloMcpLivePool:
                 has_more = bool(data.get("hasMore"))
 
             if next_cursor is not None:
-                client.since_seq = next_cursor
                 if not (has_more and dict_batch and next_cursor > since):
                     break
                 since = next_cursor
@@ -560,8 +567,22 @@ class ZaloMcpLivePool:
                 tid = str(m.get("threadId") or m.get("thread_id") or "").strip()
                 if tid and tid in tmap and not m.get("threadName"):
                     m["threadName"] = tmap[tid]
+                thread_types = getattr(client, "thread_types", {})
+                if not isinstance(thread_types, dict):
+                    thread_types = {}
+                if tid and tid in thread_types and not any(
+                    k in m for k in ("threadType", "thread_type", "chatType", "chat_type")
+                ):
+                    m["threadType"] = thread_types[tid]
 
-        return {"ok": True, "messages": all_items, "alive": client.is_alive(), "since_seq": client.since_seq}
+        # Moving the cursor before commit loses the batch on rollback.
+        def acknowledge() -> None:
+            with client._io_lock:
+                if client.epoch == epoch_before and next_cursor is not None:
+                    client.since_seq = max(client.since_seq, next_cursor)
+
+        return {"ok": True, "messages": all_items, "alive": client.is_alive(),
+                "since_seq": next_cursor, "partial_read": has_more, "acknowledge": acknowledge}
 
     def send_message_live(
         self,
@@ -578,7 +599,9 @@ class ZaloMcpLivePool:
             "zalo_send_message",
             {
                 "threadId": str(thread_id),
+                "text": str(message),
                 "message": str(message),
+                "threadType": 1 if int(thread_type) == 1 else 0,
                 "type": 1 if int(thread_type) == 1 else 0,
             },
             timeout=20.0,
@@ -1655,7 +1678,7 @@ def _parse_zalo_item_timestamp(item: dict[str, Any]):
                     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
                 except (ValueError, OverflowError):
                     continue
-    return utcnow()
+    return None
 
 
 def _format_zalo_item_content(item: dict[str, Any]) -> tuple[str, str, bool]:
@@ -1775,6 +1798,7 @@ def sync_zalo_messages_to_inbox(
         mark_conversation_read,
         mark_conversation_unread,
         record_human_yield_window,
+        can_reply_to_import,
         trigger_ai_for_inbound_conversation,
     )
     from app.core.models import Task, TaskOrigin, TaskStatus
@@ -1784,6 +1808,7 @@ def sync_zalo_messages_to_inbox(
         return {"ok": False, "error": f"ZALO_CONNECTION_NOT_FOUND:{connection_id}"}
     acc_id = conn.account_id or _ensure_zalo_sale_account(db, own_id=conn.external_id or conn.id, label=conn.label).id
 
+    poll_res: dict[str, Any] = {}
     items: list[dict[str, Any]]
     if raw_messages is not None:
         items = raw_messages
@@ -1798,26 +1823,41 @@ def sync_zalo_messages_to_inbox(
                 home_dir=conn.home_dir,
                 push_url=build_zalo_push_url(conn.id),
             )
+            if not poll_res.get("ok") or poll_res.get("alive") is False:
+                return {"ok": False, "error": "ZALO_POLL_FAILED"}
             items = [x for x in (poll_res.get("messages") or []) if isinstance(x, dict)]
         except Exception as exc:
             return {"ok": False, "connection_id": conn.id, "error": f"Lỗi đọc Zalo Live MCP: {str(exc)[:240]}"}
 
     imported = 0
     touched_convs: set[str] = set()
-    latest_customer_text_by_conv: dict[str, str] = {}
+    from datetime import datetime
+
+    latest_customer_text_by_conv: dict[str, tuple[str, datetime | None]] = {}
     for item in items:
         tid = str(item.get("threadId") or item.get("thread_id") or "").strip()
         mid = str(item.get("msgId") or item.get("msg_id") or item.get("id") or "").strip()
         text, raw_caption, has_attachments = _format_zalo_item_content(item)
         if not tid or not mid or not text:
             continue
+        thread_kind = normalize_thread_kind(
+            item.get("threadType") or item.get("thread_type") or item.get("chatType") or item.get("chat_type")
+        ) or "PERSON"
+        is_group = thread_kind == "GROUP"
         is_self = bool(item.get("isSelf") or item.get("is_self"))
-        msg_ts = _parse_zalo_item_timestamp(item)
-        if is_self:
-            # Javis OS #1971: an own message carries the SALE's name in senderName; the customer is the thread.
-            sender_name = str(item.get("threadName") or item.get("thread_name") or f"Khách Zalo {tid[-6:]}").strip()
+        sent_at = _parse_zalo_item_timestamp(item)
+        msg_ts = sent_at or utcnow()
+        thread_name = str(item.get("threadName") or item.get("thread_name") or "").strip()
+        sender_name = str(item.get("senderName") or item.get("sender_name") or item.get("dName") or "").strip()
+        if is_group:
+            display_name = thread_name or f"Nhom Zalo {tid[-6:]}"
+            sender_name = sender_name or str(item.get("fromName") or "").strip() or "Thanh vien nhom"
+        elif is_self:
+            # Own message sender is Sale. Conversation identity remains customer thread.
+            display_name = thread_name or f"Khach Zalo {tid[-6:]}"
+            sender_name = sender_name or display_name
         else:
-            sender_name = str(item.get("senderName") or item.get("dName") or item.get("threadName") or f"Khách Zalo {tid[-6:]}").strip()
+            display_name = sender_name or thread_name or f"Khach Zalo {tid[-6:]}"
 
         ext_thread = f"zalo:{conn.id}:{tid}"
         conv = (
@@ -1842,7 +1882,7 @@ def sync_zalo_messages_to_inbox(
                 channel_type=ChannelType.ZALO.value,
                 account_id=acc_id,
                 external_thread_id=ext_thread,
-                customer_name=sender_name[:200],
+                customer_name=display_name[:200],
                 source_tag=f"src:zalo:{conn.id}",
                 handoff_state=init_ho,
                 handoff_version=1,
@@ -1852,12 +1892,19 @@ def sync_zalo_messages_to_inbox(
             )
             db.add(conv)
             db.flush()
-        elif (
-            sender_name
-            and not sender_name.startswith("Khách Zalo ")
-            and (not conv.customer_name or conv.customer_name.startswith("Khách Zalo "))
-        ):
-            conv.customer_name = sender_name[:200]
+        elif display_name and (not conv.customer_name or conv.customer_name.startswith(("Kh?ch Zalo ", "Nhom Zalo "))):
+            conv.customer_name = display_name[:200]
+
+        upsert_conversation_context(
+            db,
+            conversation_id=conv.id,
+            peer_kind="GROUP" if is_group else "PERSON",
+            thread_type=str(item.get("threadType") or item.get("thread_type") or (1 if is_group else 0)),
+            native_thread_id=tid,
+            display_name=display_name,
+            provider="zalo",
+            evidence={"threadType": item.get("threadType") or item.get("thread_type"), "threadName": thread_name},
+        )
 
         exists = (
             db.query(Message)
@@ -1930,18 +1977,24 @@ def sync_zalo_messages_to_inbox(
                 )
             else:
                 own_origin = SenderOrigin.HUMAN_CHATWOOT.value
-            db.add(
-                Message(
-                    id=f"msg_zalo_{uuid.uuid4().hex[:10]}",
-                    conversation_id=conv.id,
-                    channel_type=ChannelType.ZALO.value,
-                    account_id=acc_id,
-                    external_msg_id=mid,
-                    sender_origin=own_origin if is_self else SenderOrigin.CUSTOMER.value,
-                    source_id="zalo_ledger_echo" if ledger_hit is not None else None,
-                    content_text=text,
-                    created_at=msg_ts,
-                )
+            stored_message = Message(
+                id=f"msg_zalo_{uuid.uuid4().hex[:10]}",
+                conversation_id=conv.id,
+                channel_type=ChannelType.ZALO.value,
+                account_id=acc_id,
+                external_msg_id=mid,
+                sender_origin=own_origin if is_self else SenderOrigin.CUSTOMER.value,
+                source_id="zalo_ledger_echo" if ledger_hit is not None else None,
+                content_text=text,
+                created_at=msg_ts,
+            )
+            db.add(stored_message)
+            upsert_message_content(
+                db,
+                message_id=stored_message.id,
+                classification=classify_message_content(item, text),
+                sender_id=str(item.get("senderId") or item.get("sender_id") or ""),
+                sender_name=sender_name,
             )
             conv.context_version = (conv.context_version or 1) + 1
             db.flush()
@@ -1954,7 +2007,7 @@ def sync_zalo_messages_to_inbox(
                 if has_attachments:
                     latest_customer_text_by_conv.pop(conv.id, None)
                 elif raw_caption:
-                    latest_customer_text_by_conv[conv.id] = raw_caption
+                    latest_customer_text_by_conv[conv.id] = (raw_caption, sent_at)
                 if raw_caption:
                     capture_customer_phones_from_text(
                         db,
@@ -1972,10 +2025,15 @@ def sync_zalo_messages_to_inbox(
     for conv_id in touched_convs:
         refresh_customer_profile(db, conversation_id=conv_id, on_sync=True)
 
-    conn.last_synced_at = utcnow()
+    if not poll_res.get("partial_read"):
+        conn.last_synced_at = utcnow()
     db.commit()
+    if poll_res.get("acknowledge"):
+        poll_res["acknowledge"]()
 
-    for cid, cust_txt in latest_customer_text_by_conv.items():
+    for cid, (cust_txt, sent_at) in latest_customer_text_by_conv.items():
+        if poll_res.get("partial_read") or not can_reply_to_import(db, cid, sent_at):
+            continue
         try:
             trigger_ai_for_inbound_conversation(db, conversation_id=cid, customer_text=cust_txt, commit=True)
         except Exception:
@@ -2001,5 +2059,6 @@ def sync_zalo_messages_to_inbox(
         "ok": True,
         "connection_id": conn.id,
         "imported_messages": imported,
+        "partial_read": bool(poll_res.get("partial_read")),
         "conversations_updated": len(touched_convs),
     }

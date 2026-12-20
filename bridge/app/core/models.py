@@ -9,6 +9,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -273,8 +274,25 @@ class Conversation(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class ConversationContext(Base):
+    """Provider-backed identity of a conversation. Kept separate from frozen baseline columns."""
+    __tablename__ = "conversation_contexts"
+
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
+    )
+    peer_kind: Mapped[str] = mapped_column(String(16), default="PERSON")  # PERSON | GROUP | COMMENT
+    thread_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    native_thread_id: Mapped[str] = mapped_column(String(256), default="")
+    display_name: Mapped[str] = mapped_column(String(256), default="")
+    provider: Mapped[str] = mapped_column(String(32), default="")
+    evidence_json: Mapped[str] = mapped_column(Text, default="{}")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class Task(Base):
     __tablename__ = "tasks"
+    __table_args__ = (Index("ix_tasks_thread_time", "conversation_id", "created_at", "id"),)
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     account_id: Mapped[str] = mapped_column(String(64), ForeignKey("accounts.id", ondelete="CASCADE"))
@@ -327,6 +345,7 @@ class OutboundDispatch(Base):
 class Message(Base):
     __tablename__ = "messages"
     __table_args__ = (
+        Index("ix_messages_thread_time", "conversation_id", "created_at", "id"),
         UniqueConstraint("channel_type", "account_id", "external_msg_id", name="uq_message_ext"),
     )
 
@@ -342,6 +361,29 @@ class Message(Base):
     source_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     content_text: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class MessageContent(Base):
+    """Explicit content and sender metadata for one provider message."""
+    __tablename__ = "message_contents"
+
+    message_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("messages.id", ondelete="CASCADE"), primary_key=True
+    )
+    content_kind: Mapped[str] = mapped_column(String(32), default="UNKNOWN")
+    media_urls_json: Mapped[str] = mapped_column(Text, default="[]")
+    caption_text: Mapped[str] = mapped_column(Text, default="")
+    sender_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    sender_name: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    metadata_json: Mapped[str] = mapped_column(Text, default="{}")
+
+
+class PageInboundReceipt(Base):
+    """One owner for a customer Messenger event observed by Meta and Pancake."""
+    __tablename__ = "page_inbound_receipts"
+
+    event_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"))
 
 
 class ContentTemplate(Base):

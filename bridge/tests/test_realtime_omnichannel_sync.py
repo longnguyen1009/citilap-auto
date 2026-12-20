@@ -71,11 +71,11 @@ def test_omnichannel_tick_uses_keepalive_lightweight_limits_and_skips_inflight(
 
     def _fake_meta_sync(s: Any, **kwargs: Any) -> dict[str, Any]:
         meta_calls.append(kwargs)
-        return {"ok": True, "imported_messages": 2}
+        return {"ok": True, "imported_messages": 2, "partial_read": len(meta_calls) == 1, "page_cap": len(meta_calls) == 1}
 
     def _fake_pk_sync(s: Any, **kwargs: Any) -> dict[str, Any]:
         pk_calls.append(kwargs)
-        return {"ok": True, "messages_imported": 1}
+        return {"ok": True, "messages_imported": 1, "widen": True}
 
     monkeypatch.setattr("app.connectors.meta_graph.sync_meta_page_conversations_to_inbox", _fake_meta_sync)
     monkeypatch.setattr("app.connectors.pancake_chat.sync_pancake_to_inbox_and_kb", _fake_pk_sync)
@@ -108,11 +108,69 @@ def test_omnichannel_tick_uses_keepalive_lightweight_limits_and_skips_inflight(
         assert out2["meta_msgs"] == 2
         assert out2["pancake_msgs"] == 1
         assert len(meta_calls) == 2
+        assert meta_calls[1]["limit_conversations"] == 50
+        assert meta_calls[1]["since_utc"] == meta_calls[0]["since_utc"]
         assert meta_calls[1]["client"] is first_meta_client  # Persistent keep-alive client reused!
         assert len(pk_calls) == 1
         assert pk_calls[0]["also_ingest_kb"] is False
         assert pk_calls[0]["limit_conversations"] == 8
         assert pk_calls[0]["limit_messages_per_conv"] == 12
         assert isinstance(pk_calls[0]["client"], httpx.Client)
+        mgr._last_connector_sync_mono = 0
+        mgr._run_omnichannel_connectors_tick(SessionMaker)
+        assert pk_calls[1]["limit_conversations"] == pk_calls[1]["limit_messages_per_conv"] == 100
+        assert meta_calls[2]["limit_conversations"] == 8
     finally:
         mgr.stop_omnichannel_sync_daemon()
+
+
+def test_slow_zalo_does_not_block_page_and_errors_are_visible(db_session, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    db_session.add_all(ExternalConnection(id=kind, connector_type=kind, enabled=True, label=kind)
+                       for kind in ("meta_page", "pancake_chat", "zalo_personal"))
+    db_session.commit()
+    gate = threading.Event()
+    page = threading.Event()
+
+    def slow(*args, **kwargs):
+        gate.wait(5)
+        return {"ok": True}
+
+    def meta(*args, **kwargs):
+        page.set()
+        return {"ok": True, "partial_read": True}
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("sensitive")
+
+    monkeypatch.setattr(settings, "offline_test_mode", False)
+    monkeypatch.setattr("app.connectors.meta_graph.sync_meta_page_conversations_to_inbox", meta)
+    monkeypatch.setattr("app.connectors.zalo_mcp.sync_zalo_messages_to_inbox", slow)
+    monkeypatch.setattr("app.connectors.pancake_chat.sync_pancake_to_inbox_and_kb", fail)
+    mgr = BackgroundWorkerManager()
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        mgr._run_omnichannel_connectors_tick(sessionmaker(bind=db_session.get_bind()), pool=pool)
+        assert page.wait(2)
+        assert any(c["kind"] == "zalo" and c["state"] == "STARTING" for c in mgr.inbox_channel_health())
+        gate.set()
+    assert {c["kind"]: c["state"] for c in mgr.inbox_channel_health()} == {
+        "meta": "PARTIAL", "pk": "ERROR", "zalo": "OK",
+    }
+    assert "sensitive" not in str(mgr.inbox_channel_health())
+    mgr.stop_omnichannel_sync_daemon()
+
+
+def test_overlapping_history_sync_returns_status():
+    import threading
+
+    from app.core.startup_sync import UnifiedSyncCoordinator
+
+    coordinator = UnifiedSyncCoordinator()
+    coordinator._running = True
+    result = {}
+    thread = threading.Thread(target=lambda: result.update(coordinator.run_7d_sync_once()), daemon=True)
+    thread.start()
+    thread.join(2)
+    assert not thread.is_alive()
+    assert result["already_running"]

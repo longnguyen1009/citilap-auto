@@ -12,5 +12,10 @@
     <option value="FAILED">Chưa gửi</option>
     <option value="CANCELLED_STALE">Hủy</option>
   </select>
+  {% if t.type == 'MESSENGER_SEND' %}
+  <label>Mã tin nhắn trên kênh gốc (khi xác nhận đã gửi)
+    <input name="external_msg_id" maxlength="128" autocomplete="off" pattern="\S+">
+  </label>
+  {% endif %}
   <button type="submit" class="btn btn-primary btn-sm">Lưu</button>
 </form>

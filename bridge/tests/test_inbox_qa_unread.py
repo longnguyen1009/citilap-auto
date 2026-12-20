@@ -162,3 +162,22 @@ def test_mark_read_reloads_cached_conversation_version(db_session):
     )
     assert result["stale"] is True
     assert result["is_unread"] is True
+
+
+def test_delayed_read_cannot_erase_new_manual_unread(api_client, admin_headers, db_session):
+    _, conv = _seed_meta_conv(db_session, conv_id="two_tabs")
+    url = f"/api/chat/{conv.id}"
+    form = {"csrf_token": _csrf(api_client, admin_headers), "expected_context_version": conv.context_version}
+
+    def mark(action):
+        response = api_client.post(f"{url}/mark-{action}", data=form, headers=admin_headers)
+        assert response.status_code == 200
+        return response.json()
+
+    for _ in range(2):
+        assert mark("unread")["is_unread"]
+        stale = mark("read")
+        assert stale["stale"] and stale["is_unread"]
+        state = api_client.get(f"{url}/messages", headers=admin_headers).json()["conversation"]
+        form["expected_unread_version"] = state["unread_version"]
+    assert mark("read")["is_unread"] is False

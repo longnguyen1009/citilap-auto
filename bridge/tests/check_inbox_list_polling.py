@@ -7,6 +7,7 @@ APP_JS = Path(__file__).resolve().parents[1] / "app/web/static/app.js"
 HTML = """<!doctype html><html><body>
 <section id="pancake-inbox-root" data-selected-conv="A"
  data-handoff-filter="WAITING_HUMAN" data-csrf="qa">
+ <details id="pk-channel-health"><summary></summary><div></div></details>
  <div id="pk-conv-list">
   <div data-pk-conv-item="A" data-conv-name="A"><button data-select-conv="A">A</button></div>
   <div data-pk-conv-item="B" data-conv-name="B"><button data-select-conv="B">B</button></div>
@@ -200,6 +201,55 @@ def main():
         page.wait_for_function("reads === 4")
         assert page.locator("#pancake-inbox-root").get_attribute("data-selected-conv") == "NEW_2"
 
+        # Coalesce notifications that arrive during a slow refresh, then run one trailing read.
+        page.evaluate("""() => {
+          window.qaDeferred = [];
+          window.qaLiveHandler = () => new Promise(resolve => window.qaDeferred.push(resolve));
+          emit("resync");
+        }""")
+        page.wait_for_function("qaDeferred.length === 1")
+        page.evaluate("for (let i=0; i<100; i++) emit('resync')")
+        page.wait_for_timeout(120)
+        assert page.evaluate("qaDeferred.length") == 1
+        page.evaluate("qaDeferred[0](Response.json({ok:true, conversations:qaItems}))")
+        page.wait_for_function("qaDeferred.length === 2")
+        page.evaluate("""qaDeferred[1](Response.json({ok:true, conversations:qaItems, channel_health:[
+          {kind:'meta',label:'<b>Page</b>',state:'ERROR',age:15,duration_ms:200},
+          {kind:'zalo',label:'Shop',state:'OK',age:1,duration_ms:12}
+        ]}))""")
+        page.wait_for_function("document.querySelector('#pk-channel-health summary').textContent.includes('1/2')")
+        assert page.locator("#pk-channel-health b").count() == 0
+        assert "Lỗi quét" in page.locator("#pk-channel-health").text_content()
+        # A delayed tie, a delivery patch, then a burst split over two pages.
+        page.evaluate("""() => {
+          window.qaLiveHandler = () => Response.json({ok:true, conversations:[{id:"NEW_2"}]});
+          const fallback = window.fetch;
+          const msg = id => ({id, created_at:"2026-12-17T10:00:00+00:00", content_text:id,
+            sender_origin:"HUMAN_CHATWOOT", delivery_status:"queued"});
+          window.pages = [];
+          window.fetch = (url, opts) => {
+            if (!url.startsWith("/api/chat/NEW_2/messages")) return fallback(url, opts);
+            const key = new URL(url, "http://localhost").searchParams.get("after") || "";
+            pages.push(key);
+            const data = {
+              "": {messages:[msg("b")], latest_cursor:"first"},
+              first: {messages:[msg("a"),msg("b"),msg("c")], latest_cursor:"second",
+                delivery_updates:{b:{delivery_status:"sent", delivery_error:null}},
+                has_more:true, next_cursor:"second"},
+              second: {messages:[msg("d")], latest_cursor:"third"},
+              third: {messages:[msg("e")], latest_cursor:"last"},
+            }[key];
+            return Promise.resolve(Response.json({ok:true, conversation:{id:"NEW_2"}, delta:!!key, ...data}));
+          };
+        }""")
+        page.evaluate(f"async () => {{ await ({POLL_FN_JS})(); await ({POLL_FN_JS})(); }}")
+        assert page.evaluate("pages") == ["", "first", "second"]
+        bubbles = page.locator("#pk-live-messages [data-msg-id]")
+        assert bubbles.evaluate_all("els => els.map(e => e.dataset.msgId)") == ["a", "b", "c", "d"]
+        assert "Đã gửi" in bubbles.nth(1).get_attribute("title")
+        page.evaluate("""window.firstBubble = document.querySelector('[data-msg-id="a"]')""")
+        page.evaluate(f"async () => await ({POLL_FN_JS})()")
+        assert bubbles.count() == 5 and page.evaluate("firstBubble.isConnected")
         assert not errors, errors
         browser.close()
         print("PASS filtered polling removes absent rows, handles empty/recovery, preserves draft, ignores bad/stale polls")

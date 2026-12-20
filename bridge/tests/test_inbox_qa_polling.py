@@ -492,3 +492,40 @@ def test_caption_poll_and_webhook_once_without_cdn_token(db_session, monkeypatch
     ingest_meta_webhook_payload(db_session, payload)
     assert len(calls) == 2
     assert all("Xem giúp em" in text and "chưa đọc được" in text and "private" not in text for text in calls)
+
+
+def test_meta_nested_cursor_and_duplicate_pancake_webhook(db_session):
+    from app.connectors.pancake_chat import ingest_pancake_webhook_payload
+
+    _, conn = _seed_meta_page_env(db_session, page_id="100")
+    now = utcnow()
+    def message(mid):
+        return {"id": mid, "message": "same text", "from": {"id": "200"}, "created_time": now.isoformat()}
+
+    def respond(req):
+        if req.url.path.endswith("/conversations"):
+            return httpx.Response(200, json={"data": [{
+                "id": "t_1", "senders": {"data": [{"id": "200"}]},
+                "messages": {"data": [message("m_new")],
+                             "paging": {"next": "ignored", "cursors": {"after": "cursor1"}}},
+            }]})
+        assert req.url.path.endswith("/t_1/messages") and req.url.params["after"] == "cursor1"
+        return httpx.Response(200, json={"data": [message("m_old")]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        for count in (2, 0):
+            result = sync_meta_page_conversations_to_inbox(db_session, connection_id=conn.id,
+                                                          client=client, since_utc=now)
+            assert not result["partial_read"] and result["imported_messages"] == count
+
+    payload = {"page_id": "100", "conversation_id": "cust",
+               "message": {**message("pk1"), "facebook_message_id": "m_new"}}
+    assert ingest_pancake_webhook_payload(db_session, payload)["duplicate"]
+    assert not db_session.query(Conversation).filter_by(external_thread_id="pancake:100:cust").count()
+    payload["message"].update(id="pk2", facebook_message_id="m_next")
+    ingest_pancake_webhook_payload(db_session, payload)
+    assert _pull(db_session, conn, message("m_next"))["imported_messages"] == 0
+    assert not db_session.query(Conversation).filter_by(external_thread_id="meta_msg:100:qa_customer").count()
+    payload["page_id"] = "101"
+    ingest_pancake_webhook_payload(db_session, payload)
+    assert db_session.query(Message).filter_by(content_text="same text").count() == 4

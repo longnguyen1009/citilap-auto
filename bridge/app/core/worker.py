@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import random
 import threading
 import time
@@ -40,6 +41,7 @@ from app.core.models import (
     AutomationJobState,
     ChannelType,
     Conversation,
+    ConversationContext,
     ExternalConnection,
     FacebookGroup,
     GroupMode,
@@ -1325,6 +1327,11 @@ class AccountWorkerOrchestrator:
             parts = ext_thread.split(":", 2)
             conn_id = parts[1] if len(parts) == 3 and parts[0] == "zalo" else None
             raw_tid = parts[2] if len(parts) == 3 and parts[0] == "zalo" else ext_thread
+            zalo_thread_type = 0
+            if conv is not None:
+                sem = session.get(ConversationContext, conv.id)
+                if sem is not None and sem.peer_kind == "GROUP":
+                    zalo_thread_type = 1
 
             def _is_uncertain_zalo_err(res_obj: dict[str, Any]) -> bool:
                 if res_obj.get("uncertain") is True:
@@ -1369,6 +1376,7 @@ class AccountWorkerOrchestrator:
                         session,
                         thread_id=raw_tid,
                         message=clean_zl_text,
+                        thread_type=zalo_thread_type,
                         connection_id=conn_id,
                         sender_origin="HUMAN" if is_human_origin else "AI",
                     )
@@ -1404,6 +1412,7 @@ class AccountWorkerOrchestrator:
                         session,
                         thread_id=raw_tid,
                         image_path=z_fpath,
+                        thread_type=zalo_thread_type,
                         connection_id=conn_id,
                         sender_origin="HUMAN" if is_human_origin else "AI",
                     )
@@ -2234,6 +2243,7 @@ class BackgroundWorkerManager:
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=30)
         self._last_connector_sync_mono: float = 0.0
         self._last_meta_poll: dict[str, datetime] = {}
+        self._channel_health: dict[str, dict[str, Any]] = {}
         self._last_pancake_kb_sync_mono: float = 0.0
         self._omni_stop_event = threading.Event()
         self._omni_thread: threading.Thread | None = None
@@ -2278,19 +2288,17 @@ class BackgroundWorkerManager:
                 def _omni_loop() -> None:
                     from app.core.realtime_bus import wait_omnichannel_sync
 
-                    while not self._omni_stop_event.is_set():
-                        try:
-                            self._run_omnichannel_connectors_tick(db_mod.SessionLocal)
-                        except Exception:
-                            pass
-                        wait_s = max(1.0, float(settings.connector_sync_interval_seconds))
-                        deadline = time.monotonic() + wait_s
+                    with ThreadPoolExecutor(max_workers=6, thread_name_prefix="inbox-sync") as pool:
                         while not self._omni_stop_event.is_set():
-                            rem = deadline - time.monotonic()
-                            if rem <= 0:
-                                break
-                            if wait_omnichannel_sync(min(0.25, rem)):
-                                break
+                            try:
+                                self._run_omnichannel_connectors_tick(db_mod.SessionLocal, pool=pool)
+                            except Exception:
+                                logging.getLogger(__name__).error("Inbox connector scan failed")
+                            deadline = time.monotonic() + settings.connector_sync_interval_seconds
+                            while not self._omni_stop_event.is_set():
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0 or wait_omnichannel_sync(min(0.25, remaining)):
+                                    break
 
                 t = threading.Thread(target=_omni_loop, name="citilap-omnichannel-sync", daemon=True)
                 self._omni_thread = t
@@ -2368,153 +2376,138 @@ class BackgroundWorkerManager:
             sent += self.orchestrator._send_ready(session_factory, aid, tid)
         return sent
 
-    def _run_omnichannel_connectors_tick(self, session_factory: Any) -> dict[str, int]:
-        """
-        Periodically pull new messages from enabled Meta Fanpage, Zalo & Pancake connectors
-        in parallel into Bridge Inbox + Chatwoot every `connector_sync_interval_seconds` (default 2s),
-        using persistent HTTP pools and skipping still-running connectors to avoid head-of-line lag.
-        """
-        if settings.offline_test_mode:
-            return {"meta_msgs": 0, "pancake_msgs": 0, "zalo_msgs": 0}
-        now_m = time.monotonic()
-        min_gap = max(1.0, float(settings.connector_sync_interval_seconds))
-        if (now_m - self._last_connector_sync_mono) < min_gap:
-            return {"meta_msgs": 0, "pancake_msgs": 0, "zalo_msgs": 0}
-        self._last_connector_sync_mono = now_m
+    def inbox_channel_health(self) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        with self._in_flight_lock:
+            result = []
+            for entry in self._channel_health.values():
+                age = now - entry["checked"]
+                last = entry.get("success")
+                result.append({
+                    "label": entry["label"], "kind": entry["kind"],
+                    "state": "STALE" if age > max(15, 3 * settings.connector_sync_interval_seconds) else entry["state"],
+                    "age": int(now - last) if last is not None else None,
+                    "duration_ms": entry.get("duration_ms"),
+                })
+            return result
 
-        should_ingest_pk_kb = (now_m - self._last_pancake_kb_sync_mono) >= 60.0
-        if should_ingest_pk_kb:
-            self._last_pancake_kb_sync_mono = now_m
+    def _run_omnichannel_connectors_tick(
+        self, session_factory: Any, *, pool: ThreadPoolExecutor | None = None,
+    ) -> dict[str, int]:
+        counts = {"meta_msgs": 0, "pancake_msgs": 0, "zalo_msgs": 0}
+        now = time.monotonic()
+        gap = max(1.0, float(settings.connector_sync_interval_seconds))
+        if settings.offline_test_mode or now - self._last_connector_sync_mono < gap:
+            return counts
+        self._last_connector_sync_mono = now
+        ingest = now - self._last_pancake_kb_sync_mono >= 60
+        if ingest:
+            self._last_pancake_kb_sync_mono = now
 
-        from concurrent.futures import ThreadPoolExecutor
+        kinds = {"meta_page": "meta", "pancake_chat": "pk", "zalo_personal": "zalo"}
+        with session_factory() as db:
+            connections = db.query(
+                ExternalConnection.id, ExternalConnection.connector_type, ExternalConnection.label,
+                ExternalConnection.home_dir, ExternalConnection.last_synced_at,
+            ).filter(ExternalConnection.enabled.is_(True), ExternalConnection.connector_type.in_(kinds.keys())).all()
+        active = {f"{kinds[row.connector_type]}:{row.id}" for row in connections}
+        with self._in_flight_lock:
+            for key in self._channel_health.keys() - active:
+                del self._channel_health[key]
+                self._last_meta_poll.pop(key.partition(":")[2], None)
 
-        meta_msgs = 0
-        pk_msgs = 0
-        zl_msgs = 0
-        try:
-            with session_factory() as s:
-                conns = (
-                    s.query(ExternalConnection)
-                    .filter(ExternalConnection.enabled.is_(True))
-                    .all()
-                )
-                meta_ids = [c.id for c in conns if c.connector_type == "meta_page"]
-                pk_ids = [c.id for c in conns if c.connector_type == "pancake_chat"]
-                zl_rows = [(c.id, c.home_dir) for c in conns if c.connector_type == "zalo_personal"]
+        def scan(row: Any, kind: str, key: str, retry: bool) -> tuple[str, int]:
+            start = time.monotonic()
+            state = "ERROR"
+            widen = False
+            try:
+                with session_factory() as session:
+                    if kind == "meta":
+                        from app.connectors.meta_graph import META_CLOCK, sync_meta_page_conversations_to_inbox
 
-            if zl_rows:
-                from app.connectors.zalo_mcp import build_zalo_push_url, zalo_live_pool
-
-                for zid, zhome in zl_rows:
-                    if zhome:
-                        zalo_live_pool.ensure_running(
-                            connection_id=zid,
-                            home_dir=zhome,
-                            push_url=build_zalo_push_url(zid),
+                        started = utcnow() - timedelta(seconds=META_CLOCK.offset())
+                        with self._in_flight_lock:
+                            health = self._channel_health.get(key, {})
+                            first = health.setdefault("first", started)
+                            widen = health.get("widen", False)
+                        previous = self._last_meta_poll.get(row.id)
+                        if previous is None:
+                            previous = first - timedelta(seconds=max(60, gap))
+                            if row.last_synced_at:
+                                previous = min(previous, _to_utc(row.last_synced_at))
+                        previous = min(started - timedelta(seconds=gap), max(previous, started - timedelta(days=7)))
+                        res = sync_meta_page_conversations_to_inbox(
+                            session, connection_id=row.id, limit_conversations=50 if widen else 8,
+                            limit_messages_per_conv=8, since_utc=previous - timedelta(seconds=3),
+                            max_pages=16, client=self._get_meta_http_client(),
                         )
+                        widen = bool(res.get("page_cap") or (widen and res.get("partial_read")))
+                        if res.get("ok") and not res.get("partial_read"):
+                            self._last_meta_poll[row.id] = started
+                    elif kind == "pk":
+                        from app.connectors.pancake_chat import sync_pancake_to_inbox_and_kb
 
-            def _try_claim_conn(key: str) -> bool:
-                with self._in_flight_lock:
-                    if key in self._in_flight_connectors:
-                        return False
-                    self._in_flight_connectors.add(key)
-                    return True
+                        res = sync_pancake_to_inbox_and_kb(
+                            session, connection_id=row.id, limit_conversations=100 if retry else 8,
+                            limit_messages_per_conv=100 if retry else 12, also_ingest_kb=ingest,
+                            also_learn_brain=False, client=self._get_pancake_http_client(),
+                        )
+                        widen = bool(res.get("widen"))
+                    else:
+                        from app.connectors.zalo_mcp import build_zalo_push_url, sync_zalo_messages_to_inbox, zalo_live_pool
 
-            def _release_conn(key: str) -> None:
+                        if row.home_dir:
+                            zalo_live_pool.ensure_running(connection_id=row.id, home_dir=row.home_dir,
+                                                          push_url=build_zalo_push_url(row.id))
+                        res = sync_zalo_messages_to_inbox(session, connection_id=row.id)
+                if res.get("skipped_offline"):
+                    state = "OFFLINE"
+                elif res.get("ok"):
+                    state = "PARTIAL" if res.get("partial_read") else "OK"
+                return kind, int(res.get("messages_imported" if kind == "pk" else "imported_messages") or 0)
+            except Exception:
+                return kind, 0
+            finally:
+                end = time.monotonic()
                 with self._in_flight_lock:
+                    entry = self._channel_health.get(key)
+                    if entry:
+                        entry.update(state=state, checked=end, widen=widen, duration_ms=round((end - start) * 1000))
+                        if state == "OK":
+                            entry["success"] = end
                     self._in_flight_connectors.discard(key)
 
-            meta_client = self._get_meta_http_client()
-            pancake_client = self._get_pancake_http_client()
-
-            def _sync_one_meta(mid: str) -> tuple[str, int]:
-                key = f"meta:{mid}"
-                if not _try_claim_conn(key):
-                    return "meta", 0
+        # Daemon submits at most one job per connection. Manual cycles wait for their own totals.
+        executor = pool or ThreadPoolExecutor(max_workers=6)
+        futures = []
+        try:
+            for row in connections:
+                kind = kinds[row.connector_type]
+                key = f"{kind}:{row.id}"
+                with self._in_flight_lock:
+                    if key in self._in_flight_connectors:
+                        continue
+                    entry = self._channel_health.setdefault(key, dict(kind=kind, checked=now, state="STARTING"))
+                    entry["label"] = row.label
+                    retry = entry.get("widen") or entry["state"] in ("PARTIAL", "ERROR") or (
+                        kind == "pk" and entry["state"] == "STARTING" and row.last_synced_at is not None
+                        and (utcnow() - _to_utc(row.last_synced_at)).total_seconds() > max(15, gap * 3)
+                    )
+                    self._in_flight_connectors.add(key)
                 try:
-                    from app.connectors.meta_graph import META_CLOCK, sync_meta_page_conversations_to_inbox
-
-                    # Follow the cursor only while the page is busy. Overlap polls for Graph's second precision.
-                    started = utcnow() - timedelta(seconds=META_CLOCK.offset())
-                    previous = self._last_meta_poll.get(mid, started - timedelta(seconds=max(60, min_gap)))
-                    with session_factory() as s_meta:
-                        r_meta = sync_meta_page_conversations_to_inbox(
-                            s_meta,
-                            connection_id=mid,
-                            limit_conversations=8,
-                            limit_messages_per_conv=8,
-                            since_utc=previous - timedelta(seconds=3),
-                            max_pages=16,
-                            client=meta_client,
-                        )
-                        if r_meta.get("ok") and not r_meta.get("partial_read"):
-                            self._last_meta_poll[mid] = started
-                        return "meta", int(r_meta.get("imported_messages") or 0)
-                except Exception:
-                    return "meta", 0
-                finally:
-                    _release_conn(key)
-
-            def _sync_one_pancake(pid: str) -> tuple[str, int]:
-                key = f"pk:{pid}"
-                if not _try_claim_conn(key):
-                    return "pancake", 0
-                try:
-                    from app.connectors.pancake_chat import sync_pancake_to_inbox_and_kb
-
-                    with session_factory() as s_pk:
-                        r_pk = sync_pancake_to_inbox_and_kb(
-                            s_pk,
-                            connection_id=pid,
-                            limit_conversations=8,
-                            limit_messages_per_conv=12,
-                            also_ingest_kb=should_ingest_pk_kb,
-                            also_learn_brain=False,
-                            client=pancake_client,
-                        )
-                        return "pancake", int(r_pk.get("messages_imported") or 0)
-                except Exception:
-                    return "pancake", 0
-                finally:
-                    _release_conn(key)
-
-            def _sync_one_zalo(zid: str) -> tuple[str, int]:
-                key = f"zalo:{zid}"
-                if not _try_claim_conn(key):
-                    return "zalo", 0
-                try:
-                    from app.connectors.zalo_mcp import sync_zalo_messages_to_inbox
-
-                    with session_factory() as s_zl:
-                        r_zl = sync_zalo_messages_to_inbox(s_zl, connection_id=zid)
-                        return "zalo", int(r_zl.get("imported_messages") or 0)
-                except Exception:
-                    return "zalo", 0
-                finally:
-                    _release_conn(key)
-
-            total_tasks = len(meta_ids) + len(pk_ids) + len(zl_rows)
-            if total_tasks > 0:
-                with ThreadPoolExecutor(max_workers=min(6, total_tasks)) as pool:
-                    futures = [
-                        *[pool.submit(_sync_one_meta, mid) for mid in meta_ids],
-                        *[pool.submit(_sync_one_pancake, pid) for pid in pk_ids],
-                        *[pool.submit(_sync_one_zalo, zid) for zid, _ in zl_rows],
-                    ]
-                    for fut in as_completed(futures, timeout=18):
-                        try:
-                            kind, cnt = fut.result()
-                            if kind == "meta":
-                                meta_msgs += cnt
-                            elif kind == "pancake":
-                                pk_msgs += cnt
-                            elif kind == "zalo":
-                                zl_msgs += cnt
-                        except Exception:
-                            pass
-        except Exception:
-            pass
-        return {"meta_msgs": meta_msgs, "pancake_msgs": pk_msgs, "zalo_msgs": zl_msgs}
+                    futures.append(executor.submit(scan, row, kind, key, retry))
+                except RuntimeError:
+                    with self._in_flight_lock:
+                        self._in_flight_connectors.discard(key)
+                    raise
+            if pool is None:
+                for future in as_completed(futures):
+                    kind, count = future.result()
+                    counts["pancake_msgs" if kind == "pk" else f"{kind}_msgs"] += count
+        finally:
+            if pool is None:
+                executor.shutdown()
+        return counts
 
     def run_automation_tick(
         self,

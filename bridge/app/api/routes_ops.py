@@ -845,6 +845,7 @@ def resolve_uncertain_task_endpoint(
     resolution: str = Form(...),
     expected_status: str = Form(...),
     expected_generation: int = Form(..., ge=0),
+    external_msg_id: str = Form("", max_length=128),
     redirect_to: str = Form("/system"),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
@@ -876,7 +877,22 @@ def resolve_uncertain_task_endpoint(
         TaskStatus.FAILED.value: "failed",
         TaskStatus.CANCELLED_STALE.value: "cancelled",
     }[resolution]
-    for dispatch in db.scalars(select(OutboundDispatch).where(OutboundDispatch.task_id == task_id).with_for_update()):
+    dispatches = db.scalars(select(OutboundDispatch).where(OutboundDispatch.task_id == task_id).with_for_update()).all()
+    if delivery == "sent" and task.type == TaskType.MESSENGER_SEND.value:
+        if len(dispatches) != 1 or dispatches[0].account_id != task.account_id:
+            db.rollback()
+            raise HTTPException(409, "Không xác định được bản ghi gửi của tài khoản.")
+        receipt = (external_msg_id or "").strip()
+        saved = (dispatches[0].external_msg_id or "").strip()
+        if saved and receipt and saved != receipt:
+            db.rollback()
+            raise HTTPException(409, "Mã tin nhắn không khớp bản ghi đã lưu.")
+        receipt = saved or receipt
+        if receipt.lower() in ("", "none", "null", "undefined") or any(ch.isspace() for ch in receipt):
+            db.rollback()
+            raise HTTPException(422, "Cần mã tin nhắn đã đối chiếu trên kênh gốc.")
+        dispatches[0].external_msg_id = receipt
+    for dispatch in dispatches:
         if dispatch.delivery_status not in ("queued", "sending", "uncertain", delivery):
             db.rollback()
             raise HTTPException(409, "Kết quả khác với xác nhận đã lưu. Kiểm tra lại trên kênh gốc.")
@@ -885,7 +901,13 @@ def resolve_uncertain_task_endpoint(
         actor="admin_ui", action="RESOLVE_UNCERTAIN", account_id=task.account_id, task_id=task_id,
         result=resolution, details_json=json.dumps({"previous_status": expected_status, "generation": expected_generation}),
     ))
-    db.commit()
+    from sqlalchemy.exc import IntegrityError
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "Không thể lưu biên nhận. Kiểm tra mã trùng trên tài khoản.") from exc
     return _redirect_with_flash(redirect_to, f"Đã đối soát tác vụ {task.id} → {resolution}.", kind="ok")
 
 
@@ -2099,6 +2121,7 @@ def mark_conversation_read_endpoint(
     conversation_id: str,
     expected_context_version: int | None = Form(None),
     last_seen_message_id: str | None = Form(None),
+    expected_unread_version: str | None = Form(None),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
     db: Session = Depends(get_db),
@@ -2114,6 +2137,7 @@ def mark_conversation_read_endpoint(
         conv.id,
         expected_context_version=expected_context_version,
         last_seen_message_id=last_seen_message_id,
+        expected_unread_version=expected_unread_version,
         commit=True,
     )
     return {"ok": True, "conversation_id": conv.id, **st}
@@ -2130,7 +2154,7 @@ def mark_conversation_unread_endpoint(
     from app.autosale.inbox_pro import mark_conversation_unread
 
     verify_admin_form_csrf(request, csrf_token)
-    conv = db.get(Conversation, conversation_id)
+    conv = db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
     st = mark_conversation_unread(db, conv.id, increment=False, manual=True, commit=True)
@@ -2263,6 +2287,8 @@ def _map_task_status_to_delivery(
     tick_error: str | None = None,
 ) -> tuple[str, str | None]:
     """Map authoritative Task / dispatcher outcome to honest delivery_status without guessing."""
+    if task_status == TaskStatus.SENDING.value:
+        return "sending", None
     if task_status == TaskStatus.SUCCEEDED.value:
         return "sent", None
     if task_status == TaskStatus.UNCERTAIN.value:
@@ -3083,6 +3109,7 @@ def list_inbox_conversations_live_endpoint(
         "waiting_human_count": sum(1 for row in items if row["handoff_state"] == HandoffState.WAITING_HUMAN.value),
         "unread_total_count": sum(1 for row in items if row["is_unread"]),
         "who_counts": who_counts,
+        "channel_health": worker_manager.inbox_channel_health(),
         "conversations": items,
     }
 
@@ -4637,6 +4664,7 @@ def get_conversation_messages_endpoint(
     limit: int = Query(default=100, ge=1, le=200),
     before: str | None = Query(default=None),
     after: str | None = Query(default=None),
+    overlap: int = Query(default=0, ge=0, le=100),
     _auth: str = Depends(require_admin_read),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -4651,6 +4679,7 @@ def get_conversation_messages_endpoint(
         get_inbox_states_map,
         normalize_utc_datetime,
     )
+    from app.core.message_semantics import conversation_context_map, message_content_map
 
     conv = db.get(Conversation, conversation_id)
     if not conv:
@@ -4666,25 +4695,38 @@ def get_conversation_messages_endpoint(
         clean_after = after.strip()
         if not clean_after:
             raise HTTPException(status_code=400, detail="Invalid after cursor")
-        ref_msg = db.get(Message, clean_after)
+        ref_msg = db.get(Message, clean_after) if len(clean_after) <= 64 else None
         if ref_msg is not None and ref_msg.conversation_id == conv.id:
             after_dt = normalize_utc_datetime(ref_msg.created_at) or ref_msg.created_at
             after_id = ref_msg.id
         else:
             after_dt, after_id = _decode_message_cursor(clean_after, conv.id)
+        # Recheck a bounded tail for delayed imports and same-time lower IDs.
+        prior = []
+        if overlap:
+            prior = (
+                msg_query.filter(or_(
+                    Message.created_at < after_dt,
+                    and_(Message.created_at == after_dt, Message.id <= after_id),
+                ))
+                .order_by(Message.created_at.desc(), Message.id.desc())
+                .limit(overlap)
+                .all()
+            )
         msg_query = msg_query.filter(
             or_(
                 Message.created_at > after_dt,
                 and_(Message.created_at == after_dt, Message.id > after_id),
             )
         )
-        msgs = (
+        newer = (
             msg_query
             .order_by(Message.created_at.asc(), Message.id.asc())
-            .limit(limit)
+            .limit(limit + 1)
             .all()
         )
-        has_more = False
+        has_more = len(newer) > limit
+        msgs = [*reversed(prior), *newer[:limit]]
         next_cursor = None
     else:
         if before is not None:
@@ -4720,6 +4762,8 @@ def get_conversation_messages_endpoint(
     stop_all_now = is_stop_all_enabled(db)
     conv_acc_obj = db.get(Account, conv.account_id)
     conv_acc_inactive_reason = _resolve_account_inactive_reason(conv_acc_obj)
+    context = conversation_context_map(db, [conv.id]).get(conv.id)
+    content_meta = message_content_map(db, [m.id for m in msgs])
 
     msg_delivery_map: dict[str, tuple[str, str | None]] = {}
     unresolved_send = db.scalar(
@@ -4732,9 +4776,9 @@ def get_conversation_messages_endpoint(
         .limit(1)
     )
     conv_tasks = (
-        db.query(Task)
+        db.query(Task.payload_json, Task.status, Task.error_message)
         .filter(Task.conversation_id == conv.id)
-        .order_by(Task.created_at.desc())
+        .order_by(Task.created_at.desc(), Task.id.desc())
         .limit(150)
         .all()
     )
@@ -4774,6 +4818,9 @@ def get_conversation_messages_endpoint(
     )
 
     def _resolve_msg_sender_name(m: Message) -> str:
+        meta = content_meta.get(m.id)
+        if context is not None and context.peer_kind in ("GROUP", "COMMENT") and meta is not None and meta.sender_name:
+            return meta.sender_name
         if m.sender_origin == SenderOrigin.CUSTOMER.value:
             return cust_display
         if m.sender_origin == SenderOrigin.AI.value:
@@ -4816,9 +4863,14 @@ def get_conversation_messages_endpoint(
             "is_unread": bool(ist.get("is_unread")),
             "unread_count": int(ist.get("unread_count") or 0),
             "marked_unread_manually": bool(ist.get("marked_unread_manually")),
+            "unread_version": ist.get("unread_version"),
             "ai_draft_text": str(ist.get("ai_draft_text") or ""),
             "ai_draft_updated_at": str(ist.get("ai_draft_updated_at") or ""),
             "is_fanpage_comment": bool((conv.external_thread_id or "").startswith("meta_cmt:")),
+            "peer_kind": context.peer_kind if context is not None else "PERSON",
+            "thread_type": context.thread_type if context is not None else None,
+            "native_thread_id": context.native_thread_id if context is not None else None,
+            "peer_display_name": context.display_name if context is not None else (conv.customer_name or ""),
             "yield_minutes": get_account_yield_minutes(db, conv.account_id),
             "ai_activity": ai_activity,
             **who_info,
@@ -4829,6 +4881,10 @@ def get_conversation_messages_endpoint(
                 "sender_origin": m.sender_origin,
                 "sender_name": _resolve_msg_sender_name(m),
                 "content_text": m.content_text,
+                "content_kind": content_meta[m.id].content_kind if m.id in content_meta else "TEXT",
+                "media_urls": json.loads(content_meta[m.id].media_urls_json or "[]") if m.id in content_meta else [],
+                "caption_text": content_meta[m.id].caption_text if m.id in content_meta else m.content_text,
+                "sender_id": content_meta[m.id].sender_id if m.id in content_meta else None,
                 "created_at": format_utc_iso_timestamp(m.created_at),
                 "delivery_status": msg_delivery_map[m.id][0] if m.id in msg_delivery_map else None,
                 "delivery_error": msg_delivery_map[m.id][1] if m.id in msg_delivery_map else None,
@@ -4838,7 +4894,7 @@ def get_conversation_messages_endpoint(
         "delivery_updates": delivery_updates,
         "latest_cursor": latest_cursor,
         "has_more": has_more,
-        "next_cursor": next_cursor,
+        "next_cursor": latest_cursor if is_delta and has_more else next_cursor,
     }
 
 
@@ -5844,8 +5900,8 @@ def sync_all_inbox_channels_now_endpoint(
                     )
                     if r_m.get("ok"):
                         meta_imported += int(r_m.get("imported_messages") or 0)
-                    elif r_m.get("error"):
-                        errors.append(f"Meta ({c_row.label}): {r_m['error']}")
+                    if not r_m.get("ok") or r_m.get("partial_read") or r_m.get("skipped_offline"):
+                        errors.append(f"Meta ({c_row.label})")
                 elif c_row.connector_type == "pancake_chat":
                     from app.connectors.pancake_chat import sync_pancake_to_inbox_and_kb
 
@@ -5859,22 +5915,23 @@ def sync_all_inbox_channels_now_endpoint(
                     )
                     if r_p.get("ok"):
                         pancake_imported += int(r_p.get("messages_imported") or 0)
-                    elif r_p.get("error"):
-                        errors.append(f"Pancake ({c_row.label}): {r_p['error']}")
+                    if not r_p.get("ok") or r_p.get("partial_read") or r_p.get("skipped_offline"):
+                        errors.append(f"Pancake ({c_row.label})")
                 elif c_row.connector_type == "zalo_personal":
                     from app.connectors.zalo_mcp import sync_zalo_messages_to_inbox
 
                     r_z = sync_zalo_messages_to_inbox(db, connection_id=c_row.id)
                     if r_z.get("ok"):
                         zalo_imported += int(r_z.get("imported_messages") or 0)
-                    elif r_z.get("error"):
-                        errors.append(f"Zalo ({c_row.label}): {r_z['error']}")
+                    if not r_z.get("ok") or r_z.get("partial_read") or r_z.get("skipped_offline"):
+                        errors.append(f"Zalo ({c_row.label})")
             except Exception as exc:
+                db.rollback()
                 errors.append(f"{c_row.connector_type}: {type(exc).__name__}")
 
     total_new = meta_imported + pancake_imported + zalo_imported
     return {
-        "ok": True,
+        "ok": not errors,
         "total_imported": total_new,
         "meta_imported": meta_imported,
         "pancake_imported": pancake_imported,

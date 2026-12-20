@@ -959,6 +959,7 @@ def mark_conversation_unread(
         "is_unread": bool(row.is_unread),
         "unread_count": int(row.unread_count or 0),
         "marked_unread_manually": bool(row.marked_unread_manually),
+        "unread_version": format_utc_iso_timestamp(row.updated_at),
     }
 
 
@@ -968,6 +969,7 @@ def mark_conversation_read(
     *,
     expected_context_version: int | None = None,
     last_seen_message_id: str | None = None,
+    expected_unread_version: str | None = None,
     commit: bool = False,
 ) -> dict[str, Any]:
     """
@@ -984,7 +986,7 @@ def mark_conversation_read(
             "stale": False,
         }
     clean_last_seen = (last_seen_message_id or "").strip()
-    has_watermark = expected_context_version is not None or bool(clean_last_seen)
+    has_watermark = expected_context_version is not None or bool(clean_last_seen) or expected_unread_version is not None
     if has_watermark:
         from sqlalchemy import select
 
@@ -1023,6 +1025,8 @@ def mark_conversation_read(
         ).scalar_one_or_none()
     else:
         row = db.get(ConversationInboxState, conversation_id)
+    if has_watermark and row and row.marked_unread_manually:
+        is_stale |= expected_unread_version != format_utc_iso_timestamp(row.updated_at)
     if is_stale:
         return {
             "is_unread": bool(row.is_unread) if row is not None else True,
@@ -1131,6 +1135,7 @@ def _inbox_state(r: ConversationInboxState) -> dict[str, Any]:
         "is_unread": bool(r.is_unread),
         "unread_count": int(r.unread_count or 0),
         "marked_unread_manually": bool(r.marked_unread_manually),
+        "unread_version": format_utc_iso_timestamp(r.updated_at),
         "ai_draft_text": (r.ai_draft_text or "").strip(),
         "ai_draft_context_version": r.ai_draft_context_version,
         "ai_draft_updated_at": format_inbox_vn_timestamp(r.ai_draft_updated_at),
@@ -1583,19 +1588,15 @@ def query_inbox_conversations_window(
     if clean_outcome in ("QUALIFIED", "WON", "LOST"):
         query = query.filter(Conversation.lead_outcome == clean_outcome)
 
-    last_msg_subq = (
-        db.query(
-            Message.conversation_id.label("conversation_id"),
-            func.max(Message.created_at).label("last_msg_at"),
-        )
-        .group_by(Message.conversation_id)
-        .subquery()
+    latest_at = (
+        db.query(Message.created_at)
+        .filter(Message.conversation_id == Conversation.id)
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .limit(1)
+        .correlate(Conversation)
+        .scalar_subquery()
     )
-    query = query.outerjoin(
-        last_msg_subq,
-        last_msg_subq.c.conversation_id == Conversation.id,
-    )
-    activity_at = func.coalesce(last_msg_subq.c.last_msg_at, Conversation.created_at)
+    activity_at = func.coalesce(latest_at, Conversation.created_at)
 
     search_q = (q or "").strip()
     if search_q:
@@ -1905,6 +1906,15 @@ def _get_bg_draft_pool() -> ThreadPoolExecutor:
                 thread_name_prefix="citilap-ai-draft",
             )
         return _bg_draft_pool
+
+
+def can_reply_to_import(db: Session, conversation_id: str, sent_at: datetime | None) -> bool:
+    """Only auto-reply to a recent, timestamped turn that has not been superseded."""
+    if sent_at is None or not -60 <= (utcnow() - sent_at).total_seconds() <= 3600:
+        return False
+    return db.scalar(select(Message.id).where(
+        Message.conversation_id == conversation_id, Message.created_at > sent_at
+    ).limit(1)) is None
 
 
 def trigger_ai_for_inbound_conversation(

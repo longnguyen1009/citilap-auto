@@ -28,7 +28,7 @@ class UnifiedSyncCoordinator:
     """
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._running = False
@@ -179,7 +179,7 @@ class UnifiedSyncCoordinator:
             with self._lock:
                 self._running = False
                 self._phase = "PARTIAL_ERROR"
-                self._last_error = f"{type(exc).__name__}: {exc}"
+                self._last_error = type(exc).__name__
                 self._finished_at = utcnow().isoformat()
             self._emit_sync_event("sync_completed")
             return {"ok": False, "error": self._last_error}
@@ -230,7 +230,7 @@ class UnifiedSyncCoordinator:
                             cursor_out = str(res.get("last_cursor") or "") or None
                         else:
                             src_status = "ERROR"
-                            err_msg = str(res.get("error") or "Meta sync failed")
+                            err_msg = "Lỗi đồng bộ Meta."
 
                     elif src_type == "pancake_chat":
                         from app.connectors.pancake_chat import sync_pancake_to_inbox_and_kb
@@ -250,7 +250,7 @@ class UnifiedSyncCoordinator:
                             msgs_delta = int(res.get("messages_imported") or 0)
                         else:
                             src_status = "ERROR"
-                            err_msg = str(res.get("error") or "Pancake sync failed")
+                            err_msg = "Lỗi đồng bộ Pancake."
 
                     elif src_type == "zalo_personal":
                         from app.connectors.zalo_mcp import (
@@ -273,7 +273,7 @@ class UnifiedSyncCoordinator:
                             convs_delta = int(res.get("conversations_updated") or (1 if msgs_delta > 0 else 0))
                         else:
                             src_status = "ERROR"
-                            err_msg = str(res.get("error") or "Zalo sync failed")
+                            err_msg = "Lỗi đồng bộ Zalo."
 
                     elif src_type == "chatwoot":
                         from app.transport.chatwoot import (
@@ -298,7 +298,7 @@ class UnifiedSyncCoordinator:
                             msgs_delta = int(pull_res.get("messages_imported") or 0)
                         else:
                             src_status = "ERROR"
-                            err_msg = str(pull_res.get("error") or push_res.get("error") or "Chatwoot sync failed")
+                            err_msg = "Lỗi đồng bộ Chatwoot."
 
                     elif src_type == "personal_messenger":
                         from app.core.worker import worker_manager
@@ -308,6 +308,11 @@ class UnifiedSyncCoordinator:
                             worker_manager.orchestrator._messenger_last_polled_mono[acc_id] = 0.0
                         convs_delta = 1
 
+                    if src_type in ("meta_page", "pancake_chat", "zalo_personal") and (
+                        res.get("partial_read") or res.get("skipped_offline")
+                    ):
+                        src_status = "ERROR"
+                        err_msg = "Chưa đọc hết dữ liệu. Kiểm tra kết nối và đồng bộ lại."
                     self._upsert_checkpoint(
                         s_src,
                         checkpoint_id=cp_id,
@@ -324,7 +329,7 @@ class UnifiedSyncCoordinator:
                     )
             except Exception as exc:
                 src_status = "ERROR"
-                err_msg = f"{type(exc).__name__}: {exc}"
+                err_msg = type(exc).__name__
 
             if err_msg:
                 errors.append(f"{label}: {err_msg}")

@@ -334,6 +334,9 @@ def test_alembic_sqlite_upgrade_data_preservation_nullability_and_roundtrip(
         assert not sentinel_db.exists()
 
         insp_head = inspect(eng)
+        for table in ("messages", "tasks"):
+            indexes = {i["name"]: i["column_names"] for i in insp_head.get_indexes(table)}
+            assert indexes[f"ix_{table}_thread_time"] == ["conversation_id", "created_at", "id"]
         cols_0002 = {c["name"]: c for c in insp_head.get_columns("audit_logs")}
         assert cols_0002["tokens_in"]["nullable"] is True
         assert cols_0002["tokens_out"]["nullable"] is True
@@ -341,7 +344,7 @@ def test_alembic_sqlite_upgrade_data_preservation_nullability_and_roundtrip(
         with SessionFactory() as sess:
             assert (
                 sess.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0016_hunt_replies"
+                == "0019_inbox_thread_indexes"
             )
             for aux_tbl in (
                 "task_schedules",
@@ -565,7 +568,7 @@ def test_pg_migrations_isolated_schema_opt_in() -> None:
         with SessionFactory() as sess:
             assert (
                 sess.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0016_hunt_replies"
+                == "0019_inbox_thread_indexes"
             )
             row = sess.query(AuditLog).filter(AuditLog.workflow_run_id == "pg_legacy").one()
             assert row.tokens_in is None and row.tokens_out is None
