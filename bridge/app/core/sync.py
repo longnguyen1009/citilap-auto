@@ -102,6 +102,7 @@ def handle_chatwoot_message_webhook(
     create_ai_task_if_auto: bool = True,
     learn_customer_id: str | None = None,
     edit_reason: str = "",
+    zalo_reply_to: str = "",
 ) -> WebhookRouteOutcome:
     """
     05-data-and-contracts.md §3.1 & §3.3:
@@ -311,6 +312,7 @@ def handle_chatwoot_message_webhook(
                     "chatwoot_message_id": chatwoot_message_id,
                     "dispatch_id": disp_id,
                     "local_message_id": msg.id,
+                    **({"zalo_reply_to": zalo_reply_to} if zalo_reply_to else {}),
                     **({"learn_customer_id": learn_customer_id, "edit_reason": edit_reason} if learn_customer_id else {}),
                 }
             ),

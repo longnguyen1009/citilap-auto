@@ -2404,6 +2404,7 @@ def send_human_reply_from_chat_ui_endpoint(
     sender_name: str = Form(""),
     reply_mode: str = Form("default"),
     private_target_id: str = Form(""),
+    reply_to_id: str = Form("", max_length=64),
     learn_reply: bool = Form(False),
     edit_reason: str = Form(""),
     draft_instruction: str = Form(""),
@@ -2426,9 +2427,34 @@ def send_human_reply_from_chat_ui_endpoint(
 
     if edit_reason and edit_reason not in EDIT_REASONS:
         raise HTTPException(status_code=400, detail="Invalid edit reason")
+    zalo_reply_to = ""
+    if reply_to_id:
+        from app.core.models import MessageContent
+
+        parent = db.get(Message, reply_to_id)
+        meta = db.get(MessageContent, reply_to_id)
+        if (not conv.external_thread_id.startswith("zalo:") or conv.channel_type != ChannelType.ZALO.value
+                or not parent or parent.conversation_id != conv.id or parent.account_id != conv.account_id
+                or not meta or meta.content_kind != "TEXT" or not re.fullmatch(r"[0-9]{1,128}", parent.external_msg_id)
+                or not reply_text.strip() or reply_mode != "default" or settings.ai_provider_mode == "heuristic_fallback"):
+            raise HTTPException(422, "Không thể trích dẫn tin này trên Zalo.")
+        zalo_reply_to = parent.external_msg_id
     max_reply_media = 4
     raw_media_ids = [m.strip() for m in (media_asset_ids_csv or "").split(",") if m.strip()]
     media_ids = list(dict.fromkeys(raw_media_ids))
+    if conv.external_thread_id.startswith("zalo:"):
+        from app.core.models import ExternalConnection
+
+        linked = db.get(ExternalConnection, conv.external_thread_id.split(":")[1])
+        if linked and linked.connector_type == "zalo_ctdozlite":
+            from app.core.models import ConversationContext
+
+            ctx = db.get(ConversationContext, conv.id)
+            if (linked.perm_level not in ("safe", "full") or not linked.enabled or linked.account_id != conv.account_id
+                    or not ctx or ctx.provider != "ctdozlite"):
+                raise HTTPException(403, "Kết nối ctdozlite đang tắt hoặc chỉ đọc.")
+            if media_ids or reply_to_id:
+                raise HTTPException(422, "ctdozlite chỉ hỗ trợ gửi văn bản qua REST.")
     if len(media_ids) > max_reply_media:
         raise HTTPException(
             status_code=400,
@@ -2567,6 +2593,7 @@ def send_human_reply_from_chat_ui_endpoint(
         private=False,
         source_id=src_id,
         content_text=effective_text,
+        zalo_reply_to=zalo_reply_to,
         edit_reason=edit_reason,
         learn_customer_id=last_cust.id if learn_reply and last_cust and (
             draft_instruction.strip() or original_draft_text.strip() and original_draft_text.strip() != reply_text.strip()
@@ -2970,6 +2997,7 @@ def sync_omnichannel_to_chatwoot_endpoint(
 
 @router.get("/api/inbox/live")
 def list_inbox_conversations_live_endpoint(
+    peer: str = "",
     channel: str = "",
     account_id: str = "",
     q: str = "",
@@ -3002,6 +3030,7 @@ def list_inbox_conversations_live_endpoint(
     raw_convs = query_inbox_conversations_window(
         db,
         channel=channel,
+        peer=peer,
         account_id=account_id,
         q=q,
         handoff=handoff,
@@ -3011,6 +3040,9 @@ def list_inbox_conversations_live_endpoint(
     has_more = len(raw_convs) > safe_limit
     convs = raw_convs[:safe_limit]
     conv_ids = [c.id for c in convs]
+    from app.core.message_semantics import conversation_context_map
+
+    contexts = conversation_context_map(db, conv_ids)
     inbox_states_map, sla_map, tags_by_conv = inbox_window_metadata(db, conv_ids)
     yield_map = get_conversation_yield_map(db, conv_ids)
     last_msg_by_conv, msg_count_by_conv = fetch_latest_messages_and_counts(db, conv_ids)
@@ -3058,6 +3090,7 @@ def list_inbox_conversations_live_endpoint(
                 "external_thread_id": c.external_thread_id,
                 "channel_type": c.channel_type,
                 "channel_short": ch_short,
+                "peer_kind": contexts[c.id].peer_kind if c.id in contexts else "PERSON",
                 "is_pancake": is_pancake,
                 "account_id": c.account_id,
                 "account_name": accounts_map.get(c.account_id, c.account_id),
@@ -4834,6 +4867,14 @@ def get_conversation_messages_endpoint(
         acc_label = accounts_map.get(m.account_id) or conv_acc_name
         return acc_label or "Sale CitiLap"
 
+    from app.core.models import ExternalConnection
+
+    native_mode = ""
+    if conv.external_thread_id.startswith("zalo:"):
+        linked = db.get(ExternalConnection, conv.external_thread_id.split(":")[1])
+        if linked and linked.connector_type == "zalo_ctdozlite":
+            native_mode = "text" if (linked.enabled and linked.perm_level in ("safe", "full")
+                                     and context and context.provider == "ctdozlite") else "readonly"
     delivery_updates = {
         mid: {"delivery_status": st[0], "delivery_error": st[1]}
         for mid, st in list(msg_delivery_map.items())[:30]
@@ -4867,6 +4908,7 @@ def get_conversation_messages_endpoint(
             "ai_draft_text": str(ist.get("ai_draft_text") or ""),
             "ai_draft_updated_at": str(ist.get("ai_draft_updated_at") or ""),
             "is_fanpage_comment": bool((conv.external_thread_id or "").startswith("meta_cmt:")),
+            "ctdozlite_mode": native_mode,
             "peer_kind": context.peer_kind if context is not None else "PERSON",
             "thread_type": context.thread_type if context is not None else None,
             "native_thread_id": context.native_thread_id if context is not None else None,
@@ -4880,6 +4922,9 @@ def get_conversation_messages_endpoint(
                 "id": m.id,
                 "sender_origin": m.sender_origin,
                 "sender_name": _resolve_msg_sender_name(m),
+                "can_quote": bool(conv.external_thread_id.startswith("zalo:") and m.id in content_meta
+                                  and content_meta[m.id].content_kind == "TEXT" and m.external_msg_id.isdecimal()
+                                  and settings.ai_provider_mode != "heuristic_fallback"),
                 "content_text": m.content_text,
                 "content_kind": content_meta[m.id].content_kind if m.id in content_meta else "TEXT",
                 "media_urls": json.loads(content_meta[m.id].media_urls_json or "[]") if m.id in content_meta else [],
@@ -5917,7 +5962,7 @@ def sync_all_inbox_channels_now_endpoint(
                         pancake_imported += int(r_p.get("messages_imported") or 0)
                     if not r_p.get("ok") or r_p.get("partial_read") or r_p.get("skipped_offline"):
                         errors.append(f"Pancake ({c_row.label})")
-                elif c_row.connector_type == "zalo_personal":
+                elif c_row.connector_type in ("zalo_personal", "zalo_ctdozlite"):
                     from app.connectors.zalo_mcp import sync_zalo_messages_to_inbox
 
                     r_z = sync_zalo_messages_to_inbox(db, connection_id=c_row.id)

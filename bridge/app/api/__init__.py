@@ -10,6 +10,7 @@ from app.api.auth import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME
 from app.api.routes_autosale import router as autosale_router
 from app.api.routes_brain import router as brain_router
 from app.api.routes_connections import router as connections_router
+from app.api.routes_desk import router as desk_router
 from app.api.routes_integrations import router as integrations_router
 from app.api.routes_ops import router as ops_router
 from app.api.routes_ui import router as ui_router
@@ -58,6 +59,7 @@ app.include_router(ops_router)
 app.include_router(autosale_router)
 app.include_router(brain_router)
 app.include_router(connections_router)
+app.include_router(desk_router)
 app.include_router(integrations_router)
 
 __all__ = [

@@ -5,12 +5,16 @@
 {% block main_class %}is-viewport-locked{% endblock %}
 
 {% block content %}
+{% set lite = request.query_params.get('view') != 'classic' %}
+{% set peer = request.query_params.get('peer', '') %}
 <h2 id="chatwoot-hub-heading" class="sr-only">Hộp Chat Chatwoot (Mở ở tab riêng)</h2>
 
 <!-- Giao diện Live Chat 3 cột khóa cứng 100dvh — không thanh nút trùng lặp -->
 <section
   id="pancake-inbox-root"
   class="pancake-workspace"
+  data-layout="{{ 'lite' if lite else 'classic' }}"
+  data-peer="{{ peer if lite else '' }}"
   data-csrf="{{ csrf_token }}"
   data-selected-conv="{{ selected_conv_id }}"
   data-focus-conv="{{ request.query_params.get('focus') or request.query_params.get('conv', '') }}"
@@ -20,13 +24,14 @@
   data-outcome-filter="{{ outcome_filter or '' }}"
   data-who-filter="{{ who_filter or '' }}"
   data-search-query="{{ search_query or '' }}"
-  aria-label="Không gian trực chat đa kênh kiểu Pancake & Javis OS"
+  aria-label="Hộp chat đa kênh CitiLap"
 >
   <!-- CỘT 1: Trạm lọc kênh + Danh sách hội thoại Real-Time -->
   <div class="pk-conv-sidebar">
     <div class="pk-sidebar-dock">
       <div class="pk-sidebar-header-row">
-        <span class="pk-sidebar-heading">Kênh bán hàng</span>
+        <span class="pk-sidebar-heading">{{ 'Tin nhắn' if lite else 'Kênh bán hàng' }}</span>
+        <a class="chat-switch" href="/inbox?{{ request.url.remove_query_params('peer').include_query_params(view='classic' if lite else 'lite').query }}">{{ 'Bản cũ' if lite else 'Chat Lite' }}</a>
         <div class="pk-dock-icons">
           <button type="button" id="pk-sync-now-btn" class="btn btn-sm pk-icon-btn" title="Đồng bộ nhanh tin nhắn mới (Zalo, Meta, Pancake)">↻</button>
           <a href="/connections" class="btn btn-sm pk-icon-btn" title="Mở trung tâm Kết nối Page / Zalo / Pancake">⇄</a>
@@ -46,10 +51,17 @@
           <a href="/inbox?channel=FANPAGE" data-pk-channel-tab="FANPAGE" class="pk-filter-chip {{ 'is-active' if channel_filter == 'FANPAGE' else '' }}">Fanpage</a>
           <a href="/inbox?channel=ZALO" data-pk-channel-tab="ZALO" class="pk-filter-chip {{ 'is-active' if channel_filter == 'ZALO' else '' }}">Zalo</a>
           <a href="/inbox?channel=PANCAKE" data-pk-channel-tab="PANCAKE" class="pk-filter-chip {{ 'is-active' if channel_filter == 'PANCAKE' else '' }}">Pancake</a>
-          <a href="/inbox?channel=PERSONAL" data-pk-channel-tab="PERSONAL" class="pk-filter-chip {{ 'is-active' if channel_filter == 'PERSONAL' else '' }}">FB cá nhân</a>
+          <a href="/inbox?channel=PERSONAL" data-pk-channel-tab="PERSONAL" title="Messenger · FB cá nhân" class="pk-filter-chip {{ 'is-active' if channel_filter == 'PERSONAL' else '' }}">FB cá nhân</a>
+          {% if lite %}
+          {% for key, label in [('TIKTOK','TikTok'), ('WEBSITE','Website')] %}
+          <a href="/inbox?channel={{ key }}" data-pk-channel-tab="{{ key }}" class="pk-filter-chip {{ 'is-active' if channel_filter == key else '' }}">{{ label }}</a>
+          {% endfor %}
+          {% endif %}
         </nav>
       </div>
 
+      {% if lite %}<details class="chat-scope" {% if account_filter or who_filter %}open{% endif %}>
+        <summary>Tài khoản và người trực</summary>{% endif %}
       <div class="pk-account-filter-row">
         <label for="pk-filter-account" class="visually-hidden">Lọc theo Page hoặc tài khoản</label>
         <select id="pk-filter-account" class="pk-account-select" aria-label="Lọc theo Page hoặc tài khoản">
@@ -74,6 +86,7 @@
         </a>
       </div>
 
+      {% if lite %}</details>{% endif %}
       <search>
         <form method="get" action="/inbox" id="pk-search-form" class="pk-search-row">
           {% if channel_filter %}<input type="hidden" name="channel" value="{{ channel_filter }}">{% endif %}
@@ -138,6 +151,13 @@
           </details>
         </form>
       </search>
+      {% if lite %}
+      <nav class="chat-peers" aria-label="Loại hội thoại">
+        {% for key, label in [('', 'Tất cả'), ('PERSON', 'Cá nhân'), ('GROUP', 'Nhóm'), ('COMMENT', 'Bình luận')] %}
+        <button type="button" data-chat-peer="{{ key }}" aria-pressed="{{ 'true' if peer == key else 'false' }}">{{ label }}</button>
+        {% endfor %}
+      </nav>
+      {% endif %}
     </div>
 
     <details id="pk-stock-alerts" class="pk-stock-alerts" hidden>
@@ -306,14 +326,6 @@
         <button type="button" id="pk-mark-unread-btn" class="btn btn-sm" title="Đánh dấu hội thoại chưa đọc & đẩy lên đầu danh sách" {% if not conv_cards %}disabled{% endif %}>
           Chưa đọc
         </button>
-        <a
-          id="pk-open-cw-thread"
-          href="{{ conv_cards[0].chatwoot_thread_url if conv_cards else (chatwoot_base_url or '#') }}"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="btn btn-sm"
-          {% if not conv_cards or not conv_cards[0].conv.chatwoot_conversation_id %}hidden{% endif %}
-        >Chatwoot ↗</a>
         <button type="button" id="pk-ai-suggest-btn" class="sr-only" hidden tabindex="-1">AI Gợi ý trả lời</button>
         <button type="button" id="pk-find-toggle" class="btn btn-sm" aria-expanded="false" aria-controls="pk-find-panel" title="Tìm trong các tin đã tải">Tìm tin</button>
         <button type="button" id="pk-toggle-crm-btn" class="btn btn-sm" aria-pressed="true" title="Thu gọn hoặc mở cột Hồ sơ & Copilot (Ctrl+])">
@@ -426,6 +438,7 @@
       <div id="pk-slash-menu" class="pk-slash-popup" role="listbox" aria-label="Gợi ý trả lời nhanh bằng dấu gạch chéo" hidden></div>
       <div id="pk-attached-media-tray" class="pk-media-tray" hidden></div>
 
+      <small id="chat-native-mode" role="status" hidden></small>
       <div class="pk-composer-tools">
         <button type="button" class="pk-tool-btn" id="pk-trigger-slash-btn" title="Mở danh sách mẫu câu gõ tắt /">
           <code>/</code> Mẫu nhanh
@@ -720,46 +733,18 @@
   <div class="dialog-body">
     <div class="inline-row" style="justify-content: space-between; margin-block-end: 10px; gap: 10px; flex-wrap: wrap;">
       <div>
-        <h2 id="inbox-tech-dialog-title" style="margin: 0; font-size: 16px;">Cấu hình kỹ thuật Chatwoot, Webhook &amp; Ánh xạ Inbox</h2>
-        <small style="color: var(--muted);">Đồng bộ 2 chiều, kiểm tra kết nối API Chatwoot và khai báo kênh Zalo / TikTok / Website.</small>
+        <h2 id="inbox-tech-dialog-title" style="margin: 0; font-size: 16px;">Cấu hình kênh &amp; Ánh xạ Inbox (CitiLap Desk)</h2>
+        <small style="color: var(--muted);">Quản lý kết nối Fanpage, Zalo (CitiLap Desk), TikTok và Website.</small>
       </div>
       <div class="inline-row" style="gap: 6px; flex-wrap: wrap;">
-        <form method="post" action="/api/inbox/sync-chatwoot">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <input type="hidden" name="redirect_to" value="/inbox">
-          <button type="submit" class="btn btn-sm">Đồng bộ Chatwoot 2 chiều</button>
-        </form>
-        <form method="post" action="/api/inbox/test-chatwoot">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <input type="hidden" name="redirect_to" value="/inbox">
-          <button type="submit" class="btn btn-sm">Kiểm tra Chatwoot</button>
-        </form>
         {% if chatwoot_base_url %}
-        <a id="open-chatwoot-link" href="{{ chatwoot_base_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">
+        <a id="open-chatwoot-link" href="{{ chatwoot_base_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-sm" hidden>
           Mở Chatwoot (Tab mới) ↗
         </a>
-        {% else %}
-        <a href="/settings" class="btn btn-primary btn-sm">Cấu hình Chatwoot</a>
         {% endif %}
         <form method="dialog"><button type="submit" class="btn btn-sm">Đóng</button></form>
       </div>
     </div>
-
-    {% if not chatwoot_api_configured %}
-    <div id="chatwoot-config-status" class="alert alert-warn" role="status">
-      <div>
-        <strong>Chưa cấu hình Chatwoot</strong> (thiếu <code>CHATWOOT_API_ACCESS_TOKEN</code>).
-        Mở <a href="/settings">Cài đặt (Settings)</a> để nhập API Access Token, sau đó bấm <strong>Kiểm tra Chatwoot</strong>.
-      </div>
-    </div>
-    {% else %}
-    <div id="chatwoot-config-status" class="alert alert-info" role="status">
-      <div>
-        <strong>Đã cấu hình</strong> thông số API Chatwoot (Account #{{ chatwoot_account_id }} · chưa xác minh tự động khi tải trang).
-        Webhook: <code>{{ webhook_url_hint }}</code>
-      </div>
-    </div>
-    {% endif %}
 
     <div class="cards-grid-3" style="margin-top: 12px;">
       <article class="step-card">

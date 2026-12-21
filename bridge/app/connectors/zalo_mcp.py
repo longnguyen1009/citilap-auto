@@ -593,6 +593,7 @@ class ZaloMcpLivePool:
         message: str,
         thread_type: int = 0,
         push_url: str = "",
+        reply_to: str = "",
     ) -> dict[str, Any]:
         client = self._get_or_create_client(connection_id=connection_id, home_dir=home_dir, push_url=push_url)
         data = client.call_tool(
@@ -600,6 +601,7 @@ class ZaloMcpLivePool:
             {
                 "threadId": str(thread_id),
                 "text": str(message),
+                **({"replyToMsgId": reply_to} if reply_to else {}),
                 "message": str(message),
                 "threadType": 1 if int(thread_type) == 1 else 0,
                 "type": 1 if int(thread_type) == 1 else 0,
@@ -710,7 +712,7 @@ def find_duplicate_zalo_connection(db: Session, own_ids: set[str], home_dir: str
     """Prevent connecting the same Zalo account twice (avoids socket eviction & missed messages)."""
     if not own_ids:
         return None
-    rows = db.query(ExternalConnection).filter(ExternalConnection.connector_type == "zalo_personal").all()
+    rows = db.query(ExternalConnection).filter(ExternalConnection.connector_type.in_(("zalo_personal", "zalo_ctdozlite"))).all()
     real_home = os.path.realpath(home_dir)
     for row in rows:
         if row.external_id and row.external_id in own_ids:
@@ -1184,7 +1186,7 @@ def zalo_resolve_thread_by_name_safe(
 def list_zalo_connections(db: Session) -> list[dict[str, Any]]:
     rows = (
         db.query(ExternalConnection)
-        .filter(ExternalConnection.connector_type == "zalo_personal")
+        .filter(ExternalConnection.connector_type.in_(("zalo_personal", "zalo_ctdozlite")))
         .order_by(ExternalConnection.created_at.desc())
         .all()
     )
@@ -1207,7 +1209,7 @@ def list_zalo_connections(db: Session) -> list[dict[str, Any]]:
 def _resolve_zalo_conn(db: Session, connection_id: str | None = None) -> tuple[ExternalConnection | None, str]:
     rows = (
         db.query(ExternalConnection)
-        .filter(ExternalConnection.connector_type == "zalo_personal", ExternalConnection.enabled.is_(True))
+        .filter(ExternalConnection.connector_type.in_(("zalo_personal", "zalo_ctdozlite")), ExternalConnection.enabled.is_(True))
         .order_by(ExternalConnection.created_at.asc())
         .all()
     )
@@ -1216,10 +1218,14 @@ def _resolve_zalo_conn(db: Session, connection_id: str | None = None) -> tuple[E
     cid = (connection_id or "").strip()
     if cid:
         for r in rows:
-            if r.id == cid or r.external_id == cid or cid.lower() in (r.label or "").lower():
+            if r.id == cid or (not cid.startswith("conn_") and (r.external_id == cid or cid.lower() in (r.label or "").lower())):
+                if r.connector_type == "zalo_ctdozlite":
+                    return None, "CTDOZLITE_USE_INBOX"
                 return r, ""
         return None, f"Không tìm thấy kết nối Zalo '{cid}'."
     if len(rows) == 1:
+        if rows[0].connector_type == "zalo_ctdozlite":
+            return None, "CTDOZLITE_USE_INBOX"
         return rows[0], ""
     opts = ", ".join(f"{r.label} ({r.id})" for r in rows)
     return None, f"Đang có {len(rows)} nick Zalo, hãy chỉ rõ connection_id: {opts}"
@@ -1311,6 +1317,26 @@ def _extract_zalo_cli_msg_id(data: Any) -> str:
     return ""
 
 
+def _image_receipt(data: Any) -> str:
+    # javis-zalo sends one path per call. A caption or client ID cannot confirm the image.
+    if not isinstance(data, dict) or _payload_signals_uncertain_or_error(data):
+        return ""
+    result = data.get("data", data)
+    if not isinstance(result, dict):
+        return ""
+    if "attachment" in result:
+        parts = result["attachment"]
+        if not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict):
+            return ""
+        result = parts[0]
+    if _payload_signals_uncertain_or_error(result) or result.get("error_code") not in (None, 0, "0"):
+        return ""
+    mid = _coerce_valid_zalo_msg_id(result.get("msgId") or result.get("message_id") or result.get("messageId"))
+    return mid if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", mid) and mid.lower() not in {
+        "0", "null", "none", "undefined", "false", "true"
+    } else ""
+
+
 def _is_zalo_timeout_error(cli_err: str) -> bool:
     low = (cli_err or "").lower()
     return any(
@@ -1349,6 +1375,7 @@ def zalo_send_message(
     *,
     thread_id: str,
     message: str,
+    reply_to: str = "",
     thread_type: int = 0,
     connection_id: str | None = None,
     sender_origin: str = "AI",
@@ -1375,6 +1402,8 @@ def zalo_send_message(
 
     clean_tid = thread_id.strip()
     clean_msg = message.strip()
+    if reply_to and (not re.fullmatch(r"[0-9]{1,128}", reply_to) or settings.ai_provider_mode == "heuristic_fallback"):
+        return {"ok": False, "error": "ZALO_QUOTE_UNAVAILABLE"}
     if not clean_tid or not clean_msg:
         return {"ok": False, "error": "Thiếu thread_id hoặc nội dung tin nhắn."}
 
@@ -1388,6 +1417,7 @@ def zalo_send_message(
                 home_dir=conn.home_dir,
                 thread_id=clean_tid,
                 message=clean_msg,
+                **({"reply_to": reply_to} if reply_to else {}),
                 thread_type=int(t_type),
                 push_url=build_zalo_push_url(conn.id),
             )
@@ -1578,7 +1608,7 @@ def zalo_send_image(
             "connection_id": conn.id,
             "error": "ZALO_IMAGE_SEND_UNCERTAIN",
         }
-    sent_mid = _extract_zalo_cli_msg_id(data)
+    sent_mid = _image_receipt(data)
     if not sent_mid:
         return {
             "ok": False,
@@ -1766,6 +1796,9 @@ def _format_zalo_item_content(item: dict[str, Any]) -> tuple[str, str, bool]:
         elif "photo" in msg_type_low or "image" in msg_type_low:
             att_lines.append("[Ảnh đính kèm từ Zalo]")
 
+    if raw_caption and any(line.endswith(f"]({raw_caption})") for line in att_lines):
+        raw_caption = ""
+
     # If raw_caption itself is just a bare zdn.vn image URL, convert it into an image attachment tag
     if raw_caption and not att_lines and raw_caption.startswith("https://"):
         safe_bare = sanitize_safe_https_attachment_url(raw_caption)
@@ -1785,6 +1818,8 @@ def sync_zalo_messages_to_inbox(
     *,
     connection_id: str,
     raw_messages: list[dict[str, Any]] | None = None,
+    history: bool = False,
+    allow_desk_push: bool = False,
 ) -> dict[str, Any]:
     """
     Import Zalo messages (either fetched live via `javis-zalo` or passed directly for tests/push)
@@ -1804,31 +1839,57 @@ def sync_zalo_messages_to_inbox(
     from app.core.models import Task, TaskOrigin, TaskStatus
 
     conn = db.get(ExternalConnection, connection_id)
-    if conn is None or conn.connector_type != "zalo_personal":
+    if conn is None or conn.connector_type not in ("zalo_personal", "zalo_ctdozlite"):
         return {"ok": False, "error": f"ZALO_CONNECTION_NOT_FOUND:{connection_id}"}
     acc_id = conn.account_id or _ensure_zalo_sale_account(db, own_id=conn.external_id or conn.id, label=conn.label).id
 
+    native = conn.connector_type == "zalo_ctdozlite"
     poll_res: dict[str, Any] = {}
     items: list[dict[str, Any]]
+    if native and raw_messages is not None and not allow_desk_push:
+        return {"ok": False, "error": "CTDOZLITE_REST_ONLY"}
     if raw_messages is not None:
         items = raw_messages
     else:
-        if not conn.home_dir:
-            return {"ok": False, "error": "Thiếu thư mục phiên Zalo."}
-        if settings.ai_provider_mode == "heuristic_fallback":
-            return {"ok": True, "connection_id": conn.id, "imported_messages": 0, "skipped_offline": True}
         try:
-            poll_res = zalo_live_pool.poll_messages(
-                connection_id=conn.id,
-                home_dir=conn.home_dir,
-                push_url=build_zalo_push_url(conn.id),
-            )
+            if native:
+                from app.connectors.ctdozlite import poll_messages
+
+                poll_res = poll_messages(conn, history=history)
+            else:
+                if not conn.home_dir:
+                    return {"ok": False, "error": "Thiếu thư mục phiên Zalo."}
+                if settings.ai_provider_mode == "heuristic_fallback":
+                    return {"ok": True, "connection_id": conn.id, "imported_messages": 0, "skipped_offline": True}
+                poll_res = zalo_live_pool.poll_messages(
+                    connection_id=conn.id,
+                    home_dir=conn.home_dir,
+                    push_url=build_zalo_push_url(conn.id),
+                )
             if not poll_res.get("ok") or poll_res.get("alive") is False:
                 return {"ok": False, "error": "ZALO_POLL_FAILED"}
             items = [x for x in (poll_res.get("messages") or []) if isinstance(x, dict)]
         except Exception as exc:
+            if native:
+                db.rollback()
+                return {"ok": False, "error": "Không đọc được ctdozlite. Kiểm tra ứng dụng và tài khoản đang đăng nhập."}
             return {"ok": False, "connection_id": conn.id, "error": f"Lỗi đọc Zalo Live MCP: {str(exc)[:240]}"}
 
+    if native:
+        # Skip previously imported history in batches before conversation/profile work.
+        ids = [x["msgId"] for x in items]
+        known = {mid for i in range(0, len(ids), 500) for (mid,) in db.query(Message.external_msg_id).filter(
+            Message.account_id == acc_id, Message.channel_type == "ZALO", Message.external_msg_id.in_(ids[i:i+500])
+        )}
+        # Confirm the provider on an existing thread even when all of its IDs were imported by javis-zalo.
+        from app.core.models import ConversationContext
+
+        confirmed = set(db.scalars(
+            db.query(ConversationContext.native_thread_id).join(Conversation).filter(
+                Conversation.account_id == acc_id, ConversationContext.provider == "ctdozlite"
+            ).statement
+        ))
+        items = [x for x in items if x["msgId"] not in known or x["threadId"] not in confirmed]
     imported = 0
     touched_convs: set[str] = set()
     from datetime import datetime
@@ -1872,7 +1933,7 @@ def sync_zalo_messages_to_inbox(
         if conv is None:
             acc_obj = db.get(Account, acc_id)
             init_ho = HandoffState.HUMAN_ACTIVE.value
-            if not is_self and acc_obj is not None:
+            if not native and not is_self and acc_obj is not None:
                 if acc_obj.messenger_mode == MessengerMode.AI_AUTO.value:
                     init_ho = HandoffState.AI_AUTO.value
                 elif acc_obj.messenger_mode == MessengerMode.AI_DRAFT.value:
@@ -1902,7 +1963,7 @@ def sync_zalo_messages_to_inbox(
             thread_type=str(item.get("threadType") or item.get("thread_type") or (1 if is_group else 0)),
             native_thread_id=tid,
             display_name=display_name,
-            provider="zalo",
+            provider="ctdozlite" if native else "zalo",
             evidence={"threadType": item.get("threadType") or item.get("thread_type"), "threadName": thread_name},
         )
 
@@ -2031,6 +2092,9 @@ def sync_zalo_messages_to_inbox(
     if poll_res.get("acknowledge"):
         poll_res["acknowledge"]()
 
+    # Desktop REST exposes a history window, not a live inbound event.
+    if native:
+        latest_customer_text_by_conv.clear()
     for cid, (cust_txt, sent_at) in latest_customer_text_by_conv.items():
         if poll_res.get("partial_read") or not can_reply_to_import(db, cid, sent_at):
             continue

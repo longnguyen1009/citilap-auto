@@ -140,7 +140,7 @@ class UnifiedSyncCoordinator:
                     .all()
                 )
                 for c in conns:
-                    if c.connector_type in ("meta_page", "pancake_chat", "zalo_personal"):
+                    if c.connector_type in ("meta_page", "pancake_chat", "zalo_personal", "zalo_ctdozlite"):
                         tasks_list.append(
                             (
                                 f"{c.connector_type}:{c.id}",
@@ -252,7 +252,7 @@ class UnifiedSyncCoordinator:
                             src_status = "ERROR"
                             err_msg = "Lỗi đồng bộ Pancake."
 
-                    elif src_type == "zalo_personal":
+                    elif src_type in ("zalo_personal", "zalo_ctdozlite"):
                         from app.connectors.zalo_mcp import (
                             build_zalo_push_url,
                             sync_zalo_messages_to_inbox,
@@ -261,13 +261,13 @@ class UnifiedSyncCoordinator:
 
                         zid = str(extra["connection_id"])
                         zhome = str(extra.get("home_dir") or "")
-                        if zhome and not settings.offline_test_mode:
+                        if src_type == "zalo_personal" and zhome and not settings.offline_test_mode:
                             zalo_live_pool.ensure_running(
                                 connection_id=zid,
                                 home_dir=zhome,
                                 push_url=build_zalo_push_url(zid),
                             )
-                        res = sync_zalo_messages_to_inbox(s_src, connection_id=zid)
+                        res = sync_zalo_messages_to_inbox(s_src, connection_id=zid, history=src_type == "zalo_ctdozlite")
                         if res.get("ok"):
                             msgs_delta = int(res.get("imported_messages") or 0)
                             convs_delta = int(res.get("conversations_updated") or (1 if msgs_delta > 0 else 0))
@@ -308,7 +308,7 @@ class UnifiedSyncCoordinator:
                             worker_manager.orchestrator._messenger_last_polled_mono[acc_id] = 0.0
                         convs_delta = 1
 
-                    if src_type in ("meta_page", "pancake_chat", "zalo_personal") and (
+                    if src_type in ("meta_page", "pancake_chat", "zalo_personal", "zalo_ctdozlite") and (
                         res.get("partial_read") or res.get("skipped_offline")
                     ):
                         src_status = "ERROR"

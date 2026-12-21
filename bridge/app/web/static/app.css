@@ -4289,3 +4289,41 @@ dialog::backdrop {
 .sales-tile summary {cursor:pointer;font-weight:650}
 .pk-tag-group { border-color: #9b6cff; color: #d1b9ff; }
 .pk-tag-comment { border-color: #d68b43; color: #ffc27b; }
+
+/* ctdozlite v0.1.8, src/gui/theme.rs and workspace.rs. MIT, see THIRD_PARTY_NOTICES.md */
+[data-theme="studio-dark"] [data-layout="lite"] {
+  --surface:#22262b; --sidebar-bg:#22262b; --surface-subtle:#282d33;
+  --border:#373d45; --text:#e6e9ee; --muted:#aab2be;
+  --info-bg:#1f344d; --info-text:#9db2cc; --chat-canvas:#1d2025; --chat-input:#1a1d22;
+}
+.chat-switch {font-size:12px; color:var(--muted); text-decoration:underline}
+.chat-peers {display:flex; justify-content:space-between; gap:4px}
+.chat-peers button {background:none; color:var(--muted); padding:7px 3px; font:inherit; font-size:13px; cursor:pointer; border:0; border-bottom:2px solid transparent}
+.chat-peers button[aria-pressed=true] {color:var(--info-text); border-color:#549aff; font-weight:700}
+[data-layout="lite"] .pk-sidebar-dock {padding:10px 12px 0; gap:8px}
+[data-layout="lite"] .pk-sidebar-dock search {order:-1}
+[data-layout="lite"] .pk-sidebar-header-row {order:-2}
+[data-layout="lite"] .pk-messages-stream {background:var(--chat-canvas,var(--surface-subtle))}
+[data-layout="lite"] .pk-bubble {border-radius:11px; box-shadow:none; padding:9px 13px}
+[data-layout="lite"] .pk-bubble.is-sale {background:var(--info-bg); border-color:color-mix(in srgb,var(--info-text) 22%,var(--border))}
+[data-layout="lite"] .pk-conv-item.is-active {background:var(--info-bg); box-shadow:inset 3px 0 #549aff}
+[data-layout="lite"] .pk-conv-item .pk-avatar {background:#3565a4; color:white; border:0; inline-size:40px; block-size:40px}
+[data-layout="lite"] [data-conv-channel="ZALO"] .pk-avatar {background:#127665}
+[data-layout="lite"] [data-conv-peer-kind="GROUP"] .pk-avatar {background:#7954a5}
+[data-layout="lite"] .pk-conv-select-btn {padding:10px 12px}
+[data-layout="lite"] .pk-channel-tabs {display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:4px}
+[data-layout="lite"] .pk-channel-tabs .pk-filter-chip {padding:6px 0; text-align:center; border-radius:7px; font-size:11.5px}
+[data-layout="lite"] .pk-channel-tabs .pk-filter-chip.is-active {background:#2563eb; color:white; border-color:transparent}
+.chat-scope summary {cursor:pointer; color:var(--muted); font-size:12px}
+.chat-scope[open] > div {margin-top:6px}
+[data-layout="lite"] .pk-filter-chip {flex:none}
+[data-layout="lite"] #pk-live-reply-input, [data-layout="lite"] #pk-conv-search {background:var(--chat-input,var(--surface)); border-radius:10px}
+[data-layout="lite"] #pk-live-send-btn {background:#2563eb; color:white; border-color:transparent; padding-inline:18px}
+.chat-text-only :is([data-pk-set-handoff="AI_AUTO"],#pk-quick-upload-img-btn,[data-open-media-library],[data-open-dialog="vietqr-deposit-dialog"]) {display:none}
+#chat-native-mode {color:var(--info-text)}
+@media(min-width:1141px) {
+  [data-layout="lite"].is-crm-collapsed {grid-template-columns:clamp(318px,27vw,400px) minmax(0,1fr)}
+  [data-layout="lite"] .pk-chat-main .pk-composer {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center}
+  [data-layout="lite"] .pk-composer > :not(#pk-live-reply-input,.pk-composer-foot) {grid-column:1/-1}
+  [data-layout="lite"] .pk-composer-foot {flex-direction:column-reverse; align-items:end}
+}

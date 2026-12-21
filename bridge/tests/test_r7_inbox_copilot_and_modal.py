@@ -310,7 +310,7 @@ def test_r8_inbox_no_chatwoot_iframe_external_link_and_honest_status(
 ) -> None:
     client, _adapter, _session_factory = r7_env
 
-    # 1. Missing Chatwoot API token -> no iframe, external tab link with rel, honest unconfigured guidance
+    # Chatwoot UI retired in favor of CitiLap Desk — verify no iframe/Chatwoot sync clutter remains
     monkeypatch.setattr(settings, "chatwoot_api_access_token", "")
     resp_unconfigured = client.get("/inbox")
     assert resp_unconfigured.status_code == 200
@@ -318,14 +318,8 @@ def test_r8_inbox_no_chatwoot_iframe_external_link_and_honest_status(
 
     assert "<iframe" not in html_unconfigured.lower()
     assert "embedded-chat-workspace" not in html_unconfigured
-    expected_cw_url = settings.chatwoot_base_url.rstrip("/")
-    assert (
-        f'id="open-chatwoot-link" href="{expected_cw_url}" target="_blank" rel="noopener noreferrer"'
-        in html_unconfigured
-    )
-    assert "Chưa cấu hình Chatwoot" in html_unconfigured
-    assert 'href="/settings"' in html_unconfigured
-    assert 'action="/api/inbox/test-chatwoot"' in html_unconfigured
+    assert 'action="/api/inbox/sync-chatwoot"' not in html_unconfigured
+    assert 'action="/api/inbox/test-chatwoot"' not in html_unconfigured
     assert "5 Inbox (#101" not in html_unconfigured
     assert "ID mẫu #101–#105 (chưa xác minh)" in html_unconfigured
     assert "ID mẫu #100 (chưa xác minh)" in html_unconfigured
@@ -333,22 +327,3 @@ def test_r8_inbox_no_chatwoot_iframe_external_link_and_honest_status(
     # Keeps Copilot drawer and Bridge conversation modal
     assert 'id="copilot-root"' in html_unconfigured
     assert 'id="conv-messages-dialog"' in html_unconfigured
-
-    # 2. Configured API token -> only states "Đã cấu hình", never claims verified/connected (no GET network)
-    monkeypatch.setattr(settings, "chatwoot_api_access_token", "dummy_r8_token_not_verified")
-    resp_configured = client.get("/inbox")
-    assert resp_configured.status_code == 200
-    html_configured = resp_configured.text
-
-    assert "<iframe" not in html_configured.lower()
-    assert (
-        f'id="open-chatwoot-link" href="{expected_cw_url}" target="_blank" rel="noopener noreferrer"'
-        in html_configured
-    )
-    assert "Đã cấu hình" in html_configured
-    assert "Chưa cấu hình Chatwoot" not in html_configured
-    assert "chưa xác minh tự động" in html_configured.lower()
-    assert "Đã kết nối" not in html_configured
-    assert "5 Inbox (#101" not in html_configured
-    assert 'id="copilot-root"' in html_configured
-    assert 'id="conv-messages-dialog"' in html_configured

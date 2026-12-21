@@ -245,25 +245,19 @@
   <!-- ==================== TAB 2: ZALO CÁ NHÂN & ZALO OA (SPLIT-SCREEN 2 CỘT) ==================== -->
   <div class="connections-studio-grid">
     <div style="display: flex; flex-direction: column; gap: 14px;">
-      <section class="card" aria-labelledby="zalo-qr-heading">
-        <div class="card-header">
-          <div>
-            <h2 id="zalo-qr-heading" class="card-title">Zalo Cá nhân (<code>javis-zalo</code> — Quét QR + Live Push)</h2>
-            <p class="card-desc">WebSocket riêng tự đẩy tin mới về Hộp chat CitiLap tức thì.</p>
-          </div>
-          <span class="badge {{ 'badge-ok' if has_npx else 'badge-danger' }}">
-            {{ 'Node.js / npx sẵn sàng' if has_npx else 'Chưa thấy npx' }}
-          </span>
-        </div>
-
-        <div class="alert alert-warn" role="note" style="margin-bottom: 12px; font-size: 12.5px;">
-          <span><strong>Lưu ý:</strong> Nên dùng nick Zalo Sale phụ và tránh spam hàng loạt. Kênh doanh nghiệp ổn định 24/7 hãy dùng <strong>Zalo OA</strong> ngay bên dưới.</span>
-        </div>
-
-        <div class="inline-row" style="gap: 8px; flex-wrap: wrap;">
-          <input id="zalo-qr-label" type="text" placeholder="Tên gợi nhớ (VD: Zalo Sale 1 — Laptop HN)" style="flex: 1; min-inline-size: 220px;">
-          <button type="button" id="zalo-qr-start-btn" class="btn btn-primary">+ Hiện mã QR đăng nhập Zalo</button>
-        </div>
+      <section class="card" aria-labelledby="ctdo-heading">
+        <h2 class="card-title" id="ctdo-heading">Zalo cá nhân · ctdozlite</h2>
+        <p class="card-desc">Mỗi tài khoản dùng một cổng riêng. Tắt kết nối Zalo cũ của cùng tài khoản trước khi quét QR trên máy Windows. Giữ cửa sổ ctdozlite chạy khi trực chat.</p>
+        <form method="post" action="/api/connections/ctdozlite" class="form-grid">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <label class="field">Cổng cục bộ
+            <input type="number" name="port" value="17890" min="17890" max="17909" required>
+          </label>
+          <button class="btn" name="action" value="start">1. Mở CitiLap Desk (ctdozlite)</button>
+          <button class="btn btn-primary" name="action" value="read">2. Liên kết chỉ đọc</button>
+          <button class="btn" name="action" value="write">Cho phép Sale gửi văn bản</button>
+        </form>
+        <p class="card-desc">CitiLap Desk (Rust native) thay thế hoàn toàn Zalo PC, Zalo Javis và Chatwoot: tự đẩy tin Zalo realtime về CitiLap Bridge và gom chung Fanpage/Messenger/TikTok trong 1 cửa sổ.</p>
       </section>
 
       <section class="card" aria-labelledby="zalo-oa-heading">
@@ -332,7 +326,9 @@
                 <strong>{{ z.label }}</strong>
                 {% if z.external_id %}<code style="margin-left: 6px; font-size: 11.5px;">ownId: {{ z.external_id }}</code>{% endif %}
                 <span class="badge {{ 'badge-ok' if z.enabled else 'badge-neutral' }}" style="margin-left: 6px;">{{ 'Đang bật' if z.enabled else 'Đang tắt' }}</span>
-                {% if z.enabled %}
+                {% if z.connector_type == 'zalo_ctdozlite' %}
+                <span class="badge">ctdozlite · {{ z.meta.api_port }} · {{ 'Chỉ đọc' if z.perm_level == 'readonly' else 'Gửi văn bản' }}</span>
+                {% elif z.enabled %}
                 <span class="badge {{ 'badge-ok' if zst.get('alive') else 'badge-warn' }}" style="margin-left: 4px;" title="{{ zst.get('last_error') or '' }}">
                   {{ 'Live Push realtime' if zst.get('push_active') else ('WebSocket trực' if zst.get('alive') else 'Đang chờ kích hoạt') }}
                 </span>
@@ -359,6 +355,18 @@
               Đồng bộ gần nhất: {{ z.last_synced_at }}
               {% if zst.get('last_error') %} · <span style="color: var(--danger);">{{ zst.get('last_error') }}</span>{% endif %}
             </div>
+            {% if z.connector_type == 'zalo_ctdozlite' %}
+            <form method="post" action="/api/connections/ctdozlite" class="inline-row">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="port" value="{{ z.meta.api_port }}">
+              <input type="hidden" name="conn_id" value="{{ z.id }}">
+              <button class="btn btn-sm" name="action" value="start">Mở ứng dụng</button>
+              <a class="btn btn-sm" href="/inbox?account_id={{ z.account_id }}">Vào hộp chat</a>
+              {% if not z.enabled and z.meta.legacy_home %}
+              <button class="btn btn-sm" name="action" value="restore">Khôi phục kết nối cũ</button>
+              {% endif %}
+            </form>
+            {% else %}
             <details class="conn-test-drawer">
               <summary>Gửi tin thử nghiệm Zalo ▾</summary>
               <form method="post" action="/api/connections/zalo/{{ z.id }}/send" class="inline-row" style="gap: 8px; flex-wrap: wrap; margin-top: 8px;">
@@ -372,6 +380,7 @@
                 <button type="submit" class="btn btn-sm">Gửi tin Zalo</button>
               </form>
             </details>
+            {% endif %}
           </article>
           {% endfor %}
         </div>

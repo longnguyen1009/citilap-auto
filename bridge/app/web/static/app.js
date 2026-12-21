@@ -2241,7 +2241,7 @@
       sent: "Đã gửi",
       blocked: "Bị chặn gửi",
       failed: "Gửi thất bại",
-      uncertain: "Không chắc chắn (UNCERTAIN — kiểm tra kênh khách, không tự gửi lại)",
+      uncertain: "Chưa xác nhận gửi — kiểm tra kênh khách, không gửi lại",
       recorded_only: "Đã lưu trên Bridge",
     };
 
@@ -2885,7 +2885,8 @@
     let filterChangedPendingReselect = false;
     const sendingConvIds = new Set();
     const convDrafts = new Map();
-    const isConvReadyForSend = (convId) => Boolean(convId) && loadedConvId === convId;
+    const isConvReadyForSend = (convId) => Boolean(convId) && loadedConvId === convId && loadedConvMeta?.ctdozlite_mode !== "readonly";
+    const lite = pkRoot.getAttribute("data-layout") === "lite";
 
     const findPanel = $("#pk-find-panel");
     const findQuery = $("#pk-find-query");
@@ -3027,7 +3028,8 @@
     };
     if (pkToggleCrmBtn) {
       try {
-        if (localStorage.getItem("citilap_inbox_crm_collapsed") === "1") {
+        const saved = localStorage.getItem("citilap_inbox_crm_collapsed");
+        if (saved === "1" || (lite && saved === null && !compactInbox?.matches)) {
           applyCrmCollapsedState(true);
         }
       } catch (_) {}
@@ -3431,7 +3433,14 @@
       if (pkAiWorkingBar) {
         pkAiWorkingBar.hidden = !isSuggesting;
       }
-      if (pkQuickUploadImgBtn) pkQuickUploadImgBtn.disabled = !ready || isUploadingQuickMedia;
+      const mode = loadedConvMeta?.ctdozlite_mode;
+      const notice = $("#chat-native-mode");
+      if (notice) {
+        notice.hidden = !mode;
+        notice.textContent = mode === "readonly" ? "ctdozlite · Chỉ đọc" : "ctdozlite · Chỉ gửi văn bản";
+        pkRoot.classList.toggle("chat-text-only", Boolean(mode));
+      }
+      if (pkQuickUploadImgBtn) pkQuickUploadImgBtn.disabled = !ready || Boolean(mode) || isUploadingQuickMedia;
       if (pkMarkUnreadBtn) pkMarkUnreadBtn.disabled = !ready;
       if (pkAiDraftRedoBtn) pkAiDraftRedoBtn.disabled = !ready || isSuggesting;
       if (pkAiDraftUseBtn) pkAiDraftUseBtn.disabled = !ready;
@@ -3727,7 +3736,7 @@
           update();
           toolbar.appendChild(more);
         }
-        if (message.trim() && !hasErr && pkReplyInput && $("#pk-work-tabs")) {
+        if (message.trim() && !hasErr && !loadedConvMeta?.ctdozlite_mode && pkReplyInput && $("#pk-work-tabs")) {
           const quote = document.createElement("button");
           quote.type = "button";
           quote.textContent = "Trích dẫn";
@@ -3750,7 +3759,8 @@
           stNote.style.fontSize = "11px";
           stNote.style.marginTop = "4px";
           stNote.style.opacity = "0.9";
-          stNote.textContent = m.delivery_error ? `${dLabel}: ${m.delivery_error}` : dLabel;
+          stNote.textContent = dLabel;
+          stNote.title = m.delivery_error || dLabel;
           bubble.appendChild(stNote);
         }
         pkMsgsBox.appendChild(bubble);
@@ -5139,6 +5149,7 @@
     }
 
     const uploadAndAttachQuickImages = async (fileItems) => {
+      if (loadedConvMeta?.ctdozlite_mode) return showToast("ctdozlite chỉ gửi văn bản.");
       const targetConvId = selectedConvId;
       if (!isConvReadyForSend(targetConvId)) {
         showToast("Hội thoại chưa tải xong — chưa thể tải hoặc dán ảnh.");
@@ -5936,6 +5947,7 @@
       row.setAttribute("data-pk-conv-item", it.id);
       row.setAttribute("data-conv-name", it.customer_name || it.external_thread_id || it.id);
       row.setAttribute("data-conv-channel", it.channel_short || "");
+      row.setAttribute("data-conv-peer-kind", it.peer_kind || "PERSON");
       row.setAttribute("data-conv-account", it.account_name || it.account_id || "");
       row.setAttribute("data-conv-handoff", it.handoff_state || "");
       row.setAttribute("data-conv-who-label", it.who_label || "");
@@ -5994,6 +6006,9 @@
       const chTag = document.createElement("span");
       chTag.className = `pk-tag pk-tag-${String(it.channel_short || "").toLowerCase()}`;
       chTag.textContent = it.channel_short || "";
+      if (it.peer_kind === "GROUP" || it.peer_kind === "COMMENT") {
+        chTag.textContent += it.peer_kind === "GROUP" ? " · Nhóm" : " · Bình luận";
+      }
       const accPill = document.createElement("span");
       accPill.className = "pk-conv-acc-name";
       accPill.setAttribute("data-conv-acc-pill", "");
@@ -6073,6 +6088,8 @@
 
       if (window && window.history && typeof window.history.replaceState === "function") {
         const urlParams = new URLSearchParams();
+        if (pkRoot.getAttribute("data-layout") === "classic") urlParams.set("view", "classic");
+        if (lite && pkRoot.getAttribute("data-peer")) urlParams.set("peer", pkRoot.getAttribute("data-peer"));
         if (ch) urlParams.set("channel", ch);
         if (accId) urlParams.set("account_id", accId);
         if (whoF) urlParams.set("who", whoF);
@@ -6123,6 +6140,7 @@
           q: pkRoot.getAttribute("data-search-query") || "",
         });
         const whoFilter = pkRoot.getAttribute("data-who-filter") || "";
+        if (lite && pkRoot.getAttribute("data-peer")) params.set("peer", pkRoot.getAttribute("data-peer"));
         if (whoFilter) params.set("who", whoFilter);
         if (inboxListLimit > 60) params.set("limit", String(inboxListLimit));
         const res = await fetch(`/api/inbox/live?${params.toString()}`, {
@@ -6335,6 +6353,8 @@
         for (const key of ["channel-filter", "account-filter", "who-filter", "handoff-filter", "outcome-filter", "search-query"]) {
           pkRoot.setAttribute("data-" + key, "");
         }
+        pkRoot.setAttribute("data-peer", "");
+        for (const btn of $$("[data-chat-peer]")) btn.setAttribute("aria-pressed", String(!btn.getAttribute("data-chat-peer")));
         $("#pk-adv-filter-popover").open = false;
         runLiveSearchFilter();
       });
@@ -6351,6 +6371,17 @@
         } else {
           runLiveSearchFilter();
         }
+      });
+    }
+
+    for (const btn of $$("[data-chat-peer]")) {
+      btn.addEventListener("click", () => {
+        pkRoot.setAttribute("data-peer", btn.getAttribute("data-chat-peer"));
+        for (const other of $$("[data-chat-peer]")) other.setAttribute("aria-pressed", String(other === btn));
+        filterChangedPendingReselect = true;
+        inboxListLimit = 60;
+        syncFilterTabHighlightsAndUrl();
+        pollInboxRealtime();
       });
     }
 

@@ -19,6 +19,8 @@ service_account*.json
 data/profiles/
 data/raw/
 data/media_cache/
+data/connectors/ctdozlite/
+data/connectors/.secret_key
 data/backups/
 data/backups/*.sql
 data/backups/*.tmp
@@ -37,3 +39,6 @@ logs/
 # IDE
 .vscode/
 .idea/
+
+# CitiLap Desk Rust build output
+desk/target/

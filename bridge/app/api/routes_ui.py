@@ -491,7 +491,7 @@ def accounts_page(
     for conn_type, _cnt_id in db.query(ExternalConnection.connector_type, ExternalConnection.id).all():
         if conn_type == "meta_page":
             ext_counts["meta"] += 1
-        elif conn_type in ("zalo_personal", "zalo_oa"):
+        elif conn_type in ("zalo_personal", "zalo_ctdozlite", "zalo_oa"):
             ext_counts["zalo"] += 1
         elif conn_type == "tiktok_business":
             ext_counts["tiktok"] += 1
@@ -826,6 +826,7 @@ def inbox_chatwoot_hub_page(
     raw_conversations = query_inbox_conversations_window(
         db,
         channel=channel,
+        peer=request.query_params.get("peer", "") if request.query_params.get("view") != "classic" else "",
         account_id=clean_account_id,
         q=search_q,
         handoff=handoff,

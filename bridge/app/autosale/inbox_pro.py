@@ -1332,7 +1332,7 @@ def fetch_latest_messages_and_counts(
 _CONNECTOR_ACCOUNT_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("acc_meta_", ("meta_page",)),
     ("acc_pancake_", ("pancake_chat", "pancake")),
-    ("acc_zalo_", ("zalo_personal",)),
+    ("acc_zalo_", ("zalo_personal", "zalo_ctdozlite")),
     ("acc_zalooa_", ("zalo_oa",)),
     ("acc_tiktok_", ("tiktok_business", "tiktok_shop")),
 )
@@ -1346,7 +1346,7 @@ def _derive_connector_account_id(connector_type: str, external_id: str) -> str:
         return f"acc_meta_{ext[:24]}"
     if connector_type in ("pancake_chat", "pancake"):
         return f"acc_pancake_{ext}"
-    if connector_type == "zalo_personal":
+    if connector_type in ("zalo_personal", "zalo_ctdozlite"):
         return f"acc_zalo_{ext[:24]}"
     if connector_type == "zalo_oa":
         return f"acc_zalooa_{ext[:20]}"
@@ -1363,7 +1363,7 @@ def _disabled_thread_prefixes_for_connection(connector_type: str, external_id: s
         return (f"meta_msg:{ext}:", f"meta_cmt:{ext}:")
     if connector_type in ("pancake_chat", "pancake"):
         return (f"pancake:{ext}:",)
-    if connector_type == "zalo_personal":
+    if connector_type in ("zalo_personal", "zalo_ctdozlite"):
         return (f"zalo:{ext}:",)
     if connector_type == "zalo_oa":
         return (f"zalo_oa:{ext}:",)
@@ -1534,6 +1534,7 @@ def query_inbox_conversations_window(
     db: Session,
     *,
     channel: str | None = "",
+    peer: str = "",
     account_id: str = "",
     q: str = "",
     handoff: str = "",
@@ -1562,6 +1563,12 @@ def query_inbox_conversations_window(
     if clean_acc_id:
         query = query.filter(Conversation.account_id == clean_acc_id)
 
+    if peer in ("PERSON", "GROUP", "COMMENT"):
+        from app.core.models import ConversationContext
+
+        query = query.outerjoin(ConversationContext, ConversationContext.conversation_id == Conversation.id).filter(
+            func.coalesce(ConversationContext.peer_kind, "PERSON") == peer
+        )
     if clean_ch == "PANCAKE":
         query = query.filter(
             or_(

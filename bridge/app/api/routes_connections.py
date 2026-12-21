@@ -139,7 +139,7 @@ def connections_page(
         }
         if c.connector_type == "meta_page":
             meta_pages.append(row)
-        elif c.connector_type == "zalo_personal":
+        elif c.connector_type in ("zalo_personal", "zalo_ctdozlite"):
             row["live_status"] = zalo_live_pool.get_status(c.id)
             zalo_conns.append(row)
         elif c.connector_type == "zalo_oa":
@@ -567,6 +567,48 @@ def meta_ads_insights_endpoint(
 # ==================== Zalo Agent MCP (QR Login, Inbox Sync, Send) ====================
 
 
+@router.post("/api/connections/ctdozlite")
+def ctdozlite_endpoint(
+    request: Request, action: str = Form(...), port: int = Form(17890, ge=17890, le=17909),
+    conn_id: str = Form(""), csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read), db: Session = Depends(get_db),
+):
+    import httpx
+
+    from app.connectors import ctdozlite
+
+    verify_admin_form_csrf(request, csrf_token)
+    target = "/connections?tab=zalo"
+    try:
+        if action == "start":
+            ctdozlite.start(port)
+            msg = f"Đã yêu cầu mở ctdozlite trên máy chủ Windows, cổng {port}. Đăng nhập Zalo rồi liên kết."
+        elif action in ("read", "write"):
+            conn_id = ctdozlite.bind(db, port, readonly=action == "read")
+            msg = "Đã liên kết ctdozlite. Nếu kết nối đang tắt, bật lại để nhận tin."
+        elif action == "restore":
+            row = db.get(ExternalConnection, conn_id)
+            if not row or row.enabled or row.connector_type != "zalo_ctdozlite":
+                raise ctdozlite.NativeError("Tắt kết nối trước khi khôi phục.")
+            meta = json.loads(row.meta_json)
+            if not meta.get("legacy_home"):
+                raise ctdozlite.NativeError("Không có phiên cũ.")
+            row.home_dir = meta.pop("legacy_home")
+            row.perm_level = meta.pop("legacy_perm")
+            row.connector_type = "zalo_personal"
+            meta.pop("api_port")
+            meta.pop("offset", None)
+            row.meta_json = json.dumps(meta)
+            db.commit()
+            msg = "Đã khôi phục cấu hình cũ. Kiểm tra lại phiên trước khi bật."
+        else:
+            raise HTTPException(400, "Thao tác không hợp lệ.")
+    except (ctdozlite.NativeError, httpx.HTTPError, OSError) as exc:
+        msg = str(exc) if isinstance(exc, ctdozlite.NativeError) else "Không kết nối được ctdozlite. Kiểm tra cửa sổ ứng dụng và cổng."
+        return _redirect_flash(target, msg, kind="danger")
+    return _redirect_flash(target, msg)
+
+
 @router.post("/api/connections/zalo/qr/start")
 async def zalo_qr_start_endpoint(
     request: Request,
@@ -605,9 +647,11 @@ def zalo_sync_inbox_endpoint(
     db: Session = Depends(get_db),
 ):
     verify_admin_form_csrf(request, csrf_token)
-    res = sync_zalo_messages_to_inbox(db, connection_id=conn_id)
+    res = sync_zalo_messages_to_inbox(db, connection_id=conn_id, history=True)
     if _wants_json(request):
         return res
+    if res.get("partial_read"):
+        return _redirect_flash("/connections?tab=zalo", "Đã nhập một phần lịch sử. Kiểm tra giới hạn của nguồn.", kind="warn")
     if not res.get("ok"):
         return _redirect_flash("/connections?tab=zalo", str(res.get("error") or "Đồng bộ Zalo thất bại."), kind="danger")
     return _redirect_flash(

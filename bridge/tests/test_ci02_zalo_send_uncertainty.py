@@ -407,3 +407,23 @@ def test_worker_zalo_partial_sends_mark_uncertain_and_do_not_retry(db_session, m
     assert img_seq == [0, 1]
     orch.run_account_tick(db_session, account_id=acc2.id)
     assert img_seq == [0, 1]
+
+def test_image_result_reads_nested_attachment_message_id():
+    assert zalo_mcp._image_receipt({
+        "message": None,
+        "attachment": [{"msgId": "image-remote-1", "cliMsgId": "cli-1"}],
+    }) == "image-remote-1"
+    for bad in [[], [{"cliMsgId": "client"}], [{"msgId": "0"}], [{"msgId": "a"}, {"msgId": "b"}],
+                [{"msgId": "x", "error": "timeout"}], [{"msgId": True}]]:
+        assert not zalo_mcp._image_receipt({"message": {"msgId": "caption"}, "attachment": bad})
+
+
+def test_zalo_image_url_is_not_rendered_as_caption():
+    content, caption, has_attachment = zalo_mcp._format_zalo_item_content({
+        "msgType": "chat.photo",
+        "content": "https://photo-stal-22.zdn.vn/image.jpg",
+        "attachment": {"url": "https://photo-stal-22.zdn.vn/image.jpg"},
+    })
+    assert caption == ""
+    assert has_attachment is True
+    assert content.count("https://photo-stal-22.zdn.vn/image.jpg") == 1

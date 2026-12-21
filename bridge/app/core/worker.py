@@ -1369,17 +1369,30 @@ class AccountWorkerOrchestrator:
                     error_message=err[:240] if err else None,
                 )
 
+            from app.core.models import ExternalConnection
+
+            linked = session.get(ExternalConnection, conn_id) if conn_id else None
+            native = linked is not None and linked.connector_type == "zalo_ctdozlite"
+            if native and (zl_image_paths or payload.get("zalo_reply_to") or not conv or not is_human_origin):
+                _complete_zalo(TaskStatus.FAILED, err="CTDOZLITE_HUMAN_TEXT_ONLY")
+                return False, "CTDOZLITE_HUMAN_TEXT_ONLY"
             sent_zl_ids: list[str] = []
             if clean_zl_text:
                 try:
-                    res = zalo_send_message(
-                        session,
-                        thread_id=raw_tid,
-                        message=clean_zl_text,
-                        thread_type=zalo_thread_type,
-                        connection_id=conn_id,
-                        sender_origin="HUMAN" if is_human_origin else "AI",
-                    )
+                    if native and linked and conv:
+                        from app.connectors.ctdozlite import dispatch_text
+
+                        res = dispatch_text(session, linked, conv, clean_zl_text, "HUMAN" if is_human_origin else "AI")
+                    else:
+                        res = zalo_send_message(
+                            session,
+                            thread_id=raw_tid,
+                            message=clean_zl_text,
+                            **({"reply_to": payload["zalo_reply_to"]} if is_human_origin and payload.get("zalo_reply_to") else {}),
+                            thread_type=zalo_thread_type,
+                            connection_id=conn_id,
+                            sender_origin="HUMAN" if is_human_origin else "AI",
+                        )
                 except Exception as exc:
                     err_str = f"ZALO_SEND_UNCERTAIN:{type(exc).__name__}"[:240]
                     _complete_zalo(TaskStatus.UNCERTAIN, err=err_str)
@@ -2404,7 +2417,7 @@ class BackgroundWorkerManager:
         if ingest:
             self._last_pancake_kb_sync_mono = now
 
-        kinds = {"meta_page": "meta", "pancake_chat": "pk", "zalo_personal": "zalo"}
+        kinds = {"meta_page": "meta", "pancake_chat": "pk", "zalo_personal": "zalo", "zalo_ctdozlite": "zalo"}
         with session_factory() as db:
             connections = db.query(
                 ExternalConnection.id, ExternalConnection.connector_type, ExternalConnection.label,

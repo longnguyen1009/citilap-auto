@@ -2,6 +2,17 @@
 
 Welcome! This file is the single source of truth for any AI coding agent (Antigravity, Codex, Claude Code, Cursor, etc.) or engineer joining **CitiLap Auto**. Read this first before making any changes.
 
+## Orca coordination
+
+In Orca, use **Điều phối Astra** to open GPT-6.3-Astra as planner and coordinator. If you receive Task and Dispatch IDs, work only on that assignment, report evidence or blockers through Orca and do not delegate further.
+
+For multi-step work, the coordinator outlines the plan and uses the `orchestration` skill to dispatch both workers. Give each a brief with scope, allowed files and acceptance checks. Run independent tasks in parallel and sequence edits to shared files.
+
+- GPT-6.3-Astra handles implementation and debugging via `orca orchestration worker-start --environment local --worktree current --agent codex --model gpt-6.3-astra --spec-file <astra-brief>`.
+- Gemini Neon handles review, tests and scoped fixes via `orca orchestration worker-start --environment local --worktree current --agent antigravity --model gemini-4-neon --spec-file <neon-brief>`.
+
+Preserve existing edits. Report unavailable models without silently substituting another. Check worker reports against the diff and relevant offline tests before accepting work. Answer simple questions directly.
+
 ---
 
 ## 1. Project Overview
