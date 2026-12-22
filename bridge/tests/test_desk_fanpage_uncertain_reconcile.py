@@ -253,7 +253,7 @@ def test_timeout_produces_uncertain_with_metadata_then_exact_webhook_echo_resolv
     assert tick_retry["action"] == "IDLE_NO_TASKS"
     assert len(provider_calls) == 1
 
-    # 4. GET /messages exposes real task metadata & blocks send without mutating DB
+    # 4. GET /messages exposes real task metadata without locking chat composer
     m_res = desk_client.get(
         f"/api/desk/v1/threads/{conv.id}/messages",
         headers=_auth_headers(),
@@ -263,21 +263,24 @@ def test_timeout_produces_uncertain_with_metadata_then_exact_webhook_echo_resolv
     m_body = m_res.json()
     assert m_body["conversation"]["has_unresolved_send"] is True
     assert m_body["conversation"]["previous_send_uncertain"] is True
-    assert m_body["conversation"]["capabilities"]["send_text"] is False
+    assert m_body["conversation"]["capabilities"]["send_text"] is True
     assert m_body["conversation"]["unresolved_send_task"]["task_id"] == old_task_id
     assert m_body["conversation"]["unresolved_send_task"]["status"] == "UNCERTAIN"
     assert m_body["conversation"]["unresolved_send_task"]["has_provider_receipt"] is False
     assert m_body["request_receipt"]["client_request_id"] == "req_first_001"
     assert m_body["request_receipt"]["delivery_status"] == "uncertain"
 
-    # 5. Next different HUMAN send is blocked with clear 409 naming old_task_id
-    r2_blocked = desk_client.post(
+    # 5. Next different HUMAN send is NOT blocked by old UNCERTAIN; creates a fresh task while old stays UNCERTAIN
+    r2_ok_early = desk_client.post(
         f"/api/desk/v1/threads/{conv.id}/send",
         headers=_auth_headers(),
         json={"text": "Anh ghé shop xem máy nhé", "sender_name": "Lan", "client_request_id": "req_second_002"},
     )
-    assert r2_blocked.status_code == 409
-    assert old_task_id in r2_blocked.json()["detail"]
+    assert r2_ok_early.status_code == 200
+    second_task_id = r2_ok_early.json()["created_task_id"]
+    assert second_task_id != old_task_id
+    db_session.expire_all()
+    assert db_session.get(Task, old_task_id).status == TaskStatus.UNCERTAIN.value
 
     # 6. Exact Meta webhook echo arrives with matching metadata + mid -> atomically resolves ONLY old_task
     wh_res = meta_graph.ingest_meta_webhook_payload(
@@ -313,15 +316,13 @@ def test_timeout_produces_uncertain_with_metadata_then_exact_webhook_echo_resolv
     audit = db_session.query(AuditLog).filter_by(action="RECONCILE_UNCERTAIN_FANPAGE", task_id=old_task_id).one()
     assert audit.result == TaskStatus.SUCCEEDED.value
 
-    # 7. Now exact request_receipt reports sent and next HUMAN send succeeds (1 new provider call, old NEVER resent)
+    # 7. Now exact request_receipt reports sent and replaying req_second_002 returns the created task
     m_after = desk_client.get(
         f"/api/desk/v1/threads/{conv.id}/messages",
         headers=_auth_headers(),
         params={"client_request_id": "req_first_001"},
     ).json()
-    assert m_after["conversation"]["has_unresolved_send"] is False
     assert m_after["conversation"]["previous_send_uncertain"] is False
-    assert m_after["conversation"]["unresolved_send_task"] is None
     assert m_after["conversation"]["capabilities"]["send_text"] is True
     assert m_after["request_receipt"]["delivery_status"] == "sent"
 
@@ -338,6 +339,7 @@ def test_timeout_produces_uncertain_with_metadata_then_exact_webhook_echo_resolv
     )
     assert r2_ok.status_code == 200
     new_task_id = r2_ok.json()["created_task_id"]
+    assert new_task_id == second_task_id
     assert new_task_id != old_task_id
 
     tick2 = orch.run_account_tick(db_session, account_id=acc.id, only_task_id=new_task_id)
@@ -602,13 +604,15 @@ def test_unsafe_or_mismatched_evidence_stays_fail_closed_409(
     db_session.expire_all()
     assert db_session.get(Task, task.id).status == TaskStatus.UNCERTAIN.value
 
-    r_blocked = desk_client.post(
+    r_send = desk_client.post(
         f"/api/desk/v1/threads/{conv.id}/send",
         headers=_auth_headers(),
         json={"text": "Thử gửi tin mới", "sender_name": "Sale", "client_request_id": f"req_blk_{case[:18]}"},
     )
-    assert r_blocked.status_code == 409
-    assert task.id in r_blocked.json()["detail"]
+    assert r_send.status_code == 200
+    assert r_send.json()["created_task_id"] != task.id
+    db_session.expire_all()
+    assert db_session.get(Task, task.id).status == TaskStatus.UNCERTAIN.value
 
 
 def test_cross_account_and_multiple_uncertain_tasks_remain_blocked(
@@ -636,13 +640,15 @@ def test_cross_account_and_multiple_uncertain_tasks_remain_blocked(
     assert db_session.get(Task, t1.id).status == TaskStatus.SUCCEEDED.value
     assert db_session.get(Task, t2.id).status == TaskStatus.UNCERTAIN.value
 
-    r_blocked = desk_client.post(
+    r_send = desk_client.post(
         f"/api/desk/v1/threads/{conv1.id}/send",
         headers=_auth_headers(),
         json={"text": "Tin mới", "sender_name": "Sale", "client_request_id": "req_multi_next"},
     )
-    assert r_blocked.status_code == 409
-    assert t2.id in r_blocked.json()["detail"]
+    assert r_send.status_code == 200
+    assert r_send.json()["created_task_id"] not in (t1.id, t2.id)
+    db_session.expire_all()
+    assert db_session.get(Task, t2.id).status == TaskStatus.UNCERTAIN.value
 
 
 def test_after_resolution_all_safety_guards_remain_enforced(
@@ -751,12 +757,12 @@ def test_after_resolution_all_safety_guards_remain_enforced(
     assert busy["action"] == "SKIPPED_LOCK_BUSY"
     assert provider_calls == []
 
-    # 6. Once lock held by same worker, Meta 24h refusal transitions cleanly to FAILED (1 provider call, not UNCERTAIN)
+    # 6. Once lock held by same worker, human Sale send tries RESPONSE then HUMAN_AGENT (2 pre-delivery POSTs), then FAILED cleanly
     tick_24h = orch.run_account_tick(
         db_session, account_id=acc.id, worker_id="other_worker_lock", only_task_id=new_tid
     )
     assert tick_24h["ok"] is False
-    assert provider_calls == ["POST"]
+    assert provider_calls == ["POST", "POST"]
     db_session.expire_all()
     t_new = db_session.get(Task, new_tid)
     assert t_new is not None and t_new.status == TaskStatus.FAILED.value
@@ -825,3 +831,56 @@ def test_pancake_sync_reports_reconciled_uncertain_count(db_session: Session) ->
     assert res2["ok"] is True and res2["reconciled_uncertain"] == 0
     db_session.expire_all()
     assert db_session.get(Task, t_pk.id).status == TaskStatus.SUCCEEDED.value
+
+
+def test_human_agent_unapproved_error_preserves_24h_window_message(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    acc, _conn, _conv = _seed_fanpage_thread(db_session, account_id="acc_meta_ha_err")
+    sent_payloads: list[dict[str, Any]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        sent_payloads.append(body)
+        if body.get("messaging_type") == "RESPONSE":
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": 10,
+                        "error_subcode": 2018278,
+                        "message": "Tin nhắn này được gửi ngoài khoảng thời gian cho phép.",
+                    }
+                },
+            )
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": 100,
+                    "message": '(#100) Không thể gắn thẻ tin nhắn là "HUMAN_AGENT" khi chưa được phê duyệt trước.',
+                }
+            },
+        )
+
+    _mock_meta_transport(monkeypatch, _handler)
+    res = meta_graph.fb_page_send_messenger_reply(
+        db_session,
+        recipient_psid=PSID,
+        message="alo ạ",
+        page_ref=PAGE_ID,
+        account_id=acc.id,
+        use_human_agent_tag=True,
+    )
+    assert res["ok"] is False
+    assert not res.get("uncertain")
+    assert len(sent_payloads) == 2
+    assert sent_payloads[0]["messaging_type"] == "RESPONSE"
+    assert sent_payloads[1]["messaging_type"] == "MESSAGE_TAG"
+    assert sent_payloads[1]["tag"] == "HUMAN_AGENT"
+    assert "24 giờ" in res["error"]
+    assert "Tham số hoặc loại token không khớp" not in res["error"]
+    assert meta_graph._is_meta_pre_delivery_url_fetch_error(
+        {"error": {"code": 100, "message": '(#100) Không thể gắn thẻ tin nhắn là "HUMAN_AGENT" khi chưa được phê duyệt trước.'}}
+    ) is False

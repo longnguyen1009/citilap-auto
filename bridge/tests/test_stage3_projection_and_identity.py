@@ -188,7 +188,7 @@ def test_inbox_live_unread_first_cursor_no_underfill_and_parity(
         for field in ("capabilities", "source_refs", "send_block_reason", "thread_type", "peer_kind"):
             assert live_rows[cid][field] == desk_rows[cid][field], f"Mismatch on {cid}.{field}"
     assert live_rows[c_fp.id]["capabilities"]["send_text"] is True
-    assert live_rows[c_zl.id]["capabilities"]["send_text"] is False
+    assert live_rows[c_zl.id]["capabilities"]["send_text"] is True
     assert live_rows[c_zl.id]["thread_type"] == "group"
     assert live_rows[c_tt.id]["capabilities"]["send_text"] is False
 

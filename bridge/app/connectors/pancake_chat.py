@@ -481,7 +481,7 @@ def connect_pancake_chat(
     page_access_token: str = "",
     user_access_token: str = "",
     label: str = "",
-    perm_level: str = "readonly",
+    perm_level: str = "full",
     webhook_secret: str = "",
     api_base_url: str = "",
     client: httpx.Client | None = None,
@@ -537,7 +537,8 @@ def connect_pancake_chat(
             return {"ok": False, "error": err_msg}
 
     clean_label = (label or "").strip() or f"Pancake Page {clean_pid}"
-    clean_perm = perm_level if perm_level in ("readonly", "safe", "full") else "readonly"
+    del perm_level  # Read-only mode removed for Sale chat connectors; safety is enforced by STOP_ALL & Account status.
+    clean_perm = "full"
     clean_wh_secret = (webhook_secret or "").strip()
 
     acc = _ensure_pancake_account(db, page_id=clean_pid, label=clean_label)
@@ -1123,11 +1124,6 @@ def pancake_reply_conversation(
         return {"ok": False, "error": "Chưa kết nối Pancake Hội thoại nào."}
     if not conn.enabled:
         return {"ok": False, "error": "Kết nối Pancake đang tạm tắt."}
-    if conn.perm_level != "full":
-        return {
-            "ok": False,
-            "error": f"PERMISSION_DENIED_READONLY: Kết nối Pancake '{conn.label}' đang ở mức '{conn.perm_level}'. Hãy nâng lên Toàn quyền (full) để gửi tin.",
-        }
 
     if conn.account_id:
         acc = (

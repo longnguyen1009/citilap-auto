@@ -179,6 +179,14 @@ def open_account_browser_endpoint(
         messenger_mode=acc.messenger_mode,
         on_checkpoint_detected=_make_checkpoint_callback(),
     )
+    if ok and not settings.offline_test_mode and not is_stop_all_enabled(db):
+        from app.core.models import SystemFlag
+        from app.hunting import shift
+
+        if acc.group_mode in shift.SCAN_MODES:
+            flag_row = db.get(SystemFlag, "WORKER_AUTO_SCAN_ENABLED")
+            if flag_row is None or str(flag_row.value or "").strip().upper() != "FALSE":
+                worker_manager.start()
     if "application/json" in (request.headers.get("Accept") or ""):
         return {"ok": ok, "account_id": acc.id, "detail": detail}
     if not ok:
@@ -2452,12 +2460,28 @@ def send_human_reply_from_chat_ui_endpoint(
         parts = conv.external_thread_id.split(":", 2)
         linked = db.get(ExternalConnection, parts[1]) if len(parts) > 1 else None
         if linked and linked.connector_type == "zalo_ctdozlite":
+            from app.core.message_semantics import upsert_conversation_context
             from app.core.models import ConversationContext
 
+            if not linked.enabled or linked.account_id != conv.account_id:
+                raise HTTPException(403, "Kết nối ctdozlite đang tắt.")
             ctx = db.get(ConversationContext, conv.id)
-            if (linked.perm_level not in ("safe", "full") or not linked.enabled or linked.account_id != conv.account_id
-                    or not ctx or ctx.provider != "ctdozlite"):
-                raise HTTPException(403, "Kết nối ctdozlite đang tắt hoặc chỉ đọc.")
+            if (ctx is None or ctx.provider != "ctdozlite") and len(parts) == 3 and parts[2].strip():
+                raw_tid = parts[2].strip()
+                is_grp = not raw_tid.isdigit()
+                ctx = upsert_conversation_context(
+                    db,
+                    conversation_id=conv.id,
+                    peer_kind="GROUP" if is_grp else "PERSON",
+                    thread_type="group" if is_grp else "user",
+                    native_thread_id=raw_tid,
+                    display_name=(conv.customer_name or raw_tid)[:256],
+                    provider="ctdozlite",
+                    evidence={"threadType": "group" if is_grp else "user", "threadName": conv.customer_name or ""},
+                )
+                db.flush()
+            if not ctx or ctx.provider != "ctdozlite":
+                raise HTTPException(403, "Kết nối ctdozlite chưa sẵn sàng.")
             if reply_to_id:
                 raise HTTPException(422, "ctdozlite chưa hỗ trợ trích dẫn tin nhắn qua REST.")
             if media_ids and not ctdozlite.supports_v2_api(linked):
@@ -2691,7 +2715,13 @@ def send_human_reply_from_chat_ui_endpoint(
 
     publish_inbox_event(conv_id=conv.id, source="human_reply", imported=1)
     if outcome.created_task_id:
-        wake_connector_outbound()
+        if conv.channel_type != ChannelType.PERSONAL.value and not settings.offline_test_mode:
+            if task_status == TaskStatus.PENDING.value:
+                worker_manager.dispatch_connector_human_task(conv.account_id, outcome.created_task_id)
+            else:
+                wake_connector_outbound()
+        else:
+            wake_connector_outbound()
 
     if "application/json" in (request.headers.get("Accept") or "").lower():
         return {
@@ -4909,9 +4939,8 @@ def get_conversation_messages_endpoint(
         parts = conv.external_thread_id.split(":", 2)
         linked = db.get(ExternalConnection, parts[1]) if len(parts) > 1 else None
         if linked and linked.connector_type == "zalo_ctdozlite":
-            native_mode = "text" if (linked.enabled and linked.perm_level in ("safe", "full")
-                                     and context and context.provider == "ctdozlite") else "readonly"
             native_v2 = bool(ctdozlite.supports_v2_api(linked))
+            native_mode = "text" if linked.enabled else "disabled"
 
     return {
         "ok": True,

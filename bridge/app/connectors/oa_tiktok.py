@@ -390,8 +390,6 @@ def _guard_zalo_oa_write(db: Session, conn: ExternalConnection) -> str | None:
         return "STOP_ALL_ACTIVE"
     if not conn.enabled:
         return "ZALO_OA_CONNECTION_DISABLED"
-    if conn.perm_level == "readonly":
-        return "ZALO_OA_READONLY_MODE"
     if conn.account_id:
         acc = db.get(Account, conn.account_id)
         if acc is not None and (acc.stop_flag or acc.status != AccountStatus.ACTIVE.value):

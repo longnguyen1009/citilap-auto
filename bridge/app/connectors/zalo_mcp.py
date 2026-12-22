@@ -1393,8 +1393,6 @@ def zalo_send_message(
     conn, err = _resolve_zalo_conn(db, connection_id)
     if err or conn is None or not conn.home_dir:
         return {"ok": False, "error": err or "Thiếu thư mục phiên Zalo."}
-    if conn.perm_level == "readonly":
-        return {"ok": False, "error": "CONNECTION_READONLY"}
     if conn.account_id:
         acc = db.get(Account, conn.account_id)
         if acc is not None and (acc.stop_flag or acc.status != AccountStatus.ACTIVE.value):
@@ -1547,8 +1545,6 @@ def zalo_send_image(
     conn, err = _resolve_zalo_conn(db, connection_id)
     if err or conn is None or not conn.home_dir:
         return {"ok": False, "error": err or "Thiếu thư mục phiên Zalo."}
-    if conn.perm_level == "readonly":
-        return {"ok": False, "error": "CONNECTION_READONLY"}
     if conn.account_id:
         acc = db.get(Account, conn.account_id)
         if acc is not None and (acc.stop_flag or acc.status != AccountStatus.ACTIVE.value):
@@ -1644,8 +1640,6 @@ def zalo_rename_thread(
     conn, err = _resolve_zalo_conn(db, connection_id)
     if err or conn is None or not conn.home_dir:
         return {"ok": False, "error": err or "Thiếu thư mục phiên Zalo."}
-    if conn.perm_level == "readonly":
-        return {"ok": False, "error": "CONNECTION_READONLY"}
     if conn.account_id:
         acc = db.get(Account, conn.account_id)
         if acc is not None and (acc.stop_flag or acc.status != AccountStatus.ACTIVE.value):

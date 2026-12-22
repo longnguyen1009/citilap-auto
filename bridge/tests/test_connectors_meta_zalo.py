@@ -458,3 +458,107 @@ def test_ai_director_meta_zalo_tools_and_connections_web_ui(
         assert bad_ver.status_code == 403
     finally:
         app.dependency_overrides.clear()
+
+
+def test_meta_messenger_human_agent_7day_fallback_and_multipart_image_upload(db_session, tmp_path):
+    """Human Sale replies retry 24h window rejections (2018278/#10) with HUMAN_AGENT tag; AI never uses HUMAN_AGENT."""
+    from app.connectors.meta_graph import (
+        connect_meta_page,
+        fb_page_send_messenger_image,
+        fb_page_send_messenger_reply,
+    )
+
+    calls: list[dict] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/oauth/access_token" in url:
+            return httpx.Response(200, json={"access_token": "LONG_USER_TOK"})
+        if "/debug_token" in url:
+            return httpx.Response(
+                200,
+                json={"data": {"is_valid": True, "type": "PAGE", "scopes": ["pages_messaging", "pages_manage_metadata", "pages_read_engagement"]}},
+            )
+        if request.url.path.endswith("/1263399453516317") and request.method == "GET":
+            return httpx.Response(200, json={"id": "1263399453516317", "name": "CitiLap Ultrabook", "access_token": "PAGE_TOK_1"})
+        if "/subscribed_apps" in url:
+            return httpx.Response(200, json={"success": True, "data": [{"id": "111222333"}]})
+        if "/subscriptions" in url:
+            return httpx.Response(200, json={"success": True, "data": [{"object": "page", "active": True}]})
+        if request.url.path.endswith("/1263399453516317/messages"):
+            ctype = request.headers.get("content-type", "")
+            raw = request.content.decode("utf-8", errors="replace")
+            if "multipart/form-data" in ctype:
+                is_tag = 'name="tag"' in raw and "HUMAN_AGENT" in raw
+                calls.append({"kind": "multipart", "human_agent": is_tag})
+                if not is_tag:
+                    return httpx.Response(
+                        400,
+                        json={"error": {"code": 10, "error_subcode": 2018278, "message": "(#10) Outside 24h window"}},
+                    )
+                return httpx.Response(200, json={"recipient_id": "29122101337432311", "message_id": "m_img_7d_ok"})
+            body = json.loads(raw)
+            is_tag = body.get("messaging_type") == "MESSAGE_TAG" and body.get("tag") == "HUMAN_AGENT"
+            calls.append({"kind": "json", "body": body, "human_agent": is_tag})
+            if not is_tag:
+                return httpx.Response(
+                    400,
+                    json={"error": {"code": 10, "error_subcode": 2018278, "message": "(#10) Outside 24h window"}},
+                )
+            return httpx.Response(200, json={"recipient_id": "29122101337432311", "message_id": "m_txt_7d_ok"})
+        return httpx.Response(200, json={"data": []})
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as cli:
+        c_res = connect_meta_page(
+            db_session,
+            page_id="1263399453516317",
+            app_id="111222333",
+            app_secret="a" * 32,
+            token="PAGE_TOK_1",
+            callback_url="https://auto.citilap.vn/api/webhooks/meta",
+            client=cli,
+        )
+        assert c_res["ok"] is True
+
+        # 1. AI reply (use_human_agent_tag=False) MUST NOT retry with HUMAN_AGENT
+        calls.clear()
+        ai_res = fb_page_send_messenger_reply(
+            db_session,
+            recipient_psid="29122101337432311",
+            message="AI auto reply",
+            page_ref="1263399453516317",
+            use_human_agent_tag=False,
+            client=cli,
+        )
+        assert ai_res["ok"] is False
+        assert len(calls) == 1 and calls[0]["human_agent"] is False
+
+        # 2. Human Sale reply (use_human_agent_tag=True) retries once with HUMAN_AGENT and succeeds!
+        calls.clear()
+        hum_res = fb_page_send_messenger_reply(
+            db_session,
+            recipient_psid="29122101337432311",
+            message="hello bạn ?",
+            page_ref="1263399453516317",
+            use_human_agent_tag=True,
+            client=cli,
+        )
+        assert hum_res["ok"] is True and hum_res["message_id"] == "m_txt_7d_ok"
+        assert [c["human_agent"] for c in calls] == [False, True]
+
+        # 3. Direct multipart local image upload (without R2/Tunnel HTTPS URL) + HUMAN_AGENT 7d fallback!
+        calls.clear()
+        local_png = tmp_path / "spec_card_1346.png"
+        local_png.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        img_res = fb_page_send_messenger_image(
+            db_session,
+            recipient_psid="29122101337432311",
+            image_url="",
+            image_path=local_png,
+            page_ref="1263399453516317",
+            use_human_agent_tag=True,
+            client=cli,
+        )
+        assert img_res["ok"] is True and img_res["message_id"] == "m_img_7d_ok"
+        assert [c["kind"] for c in calls] == ["multipart", "multipart"]
+        assert [c["human_agent"] for c in calls] == [False, True]

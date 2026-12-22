@@ -1607,7 +1607,7 @@ class GroupPlaywrightDriver:
 
         ext_id = ""
         error = "DOM_COMMENT_VERIFICATION_FAILED_AFTER_SUBMIT"
-        for _ in range(12 if is_real_pw_page else 1):
+        for _ in range(24 if is_real_pw_page else 1):
             if is_real_pw_page:
                 _safe_wait_ms(page, 500)
             after_body = str(body_fn("body") or "") if callable(body_fn) else ""

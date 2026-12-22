@@ -154,7 +154,7 @@ def test_pancake_discover_connect_and_read(db_session: Any) -> None:
         client=cli,
     )
     assert res["ok"] is True
-    assert res["perm_level"] == "readonly"
+    assert res["perm_level"] == "full"
     assert res["tags_count"] == 1
     assert "PK_PAGE_SECRET_999" not in json.dumps(res)
 
@@ -242,14 +242,15 @@ def test_pancake_reply_enforces_readonly_stop_all_and_human_active(db_session: A
     )
     cid = conn_res["connection_id"]
 
-    # 1. Blocked when readonly
-    r_ro = pancake_reply_conversation(db_session, conversation_id="conv_pk_01", message="Hello", connection_id=cid, client=cli)
-    assert r_ro["ok"] is False and "PERMISSION_DENIED_READONLY" in r_ro["error"]
-
-    # Elevate to full
+    # 1. Sale chat connections are always writable unless disabled or STOP_ALL
     row = db_session.get(ExternalConnection, cid)
     assert row is not None
-    row.perm_level = "full"
+    assert row.perm_level == "full"
+    row.enabled = False
+    db_session.commit()
+    r_disabled = pancake_reply_conversation(db_session, conversation_id="conv_pk_01", message="Hello", connection_id=cid, client=cli)
+    assert r_disabled["ok"] is False
+    row.enabled = True
     db_session.commit()
 
     # 2. Blocked when STOP_ALL is active

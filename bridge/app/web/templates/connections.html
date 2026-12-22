@@ -33,7 +33,12 @@
         <input type="hidden" name="redirect_to" value="/connections?tab={{ active_tab }}">
         <button type="submit" class="btn btn-primary btn-sm">↻ Đồng bộ tất cả kênh (7 ngày)</button>
       </form>
-      <a href="/inbox" class="btn btn-sm">Mở Hộp chat ↗</a>
+      <form method="post" action="/api/connections/open-desk">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect_to" value="/connections?tab={{ active_tab }}">
+        <button type="submit" class="btn btn-ok btn-sm">Mở CitiLap Desk ↗</button>
+      </form>
+      <a href="/inbox" class="btn btn-sm">Mở Hộp chat Web ↗</a>
     </div>
   </div>
 
@@ -143,9 +148,8 @@
             <div class="field">
               <label for="meta-perm-level">Mức quyền</label>
               <select id="meta-perm-level" name="perm_level">
-                <option value="full">Toàn quyền (Đọc + Trả lời + Đăng bài)</option>
-                <option value="safe">An toàn (Đọc + Nhận Webhook)</option>
-                <option value="readonly">Chỉ đọc</option>
+                <option value="full" selected>Toàn quyền (Đọc + Sale trả lời + Đăng bài)</option>
+                <option value="safe">An toàn (Đọc + Sale trả lời tin nhắn)</option>
               </select>
             </div>
             <div class="field" style="grid-column: 1 / -1;">
@@ -224,9 +228,8 @@
             </select>
             <label style="font-size: 12px; color: var(--muted);">Quyền:</label>
             <select name="perm_level">
-              <option value="full" {% if p.perm_level == 'full' %}selected{% endif %}>Toàn quyền</option>
-              <option value="safe" {% if p.perm_level == 'safe' %}selected{% endif %}>An toàn</option>
-              <option value="readonly" {% if p.perm_level == 'readonly' %}selected{% endif %}>Chỉ đọc</option>
+              <option value="full" {% if p.perm_level != 'safe' %}selected{% endif %}>Toàn quyền (Sale gửi tin + Đăng bài)</option>
+              <option value="safe" {% if p.perm_level == 'safe' %}selected{% endif %}>An toàn (Sale gửi tin)</option>
             </select>
             <button type="submit" class="btn btn-sm">Lưu chế độ</button>
             <small style="color: var(--muted);">Đồng bộ gần nhất: {{ p.last_synced_at }}</small>
@@ -253,9 +256,8 @@
           <label class="field">Cổng cục bộ
             <input type="number" name="port" value="17890" min="17890" max="17909" required>
           </label>
-          <button class="btn" name="action" value="start">1. Mở CitiLap Desk (ctdozlite)</button>
-          <button class="btn btn-primary" name="action" value="read">2. Liên kết chỉ đọc</button>
-          <button class="btn" name="action" value="write">Cho phép Sale gửi văn bản</button>
+          <button class="btn btn-primary" name="action" value="start">1. Mở CitiLap Desk (ctdozlite)</button>
+          <button class="btn btn-ok" name="action" value="write">2. Liên kết &amp; Cho phép gửi tin</button>
         </form>
         <p class="card-desc">CitiLap Desk (Rust native) thay thế hoàn toàn Zalo PC, Zalo Javis và Chatwoot: tự đẩy tin Zalo realtime về CitiLap Bridge và gom chung Fanpage/Messenger/TikTok trong 1 cửa sổ.</p>
       </section>
@@ -327,7 +329,7 @@
                 {% if z.external_id %}<code style="margin-left: 6px; font-size: 11.5px;">ownId: {{ z.external_id }}</code>{% endif %}
                 <span class="badge {{ 'badge-ok' if z.enabled else 'badge-neutral' }}" style="margin-left: 6px;">{{ 'Đang bật' if z.enabled else 'Đang tắt' }}</span>
                 {% if z.connector_type == 'zalo_ctdozlite' %}
-                <span class="badge">ctdozlite · {{ z.meta.api_port }} · {{ 'Chỉ đọc' if z.perm_level == 'readonly' else 'Gửi văn bản' }}</span>
+                <span class="badge badge-ok">ctdozlite · {{ z.meta.api_port }} · Cho phép gửi tin &amp; ảnh</span>
                 {% elif z.enabled %}
                 <span class="badge {{ 'badge-ok' if zst.get('alive') else 'badge-warn' }}" style="margin-left: 4px;" title="{{ zst.get('last_error') or '' }}">
                   {{ 'Live Push realtime' if zst.get('push_active') else ('WebSocket trực' if zst.get('alive') else 'Đang chờ kích hoạt') }}
@@ -544,7 +546,7 @@
             <h2 id="pancake-connect-heading" class="card-title">Kết nối Trang Pancake Hội thoại</h2>
             <p class="card-desc">Token được mã hóa Fernet trên máy chủ, đồng bộ về Hộp chat &amp; tự học KB (đã lọc SĐT).</p>
           </div>
-          <span class="badge badge-ok">Mặc định: Chỉ đọc</span>
+          <span class="badge badge-ok">Cho phép Sale gửi tin</span>
         </div>
         <form method="post" action="/api/connections/pancake/connect" aria-labelledby="pancake-connect-heading" class="form-grid">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -598,9 +600,7 @@
           <div class="field">
             <label for="pk-perm-level">Mức quyền truy cập</label>
             <select id="pk-perm-level" name="perm_level">
-              <option value="readonly" selected>Chỉ đọc — Đồng bộ Hộp chat &amp; nạp KB (Khuyên dùng)</option>
-              <option value="safe">An toàn — Chỉ đọc + Nhận Webhook</option>
-              <option value="full">Toàn quyền — Đọc + Trả lời khách (tôn trọng STOP_ALL)</option>
+              <option value="full" selected>Toàn quyền — Đọc + Sale trả lời khách (tôn trọng STOP_ALL)</option>
             </select>
           </div>
           <div class="field">
@@ -713,9 +713,7 @@
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <label for="pk-perm-{{ pk.id }}" style="font-size: 12px; color: var(--muted);">Mức quyền:</label>
             <select id="pk-perm-{{ pk.id }}" name="perm_level">
-              <option value="readonly" {% if pk.perm_level == 'readonly' %}selected{% endif %}>Chỉ đọc</option>
-              <option value="safe" {% if pk.perm_level == 'safe' %}selected{% endif %}>An toàn</option>
-              <option value="full" {% if pk.perm_level == 'full' %}selected{% endif %}>Toàn quyền (cho phép gửi tin)</option>
+              <option value="full" selected>Toàn quyền (cho phép Sale gửi tin)</option>
             </select>
             <button type="submit" class="btn btn-sm">Lưu quyền</button>
             <small style="color: var(--muted);">Đồng bộ gần nhất: {{ pk.last_synced_at }}</small>

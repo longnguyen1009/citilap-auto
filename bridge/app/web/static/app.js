@@ -2241,7 +2241,7 @@
       sent: "Đã gửi",
       blocked: "Bị chặn gửi",
       failed: "Gửi thất bại",
-      uncertain: "Chưa xác nhận gửi — kiểm tra kênh khách, không gửi lại",
+      uncertain: "Không gửi được",
       recorded_only: "Đã lưu trên Bridge",
     };
 
@@ -2885,7 +2885,8 @@
     let filterChangedPendingReselect = false;
     const sendingConvIds = new Set();
     const convDrafts = new Map();
-    const isConvReadyForSend = (convId) => Boolean(convId) && loadedConvId === convId && loadedConvMeta?.ctdozlite_mode !== "readonly";
+    const isConvReadyForSend = (convId) =>
+      Boolean(convId) && loadedConvId === convId && loadedConvMeta?.ctdozlite_mode !== "disabled";
     const lite = pkRoot.getAttribute("data-layout") === "lite";
 
     const findPanel = $("#pk-find-panel");
@@ -3434,13 +3435,15 @@
         pkAiWorkingBar.hidden = !isSuggesting;
       }
       const mode = loadedConvMeta?.ctdozlite_mode;
+      const isTextOnlyCtdo = mode === "text" && !loadedConvMeta?.ctdozlite_v2;
       const notice = $("#chat-native-mode");
       if (notice) {
-        notice.hidden = !mode;
-        notice.textContent = mode === "readonly" ? "ctdozlite · Chỉ đọc" : "ctdozlite · Chỉ gửi văn bản";
-        pkRoot.classList.toggle("chat-text-only", Boolean(mode));
+        notice.hidden = !(mode === "disabled" || isTextOnlyCtdo);
+        notice.textContent =
+          mode === "disabled" ? "ctdozlite · Đang tắt kết nối" : "ctdozlite v0.1.8 · Chỉ gửi văn bản";
+        pkRoot.classList.toggle("chat-text-only", isTextOnlyCtdo);
       }
-      if (pkQuickUploadImgBtn) pkQuickUploadImgBtn.disabled = !ready || Boolean(mode) || isUploadingQuickMedia;
+      if (pkQuickUploadImgBtn) pkQuickUploadImgBtn.disabled = !ready || isTextOnlyCtdo || isUploadingQuickMedia;
       if (pkMarkUnreadBtn) pkMarkUnreadBtn.disabled = !ready;
       if (pkAiDraftRedoBtn) pkAiDraftRedoBtn.disabled = !ready || isSuggesting;
       if (pkAiDraftUseBtn) pkAiDraftUseBtn.disabled = !ready;
@@ -3507,7 +3510,7 @@
       sent: "Đã gửi",
       blocked: "Bị chặn gửi",
       failed: "Gửi thất bại",
-      uncertain: "Không chắc chắn (UNCERTAIN — kiểm tra kênh khách, không tự gửi lại)",
+      uncertain: "Không gửi được",
       recorded_only: "Đã lưu trên Bridge",
     };
 
@@ -3891,7 +3894,7 @@
         if (data.latest_cursor) loadedLatestCursor = String(data.latest_cursor);
         if (pkNameEl) pkNameEl.textContent = c.customer_name || convId;
         syncHandoffButtonsUi(c.handoff_state || "", c.handoff_version);
-        if (unresolvedSend) unresolvedSend.hidden = !c.has_unresolved_send;
+        if (unresolvedSend) unresolvedSend.hidden = true;
         syncWhoStatusUi(c);
         syncYieldSelectUi(c.yield_minutes);
         syncCommentModeBarUi(Boolean(c.is_fanpage_comment));
@@ -5149,7 +5152,9 @@
     }
 
     const uploadAndAttachQuickImages = async (fileItems) => {
-      if (loadedConvMeta?.ctdozlite_mode) return showToast("ctdozlite chỉ gửi văn bản.");
+      if (loadedConvMeta?.ctdozlite_mode === "text" && !loadedConvMeta?.ctdozlite_v2) {
+        return showToast("Bản ctdozlite v0.1.8 cũ chỉ gửi văn bản — hãy dùng CitiLap Desk v0.2.0.");
+      }
       const targetConvId = selectedConvId;
       if (!isConvReadyForSend(targetConvId)) {
         showToast("Hội thoại chưa tải xong — chưa thể tải hoặc dán ảnh.");
@@ -5304,7 +5309,7 @@
           } else if (st === "blocked") {
             showToast(`Tin nhắn đang bị chặn gửi${detail ? ` (${detail})` : ""} — chưa gửi tới khách, giữ nguyên bản nháp.`);
           } else if (st === "uncertain") {
-            showToast("Trạng thái gửi KHÔNG CHẮC CHẮN (UNCERTAIN) — kiểm tra trực tiếp kênh khách, không tự gửi lại.");
+            showToast(`Không gửi được tin nhắn${detail ? `: ${detail}` : ""}.`);
           } else if (st === "recorded_only") {
             showToast("Đã lưu tin nhắn trên Bridge (chưa có xác nhận gửi trực tiếp tới kênh khách).");
           } else if (st === "ignored") {
@@ -5534,7 +5539,7 @@
             } else if (deliveryStatus === "sending") {
               showToast("Đang gửi, chờ kênh xác nhận. Không gửi lại.");
             } else if (deliveryStatus === "uncertain") {
-              showToast("Trạng thái gửi KHÔNG CHẮC CHẮN (UNCERTAIN) — kiểm tra trực tiếp kênh khách, không tự gửi lại.");
+              showToast(`Không gửi được tin nhắn${dispatchDetail ? `: ${dispatchDetail}` : ""}.`);
             } else if (deliveryStatus === "blocked") {
               showToast(`Tin nhắn đang bị chặn gửi${dispatchDetail ? ` (${dispatchDetail})` : ""} — chưa gửi tới khách.`);
             } else if (deliveryStatus === "failed") {

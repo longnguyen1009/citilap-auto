@@ -346,7 +346,9 @@ def test_desk_zalo_realtime_push_and_binary_resolution(db_session, monkeypatch, 
         conv = db_session.query(Conversation).filter_by(external_thread_id=f"zalo:{conn.id}:777666").one()
         assert db_session.get(ConversationContext, conv.id).provider == "ctdozlite"
 
-        # Readonly ctdozlite connection still blocks Desk send
+        # Disabled ctdozlite connection blocks Desk send; legacy perm_level="readonly" does not block Sale
+        conn.enabled = False
+        db_session.commit()
         r_ro = client.post(
             f"/api/desk/v1/threads/{conv.id}/send",
             headers=headers,
@@ -470,5 +472,466 @@ def test_desk_outcome_private_reply_and_media_library(db_session, monkeypatch, t
         assert r_priv.status_code == 200
         assert r_priv.json()["delivery_status"] == "sent"
         assert r_priv.json()["external_message_id"] == "mid_priv_999"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_desk_zalo_ensure_thread_and_orphan_migration(db_session):
+    import json
+
+    from app.core.models import MessageContent
+
+    headers = _auth_headers()
+    acc = Account(
+        id="acc_zalo_777555",
+        name="Zalo Sale 777555",
+        channel_type=ChannelType.ZALO.value,
+        status=AccountStatus.ACTIVE.value,
+        messenger_mode=MessengerMode.HUMAN_ONLY.value,
+        created_at=utcnow(),
+    )
+    conn = ExternalConnection(
+        id="conn_ctdo_777555",
+        connector_type="zalo_ctdozlite",
+        label="Zalo Sale 777555",
+        account_id=acc.id,
+        external_id="777555",
+        perm_level="safe",
+        enabled=True,
+        status="CONNECTED",
+        created_at=utcnow(),
+        updated_at=utcnow(),
+    )
+    db_session.add_all([acc, conn])
+    db_session.commit()
+
+    client = _make_client(db_session)
+    try:
+        # 404 when no enabled ctdozlite connection exists for uin
+        r_404 = client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            headers=headers,
+            json={"uin": "999888", "thread_id": "123456"},
+        )
+        assert r_404.status_code == 404
+
+        # 422 on invalid uin or invalid thread_id
+        assert client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            headers=headers,
+            json={"uin": "0123", "thread_id": "123456"},
+        ).status_code == 422
+        assert client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            headers=headers,
+            json={"uin": "777555", "thread_id": "group_123", "is_group": False},
+        ).status_code == 422
+
+        # Creates canonical conversation + context and imports history with 0 AI tasks
+        ts_ms = int(utcnow().timestamp() * 1000)
+        r_create = client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            headers=headers,
+            json={
+                "uin": "777555",
+                "thread_id": "444333",
+                "thread_name": "Anh Minh Khách Mới",
+                "is_group": False,
+                "messages": [
+                    {
+                        "msgId": "hist_msg_1",
+                        "isSelf": False,
+                        "ts": ts_ms - 5000,
+                        "senderId": "444333",
+                        "senderName": "Anh Minh",
+                        "text": "Shop còn X1 Carbon không?",
+                    },
+                    {
+                        "msg_id": "hist_msg_2",
+                        "is_outgoing": True,
+                        "ts": ts_ms,
+                        "sender_name": "Sale CitiLap",
+                        "text": "Dạ bên em sẵn hàng ạ!",
+                    },
+                ],
+            },
+        )
+        assert r_create.status_code == 200, r_create.text
+        body = r_create.json()
+        assert body["ok"] is True
+        assert body["imported_messages"] == 2
+        conv = db_session.get(Conversation, body["conversation_id"])
+        assert conv is not None
+        assert conv.external_thread_id == f"zalo:{conn.id}:444333"
+        ctx = db_session.get(ConversationContext, conv.id)
+        assert ctx is not None and ctx.provider == "ctdozlite"
+        assert ctx.peer_kind == "PERSON" and ctx.thread_type == "user"
+        assert db_session.query(Task).count() == 0
+
+        thread = body["thread"]
+        assert thread["id"] == conv.id
+        assert thread["account_id"] == acc.id
+        assert thread["account_name"] == "Zalo Sale 777555"
+        assert thread["peer_kind"] == "PERSON"
+        assert thread["handoff_label"]
+        assert thread["capabilities"]["send_text"] is True
+        assert thread["send_block_reason"] == ""
+        assert len(body["messages"]) == 2
+        assert body["tags"] == [] and body["notes"] == []
+        for m in db_session.query(Message).filter_by(conversation_id=conv.id).all():
+            mc = db_session.get(MessageContent, m.id)
+            assert mc is not None and json.loads(mc.metadata_json)["is_historical"] is True
+
+        # PAUSED account reports capabilities.send_text == False and accurate block reason
+        acc.status = AccountStatus.PAUSED.value
+        db_session.commit()
+        r_paused = client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            headers=headers,
+            json={"uin": "777555", "thread_id": "444333", "is_group": False},
+        )
+        assert r_paused.status_code == 200
+        assert r_paused.json()["thread"]["capabilities"]["send_text"] is False
+        assert r_paused.json()["thread"]["send_block_reason"]
+        acc.status = AccountStatus.ACTIVE.value
+        db_session.commit()
+
+        # STOP_ALL reports capabilities.send_text == False and accurate block reason
+        set_stop_all(db_session, True, actor="test")
+        r_stopped = client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            headers=headers,
+            json={"uin": "777555", "thread_id": "444333", "is_group": False},
+        )
+        assert r_stopped.status_code == 200
+        assert r_stopped.json()["thread"]["capabilities"]["send_text"] is False
+        assert r_stopped.json()["thread"]["send_block_reason"]
+        set_stop_all(db_session, False, actor="test")
+
+        # Orphaned legacy conversation zalo:conn_old:{tid} migrates in-place without duplicate
+        orphan = Conversation(
+            id="conv_zalo_orphan_grp",
+            channel_type=ChannelType.ZALO.value,
+            account_id=acc.id,
+            external_thread_id="zalo:conn_old_deleted:555666",
+            customer_name="Nhóm Legacy",
+            handoff_state=HandoffState.HUMAN_ACTIVE.value,
+            handoff_version=1,
+            context_version=1,
+            sync_state=SyncState.READY.value,
+            created_at=utcnow(),
+        )
+        db_session.add(orphan)
+        db_session.flush()
+        db_session.add(
+            Message(
+                id="msg_orphan_1",
+                conversation_id=orphan.id,
+                channel_type=ChannelType.ZALO.value,
+                account_id=acc.id,
+                external_msg_id="ext_orphan_1",
+                sender_origin=SenderOrigin.CUSTOMER.value,
+                content_text="Tin nhắn cũ trước khi nâng cấp",
+                created_at=utcnow(),
+            )
+        )
+        db_session.commit()
+
+        r_mig = client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            headers=headers,
+            json={"uin": "777555", "thread_id": "555666", "thread_name": "Nhóm Mới", "is_group": True},
+        )
+        assert r_mig.status_code == 200, r_mig.text
+        mig = r_mig.json()
+        assert mig["conversation_id"] == orphan.id
+        assert db_session.query(Conversation).filter_by(account_id=acc.id).count() == 2
+        db_session.refresh(orphan)
+        assert orphan.external_thread_id == f"zalo:{conn.id}:555666"
+        mig_ctx = db_session.get(ConversationContext, orphan.id)
+        assert mig_ctx is not None and mig_ctx.provider == "ctdozlite"
+        assert mig_ctx.peer_kind == "GROUP" and mig_ctx.thread_type == "group"
+        assert [m["id"] for m in mig["messages"]] == ["msg_orphan_1"]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_desk_send_dispatches_connector_human_task_immediately(db_session, monkeypatch):
+    from app.api import routes_desk
+    from app.config import settings
+
+    acc = Account(
+        id="acc_zalo_666444",
+        name="Zalo Dispatch",
+        channel_type=ChannelType.ZALO.value,
+        status=AccountStatus.ACTIVE.value,
+        messenger_mode=MessengerMode.HUMAN_ONLY.value,
+        created_at=utcnow(),
+    )
+    conn = ExternalConnection(
+        id="conn_ctdo_666444",
+        connector_type="zalo_ctdozlite",
+        label="Zalo Dispatch",
+        account_id=acc.id,
+        external_id="666444",
+        perm_level="safe",
+        enabled=True,
+        status="CONNECTED",
+        created_at=utcnow(),
+        updated_at=utcnow(),
+    )
+    conv = Conversation(
+        id="conv_zalo_disp_1",
+        channel_type=ChannelType.ZALO.value,
+        account_id=acc.id,
+        external_thread_id=f"zalo:{conn.id}:123123",
+        customer_name="Khách Dispatch",
+        handoff_state=HandoffState.HUMAN_ACTIVE.value,
+        handoff_version=1,
+        context_version=1,
+        sync_state=SyncState.READY.value,
+        created_at=utcnow(),
+    )
+    ctx = ConversationContext(
+        conversation_id=conv.id,
+        peer_kind="PERSON",
+        thread_type="user",
+        native_thread_id="123123",
+        display_name="Khách Dispatch",
+        provider="ctdozlite",
+    )
+    db_session.add_all([acc, conn, conv, ctx])
+    db_session.commit()
+
+    dispatched: list[tuple[str, str]] = []
+    monkeypatch.setattr(settings, "offline_test_mode", False)
+    monkeypatch.setattr(
+        routes_desk.worker_manager,
+        "dispatch_connector_human_task",
+        lambda account_id, task_id: dispatched.append((account_id, task_id)) or True,
+    )
+    req = routes_desk.DeskSendRequest(text="Chào anh ngay lập tức!", client_request_id="disp_now_1")
+    res = routes_desk._dispatch_desk_send(db_session, conv.id, req, routes_desk._request_digest(req))
+    assert res["ok"] is True
+    assert dispatched == [(acc.id, res["created_task_id"])]
+
+
+def test_desk_zalo_ensure_thread_auth_bounds_readonly_truncation_and_multi_orphan(db_session, monkeypatch):
+    from app.config import settings
+
+    headers = _auth_headers()
+    acc = Account(
+        id="acc_zalo_555444",
+        name="Zalo Edge Cases",
+        channel_type=ChannelType.ZALO.value,
+        status=AccountStatus.ACTIVE.value,
+        messenger_mode=MessengerMode.HUMAN_ONLY.value,
+        created_at=utcnow(),
+    )
+    conn = ExternalConnection(
+        id="conn_ctdo_555444",
+        connector_type="zalo_ctdozlite",
+        label="Zalo Edge Cases",
+        account_id=acc.id,
+        external_id="555444",
+        perm_level="safe",
+        enabled=True,
+        status="CONNECTED",
+        created_at=utcnow(),
+        updated_at=utcnow(),
+    )
+    db_session.add_all([acc, conn])
+    db_session.commit()
+
+    client = _make_client(db_session)
+    try:
+        # 1. Fail-closed auth: 401 without/wrong token, 503 when admin_api_token is empty
+        assert client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            json={"uin": "555444", "thread_id": "111222"},
+        ).status_code == 401
+        assert client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            headers={"Authorization": "Bearer wrong-token"},
+            json={"uin": "555444", "thread_id": "111222"},
+        ).status_code == 401
+        monkeypatch.setattr(settings, "admin_api_token", "")
+        assert client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            headers=headers,
+            json={"uin": "555444", "thread_id": "111222"},
+        ).status_code == 503
+        monkeypatch.setattr(settings, "admin_api_token", headers["Authorization"].split(" ", 1)[1])
+
+        # 2. Field-length bounds reject oversized text/senderName with 422
+        assert client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            headers=headers,
+            json={
+                "uin": "555444",
+                "thread_id": "111222",
+                "messages": [{"msgId": "m_big_1", "text": "x" * 16001}],
+            },
+        ).status_code == 422
+        assert client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            headers=headers,
+            json={
+                "uin": "555444",
+                "thread_id": "111222",
+                "messages": [{"msgId": "m_big_2", "senderName": "n" * 257, "text": "hi"}],
+            },
+        ).status_code == 422
+
+        # 3. >60 messages truncation imports exactly the 60 most recent with 0 AI tasks
+        base_ts = int(utcnow().timestamp() * 1000) - 100_000
+        batch = [
+            {
+                "msgId": f"bulk_{i:03d}",
+                "isSelf": False,
+                "ts": base_ts + i * 1000,
+                "senderId": "111222",
+                "senderName": "Khach Bulk",
+                "text": f"Tin {i}",
+            }
+            for i in range(75)
+        ]
+        r_bulk = client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            headers=headers,
+            json={"uin": "555444", "thread_id": "111222", "messages": batch},
+        )
+        assert r_bulk.status_code == 200, r_bulk.text
+        assert r_bulk.json()["imported_messages"] == 60
+        assert db_session.query(Task).count() == 0
+        imported_ids = {
+            m.external_msg_id
+            for m in db_session.query(Message).filter_by(conversation_id=r_bulk.json()["conversation_id"]).all()
+        }
+        assert "bulk_014" not in imported_ids
+        assert "bulk_015" in imported_ids and "bulk_074" in imported_ids
+
+        # 4. Legacy perm_level="readonly" still allows Sale send_text=True; stop_flag=True blocks send_text=False
+        conn.perm_level = "readonly"
+        db_session.commit()
+        r_ro = client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            headers=headers,
+            json={"uin": "555444", "thread_id": "111222"},
+        )
+        assert r_ro.status_code == 200
+        assert r_ro.json()["thread"]["capabilities"]["send_text"] is True
+        assert r_ro.json()["thread"]["send_block_reason"] == ""
+        conn.perm_level = "full"
+        acc.stop_flag = True
+        db_session.commit()
+        r_stop = client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            headers=headers,
+            json={"uin": "555444", "thread_id": "111222"},
+        )
+        assert r_stop.status_code == 200
+        assert r_stop.json()["thread"]["capabilities"]["send_text"] is False
+        assert r_stop.json()["thread"]["send_block_reason"]
+        acc.stop_flag = False
+        db_session.commit()
+
+        # 5. Multi-orphan non-migration leaves both orphans intact and creates a fresh canonical row
+        orphan_a = Conversation(
+            id="conv_multi_orphan_a",
+            channel_type=ChannelType.ZALO.value,
+            account_id=acc.id,
+            external_thread_id="zalo:conn_old_a:888999",
+            customer_name="Orphan A",
+            created_at=utcnow(),
+        )
+        orphan_b = Conversation(
+            id="conv_multi_orphan_b",
+            channel_type=ChannelType.ZALO.value,
+            account_id=acc.id,
+            external_thread_id="zalo:conn_old_b:888999",
+            customer_name="Orphan B",
+            created_at=utcnow(),
+        )
+        db_session.add_all([orphan_a, orphan_b])
+        db_session.commit()
+
+        r_multi = client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            headers=headers,
+            json={"uin": "555444", "thread_id": "888999", "thread_name": "Fresh Canonical"},
+        )
+        assert r_multi.status_code == 200, r_multi.text
+        fresh_id = r_multi.json()["conversation_id"]
+        assert fresh_id not in {orphan_a.id, orphan_b.id}
+        db_session.refresh(orphan_a)
+        db_session.refresh(orphan_b)
+        assert orphan_a.external_thread_id == "zalo:conn_old_a:888999"
+        assert orphan_b.external_thread_id == "zalo:conn_old_b:888999"
+        assert db_session.get(Conversation, fresh_id).external_thread_id == f"zalo:{conn.id}:888999"
+
+        # 6. 409 on ambiguous uin (two enabled zalo_ctdozlite connections sharing external_id)
+        conn_dup = ExternalConnection(
+            id="conn_ctdo_555444_dup",
+            connector_type="zalo_ctdozlite",
+            label="Dup",
+            account_id=acc.id,
+            external_id="555444",
+            perm_level="safe",
+            enabled=True,
+            status="CONNECTED",
+            created_at=utcnow(),
+            updated_at=utcnow(),
+        )
+        db_session.add(conn_dup)
+        db_session.commit()
+        r_409 = client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            headers=headers,
+            json={"uin": "555444", "thread_id": "111222"},
+        )
+        assert r_409.status_code == 409
+
+        # 7. Auto-bind endpoint & in-Desk UNCERTAIN task unlock
+        db_session.delete(conn_dup)
+        db_session.commit()
+        r_ab = client.post(
+            "/api/desk/v1/zalo/auto-bind",
+            headers=headers,
+            json={"uin": "555444", "display_name": "Long Zalo", "api_port": 17890, "version": "0.2.0-beta"},
+        )
+        assert r_ab.status_code == 200 and r_ab.json()["ok"] is True
+        assert r_ab.json()["perm_level"] == "full"
+
+        stuck = Task(
+            id="tsk_stuck_desk_1",
+            account_id=acc.id,
+            conversation_id=fresh_id,
+            origin="HUMAN",
+            type="MESSENGER_SEND",
+            status="UNCERTAIN",
+            idempotency_key="stuck_desk_1",
+            payload_json='{"text":"hello"}',
+            error_message="Worker crashed while SENDING",
+        )
+        db_session.add(stuck)
+        db_session.commit()
+
+        d_locked = client.get(f"/api/desk/v1/threads/{fresh_id}/messages", headers=headers).json()["conversation"]
+        assert d_locked["previous_send_uncertain"] is True
+
+        r_unlock = client.post(
+            f"/api/desk/v1/threads/{fresh_id}/resolve-uncertain",
+            headers=headers,
+            json={
+                "task_id": "tsk_stuck_desk_1",
+                "expected_status": "UNCERTAIN",
+                "resolution": "CANCELLED_STALE",
+                "actor_name": "Long Sale",
+            },
+        )
+        assert r_unlock.status_code == 200 and r_unlock.json()["ok"] is True
+        assert r_unlock.json()["has_unresolved_send"] is False
+        assert r_unlock.json()["previous_send_uncertain"] is False
     finally:
         app.dependency_overrides.clear()

@@ -59,7 +59,7 @@ def test_link_import_and_filters(native, api_client, admin_headers, db_session):
     assert client.post(url, data=form, headers=admin_headers).status_code == 403
     assert client.post(url, data=dict(form, csrf_token=csrf, port=80), headers=admin_headers).status_code == 422
     conn = db_session.get(ExternalConnection, native["id"])
-    assert conn.perm_level == "readonly"
+    assert conn.perm_level == "full"
     for expected in (2, 0):
         res = zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=conn.id)
         assert res["ok"] and res["imported_messages"] == expected
@@ -79,12 +79,16 @@ def test_link_import_and_filters(native, api_client, admin_headers, db_session):
     assert 'data-layout="classic"' in client.get("/inbox?view=classic", headers=admin_headers).text
     assert "ctdozlite" in client.get("/connections?tab=zalo", headers=admin_headers).text
     chat = f"/api/chat/{msg.conversation_id}"
-    assert client.get(chat + "/messages", headers=admin_headers).json()["conversation"]["ctdozlite_mode"] == "readonly"
+    conn.enabled = False
+    db_session.commit()
+    assert client.get(chat + "/messages", headers=admin_headers).json()["conversation"]["ctdozlite_mode"] == "disabled"
     assert client.post(chat + "/human-reply", headers=admin_headers, data={
         "csrf_token": csrf, "reply_text": "test",
     }).status_code == 403
+    conn.enabled = True
+    db_session.commit()
     client.post(url, data=dict(form, csrf_token=csrf), headers=admin_headers)
-    assert conn.perm_level == "safe"
+    assert conn.perm_level == "full"
     assert client.post(chat + "/human-reply", headers=admin_headers, data={
         "csrf_token": csrf, "reply_text": "test", "media_asset_ids_csv": "image",
     }).status_code == 422
@@ -115,8 +119,10 @@ def test_identity_and_stop(native, db_session):
     conn = db_session.get(ExternalConnection, native["id"])
     assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=conn.id)["ok"]
     conv = db_session.query(Conversation).filter_by(external_thread_id=f"zalo:{conn.id}:222").one()
+    conn.enabled = False
+    db_session.commit()
     assert not ctdozlite.dispatch_text(db_session, conn, conv, "test")["ok"]
-    conn.perm_level = "safe"
+    conn.enabled = True
     db_session.commit()
     assert zalo_mcp.zalo_send_message(
         db_session, connection_id=conn.id, thread_id="222", message="test",
@@ -735,10 +741,10 @@ def test_v2_dispatch_file_safety_blocks(native_v2, db_session):
     img = native_v2["dirs"]["media_cache"] / "safe.png"
     img.write_bytes(_make_png_bytes())
 
-    conn.perm_level = "readonly"
+    conn.enabled = False
     db_session.commit()
     assert ctdozlite.dispatch_file(db_session, conn, conv, img)["error"] == "CTDOZLITE_SEND_BLOCKED"
-    conn.perm_level = "safe"
+    conn.enabled = True
     db_session.commit()
 
     acc.stop_flag = True
@@ -889,10 +895,10 @@ def test_v2_readonly_blocks_mark_read_and_read_receipt(native_v2, api_client, ad
     assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=cid)["ok"]
     conv = db_session.query(Conversation).filter_by(external_thread_id=f"zalo:{cid}:222").one()
     conn = db_session.get(ExternalConnection, cid)
-    conn.perm_level = "readonly"
+    conn.enabled = False
     db_session.commit()
 
-    # readonly v2 reports capabilities.read_receipt == False
+    # Disabled v2 reports capabilities.read_receipt == False
     detail = api_client.get(f"/api/desk/v1/threads/{conv.id}/messages", headers=admin_headers).json()["conversation"]
     assert detail["capabilities"]["read_receipt"] is False
 
@@ -911,7 +917,7 @@ def test_v2_readonly_blocks_mark_read_and_read_receipt(native_v2, api_client, ad
     d_after = api_client.get(f"/api/desk/v1/threads/{conv.id}/messages", headers=admin_headers).json()["conversation"]
     assert d_after["is_unread"] is False
 
-    # Direct ctdozlite.mark_read refuses readonly without HTTP call
+    # Direct ctdozlite.mark_read refuses disabled connection without HTTP call
     assert ctdozlite.mark_read(db_session, conn, conv, msg_id="10222") == {"ok": False, "error": "CTDOZLITE_READ_BLOCKED"}
     assert native_v2["http_calls"] == []
 
@@ -948,3 +954,663 @@ def test_v2_invalid_native_thread_ids_rejected_pre_http(native_v2, db_session):
             "error": "CTDOZLITE_INVALID_TARGET",
         }
         assert native_v2["http_calls"] == []
+
+
+# ---------------------------------------------------------------------------
+# Stage 4A regression tests: bind auto-activate, window focus, human dispatch
+# ---------------------------------------------------------------------------
+
+
+def test_bind_activates_paused_account_only_when_enabled_and_not_stopped(native, db_session):
+    from app.core.models import AccountStatus
+
+    conn = db_session.get(ExternalConnection, native["id"])
+    acc = db_session.get(Account, conn.account_id)
+
+    # 1. Existing enabled connection with PAUSED account (stop_flag=False) -> auto-ACTIVE on bind
+    acc.status = AccountStatus.PAUSED.value
+    acc.stop_flag = False
+    conn.enabled = True
+    db_session.commit()
+    assert ctdozlite.bind(db_session, 17890, readonly=False) == conn.id
+    db_session.refresh(acc)
+    assert acc.status == AccountStatus.ACTIVE.value
+
+    # 2. Existing enabled connection with PAUSED account AND stop_flag=True -> stays PAUSED
+    acc.status = AccountStatus.PAUSED.value
+    acc.stop_flag = True
+    db_session.commit()
+    assert ctdozlite.bind(db_session, 17890, readonly=False) == conn.id
+    db_session.refresh(acc)
+    assert acc.status == AccountStatus.PAUSED.value
+
+    # 3. Disabled connection migration (enabled=False, stop_flag=False) -> stays PAUSED
+    acc.stop_flag = False
+    conn.enabled = False
+    db_session.commit()
+    assert ctdozlite.bind(db_session, 17890, readonly=True) == conn.id
+    db_session.refresh(acc)
+    assert acc.status == AccountStatus.PAUSED.value
+    assert conn.enabled is False
+
+    # 4. Initial bind of a pre-existing PAUSED Zalo account (no ExternalConnection yet) -> auto-ACTIVE
+    db_session.delete(conn)
+    db_session.commit()
+    acc.status = AccountStatus.PAUSED.value
+    acc.stop_flag = False
+    db_session.commit()
+    new_conn_id = ctdozlite.bind(db_session, 17890, readonly=False)
+    assert new_conn_id == conn.id
+    db_session.refresh(acc)
+    assert acc.status == AccountStatus.ACTIVE.value
+
+
+def test_start_focuses_existing_window_and_routes_flash_message(
+    monkeypatch, tmp_path, api_client, admin_headers,
+):
+    from urllib.parse import unquote
+
+    monkeypatch.setattr(ctdozlite.settings, "connectors_state_dir", str(tmp_path))
+    monkeypatch.setattr(ctdozlite.settings, "offline_test_mode", False)
+    monkeypatch.setattr(ctdozlite.os, "name", "nt")
+
+    launches = []
+    monkeypatch.setattr(ctdozlite.subprocess, "Popen", lambda args, **kw: launches.append((args, kw)))
+    monkeypatch.setattr(ctdozlite, "_focus_existing_ctdozlite_window", lambda port: port == 17890)
+    assert ctdozlite.start(17890) is False
+    assert launches == []
+
+    # Routes flash message distinguishes already-running focus vs fresh launch
+    csrf = _csrf(api_client, admin_headers)
+    monkeypatch.setattr(ctdozlite, "start", lambda port: False)
+    r_focus = api_client.post(
+        "/api/connections/ctdozlite",
+        headers=admin_headers,
+        data={"action": "start", "port": 17890, "csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert r_focus.status_code == 303
+    assert "Đã đưa cửa sổ CitiLap Desk (cổng 17890) lên trước." in unquote(r_focus.headers["location"])
+
+    monkeypatch.setattr(ctdozlite, "start", lambda port: True)
+    r_launch = api_client.post(
+        "/api/connections/ctdozlite",
+        headers=admin_headers,
+        data={"action": "start", "port": 17890, "csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert r_launch.status_code == 303
+    assert "Đã yêu cầu mở ctdozlite trên máy chủ Windows, cổng 17890." in unquote(r_launch.headers["location"])
+
+
+def test_dispatch_connector_human_task_isolated_and_stop_all(native, db_session, monkeypatch):
+    from sqlalchemy.orm import sessionmaker
+
+    from app.core.realtime_bus import get_latest_inbox_seq
+    from app.core.worker import BackgroundWorkerManager
+
+    cid = ctdozlite.bind(db_session, 17890, readonly=False)
+    assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=cid)["ok"]
+    conv = db_session.query(Conversation).filter_by(external_thread_id=f"zalo:{cid}:222").one()
+
+    old_pending = Task(
+        id="task_ctdo_old_pending",
+        account_id=conv.account_id,
+        conversation_id=conv.id,
+        origin="HUMAN",
+        type="MESSENGER_SEND",
+        status="PENDING",
+        idempotency_key="ctdo_old_pending",
+        payload_json='{"text":"Tin cũ"}',
+    )
+    uncertain_task = Task(
+        id="task_ctdo_uncertain",
+        account_id=conv.account_id,
+        conversation_id=conv.id,
+        origin="HUMAN",
+        type="MESSENGER_SEND",
+        status="UNCERTAIN",
+        idempotency_key="ctdo_uncertain",
+        payload_json='{"text":"Tin không rõ"}',
+    )
+    target_task = Task(
+        id="task_ctdo_target",
+        account_id=conv.account_id,
+        conversation_id=conv.id,
+        origin="HUMAN",
+        type="MESSENGER_SEND",
+        status="PENDING",
+        idempotency_key="ctdo_target",
+        payload_json='{"text":"Tin mới gửi ngay"}',
+    )
+    db_session.add_all([old_pending, uncertain_task, target_task])
+    db_session.commit()
+
+    factory = sessionmaker(bind=db_session.get_bind(), autoflush=False, autocommit=False, expire_on_commit=False)
+    mgr = BackgroundWorkerManager()
+    assert mgr.is_running is False
+
+    # 1. STOP_ALL blocks immediate dispatch without touching any task
+    set_stop_all(db_session, enabled=True, actor="test")
+    assert mgr.dispatch_connector_human_task(
+        conv.account_id, target_task.id, session_factory=factory, async_dispatch=False
+    ) is False
+    assert native["sent"] == []
+    db_session.expire_all()
+    assert db_session.get(Task, target_task.id).status == "PENDING"
+    assert db_session.get(Task, old_pending.id).status == "PENDING"
+    assert db_session.get(Task, uncertain_task.id).status == "UNCERTAIN"
+    set_stop_all(db_session, enabled=False, actor="test")
+
+    # 2. Stopped worker dispatches ONLY target_task, leaves older PENDING & UNCERTAIN untouched
+    seq_before = get_latest_inbox_seq()
+    assert mgr.dispatch_connector_human_task(
+        conv.account_id, target_task.id, session_factory=factory, async_dispatch=False
+    ) is True
+    assert mgr.is_running is False
+    assert native["sent"] == [{"to_id": "222", "is_group": True, "text": "Tin mới gửi ngay"}]
+    db_session.expire_all()
+    assert db_session.get(Task, target_task.id).status == "SUCCEEDED"
+    assert db_session.get(Task, old_pending.id).status == "PENDING"
+    assert db_session.get(Task, uncertain_task.id).status == "UNCERTAIN"
+    assert get_latest_inbox_seq() > seq_before
+
+    # 3. When worker loop is already running, just calls wake_connector_outbound()
+    woke = []
+    monkeypatch.setattr("app.core.realtime_bus.wake_connector_outbound", lambda: woke.append(True))
+    tick_calls = []
+    monkeypatch.setattr(mgr.orchestrator, "run_account_tick", lambda *a, **kw: tick_calls.append(kw))
+    mgr._running = True
+    try:
+        assert mgr.dispatch_connector_human_task(
+            conv.account_id, old_pending.id, session_factory=factory, async_dispatch=False
+        ) is True
+        assert woke == [True]
+        assert tick_calls == []
+    finally:
+        mgr._running = False
+
+
+# ---------------------------------------------------------------------------
+# Stage 4C blocker follow-up regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_focus_existing_ctdozlite_window_win32_safety(monkeypatch, tmp_path):
+    import ctypes
+    from ctypes import wintypes
+
+    monkeypatch.setattr(ctdozlite.settings, "offline_test_mode", False)
+    monkeypatch.setattr(ctdozlite.settings, "connectors_state_dir", str(tmp_path))
+
+    # 1. os.name != "nt" returns False immediately without probing network/Win32
+    monkeypatch.setattr(ctdozlite.os, "name", "posix")
+    assert ctdozlite._focus_existing_ctdozlite_window(17890) is False
+    assert ctdozlite._focus_window_for_pid(1234) is False
+
+    # Fake WinDLL harness verifying isolated instances (never mutating ctypes.windll)
+    monkeypatch.setattr(ctdozlite.os, "name", "nt")
+    original_windll = getattr(ctypes, "windll", None)
+    loaded_dlls = []
+    focus_ops = []
+
+    class _FakeFn:
+        def __init__(self, name, impl):
+            self.name = name
+            self.impl = impl
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self.impl(*args)
+
+    state = {
+        "listener_pids": {},  # port -> (pid, image_path)
+        "windows": [],  # list of dicts
+        "status_code": 200,
+        "status_app": "ctdozlite",
+    }
+
+    def _fake_get_table(buf, size_ptr, _order, _af, _tbl_cls, _res):
+        import socket
+        import struct
+
+        entries = [
+            (2, 0x0100007F, socket.htons(port), 0, 0, pid)
+            for port, (pid, _img) in state["listener_pids"].items()
+        ]
+        needed = 4 + len(entries) * 24
+        size_ptr._obj.value = needed
+        if buf is None:
+            return 122  # ERROR_INSUFFICIENT_BUFFER
+        struct.pack_into("<I", buf, 0, len(entries))
+        for idx, row in enumerate(entries):
+            struct.pack_into("<6I", buf, 4 + idx * 24, *row)
+        return 0
+
+    def _fake_open_process(_access, _inherit, pid):
+        for _p, (lpid, img) in state["listener_pids"].items():
+            if lpid == pid and img:
+                return 0x1000 + pid
+        return None
+
+    def _fake_query_image(handle, _flags, buf, size_ptr):
+        pid = int(handle) - 0x1000
+        for _p, (lpid, img) in state["listener_pids"].items():
+            if lpid == pid and img:
+                buf.value = img
+                size_ptr._obj.value = len(img)
+                return True
+        return False
+
+    def _fake_enum_windows(cb, lparam):
+        for w in state["windows"]:
+            if not cb(w["hwnd"], lparam):
+                break
+        return True
+
+    def _win_by_hwnd(hwnd):
+        val = hwnd.value if hasattr(hwnd, "value") else int(hwnd)
+        return next(w for w in state["windows"] if w["hwnd"] == val)
+
+    def _fake_win_dll(name):
+        loaded_dlls.append(name)
+
+        class _Dll:
+            pass
+
+        d = _Dll()
+        if name == "iphlpapi":
+            d.GetExtendedTcpTable = _FakeFn("GetExtendedTcpTable", _fake_get_table)
+        elif name == "kernel32":
+            d.OpenProcess = _FakeFn("OpenProcess", _fake_open_process)
+            d.QueryFullProcessImageNameW = _FakeFn("QueryFullProcessImageNameW", _fake_query_image)
+            d.CloseHandle = _FakeFn("CloseHandle", lambda _h: True)
+        elif name == "user32":
+            d.AllowSetForegroundWindow = _FakeFn(
+                "AllowSetForegroundWindow", lambda arg: focus_ops.append(("allow", int(arg))) or True
+            )
+            d.EnumWindows = _FakeFn("EnumWindows", _fake_enum_windows)
+            d.GetWindowThreadProcessId = _FakeFn(
+                "GetWindowThreadProcessId",
+                lambda hwnd, pid_ptr: setattr(pid_ptr._obj, "value", _win_by_hwnd(hwnd)["pid"]) or 1,
+            )
+            d.IsWindowVisible = _FakeFn("IsWindowVisible", lambda hwnd: _win_by_hwnd(hwnd)["visible"])
+            d.IsIconic = _FakeFn("IsIconic", lambda hwnd: _win_by_hwnd(hwnd)["iconic"])
+            d.GetWindow = _FakeFn("GetWindow", lambda hwnd, _cmd: _win_by_hwnd(hwnd)["owner"])
+            d.GetWindowLongPtrW = _FakeFn("GetWindowLongPtrW", lambda hwnd, _idx: _win_by_hwnd(hwnd)["ex_style"])
+            d.GetWindowTextLengthW = _FakeFn(
+                "GetWindowTextLengthW", lambda hwnd: len(_win_by_hwnd(hwnd)["title"])
+            )
+            d.GetWindowTextW = _FakeFn(
+                "GetWindowTextW",
+                lambda hwnd, buf, n: setattr(buf, "value", _win_by_hwnd(hwnd)["title"][: n - 1])
+                or len(_win_by_hwnd(hwnd)["title"][: n - 1]),
+            )
+            d.GetClassNameW = _FakeFn(
+                "GetClassNameW",
+                lambda hwnd, buf, n: setattr(buf, "value", _win_by_hwnd(hwnd)["cls"][: n - 1])
+                or len(_win_by_hwnd(hwnd)["cls"][: n - 1]),
+            )
+            d.ShowWindow = _FakeFn(
+                "ShowWindow", lambda hwnd, cmd: focus_ops.append(("show", hwnd.value, cmd)) or True
+            )
+            d.BringWindowToTop = _FakeFn(
+                "BringWindowToTop", lambda hwnd: focus_ops.append(("top", hwnd.value)) or True
+            )
+            d.SetForegroundWindow = _FakeFn(
+                "SetForegroundWindow", lambda hwnd: focus_ops.append(("fg", hwnd.value)) or True
+            )
+        return d
+
+    monkeypatch.setattr(ctypes, "WinDLL", _fake_win_dll)
+    if not hasattr(ctypes, "WINFUNCTYPE"):
+        monkeypatch.setattr(ctypes, "WINFUNCTYPE", lambda *a: (lambda fn: fn), raising=False)
+
+    def _mock_status(req):
+        if state["status_code"] == 200:
+            return httpx.Response(200, json={"app": state["status_app"]})
+        return httpx.Response(state["status_code"], json={"error": "auth"})
+
+    orig_client_cls = httpx.Client
+    monkeypatch.setattr(
+        ctdozlite.httpx,
+        "Client",
+        lambda **kw: orig_client_cls(transport=httpx.MockTransport(_mock_status), **{
+            k: v for k, v in kw.items() if k != "transport"
+        }),
+    )
+
+    # Verify global ctypes.windll reference wasn't replaced and WinDLL is used
+    assert getattr(ctypes, "windll", None) is original_windll
+
+    # 2. Unrelated PID image (notepad.exe) rejected even if status returns 200
+    state["listener_pids"] = {17890: (101, r"C:\Windows\notepad.exe")}
+    state["windows"] = [
+        {"hwnd": 1, "pid": 101, "owner": 0, "ex_style": 0, "cls": "Notepad", "title": "CitiLap Desk", "visible": True, "iconic": False},
+    ]
+    focus_ops.clear()
+    assert ctdozlite._focus_existing_ctdozlite_window(17890) is False
+    assert focus_ops == []
+
+    # 3. Empty proc_name (access denied) fails closed
+    state["listener_pids"] = {17890: (102, "")}
+    state["windows"] = [
+        {"hwnd": 2, "pid": 102, "owner": 0, "ex_style": 0, "cls": "eframe", "title": "CitiLap Desk", "visible": True, "iconic": False},
+    ]
+    focus_ops.clear()
+    assert ctdozlite._focus_existing_ctdozlite_window(17890) is False
+    assert focus_ops == []
+
+    # 4. Multi-port isolation: unbound port returns False, port 17891 focuses ONLY PID 202 (never PID 201)
+    state["listener_pids"] = {
+        17890: (201, r"C:\apps\ctdozlite.exe"),
+        17891: (202, r"C:\apps\citilap-desk.exe"),
+    }
+    state["windows"] = [
+        {"hwnd": 10, "pid": 201, "owner": 0, "ex_style": 0, "cls": "eframe", "title": "CitiLap Desk 17890", "visible": True, "iconic": False},
+        {"hwnd": 20, "pid": 202, "owner": 0, "ex_style": 0, "cls": "eframe", "title": "CitiLap Desk 17891", "visible": False, "iconic": True},
+    ]
+    focus_ops.clear()
+    assert ctdozlite._focus_existing_ctdozlite_window(17892) is False
+    assert focus_ops == []
+    assert ctdozlite._focus_existing_ctdozlite_window(17891) is True
+    assert ("show", 20, 9) in focus_ops and ("fg", 20) in focus_ops
+    assert all(op[1] != 10 for op in focus_ops if op[0] != "allow")
+
+    # 5. Exclude invisible IME/COM/tool/owned helper windows; only restore hidden-to-tray app window
+    state["listener_pids"] = {17890: (301, r"C:\apps\ctdozlite.exe")}
+    state["windows"] = [
+        {"hwnd": 31, "pid": 301, "owner": 0, "ex_style": 0, "cls": "IME", "title": "Default IME", "visible": False, "iconic": False},
+        {"hwnd": 32, "pid": 301, "owner": 0, "ex_style": 0, "cls": "MSCTFIME UI", "title": "MSCTFIME UI", "visible": False, "iconic": False},
+        {"hwnd": 33, "pid": 301, "owner": 0, "ex_style": 0x80, "cls": "eframe", "title": "CitiLap Desk", "visible": True, "iconic": False},
+        {"hwnd": 34, "pid": 301, "owner": 99, "ex_style": 0, "cls": "eframe", "title": "CitiLap Desk Dialog", "visible": True, "iconic": False},
+        {"hwnd": 35, "pid": 301, "owner": 0, "ex_style": 0, "cls": "eframe", "title": "Helper", "visible": False, "iconic": False},
+    ]
+    focus_ops.clear()
+    assert ctdozlite._focus_existing_ctdozlite_window(17890) is False
+    assert focus_ops == []
+
+    # Add hidden-to-tray main window with explicit app title -> restores & focuses it
+    state["windows"].append(
+        {"hwnd": 36, "pid": 301, "owner": 0, "ex_style": 0, "cls": "eframe", "title": "CitiLap Desk", "visible": False, "iconic": False}
+    )
+    focus_ops.clear()
+    assert ctdozlite._focus_existing_ctdozlite_window(17890) is True
+    assert ("show", 36, 9) in focus_ops and ("top", 36) in focus_ops and ("fg", 36) in focus_ops
+    assert "iphlpapi" in loaded_dlls and "kernel32" in loaded_dlls and "user32" in loaded_dlls
+    assert getattr(ctypes, "windll", None) is original_windll
+    assert wintypes.HANDLE is not None
+
+
+def test_ensure_thread_conversation_integrity_error_recovery_and_bind_non_paused(
+    native, db_session, monkeypatch,
+):
+    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.orm import sessionmaker
+
+    from app.core.models import AccountStatus
+
+    conn = db_session.get(ExternalConnection, native["id"])
+    acc = db_session.get(Account, conn.account_id)
+
+    # Non-PAUSED account states remain untouched by bind() even when enabled=True and stop_flag=False
+    conn.enabled = True
+    acc.stop_flag = False
+    for state in (AccountStatus.NEEDS_HUMAN_AUTH.value, AccountStatus.RESTRICTED.value, "BANNED", "CHECKPOINT"):
+        acc.status = state
+        db_session.commit()
+        assert ctdozlite.bind(db_session, 17890, readonly=False) == conn.id
+        db_session.refresh(acc)
+        assert acc.status == state
+    acc.status = AccountStatus.ACTIVE.value
+    db_session.commit()
+
+    other_factory = sessionmaker(bind=db_session.get_bind(), autoflush=False, autocommit=False, expire_on_commit=False)
+
+    # 1. Canonical creation IntegrityError recovery
+    canonical_1 = f"zalo:{conn.id}:700111"
+    orig_flush = db_session.flush
+    raised_1 = {"done": False}
+
+    def _race_insert_canonical(*args, **kwargs):
+        if not raised_1["done"]:
+            pending_new = [o for o in db_session.new if isinstance(o, Conversation) and o.external_thread_id == canonical_1]
+            if pending_new:
+                raised_1["done"] = True
+                with other_factory() as other:
+                    other.add(Conversation(
+                        id="conv_race_winner_1",
+                        channel_type="ZALO",
+                        account_id=conn.account_id,
+                        external_thread_id=canonical_1,
+                        customer_name="Winner 1",
+                        created_at=utcnow(),
+                    ))
+                    other.commit()
+                raise IntegrityError("INSERT INTO conversations", {}, Exception("UNIQUE constraint failed"))
+        return orig_flush(*args, **kwargs)
+
+    monkeypatch.setattr(db_session, "flush", _race_insert_canonical)
+    conv1, _imp1 = ctdozlite.ensure_thread_conversation(
+        db_session, conn, thread_id="700111", thread_name="Race 1", is_group=False
+    )
+    monkeypatch.setattr(db_session, "flush", orig_flush)
+    assert raised_1["done"] is True
+    assert conv1.id == "conv_race_winner_1"
+    assert db_session.query(Conversation).filter_by(external_thread_id=canonical_1).count() == 1
+
+    # 2. Orphan migration IntegrityError recovery (orphan row not left mutated in memory)
+    canonical_2 = f"zalo:{conn.id}:700222"
+    orphan = Conversation(
+        id="conv_race_orphan_2",
+        channel_type="ZALO",
+        account_id=conn.account_id,
+        external_thread_id="zalo:conn_deleted_old:700222",
+        customer_name="Legacy Orphan",
+        created_at=utcnow(),
+    )
+    db_session.add(orphan)
+    db_session.commit()
+
+    raised_2 = {"done": False}
+
+    def _race_migrate_orphan(*args, **kwargs):
+        if not raised_2["done"] and orphan in db_session.dirty and orphan.external_thread_id == canonical_2:
+            raised_2["done"] = True
+            with other_factory() as other:
+                other.add(Conversation(
+                    id="conv_race_winner_2",
+                    channel_type="ZALO",
+                    account_id=conn.account_id,
+                    external_thread_id=canonical_2,
+                    customer_name="Winner 2",
+                    created_at=utcnow(),
+                ))
+                other.commit()
+            raise IntegrityError("UPDATE conversations", {}, Exception("UNIQUE constraint failed"))
+        return orig_flush(*args, **kwargs)
+
+    monkeypatch.setattr(db_session, "flush", _race_migrate_orphan)
+    conv2, _imp2 = ctdozlite.ensure_thread_conversation(
+        db_session, conn, thread_id="700222", thread_name="Race 2", is_group=False
+    )
+    monkeypatch.setattr(db_session, "flush", orig_flush)
+    assert raised_2["done"] is True
+    assert conv2.id == "conv_race_winner_2"
+    db_session.refresh(orphan)
+    assert orphan.external_thread_id == "zalo:conn_deleted_old:700222"
+    assert db_session.query(Conversation).filter_by(external_thread_id=canonical_2).count() == 1
+
+
+def test_dispatch_connector_human_task_errors_retries_and_serialization(
+    native, db_session, monkeypatch, caplog,
+):
+    import logging
+    import threading
+    import time
+
+    from sqlalchemy.orm import sessionmaker
+
+    from app.core.realtime_bus import get_latest_inbox_seq
+    from app.core.worker import BackgroundWorkerManager
+
+    cid = ctdozlite.bind(db_session, 17890, readonly=False)
+    assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=cid)["ok"]
+    conv = db_session.query(Conversation).filter_by(external_thread_id=f"zalo:{cid}:222").one()
+
+    def _make_task(tid: str, text: str) -> Task:
+        t = Task(
+            id=tid,
+            account_id=conv.account_id,
+            conversation_id=conv.id,
+            origin="HUMAN",
+            type="MESSENGER_SEND",
+            status="PENDING",
+            idempotency_key=f"idem_{tid}",
+            payload_json=json.dumps({"text": text}),
+        )
+        db_session.add(t)
+        db_session.commit()
+        return t
+
+    factory = sessionmaker(bind=db_session.get_bind(), autoflush=False, autocommit=False, expire_on_commit=False)
+    mgr = BackgroundWorkerManager()
+
+    # 1. Exception inside pre_db is logged at ERROR, returns False, and emits SSE
+    t_pre = _make_task("task_err_pre", "pre fail")
+    seq_pre = get_latest_inbox_seq()
+
+    def _boom_factory():
+        raise RuntimeError("pre_db boom")
+
+    with caplog.at_level(logging.ERROR):
+        assert mgr.dispatch_connector_human_task(
+            conv.account_id, t_pre.id, session_factory=_boom_factory, async_dispatch=False
+        ) is False
+    assert "pre_db boom" in caplog.text
+    assert get_latest_inbox_seq() > seq_pre
+
+    # 2. Exception inside exec_db (run_account_tick) is logged at ERROR, returns False, emits SSE
+    caplog.clear()
+    t_exec = _make_task("task_err_exec", "exec fail")
+    seq_exec = get_latest_inbox_seq()
+
+    def _boom_tick(*_a, **_kw):
+        raise RuntimeError("exec_db boom")
+
+    orig_tick = mgr.orchestrator.run_account_tick
+    monkeypatch.setattr(mgr.orchestrator, "run_account_tick", _boom_tick)
+    with caplog.at_level(logging.ERROR):
+        assert mgr.dispatch_connector_human_task(
+            conv.account_id, t_exec.id, session_factory=factory, async_dispatch=False
+        ) is False
+    assert "exec_db boom" in caplog.text
+    assert get_latest_inbox_seq() > seq_exec
+
+    # Async daemon thread catches and logs exception cleanly without raising unhandled crash
+    caplog.clear()
+    assert mgr.dispatch_connector_human_task(
+        conv.account_id, t_exec.id, session_factory=factory, async_dispatch=True
+    ) is True
+    time.sleep(0.1)
+    assert "exec_db boom" in caplog.text
+
+    # 3. SKIPPED_LOCK_BUSY retries and succeeds once lock clears
+    t_retry = _make_task("task_lock_retry", "retry ok")
+    attempts = {"n": 0}
+
+    def _flaky_lock_tick(_db, *, account_id, only_task_id):
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            return {"ok": True, "account_id": account_id, "action": "SKIPPED_LOCK_BUSY"}
+        return orig_tick(_db, account_id=account_id, only_task_id=only_task_id)
+
+    monkeypatch.setattr(mgr.orchestrator, "run_account_tick", _flaky_lock_tick)
+    assert mgr.dispatch_connector_human_task(
+        conv.account_id, t_retry.id, session_factory=factory, async_dispatch=False,
+        max_lock_retries=4, lock_retry_delay_s=0.0,
+    ) is True
+    assert attempts["n"] == 3
+    db_session.expire_all()
+    assert db_session.get(Task, t_retry.id).status == "SUCCEEDED"
+
+    # 4. SKIPPED_LOCK_BUSY stops immediately without further retries if STOP_ALL flips on
+    t_stop_retry = _make_task("task_lock_stop", "stop during retry")
+    stop_attempts = {"n": 0}
+
+    def _busy_then_stop(_db, *, account_id, only_task_id):
+        stop_attempts["n"] += 1
+        set_stop_all(_db, enabled=True, actor="test")
+        return {"ok": True, "account_id": account_id, "action": "SKIPPED_LOCK_BUSY"}
+
+    monkeypatch.setattr(mgr.orchestrator, "run_account_tick", _busy_then_stop)
+    assert mgr.dispatch_connector_human_task(
+        conv.account_id, t_stop_retry.id, session_factory=factory, async_dispatch=False,
+        max_lock_retries=4, lock_retry_delay_s=0.0,
+    ) is False
+    assert stop_attempts["n"] == 1
+    set_stop_all(db_session, enabled=False, actor="test")
+
+    # 5. Stays SKIPPED_LOCK_BUSY past max retries -> logs WARNING and publishes SSE
+    caplog.clear()
+    t_exhaust = _make_task("task_lock_exhaust", "still busy")
+    seq_exhaust = get_latest_inbox_seq()
+    exhaust_attempts = {"n": 0}
+
+    def _always_busy(_db, *, account_id, only_task_id):
+        exhaust_attempts["n"] += 1
+        return {"ok": True, "account_id": account_id, "action": "SKIPPED_LOCK_BUSY"}
+
+    monkeypatch.setattr(mgr.orchestrator, "run_account_tick", _always_busy)
+    with caplog.at_level(logging.WARNING):
+        assert mgr.dispatch_connector_human_task(
+            conv.account_id, t_exhaust.id, session_factory=factory, async_dispatch=False,
+            max_lock_retries=2, lock_retry_delay_s=0.0,
+        ) is False
+    assert exhaust_attempts["n"] == 3
+    assert "stayed lock-busy" in caplog.text
+    assert get_latest_inbox_seq() > seq_exhaust
+
+    # 6. Concurrent sends on the same account serialize (max_in_flight == 1) and both succeed
+    t_a = _make_task("task_conc_a", "A")
+    t_b = _make_task("task_conc_b", "B")
+    guard = threading.Lock()
+    state = {"in_flight": 0, "max_in_flight": 0, "done": []}
+
+    def _serial_tick(_db, *, account_id, only_task_id):
+        with guard:
+            state["in_flight"] += 1
+            state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+        try:
+            time.sleep(0.05)
+            res = orig_tick(_db, account_id=account_id, only_task_id=only_task_id)
+            with guard:
+                state["done"].append(only_task_id)
+            return res
+        finally:
+            with guard:
+                state["in_flight"] -= 1
+
+    monkeypatch.setattr(mgr.orchestrator, "run_account_tick", _serial_tick)
+    results = []
+    th1 = threading.Thread(
+        target=lambda: results.append(mgr.dispatch_connector_human_task(
+            conv.account_id, t_a.id, session_factory=factory, async_dispatch=False,
+        ))
+    )
+    th2 = threading.Thread(
+        target=lambda: results.append(mgr.dispatch_connector_human_task(
+            conv.account_id, t_b.id, session_factory=factory, async_dispatch=False,
+        ))
+    )
+    th1.start()
+    th2.start()
+    th1.join(timeout=5)
+    th2.join(timeout=5)
+    assert results == [True, True]
+    assert state["max_in_flight"] == 1
+    assert set(state["done"]) == {t_a.id, t_b.id}
+    db_session.expire_all()
+    assert db_session.get(Task, t_a.id).status == "SUCCEEDED"
+    assert db_session.get(Task, t_b.id).status == "SUCCEEDED"

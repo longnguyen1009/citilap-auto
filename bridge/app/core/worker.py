@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
 
@@ -127,6 +128,7 @@ class AccountWorkerOrchestrator:
         self.supervisor = pw_supervisor or supervisor
         self.scheduler = scheduler or FairnessScheduler(window_seconds=600, slice_seconds=15)
         self._opened_shift: dict[str, str] = {}
+        self._auto_open_last_mono: dict[str, float] = {}
         self._group_last_scanned_mono: dict[tuple[str, str], float] = {}
         self._group_turn: set[str] = set()
         self._messenger_last_polled_mono: dict[str, float] = {}
@@ -170,6 +172,8 @@ class AccountWorkerOrchestrator:
         wid = worker_id or f"pw_worker_{account_id}_{uuid.uuid4().hex[:12]}"
         cb = fence_callback if fence_callback is not None else self.supervisor.fence_callback
         ttl = 30
+        if acc.channel_type in ("FANPAGE", "ZALO", "PANCAKE") or human_send:
+            ttl = max(ttl, 90)
         if (acc.channel_type in ("FANPAGE", "ZALO") and acc.messenger_mode == "AI_AUTO"
                 and settings.ai_provider_mode in ("direct_9router", "cloud_ai")):
             target = session.get(Task, only_task_id) if only_task_id else None
@@ -188,11 +192,15 @@ class AccountWorkerOrchestrator:
         try:
             if start_browser and page is None and acc.channel_type == ChannelType.PERSONAL.value:
                 state = self.supervisor.get_account_session_state(account_id)
-                enabled = account_id in {x.strip() for x in shift.options.hunting_auto_open_accounts.split(",")}
+                enabled = shift.is_auto_open_enabled(account_id)
                 day = (utcnow() + timedelta(hours=7)).date().isoformat()
+                now_mono = time.monotonic()
+                last_open_mono = self._auto_open_last_mono.get(account_id)
+                cooldown_ok = last_open_mono is None or (now_mono - last_open_mono) >= 120.0
                 if (enabled and acc.group_mode in shift.SCAN_MODES and
-                        self._opened_shift.get(account_id) != day and not state.get("browser_running")
+                        cooldown_ok and not state.get("browser_running")
                         and state.get("login_state") == LOGIN_STATE_LOGGED_IN):
+                    self._auto_open_last_mono[account_id] = now_mono
                     self._opened_shift[account_id] = day
 
                     def checkpoint(aid: str, _url: str) -> None:
@@ -351,12 +359,18 @@ class AccountWorkerOrchestrator:
                     )
                     or unverified_plan_group_ids
                 ):
+                    is_real_pw_page = callable(getattr(getattr(page, "mouse", None), "wheel", None))
                     assigned_groups = (
                         session.query(FacebookGroup)
                         .filter(or_(FacebookGroup.assigned_account_id == account_id,
                                     FacebookGroup.assigned_account_id.is_(None)))
                         .order_by(FacebookGroup.id).all()
                     )
+                    if is_real_pw_page and not settings.offline_test_mode:
+                        assigned_groups = [
+                            g for g in assigned_groups
+                            if not str(g.fb_group_id or "").strip().startswith("fb_grp_")
+                        ]
                     if acc.group_mode not in shift.SCAN_MODES:
                         assigned_groups = [g for g in assigned_groups if g.id in unverified_plan_group_ids]
                     # Prioritize pending publications without starving other groups.
@@ -369,7 +383,6 @@ class AccountWorkerOrchestrator:
                         g.id,
                     ))
                     grp = None
-                    is_real_pw_page = callable(getattr(getattr(page, "mouse", None), "wheel", None))
                     min_scan_gap = float(settings.group_scan_min_interval_seconds) if is_real_pw_page else 0.0
                     now_mono = time.monotonic()
                     if assigned_groups:
@@ -1402,7 +1415,29 @@ class AccountWorkerOrchestrator:
                 _complete_zalo(TaskStatus.FAILED, err="CTDOZLITE_HUMAN_TEXT_ONLY")
                 return False, "CTDOZLITE_HUMAN_TEXT_ONLY"
             sent_zl_ids: list[str] = []
-            if clean_zl_text:
+            send_combined_caption_zl = False
+            def _commit_zalo_part_receipt(part_mid: str) -> None:
+                sent_zl_ids.append(part_mid)
+                payload["sent_meta_message_ids"] = list(sent_zl_ids)
+                task.payload_json = json.dumps(payload, ensure_ascii=False)
+                if len(sent_zl_ids) == 1:
+                    self._reconcile_connector_sent_message(
+                        session,
+                        conv=conv,
+                        acc=acc,
+                        task=task,
+                        payload=payload,
+                        msg_text=msg_text,
+                        remote_msg_id=part_mid,
+                        source_id=f"br:zalo:{task.id}",
+                    )
+                session.commit()
+                session.refresh(task)
+                session.refresh(acc)
+                if conv is not None:
+                    session.refresh(conv)
+
+            if clean_zl_text and not send_combined_caption_zl:
                 try:
                     if native and linked and conv:
                         res = ctdozlite.dispatch_text(session, linked, conv, clean_zl_text, "HUMAN" if is_human_origin else "AI")
@@ -1440,12 +1475,20 @@ class AccountWorkerOrchestrator:
                     err_str = "ZALO_TEXT_MISSING_MESSAGE_ID"
                     _complete_zalo(TaskStatus.UNCERTAIN, err=err_str)
                     return False, err_str
-                sent_zl_ids.append(txt_mid)
+                if zl_image_paths:
+                    _commit_zalo_part_receipt(txt_mid)
+                else:
+                    sent_zl_ids.append(txt_mid)
 
             for z_mid, z_fpath in zl_image_paths:
                 try:
                     if native and linked and conv:
-                        res_img_zl = ctdozlite.dispatch_file(session, linked, conv, z_fpath, origin="HUMAN")
+                        if send_combined_caption_zl:
+                            res_img_zl = ctdozlite.dispatch_file(
+                                session, linked, conv, z_fpath, caption=clean_zl_text, origin="HUMAN"
+                            )
+                        else:
+                            res_img_zl = ctdozlite.dispatch_file(session, linked, conv, z_fpath, origin="HUMAN")
                     else:
                         res_img_zl = zalo_send_image(
                             session,
@@ -1469,7 +1512,7 @@ class AccountWorkerOrchestrator:
                 if not isinstance(res_img_zl, dict) or res_img_zl.get("ok") is not True or res_img_zl.get("uncertain") is True:
                     res_img_dict = res_img_zl if isinstance(res_img_zl, dict) else {}
                     raw_z_err = str(res_img_dict.get("error") or "ZALO_IMAGE_SEND_FAILED")
-                    is_partial_zl = bool(clean_zl_text or sent_zl_ids)
+                    is_partial_zl = bool((clean_zl_text and not send_combined_caption_zl) or sent_zl_ids)
                     if sent_zl_ids:
                         payload["sent_meta_message_ids"] = list(sent_zl_ids)
                         payload["partial_sent_count"] = len(sent_zl_ids)
@@ -1507,7 +1550,10 @@ class AccountWorkerOrchestrator:
                     err_zi = f"{prefix}:{z_mid}"[:240]
                     _complete_zalo(TaskStatus.UNCERTAIN, err=err_zi)
                     return False, err_zi
-                sent_zl_ids.append(img_mid)
+                if len(zl_image_paths) > 1:
+                    _commit_zalo_part_receipt(img_mid)
+                else:
+                    sent_zl_ids.append(img_mid)
 
             if not sent_zl_ids:
                 err_empty = "ZALO_SEND_MISSING_MESSAGE_ID"
@@ -1532,12 +1578,47 @@ class AccountWorkerOrchestrator:
             _complete_zalo(TaskStatus.SUCCEEDED, ext_mid=ext_mid)
             return True, ext_mid
 
+        meta_target_account_id: str | None = acc.id
+        if ext_thread.startswith("pancake:"):
+            from app.core.models import ExternalConnection as _ExtConn
+
+            pk_check_parts = ext_thread.split(":", 2)
+            if len(pk_check_parts) == 3 and pk_check_parts[1].strip() and pk_check_parts[2].strip():
+                pk_pid = pk_check_parts[1].strip()
+                pk_cid = pk_check_parts[2].strip()
+                has_active_pk = (
+                    session.query(_ExtConn.id)
+                    .filter(
+                        _ExtConn.connector_type == "pancake_chat",
+                        _ExtConn.external_id == pk_pid,
+                        _ExtConn.enabled.is_(True),
+                    )
+                    .first()
+                    is not None
+                )
+                if not has_active_pk and pk_cid.startswith(f"{pk_pid}_"):
+                    psid_fallback = pk_cid[len(pk_pid) + 1 :].strip()
+                    if psid_fallback.isdigit():
+                        live_meta_conn = (
+                            session.query(_ExtConn)
+                            .filter(
+                                _ExtConn.connector_type == "meta_page",
+                                _ExtConn.external_id == pk_pid,
+                                _ExtConn.enabled.is_(True),
+                            )
+                            .first()
+                        )
+                        if live_meta_conn is not None:
+                            ext_thread = f"meta_msg:{pk_pid}:{psid_fallback}"
+                            meta_target_account_id = live_meta_conn.account_id
+
         if ext_thread.startswith(("meta_msg:", "meta_cmt:", "meta:")) or (
             acc.id.startswith("acc_meta_") and not ext_thread.startswith("pancake:")
         ):
             import inspect as _inspect
             import re as _re
 
+            from app.autosale.inbox_pro import resolve_media_asset_path
             from app.catalog.r2_storage import build_r2_public_url
             from app.connectors.meta_graph import (
                 build_meta_task_metadata,
@@ -1549,21 +1630,25 @@ class AccountWorkerOrchestrator:
             )
             from app.core.models import MediaAsset
 
+            def _meta_opt_kwargs(fn: Any, **candidates: Any) -> dict[str, Any]:
+                try:
+                    sig = _inspect.signature(fn)
+                except (TypeError, ValueError):
+                    return {}
+                has_varkw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                return {
+                    k: v
+                    for k, v in candidates.items()
+                    if v is not None and (has_varkw or k in sig.parameters)
+                }
+
             def _meta_metadata_kwargs(fn: Any, *, single_part: bool) -> dict[str, Any]:
                 if not single_part:
                     return {}
                 meta_tag = build_meta_task_metadata(task.id, str(payload.get("dispatch_id") or ""))
                 if not meta_tag:
                     return {}
-                try:
-                    sig = _inspect.signature(fn)
-                except (TypeError, ValueError):
-                    return {}
-                if "metadata" in sig.parameters or any(
-                    p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
-                    return {"metadata": meta_tag}
-                return {}
+                return _meta_opt_kwargs(fn, metadata=meta_tag)
 
             def _is_uncertain_meta_err(res_obj: dict[str, Any]) -> bool:
                 if res_obj.get("uncertain") is True or res_obj.get("ok") is not False:
@@ -1647,33 +1732,62 @@ class AccountWorkerOrchestrator:
                 _complete_meta(TaskStatus.SUCCEEDED, ext_mid=ext_cmt_mid)
                 return True, ext_cmt_mid
 
-            # Messenger outbound reply (`meta_msg:`): pre-validate ALL assets & public HTTPS URLs before any side effect
+            # Messenger outbound reply (`meta_msg:`): pre-validate ALL assets & public HTTPS URLs or local files before any side effect
             if not clean_text and not media_ids:
                 _complete_meta(TaskStatus.FAILED, err="EMPTY_META_MESSAGE")
                 return False, "EMPTY_META_MESSAGE"
 
-            resolved_images: list[tuple[str, str]] = []
+            resolved_images: list[tuple[str, str, Path | None]] = []
             pub_base = (settings.meta_oauth_public_base_url or "").strip().rstrip("/")
+            img_fn_accepts_path = bool(_meta_opt_kwargs(fb_page_send_messenger_image, image_path=Path(".")))
             for mid_asset in media_ids:
                 asset_row = session.get(MediaAsset, mid_asset)
                 if asset_row is None:
                     err_m = f"MISSING_MEDIA_ASSET:{mid_asset}"
                     _complete_meta(TaskStatus.FAILED, err=err_m)
                     return False, err_m
+                local_img_path: Path | None = None
+                try:
+                    _asset_chk, local_img_path = resolve_media_asset_path(session, mid_asset)
+                except FileNotFoundError:
+                    local_img_path = None
                 pub_img_url = build_r2_public_url(asset_row.file_name)
                 if not pub_img_url and pub_base.startswith("https://"):
                     pub_img_url = f"{pub_base}/api/media/files/{asset_row.id}"
-                safe_pub_url = sanitize_safe_https_attachment_url(pub_img_url)
-                if not safe_pub_url:
+                safe_pub_url = sanitize_safe_https_attachment_url(pub_img_url) or ""
+                if not safe_pub_url and (local_img_path is None or not img_fn_accepts_path):
                     err_m = f"MISSING_PUBLIC_IMAGE_URL:{mid_asset}"
                     _complete_meta(TaskStatus.FAILED, err=err_m)
                     return False, err_m
-                resolved_images.append((mid_asset, safe_pub_url))
+                resolved_images.append((str(mid_asset), safe_pub_url, local_img_path))
 
             msg_parts = ext_thread.split(":", 2)
             page_ref_m = msg_parts[1] if len(msg_parts) >= 2 else acc.id.removeprefix("acc_meta_")
             recip_psid = msg_parts[2] if len(msg_parts) == 3 else ext_thread
             sent_mids: list[str] = []
+
+            is_meta_multipart = (1 if clean_text else 0) + len(resolved_images) > 1
+
+            def _commit_meta_part_receipt(part_mid: str) -> None:
+                sent_mids.append(part_mid)
+                payload["sent_meta_message_ids"] = list(sent_mids)
+                task.payload_json = json.dumps(payload, ensure_ascii=False)
+                if len(sent_mids) == 1:
+                    self._reconcile_connector_sent_message(
+                        session,
+                        conv=conv,
+                        acc=acc,
+                        task=task,
+                        payload=payload,
+                        msg_text=msg_text,
+                        remote_msg_id=part_mid,
+                        source_id=f"br:meta:{task.id}",
+                    )
+                session.commit()
+                session.refresh(task)
+                session.refresh(acc)
+                if conv is not None:
+                    session.refresh(conv)
 
             if clean_text:
                 try:
@@ -1682,7 +1796,11 @@ class AccountWorkerOrchestrator:
                         recipient_psid=recip_psid,
                         message=clean_text,
                         page_ref=page_ref_m,
-                        account_id=acc.id,
+                        account_id=meta_target_account_id,
+                        **_meta_opt_kwargs(
+                            fb_page_send_messenger_reply,
+                            use_human_agent_tag=True if is_human_origin else None,
+                        ),
                         **_meta_metadata_kwargs(fb_page_send_messenger_reply, single_part=not resolved_images),
                     )
                 except Exception as exc:
@@ -1701,16 +1819,24 @@ class AccountWorkerOrchestrator:
                     err_t = "META_TEXT_MISSING_MESSAGE_ID"
                     _complete_meta(TaskStatus.UNCERTAIN, err=err_t)
                     return False, err_t
-                sent_mids.append(txt_mid)
+                if is_meta_multipart:
+                    _commit_meta_part_receipt(txt_mid)
+                else:
+                    sent_mids.append(txt_mid)
 
-            for mid_asset, pub_img_url in resolved_images:
+            for mid_asset, pub_img_url, local_img_path in resolved_images:
                 try:
                     res_img = fb_page_send_messenger_image(
                         session,
                         recipient_psid=recip_psid,
                         image_url=pub_img_url,
                         page_ref=page_ref_m,
-                        account_id=acc.id,
+                        account_id=meta_target_account_id,
+                        **_meta_opt_kwargs(
+                            fb_page_send_messenger_image,
+                            image_path=local_img_path,
+                            use_human_agent_tag=True if is_human_origin else None,
+                        ),
                         **_meta_metadata_kwargs(
                             fb_page_send_messenger_image,
                             single_part=not clean_text and len(resolved_images) == 1,
@@ -1756,7 +1882,10 @@ class AccountWorkerOrchestrator:
                     err_i = f"{prefix}:{mid_asset}"[:240]
                     _complete_meta(TaskStatus.UNCERTAIN, err=err_i)
                     return False, err_i
-                sent_mids.append(img_mid)
+                if is_meta_multipart:
+                    _commit_meta_part_receipt(img_mid)
+                else:
+                    sent_mids.append(img_mid)
 
             payload["sent_meta_message_ids"] = list(sent_mids)
             task.payload_json = json.dumps(payload, ensure_ascii=False)
@@ -2329,6 +2458,7 @@ class BackgroundWorkerManager:
         self._http_client_lock = threading.Lock()
         self._meta_http_client: httpx.Client | None = None
         self._pancake_http_client: httpx.Client | None = None
+        self._connector_send_locks: dict[str, threading.Lock] = {}
 
     def _get_meta_http_client(self) -> httpx.Client:
         with self._http_client_lock:
@@ -2994,6 +3124,134 @@ class BackgroundWorkerManager:
                 return None
         return None
 
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return bool(self._running)
+
+    def _get_connector_send_lock(self, account_id: str) -> threading.Lock:
+        with self._lock:
+            lock = self._connector_send_locks.get(account_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._connector_send_locks[account_id] = lock
+            return lock
+
+    def dispatch_connector_human_task(
+        self,
+        account_id: str,
+        task_id: str,
+        *,
+        session_factory: Any | None = None,
+        async_dispatch: bool = True,
+        max_lock_retries: int = 4,
+        lock_retry_delay_s: float = 0.25,
+    ) -> bool:
+        """Dispatch a single newly queued HUMAN connector send immediately when the worker loop is stopped.
+
+        When the background worker is already running, simply wakes the outbound dispatcher loop.
+        When stopped, serializes per-account sends and runs ONLY `task_id` via
+        `run_account_tick(..., only_task_id=task_id)` with bounded `SKIPPED_LOCK_BUSY` retries,
+        without starting the global worker loop, replaying older queued PENDING tasks, or touching
+        UNCERTAIN.
+        """
+        from app.core.realtime_bus import publish_inbox_event, wake_connector_outbound
+
+        logger = logging.getLogger(__name__)
+        if self.is_running:
+            wake_connector_outbound()
+            return True
+
+        factory = session_factory or db_mod.SessionLocal
+        retries = max(0, int(max_lock_retries))
+        delay_s = max(0.0, float(lock_retry_delay_s))
+
+        def _publish_delivery_event(conv_id: str | None) -> None:
+            try:
+                publish_inbox_event(conv_id=conv_id or "", source="human_delivery", imported=0)
+            except Exception:
+                logger.exception(
+                    "Failed to publish human_delivery SSE event (account=%s, task=%s)",
+                    account_id,
+                    task_id,
+                )
+
+        def _run_once() -> bool:
+            conv_id_for_event: str | None = None
+            try:
+                with self._get_connector_send_lock(account_id):
+                    for attempt in range(retries + 1):
+                        if attempt > 0:
+                            if delay_s > 0:
+                                time.sleep(delay_s)
+                            if self.is_running:
+                                wake_connector_outbound()
+                                return True
+
+                        with factory() as pre_db:
+                            if is_stop_all_enabled(pre_db):
+                                return False
+                            acc = pre_db.get(Account, account_id)
+                            if not acc or acc.stop_flag or acc.status != AccountStatus.ACTIVE.value:
+                                return False
+                            t = pre_db.get(Task, task_id)
+                            if (
+                                t is None
+                                or t.account_id != account_id
+                                or t.origin != TaskOrigin.HUMAN.value
+                                or t.type != TaskType.MESSENGER_SEND.value
+                                or t.status != TaskStatus.PENDING.value
+                            ):
+                                return False
+                            if not is_connector_outbound_target(
+                                channel_type=acc.channel_type,
+                                account_id=acc.id,
+                                external_thread_id=_extract_task_external_thread_id(pre_db, t),
+                            ):
+                                return False
+                            conv_id_for_event = t.conversation_id
+
+                        with factory() as exec_db:
+                            result = self.orchestrator.run_account_tick(
+                                exec_db,
+                                account_id=account_id,
+                                only_task_id=task_id,
+                            )
+
+                        action = str(result.get("action") or "") if isinstance(result, dict) else ""
+                        if action == "SKIPPED_LOCK_BUSY":
+                            if attempt < retries:
+                                continue
+                            logger.warning(
+                                "Immediate connector human send stayed lock-busy after %d retries (account=%s, task=%s)",
+                                retries,
+                                account_id,
+                                task_id,
+                            )
+                            _publish_delivery_event(conv_id_for_event)
+                            return False
+                        if action != "EXECUTED_CONNECTOR_REPLY":
+                            _publish_delivery_event(conv_id_for_event)
+                        return bool(isinstance(result, dict) and action == "EXECUTED_CONNECTOR_REPLY" and result.get("ok"))
+            except Exception:
+                logger.exception(
+                    "Immediate connector human send failed (account=%s, task=%s)",
+                    account_id,
+                    task_id,
+                )
+                _publish_delivery_event(conv_id_for_event)
+                return False
+            return False
+
+        if not async_dispatch:
+            return _run_once()
+        threading.Thread(
+            target=_run_once,
+            name=f"citilap-connector-send-{task_id[:8]}",
+            daemon=True,
+        ).start()
+        return True
+
     def dispatch_personal_human_task(
         self,
         account_id: str,
@@ -3002,14 +3260,25 @@ class BackgroundWorkerManager:
         session_factory: Any | None = None,
         async_dispatch: bool = True,
     ) -> bool:
-        """Dispatch one newly queued HUMAN Personal Messenger task on an already-live managed browser.
+        """Dispatch one newly queued HUMAN Personal Messenger task.
 
-        Never starts the global worker loop, never launches a new browser, and never replays older
-        queued tasks. Fails closed when no live managed browser session exists for `account_id`.
+        Uses the already-live managed browser when present. Outside `offline_test_mode`, if the
+        account is already `LOGGED_IN`, auto-opens its persistent Chrome profile and waits up to
+        15s before sending. Never starts the global worker loop and never replays older tasks.
         """
+        needs_browser_open = False
         if not self.orchestrator.supervisor.has_live_managed_session(account_id):
-            return False
+            if settings.offline_test_mode:
+                return False
+            sess_state = self.orchestrator.supervisor.get_account_session_state(account_id)
+            if sess_state.get("login_state") != LOGIN_STATE_LOGGED_IN:
+                return False
+            needs_browser_open = True
         factory = session_factory or db_mod.SessionLocal
+
+        def _mark_checkpoint(aid: str, _url: str) -> None:
+            with factory() as cp_db:
+                mark_account_checkpoint(cp_db, account_id=aid, reason="PERSONAL_SEND_LOGIN_CHECKPOINT")
 
         def _run_once() -> bool:
             conv_id_for_event: str | None = None
@@ -3024,6 +3293,40 @@ class BackgroundWorkerManager:
                 ):
                     return False
                 conv_id_for_event = t.conversation_id
+                if needs_browser_open and not self.orchestrator.supervisor.has_live_managed_session(account_id):
+                    acc_row = pre_db.get(Account, account_id)
+                    if (
+                        acc_row is None
+                        or acc_row.stop_flag
+                        or acc_row.status != AccountStatus.ACTIVE.value
+                        or is_stop_all_enabled(pre_db)
+                    ):
+                        return False
+                    open_ok, _ = self.orchestrator.supervisor.open_account_login_browser(
+                        account_id=account_id,
+                        account_name=acc_row.name or account_id,
+                        persona_id=acc_row.persona_id or "sale_1",
+                        group_mode=acc_row.group_mode,
+                        messenger_mode=acc_row.messenger_mode,
+                        on_checkpoint_detected=_mark_checkpoint,
+                    )
+                    if not open_ok:
+                        if conv_id_for_event:
+                            from app.core.realtime_bus import publish_inbox_event
+
+                            publish_inbox_event(conv_id=conv_id_for_event, source="human_delivery", imported=0)
+                        return False
+
+            if needs_browser_open and not self.orchestrator.supervisor.has_live_managed_session(account_id):
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline and not self.orchestrator.supervisor.has_live_managed_session(account_id):
+                    time.sleep(0.5)
+                if not self.orchestrator.supervisor.has_live_managed_session(account_id):
+                    if conv_id_for_event:
+                        from app.core.realtime_bus import publish_inbox_event
+
+                        publish_inbox_event(conv_id=conv_id_for_event, source="human_delivery", imported=0)
+                    return False
 
             def _exec_on_live_browser(_ctx: Any, live_page: Any) -> dict[str, Any]:
                 with factory() as pw_session:
@@ -3323,8 +3626,39 @@ class BackgroundWorkerManager:
         if not inspect(session.connection()).has_table(SystemFlag.__tablename__):
             return False
         flag_row = session.get(SystemFlag, "WORKER_AUTO_SCAN_ENABLED")
-        if flag_row is None or str(flag_row.value or "").strip().upper() != "TRUE":
+        flag_val = str(flag_row.value or "").strip().upper() if flag_row is not None else ""
+        if flag_val == "FALSE":
             return False
+        if flag_val != "TRUE":
+            if is_stop_all_enabled(session):
+                return False
+            personal_ready = False
+            personal_accounts = (
+                session.query(Account)
+                .filter(
+                    Account.channel_type == ChannelType.PERSONAL.value,
+                    Account.status == AccountStatus.ACTIVE.value,
+                    Account.stop_flag.is_(False),
+                )
+                .all()
+            )
+            for acc in personal_accounts:
+                if acc.group_mode in shift.SCAN_MODES and (
+                    self.orchestrator.supervisor.get_account_session_state(acc.id).get("login_state")
+                    == LOGIN_STATE_LOGGED_IN
+                ):
+                    personal_ready = True
+                    break
+            has_enabled_conn = False
+            if not personal_ready and inspect(session.connection()).has_table(ExternalConnection.__tablename__):
+                has_enabled_conn = (
+                    session.query(ExternalConnection.id)
+                    .filter(ExternalConnection.enabled.is_(True))
+                    .first()
+                    is not None
+                )
+            if not personal_ready and not has_enabled_conn:
+                return False
         iv_row = session.get(SystemFlag, "WORKER_INTERVAL_SECONDS")
         age_row = session.get(SystemFlag, "WORKER_MAX_POST_AGE_HOURS")
         try:

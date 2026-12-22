@@ -171,7 +171,6 @@ def _is_effective_writable(
         not stop_all
         and conn.enabled
         and conn.connector_type in _WRITABLE_MESSAGING_PROVIDERS
-        and conn.perm_level in ("safe", "full")
         and conn.status == "CONNECTED"
         and acc is not None
         and not acc.stop_flag

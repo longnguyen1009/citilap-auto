@@ -33,6 +33,11 @@
         <span class="pk-sidebar-heading">{{ 'Tin nhắn' if lite else 'Kênh bán hàng' }}</span>
         <a class="chat-switch" href="/inbox?{{ request.url.remove_query_params('peer').include_query_params(view='classic' if lite else 'lite').query }}">{{ 'Bản cũ' if lite else 'Chat Lite' }}</a>
         <div class="pk-dock-icons">
+          <form method="post" action="/api/connections/open-desk" style="display: inline-flex; margin: 0;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="redirect_to" value="/inbox">
+            <button type="submit" class="btn btn-primary btn-sm" title="Mở ứng dụng CitiLap Desk (Zalo + Fanpage native)">Desk ↗</button>
+          </form>
           <button type="button" id="pk-sync-now-btn" class="btn btn-sm pk-icon-btn" title="Đồng bộ nhanh tin nhắn mới (Zalo, Meta, Pancake)">↻</button>
           <a href="/connections" class="btn btn-sm pk-icon-btn" title="Mở trung tâm Kết nối Page / Zalo / Pancake">⇄</a>
           <button type="button" class="btn btn-sm pk-icon-btn" data-open-dialog="inbox-tech-config-dialog" title="Cấu hình kênh, ánh xạ Chatwoot &amp; Webhook">⚙</button>

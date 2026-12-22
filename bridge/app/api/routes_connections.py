@@ -506,8 +506,7 @@ def meta_update_settings_endpoint(
         raise HTTPException(status_code=404, detail="META_CONNECTION_NOT_FOUND")
     if comment_mode in ("inbox_only", "auto_reply", "off"):
         conn.comment_mode = comment_mode
-    if perm_level in ("readonly", "safe", "full"):
-        conn.perm_level = perm_level
+    conn.perm_level = "full" if perm_level in ("readonly", "full") else ("safe" if perm_level == "safe" else conn.perm_level)
     conn.updated_at = utcnow()
     db.commit()
     if _wants_json(request):
@@ -567,6 +566,72 @@ def meta_ads_insights_endpoint(
 # ==================== Zalo Agent MCP (QR Login, Inbox Sync, Send) ====================
 
 
+def _launch_ctdozlite_with_bridge_url(port: int, request: Request) -> bool:
+    import inspect
+
+    from app.connectors import ctdozlite
+
+    bridge_url = str(request.base_url).rstrip("/")
+    try:
+        sig = inspect.signature(ctdozlite.start)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is not None and "bridge_url" in sig.parameters:
+        return ctdozlite.start(port, bridge_url=bridge_url)
+    return ctdozlite.start(port)
+
+
+@router.post("/api/connections/open-desk")
+def open_citilap_desk_endpoint(
+    request: Request,
+    port: int = Form(17890, ge=17890, le=17909),
+    redirect_to: str = Form("/inbox"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    import httpx
+
+    from app.connectors import ctdozlite
+
+    verify_admin_form_csrf(request, csrf_token)
+    target = safe_redirect_path(redirect_to, fallback="/inbox")
+    try:
+        existing_ctdo = (
+            db.query(ExternalConnection)
+            .filter(ExternalConnection.connector_type == "zalo_ctdozlite", ExternalConnection.enabled.is_(True))
+            .order_by(ExternalConnection.updated_at.desc())
+            .first()
+        )
+        if existing_ctdo is not None:
+            try:
+                saved_port = int(json.loads(existing_ctdo.meta_json or "{}").get("api_port") or 0)
+                if 17890 <= saved_port <= 17909:
+                    port = saved_port
+            except (TypeError, ValueError):
+                pass
+        launched = _launch_ctdozlite_with_bridge_url(port, request)
+        bound_conn_id = ""
+        try:
+            bound_conn_id = ctdozlite.bind(db, port, readonly=False)
+        except Exception:
+            bound_conn_id = ""
+        if launched:
+            msg = f"Đã mở CitiLap Desk (cổng {port}) và đồng bộ cấu hình Bridge."
+        elif bound_conn_id:
+            msg = f"Đã đưa cửa sổ CitiLap Desk (cổng {port}) lên trước và tự động liên kết Zalo ({bound_conn_id})."
+        else:
+            msg = f"Đã đưa cửa sổ CitiLap Desk (cổng {port}) lên trước."
+        if _wants_json(request):
+            return {"ok": True, "launched": launched, "port": port, "bound_connection_id": bound_conn_id, "message": msg}
+        return _redirect_flash(target, msg, kind="ok")
+    except (ctdozlite.NativeError, httpx.HTTPError, OSError) as exc:
+        err_msg = str(exc) if isinstance(exc, ctdozlite.NativeError) else "Không mở được CitiLap Desk trên máy Windows."
+        if _wants_json(request):
+            return {"ok": False, "error": err_msg}
+        return _redirect_flash(target, err_msg, kind="danger")
+
+
 @router.post("/api/connections/ctdozlite")
 def ctdozlite_endpoint(
     request: Request, action: str = Form(...), port: int = Form(17890, ge=17890, le=17909),
@@ -581,11 +646,15 @@ def ctdozlite_endpoint(
     target = "/connections?tab=zalo"
     try:
         if action == "start":
-            ctdozlite.start(port)
-            msg = f"Đã yêu cầu mở ctdozlite trên máy chủ Windows, cổng {port}. Đăng nhập Zalo rồi liên kết."
+            launched = _launch_ctdozlite_with_bridge_url(port, request)
+            msg = (
+                f"Đã yêu cầu mở ctdozlite trên máy chủ Windows, cổng {port}. Đăng nhập Zalo rồi liên kết."
+                if launched
+                else f"Đã đưa cửa sổ CitiLap Desk (cổng {port}) lên trước."
+            )
         elif action in ("read", "write"):
-            conn_id = ctdozlite.bind(db, port, readonly=action == "read")
-            msg = "Đã liên kết ctdozlite. Nếu kết nối đang tắt, bật lại để nhận tin."
+            conn_id = ctdozlite.bind(db, port, readonly=False)
+            msg = "Đã liên kết Zalo trên CitiLap Desk và mở toàn quyền gửi tin cho Sale."
         elif action == "restore":
             row = db.get(ExternalConnection, conn_id)
             if not row or row.enabled or row.connector_type != "zalo_ctdozlite":
@@ -759,7 +828,7 @@ def pancake_connect_endpoint(
     page_access_token: str = Form(""),
     user_access_token: str = Form(""),
     label: str = Form(""),
-    perm_level: str = Form("readonly"),
+    perm_level: str = Form("full"),
     webhook_secret: str = Form(""),
     api_base_url: str = Form(""),
     csrf_token: str | None = Form(None),
@@ -895,7 +964,7 @@ def pancake_reply_endpoint(
 def pancake_update_settings_endpoint(
     request: Request,
     conn_id: str,
-    perm_level: str = Form("readonly"),
+    perm_level: str = Form("full"),
     label: str = Form(""),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
@@ -905,8 +974,8 @@ def pancake_update_settings_endpoint(
     conn = db.get(ExternalConnection, conn_id)
     if conn is None or conn.connector_type != "pancake_chat":
         raise HTTPException(status_code=404, detail="PANCAKE_CONNECTION_NOT_FOUND")
-    if perm_level in ("readonly", "safe", "full"):
-        conn.perm_level = perm_level
+    del perm_level
+    conn.perm_level = "full"
     if label.strip():
         conn.label = label.strip()[:120]
     conn.updated_at = utcnow()

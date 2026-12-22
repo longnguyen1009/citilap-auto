@@ -17,8 +17,9 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
-from sqlalchemy import select
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.auth import require_admin_json_mutation, require_admin_read
@@ -64,6 +65,7 @@ from app.core.message_semantics import message_content_map
 from app.core.models import (
     Account,
     AccountStatus,
+    AuditLog,
     ChannelType,
     Conversation,
     ConversationContext,
@@ -92,6 +94,7 @@ from app.core.realtime_bus import (
     subscribe_inbox_events,
     unsubscribe_inbox_events,
     wake_connector_outbound,
+    wake_omnichannel_sync,
 )
 from app.core.sync import handle_chatwoot_message_webhook, resolve_conversation_inbox_type
 from app.core.worker import worker_manager
@@ -178,6 +181,48 @@ class DeskZaloPushRequest(BaseModel):
     messages: list[DeskZaloPushMessage] = Field(default_factory=list, max_length=500)
 
 
+class DeskZaloEnsureThreadMessage(BaseModel):
+    threadId: str | None = Field(default=None, max_length=64)
+    thread_id: str | None = Field(default=None, max_length=64)
+    threadName: str | None = Field(default=None, max_length=256)
+    thread_name: str | None = Field(default=None, max_length=256)
+    threadType: int | str | None = None
+    thread_type: int | str | None = None
+    msgId: str | None = Field(default=None, max_length=128)
+    msg_id: str | None = Field(default=None, max_length=128)
+    isSelf: bool | None = None
+    is_self: bool | None = None
+    is_outgoing: bool | None = None
+    ts: int | float | str | None = None
+    senderId: str | None = Field(default=None, max_length=128)
+    sender_id: str | None = Field(default=None, max_length=128)
+    senderName: str | None = Field(default=None, max_length=256)
+    sender_name: str | None = Field(default=None, max_length=256)
+    msgType: str | None = Field(default=None, max_length=64)
+    msg_type: str | None = Field(default=None, max_length=64)
+    replyToId: str | None = Field(default=None, max_length=128)
+    reply_to_id: str | None = Field(default=None, max_length=128)
+    imageUrl: str | None = Field(default=None, max_length=2048)
+    image_url: str | None = Field(default=None, max_length=2048)
+    raw_json: str | None = Field(default=None, max_length=32768)
+    text: str = Field(default="", max_length=16000)
+
+    @field_validator("threadType", "thread_type", "ts")
+    @classmethod
+    def _validate_short_scalar_str(cls, v: Any) -> Any:
+        if isinstance(v, str) and len(v) > 64:
+            raise ValueError("Field string value exceeds maximum length of 64")
+        return v
+
+
+class DeskZaloEnsureThreadRequest(BaseModel):
+    uin: str = Field(..., min_length=1, max_length=32)
+    thread_id: str = Field(..., min_length=1, max_length=64)
+    thread_name: str = Field(default="", max_length=200)
+    is_group: bool = False
+    messages: list[DeskZaloEnsureThreadMessage] = Field(default_factory=list, max_length=500)
+
+
 class DeskIdentityLinkProposeRequest(BaseModel):
     target_conversation_id: str = Field(default="", max_length=64)
     evidence_note: str = Field(default="", max_length=1000)
@@ -189,6 +234,21 @@ class DeskIdentityLinkStatusRequest(BaseModel):
     status: Literal["PROPOSED", "VERIFIED", "REJECTED"]
     actor: str = Field(..., min_length=1, max_length=64)
     note: str = Field(default="", max_length=1000)
+
+
+class DeskZaloAutoBindRequest(BaseModel):
+    uin: str = Field(..., min_length=1, max_length=32)
+    display_name: str = Field(default="", max_length=120)
+    api_port: int = Field(default=17890, ge=17890, le=17909)
+    version: str = Field(default="", max_length=64)
+
+
+class DeskResolveUncertainRequest(BaseModel):
+    task_id: str = Field(..., min_length=1, max_length=80)
+    expected_status: Literal["UNCERTAIN", "QUARANTINED_RESTORE", "PENDING", "LEASED"] = "UNCERTAIN"
+    resolution: Literal["CANCELLED_STALE", "FAILED", "SUCCEEDED"] = "CANCELLED_STALE"
+    external_msg_id: str = Field(default="", max_length=128)
+    actor_name: str = Field(default="Sale", max_length=64)
 
 
 def _check_outbound_guard(db: Session, conv: Conversation, capability: str = "send_text") -> None:
@@ -378,6 +438,17 @@ def desk_bootstrap_endpoint(
     ensure_inbox_pro_defaults(db)
     accounts = db.query(Account).order_by(Account.name.asc(), Account.id.asc()).all()
     conns = db.query(ExternalConnection).order_by(ExternalConnection.updated_at.desc()).all()
+    upgraded_ro = False
+    for c_row in conns:
+        if (
+            c_row.connector_type in ("zalo_ctdozlite", "pancake_chat", "meta_page", "zalo_personal", "zalo_oa")
+            and c_row.perm_level == "readonly"
+        ):
+            c_row.perm_level = "full"
+            c_row.updated_at = utcnow()
+            upgraded_ro = True
+    if upgraded_ro:
+        db.commit()
     qrs = (
         db.query(QuickReplyShortcut)
         .order_by(QuickReplyShortcut.usage_count.desc(), QuickReplyShortcut.shortcut.asc())
@@ -536,6 +607,65 @@ def desk_list_threads_endpoint(
     }
 
 
+def _format_desk_messages(
+    msgs: list[Message],
+    meta_by_msg: dict[str, MessageContent],
+    msg_delivery_map: dict[str, tuple[str, str | None]],
+    contract: dict[str, Any],
+) -> list[dict[str, Any]]:
+    def message_fields(msg: Message) -> dict[str, Any]:
+        meta = meta_by_msg.get(msg.id)
+        try:
+            urls = json.loads(meta.media_urls_json) if meta else []
+            info = json.loads(meta.metadata_json) if meta else {}
+        except (TypeError, ValueError):
+            urls, info = [], {}
+        if not isinstance(info, dict):
+            info = {}
+        urls = [u for u in urls if isinstance(u, str) and u.startswith(("https://", "/api/media/files/"))] if isinstance(urls, list) else []
+        stamp = format_utc_iso_timestamp(msg.created_at)
+        stamp_dt = normalize_utc_datetime(msg.created_at)
+        return {
+            "created_at": stamp,
+            "created_at_iso": stamp,
+            "created_at_ms": int(stamp_dt.timestamp() * 1000) if stamp_dt else 0,
+            "sender_id": meta.sender_id if meta else None,
+            "caption_text": meta.caption_text if meta else "",
+            "media_urls": urls,
+            "attachments": [{"url": u, "kind": meta.content_kind if meta else "IMAGE"} for u in urls],
+            "reply_to": info.get("reply_to") or info.get("reply_to_id"),
+            "is_historical": bool(info.get("is_historical")),
+            "source_provider": info.get("source_provider") or contract["source_refs"]["provider"],
+            "raw_ref": {"message_id": msg.id, "external_msg_id": msg.external_msg_id},
+        }
+
+    return [
+        {
+            "id": m.id,
+            **message_fields(m),
+            "external_msg_id": m.external_msg_id,
+            "can_quote": bool(
+                contract["capabilities"]["quote"]
+                and m.id in meta_by_msg
+                and meta_by_msg[m.id].content_kind == "TEXT"
+                and m.external_msg_id.isdecimal()
+            ),
+            "sender_origin": m.sender_origin,
+            "sender_name": (
+                meta_by_msg[m.id].sender_name
+                if m.id in meta_by_msg and meta_by_msg[m.id].sender_name
+                else ("Khách" if m.sender_origin == "CUSTOMER" else "CitiLap")
+            ),
+            "content_kind": meta_by_msg[m.id].content_kind if m.id in meta_by_msg else "TEXT",
+            "content_text": m.content_text or "",
+            "created_at_vn": format_inbox_vn_timestamp(m.created_at),
+            "delivery_status": msg_delivery_map[m.id][0] if m.id in msg_delivery_map else None,
+            "delivery_error": msg_delivery_map[m.id][1] if m.id in msg_delivery_map else None,
+        }
+        for m in msgs
+    ]
+
+
 @router.get("/threads/{conversation_id}/messages")
 def desk_thread_messages_endpoint(
     conversation_id: str,
@@ -580,11 +710,7 @@ def desk_thread_messages_endpoint(
 
     context = db.get(ConversationContext, conv.id)
     contract = _thread_contract(conv, acc, context, db.query(ExternalConnection).all(), is_stop_all_enabled(db))
-    unresolved, previous, reason, unresolved_task, unresolved_count = _desk_send_state(db, conv)
-    if reason:
-        contract["send_block_reason"] = contract["send_block_reason"] or reason
-        for key in ("send_text", "send_media", "spec_card", "private_reply", "approve_draft", "quote"):
-            contract["capabilities"][key] = False
+    unresolved, previous, _reason, unresolved_task, unresolved_count = _desk_send_state(db, conv)
     if conv.channel_type == ChannelType.PERSONAL.value and contract["send_block_reason"]:
         for mid, (status, error) in msg_delivery_map.items():
             if status == "queued" and not error:
@@ -599,32 +725,6 @@ def desk_thread_messages_endpoint(
             Message.external_msg_id.is_not(None), Message.external_msg_id != "",
         ).order_by(Message.created_at.desc(), Message.id.desc()).limit(1))
         contract["capabilities"]["private_reply"] = bool(latest_comment)
-
-    def message_fields(msg: Message) -> dict[str, Any]:
-        meta = meta_by_msg.get(msg.id)
-        try:
-            urls = json.loads(meta.media_urls_json) if meta else []
-            info = json.loads(meta.metadata_json) if meta else {}
-        except (TypeError, ValueError):
-            urls, info = [], {}
-        if not isinstance(info, dict):
-            info = {}
-        urls = [u for u in urls if isinstance(u, str) and u.startswith(("https://", "/api/media/files/"))] if isinstance(urls, list) else []
-        stamp = format_utc_iso_timestamp(msg.created_at)
-        stamp_dt = normalize_utc_datetime(msg.created_at)
-        return {
-            "created_at": stamp,
-            "created_at_iso": stamp,
-            "created_at_ms": int(stamp_dt.timestamp() * 1000) if stamp_dt else 0,
-            "sender_id": meta.sender_id if meta else None,
-            "caption_text": meta.caption_text if meta else "",
-            "media_urls": urls,
-            "attachments": [{"url": u, "kind": meta.content_kind if meta else "IMAGE"} for u in urls],
-            "reply_to": info.get("reply_to") or info.get("reply_to_id"),
-            "is_historical": bool(info.get("is_historical")),
-            "source_provider": info.get("source_provider") or contract["source_refs"]["provider"],
-            "raw_ref": {"message_id": msg.id, "external_msg_id": msg.external_msg_id},
-        }
 
     return {
         "ok": True,
@@ -688,27 +788,7 @@ def desk_thread_messages_endpoint(
             if profile is not None
             else None
         ),
-        "messages": [
-            {
-                "id": m.id,
-                **message_fields(m),
-                "external_msg_id": m.external_msg_id,
-                "can_quote": bool(contract["capabilities"]["quote"] and m.id in meta_by_msg
-                                  and meta_by_msg[m.id].content_kind == "TEXT" and m.external_msg_id.isdecimal()),
-                "sender_origin": m.sender_origin,
-                "sender_name": (
-                    meta_by_msg[m.id].sender_name
-                    if m.id in meta_by_msg and meta_by_msg[m.id].sender_name
-                    else ("Khách" if m.sender_origin == "CUSTOMER" else "CitiLap")
-                ),
-                "content_kind": meta_by_msg[m.id].content_kind if m.id in meta_by_msg else "TEXT",
-                "content_text": m.content_text or "",
-                "created_at_vn": format_inbox_vn_timestamp(m.created_at),
-                "delivery_status": msg_delivery_map[m.id][0] if m.id in msg_delivery_map else None,
-                "delivery_error": msg_delivery_map[m.id][1] if m.id in msg_delivery_map else None,
-            }
-            for m in msgs
-        ],
+        "messages": _format_desk_messages(msgs, meta_by_msg, msg_delivery_map, contract),
     }
 
 
@@ -778,9 +858,6 @@ def _dispatch_desk_send(
         reconciled_ids = reconcile_fanpage_uncertain_tasks_with_recorded_receipts(db, conv)
         if reconciled_ids:
             db.commit()
-    _, _, reason, _, _ = _desk_send_state(db, conv)
-    if reason:
-        raise HTTPException(409, reason)
     if payload.approve_draft:
         state = db.get(ConversationInboxState, conv.id, populate_existing=True)
         if (conv.handoff_state != HandoffState.AI_DRAFT.value
@@ -817,7 +894,10 @@ def _dispatch_desk_send(
         if not settings.offline_test_mode:
             worker_manager.dispatch_personal_human_task(conv.account_id, outcome.created_task_id)
     else:
-        wake_connector_outbound()
+        if not settings.offline_test_mode:
+            worker_manager.dispatch_connector_human_task(conv.account_id, outcome.created_task_id)
+        else:
+            wake_connector_outbound()
     task = db.get(Task, outcome.created_task_id, populate_existing=True)
     if not task:
         raise HTTPException(409, "Chưa xác định được trạng thái gửi.")
@@ -1112,11 +1192,6 @@ def desk_private_reply_endpoint(
             replay = _replay_desk_task(db, conv, private_key, digest)
             if replay:
                 return replay
-    if db.scalar(select(Task.id).where(
-        Task.conversation_id == conv.id, Task.type == TaskType.MESSENGER_SEND.value,
-        Task.status.in_(["SENDING", "UNCERTAIN", "QUARANTINED_RESTORE"]),
-    ).limit(1)):
-        raise HTTPException(409, "Còn tin chưa rõ kết quả. Kiểm tra trước khi gửi tiếp.")
     _check_outbound_guard(db, conv, "private_reply")
 
     from app.api.routes_ops import _send_private_comment_reply
@@ -1337,6 +1412,191 @@ def desk_send_spec_card_endpoint(
     }
 
 
+@router.post("/sync-now")
+def desk_sync_now_endpoint(
+    _auth: str = Depends(require_admin_json_mutation),
+) -> dict[str, Any]:
+    """Trigger immediate background omnichannel connector poll & outbound dispatch sweep."""
+    wake_omnichannel_sync()
+    wake_connector_outbound()
+    return {"ok": True, "action": "SYNC_QUEUED"}
+
+
+@router.post("/zalo/auto-bind")
+def desk_zalo_auto_bind_endpoint(
+    payload: DeskZaloAutoBindRequest,
+    _auth: str = Depends(require_admin_json_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Auto-register or refresh the active CitiLap Desk Zalo connection without manual /connections clicks."""
+    from app.connectors.zalo_mcp import _ensure_zalo_sale_account
+
+    uin = payload.uin.strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,23}", uin):
+        raise HTTPException(status_code=422, detail="Zalo UIN không hợp lệ.")
+    label = (payload.display_name or uin).strip()[:100] or uin
+    ver_meta = ctdozlite._status_version_meta({"version": payload.version.strip() or "0.2.0-beta"})
+
+    row = (
+        db.query(ExternalConnection)
+        .filter(
+            ExternalConnection.connector_type.in_(("zalo_ctdozlite", "zalo_personal")),
+            ExternalConnection.external_id == uin,
+        )
+        .with_for_update()
+        .one_or_none()
+    )
+    if row is not None and row.connector_type == "zalo_personal" and row.enabled:
+        raise HTTPException(status_code=409, detail="Tắt kết nối Zalo cũ trước khi tự động chuyển sang CitiLap Desk.")
+
+    acc: Account | None = None
+    if row is None:
+        acc = _ensure_zalo_sale_account(db, own_id=uin, label=label)
+        row = ExternalConnection(
+            id=f"conn_ctdo_{uin}",
+            connector_type="zalo_ctdozlite",
+            label=label,
+            account_id=acc.id,
+            external_id=uin,
+            perm_level="full",
+            enabled=True,
+            status="CONNECTED",
+            created_at=utcnow(),
+            updated_at=utcnow(),
+        )
+        db.add(row)
+        db.flush()
+    else:
+        acc = db.get(Account, row.account_id) if row.account_id else None
+        if acc is None:
+            acc = _ensure_zalo_sale_account(db, own_id=uin, label=label)
+        row.account_id = acc.id
+        if payload.display_name.strip():
+            row.label = label
+        row.connector_type = "zalo_ctdozlite"
+        row.perm_level = "full"
+        row.enabled = True
+        row.status = "CONNECTED"
+        row.home_dir = None
+
+    meta = ctdozlite._safe_meta_dict(row.meta_json)
+    row.meta_json = json.dumps({**meta, "api_port": payload.api_port, **ver_meta}, ensure_ascii=False)
+    row.updated_at = utcnow()
+    if acc is not None and acc.status == AccountStatus.PAUSED.value and not acc.stop_flag:
+        acc.status = AccountStatus.ACTIVE.value
+    consolidated = ctdozlite.consolidate_orphan_zalo_threads(db, row)
+    db.commit()
+    publish_inbox_event(source="desk_zalo_autobind", imported=consolidated)
+    return {
+        "ok": True,
+        "connection_id": row.id,
+        "account_id": row.account_id,
+        "perm_level": row.perm_level,
+        "consolidated_threads": consolidated,
+    }
+
+
+@router.post("/threads/{conversation_id}/resolve-uncertain")
+def desk_resolve_uncertain_task_endpoint(
+    conversation_id: str,
+    payload: DeskResolveUncertainRequest,
+    _auth: str = Depends(require_admin_json_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Audited in-Desk resolution of a stuck UNCERTAIN / QUARANTINED_RESTORE / stale task on a conversation."""
+    conv = db.get(Conversation, conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    task_id = payload.task_id.strip()
+    task = db.get(Task, task_id)
+    if task is None or task.conversation_id != conv.id:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ cần mở khóa trong hội thoại này.")
+    if task.status != payload.expected_status:
+        raise HTTPException(status_code=409, detail=f"Trạng thái tác vụ đã đổi sang {task.status}. Hãy bấm Làm mới.")
+
+    cur_gen = int(task.lease_generation or 0)
+    changed = db.scalar(
+        update(Task)
+        .where(
+            Task.id == task_id,
+            Task.conversation_id == conv.id,
+            Task.status == payload.expected_status,
+            Task.lease_generation == cur_gen,
+        )
+        .values(status=payload.resolution, completed_at=utcnow(), error_message=None)
+        .returning(Task.id)
+    )
+    if not changed:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Tác vụ vừa thay đổi trạng thái. Hãy tải lại hội thoại.")
+
+    delivery = {
+        TaskStatus.SUCCEEDED.value: "sent",
+        TaskStatus.FAILED.value: "failed",
+        TaskStatus.CANCELLED_STALE.value: "cancelled",
+    }[payload.resolution]
+    dispatches = db.scalars(
+        select(OutboundDispatch).where(OutboundDispatch.task_id == task_id).with_for_update()
+    ).all()
+    if delivery == "sent" and task.type == TaskType.MESSENGER_SEND.value:
+        if len(dispatches) != 1 or dispatches[0].account_id != task.account_id:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Không xác định được bản ghi gửi của tài khoản.")
+        receipt = payload.external_msg_id.strip()
+        saved = (dispatches[0].external_msg_id or "").strip()
+        if saved and receipt and saved != receipt:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Mã tin nhắn không khớp bản ghi đã lưu.")
+        receipt = saved or receipt
+        if receipt.lower() in ("", "none", "null", "undefined") or any(ch.isspace() for ch in receipt):
+            db.rollback()
+            raise HTTPException(status_code=422, detail="Cần mã tin nhắn gốc nếu xác nhận là đã gửi thành công.")
+        dispatches[0].external_msg_id = receipt
+
+    for disp in dispatches:
+        if disp.delivery_status not in ("queued", "sending", "uncertain", delivery):
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Kết quả khác với xác nhận đã lưu trên kênh gốc.")
+        disp.delivery_status = delivery
+
+    db.add(
+        AuditLog(
+            actor=f"desk_ui:{(payload.actor_name or 'Sale').strip()[:40]}",
+            action="RESOLVE_UNCERTAIN",
+            account_id=task.account_id,
+            task_id=task_id,
+            result=payload.resolution,
+            details_json=json.dumps(
+                {
+                    "conversation_id": conv.id,
+                    "previous_status": payload.expected_status,
+                    "generation": cur_gen,
+                },
+                ensure_ascii=False,
+            ),
+        )
+    )
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Không thể lưu biên nhận đối soát.") from exc
+
+    publish_inbox_event(conv_id=conv.id, source="desk_resolve_uncertain", imported=0)
+    unresolved, previous, reason, unresolved_task, unresolved_count = _desk_send_state(db, conv)
+    return {
+        "ok": True,
+        "conversation_id": conv.id,
+        "resolved_task_id": task_id,
+        "resolution": payload.resolution,
+        "has_unresolved_send": unresolved,
+        "previous_send_uncertain": previous,
+        "send_block_reason": reason,
+        "unresolved_send_count": unresolved_count,
+        "unresolved_send_task": unresolved_task,
+    }
+
+
 @router.post("/zalo/events")
 def desk_zalo_push_events_endpoint(
     payload: DeskZaloPushRequest,
@@ -1373,6 +1633,157 @@ def desk_zalo_push_events_endpoint(
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=str(res.get("error") or "ZALO_PUSH_INGEST_FAILED"))
     return res
+
+
+@router.post("/zalo/ensure-thread")
+def desk_zalo_ensure_thread_endpoint(
+    payload: DeskZaloEnsureThreadRequest,
+    _auth: str = Depends(require_admin_json_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Ensure a canonical Zalo ctdozlite Conversation exists, import history, and return full DeskThread."""
+    from app.api.templating import HANDOFF_STATE_LABELS
+
+    uin = payload.uin.strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,23}", uin):
+        raise HTTPException(status_code=422, detail="Zalo UIN không hợp lệ.")
+    tid = payload.thread_id.strip()
+    if not ctdozlite._is_valid_native_thread_id(tid, is_group=payload.is_group):
+        raise HTTPException(status_code=422, detail="Mã hội thoại Zalo không hợp lệ.")
+
+    matches = db.query(ExternalConnection).filter_by(
+        connector_type="zalo_ctdozlite", external_id=uin, enabled=True,
+    ).limit(2).all()
+    if not matches:
+        raise HTTPException(404, "Không tìm thấy kết nối ctdozlite đang bật cho tài khoản này.")
+    if len(matches) != 1 or not matches[0].account_id:
+        raise HTTPException(409, "Chưa xác định duy nhất tài khoản nhận tin Zalo.")
+    conn = matches[0]
+
+    raw_messages = [m.model_dump(exclude_none=True) for m in payload.messages] if payload.messages else None
+    try:
+        conv, imported = ctdozlite.ensure_thread_conversation(
+            db,
+            conn,
+            thread_id=tid,
+            thread_name=payload.thread_name,
+            is_group=payload.is_group,
+            messages=raw_messages,
+        )
+    except ctdozlite.NativeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    db.commit()
+    db.refresh(conv)
+
+    stop_all_now = is_stop_all_enabled(db)
+    acc = db.get(Account, conv.account_id)
+    connections = db.query(ExternalConnection).all()
+    (
+        contexts,
+        inbox_states_map,
+        sla_map,
+        tags_by_conv,
+        yield_map,
+        last_msg_by_conv,
+        msg_count_by_conv,
+        ai_activity_map,
+        _matched_snippets,
+    ) = load_thread_window_context(db, [conv.id])
+    context = contexts.get(conv.id) or db.get(ConversationContext, conv.id)
+    contract = _thread_contract(conv, acc, context, connections, stop_all_now)
+    unresolved, previous, _reason, unresolved_task, unresolved_count = _desk_send_state(db, conv)
+
+    last_m = last_msg_by_conv.get(conv.id)
+    last_m_dt = normalize_utc_datetime(last_m.created_at) if last_m else None
+    ist = inbox_states_map.get(conv.id) or {}
+    ch_short, is_pancake = _channel_short_label(conv)
+    hmeta = HANDOFF_STATE_LABELS.get(conv.handoff_state, {"label": conv.handoff_state, "badge": "neutral"})
+    who_info = compute_conversation_who_state(
+        conv,
+        account=acc,
+        is_unread=bool(ist.get("is_unread")),
+        ai_draft_text=str(ist.get("ai_draft_text") or ""),
+        stop_all=stop_all_now,
+        yield_until=yield_map.get(conv.id),
+    )
+    conv_tags = tags_by_conv.get(conv.id, [])
+    thread_row: dict[str, Any] = {
+        "id": conv.id,
+        "customer_name": conv.customer_name or conv.external_thread_id,
+        "external_thread_id": conv.external_thread_id,
+        "channel_type": conv.channel_type,
+        "channel_short": ch_short,
+        "is_pancake": is_pancake,
+        **contract,
+        "has_unresolved_send": unresolved,
+        "previous_send_uncertain": previous,
+        "unresolved_send_task": (
+            {
+                "task_id": unresolved_task["task_id"],
+                "status": unresolved_task["status"],
+                "origin": unresolved_task["origin"],
+                "created_at": unresolved_task["created_at"],
+                "created_at_vn": unresolved_task["created_at_vn"],
+                "error_message": unresolved_task["error_message"],
+                "has_provider_receipt": unresolved_task["has_provider_receipt"],
+            }
+            if unresolved_task is not None
+            else None
+        ),
+        "unresolved_send_count": unresolved_count,
+        "unread_version": ist.get("unread_version"),
+        "last_message_id": last_m.id if last_m else "",
+        "account_id": conv.account_id,
+        "account_name": (acc.name if acc and acc.name else conv.account_id),
+        "handoff_state": conv.handoff_state,
+        "handoff_label": hmeta["label"],
+        "lead_outcome": conv.lead_outcome or "",
+        "order_code": conv.order_code or "",
+        "last_message_text": (last_m.content_text or "").strip() if last_m else "",
+        "last_sender_origin": last_m.sender_origin if last_m else "",
+        "last_message_at": format_inbox_vn_timestamp(last_m.created_at) if last_m else "",
+        "last_message_iso": format_utc_iso_timestamp(last_m.created_at) if last_m else None,
+        "last_message_ts_ms": int(last_m_dt.timestamp() * 1000) if last_m_dt is not None else 0,
+        "messages_count": msg_count_by_conv.get(conv.id, 0),
+        "is_unread": bool(ist.get("is_unread")),
+        "unread_count": int(ist.get("unread_count") or 0),
+        "ai_draft_text": str(ist.get("ai_draft_text") or ""),
+        "ai_activity": ai_activity_map.get(conv.id),
+        "sla": sla_map.get(conv.id),
+        "tags": conv_tags,
+        **who_info,
+    }
+
+    msgs, msg_delivery_map, _page = fetch_message_history(
+        db, conv, limit=60, before=None, after=None, overlap=0,
+        account=acc, stop_all=stop_all_now,
+    )
+    meta_by_msg = message_content_map(db, [m.id for m in msgs])
+    notes = (
+        db.query(ConversationInternalNote)
+        .filter(ConversationInternalNote.conversation_id == conv.id)
+        .order_by(ConversationInternalNote.created_at.desc())
+        .limit(30)
+        .all()
+    )
+    return {
+        "ok": True,
+        "conversation_id": conv.id,
+        "imported_messages": imported,
+        "thread": thread_row,
+        "messages": _format_desk_messages(msgs, meta_by_msg, msg_delivery_map, contract),
+        "tags": conv_tags,
+        "notes": [
+            {
+                "id": n.id,
+                "author": n.author,
+                "note_text": n.note_text,
+                "created_at_vn": format_inbox_vn_timestamp(n.created_at),
+                "created_at_iso": format_utc_iso_timestamp(n.created_at),
+            }
+            for n in notes
+        ],
+    }
 
 
 @router.get("/stream")

@@ -220,7 +220,7 @@ def test_effective_writable_fail_closed_gates(db_session: Session) -> None:
 
     by_id = {c["id"]: c for c in desk_health(db_session, now=now)["connections"]}
     assert by_id["c_ok"]["effective_writable"] is True
-    assert by_id["c_ro"]["effective_writable"] is False
+    assert by_id["c_ro"]["effective_writable"] is True
     assert by_id["c_disabled"]["effective_writable"] is False
     assert by_id["c_disabled"]["state"] == "DISABLED"
     assert by_id["c_needs_auth"]["effective_writable"] is False

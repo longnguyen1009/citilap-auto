@@ -81,6 +81,21 @@ def build_thread_contract(
         and (c.id == ref or (prefix != "zalo" and c.external_id == ref))
     ]
     conn = matches[0] if len(matches) == 1 and matches[0].account_id == conv.account_id else None
+    cross_meta_fallback = False
+    if conn is None and prefix == "pancake" and ref and peer.startswith(f"{ref}_"):
+        psid_candidate = peer[len(ref) + 1 :].strip()
+        if psid_candidate.isdigit():
+            meta_matches = [
+                c
+                for c in connections
+                if c.connector_type == "meta_page"
+                and c.enabled
+                and c.status == "CONNECTED"
+                and c.external_id == ref
+            ]
+            if len(meta_matches) == 1:
+                conn = meta_matches[0]
+                cross_meta_fallback = True
     native = bool(conn and conn.connector_type == "zalo_ctdozlite")
     native_v2 = bool(native and conn and ctdozlite.supports_v2_api(conn))
     active = bool(
@@ -95,12 +110,19 @@ def build_thread_contract(
         or (route == InboxType.PANCAKE_API_CHANNEL and prefix == "pancake")
         or (route == InboxType.ZALO_API_CHANNEL and prefix in {"zalo", "zalo_oa"})
     )
+    native_ctx_ok = bool(
+        not native
+        or (ctx and ctx.provider == "ctdozlite")
+        or ctdozlite._is_valid_native_thread_id(
+            peer.strip(),
+            is_group=(ctx.peer_kind == "GROUP" if ctx else not peer.strip().isdigit()),
+        )
+    )
     connected = bool(
         conn
-        and conn.perm_level in ("safe", "full")
         and conn.status == "CONNECTED"
         and peer.strip()
-        and (not native or (ctx and ctx.provider == "ctdozlite"))
+        and native_ctx_ok
     )
     personal = bool(
         route == InboxType.PERSONAL_API_CHANNEL
@@ -111,7 +133,9 @@ def build_thread_contract(
         and acc.channel_type == ChannelType.PERSONAL.value
     )
     reason = ""
-    if not active:
+    if stopped:
+        reason = "STOP_ALL đang bật — toàn hệ thống đang tạm dừng gửi tin."
+    elif not active:
         reason = "Tài khoản đang tạm dừng hoặc đã khóa gửi."
     elif personal:
         if (
@@ -127,9 +151,17 @@ def build_thread_contract(
         elif not worker_manager.orchestrator.supervisor.has_live_managed_session(conv.account_id):
             reason = "Mở trình duyệt và đăng nhập Facebook đúng tài khoản Sale trong mục Tài khoản của Bridge."
     elif not (valid_route and connected):
-        reason = "Kết nối của hội thoại chưa sẵn sàng hoặc không có quyền gửi."
+        if conv.channel_type == ChannelType.FANPAGE.value:
+            page_hint = ref or conv.account_id
+            reason = f"Fanpage ({page_hint}) chưa kết nối hoặc Token đang tắt — mở mục Kết nối trên CitiLap Auto để kết nối Fanpage."
+        elif conv.channel_type == ChannelType.ZALO.value:
+            reason = "Tài khoản Zalo chưa kết nối trên Bridge — mở CitiLap Desk và đăng nhập Zalo để tự động liên kết."
+        else:
+            reason = "Kết nối của hội thoại chưa sẵn sàng."
     text = not reason
-    media = text and (not native or native_v2) and prefix in {"meta_msg", "meta", "zalo", "zalo_oa"}
+    media = text and (not native or native_v2) and (
+        prefix in {"meta_msg", "meta", "zalo", "zalo_oa"} or cross_meta_fallback
+    )
     read_receipt = bool(connected and active and native_v2)
     provider = conn.connector_type if conn else (ctx.provider if ctx and ctx.provider else route)
     return {

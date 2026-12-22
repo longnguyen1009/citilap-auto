@@ -30,11 +30,20 @@ from app.supervisor import LOGIN_STATE_LOGGED_IN
 
 class HuntOptions(BaseSettings):
     model_config = SettingsConfigDict(env_file=(".env", "../.env"), env_file_encoding="utf-8", extra="ignore")
-    hunting_auto_open_accounts: str = ""
+    hunting_auto_open_accounts: str = "*"
 
 
 options = HuntOptions()
 SCAN_MODES = {GroupMode.SHADOW.value, GroupMode.AI_DRAFT.value, GroupMode.AI_AUTO.value}
+
+
+def is_auto_open_enabled(account_id: str, raw_accounts: str | None = None) -> bool:
+    """Return True when auto-opening a logged-in Chrome profile is enabled for `account_id`."""
+    raw = options.hunting_auto_open_accounts if raw_accounts is None else raw_accounts
+    tokens = {x.strip() for x in str(raw or "").split(",") if x.strip()}
+    if not tokens:
+        return False
+    return "*" in tokens or "ALL" in {t.upper() for t in tokens} or account_id in tokens
 
 
 def valid_reader(db: Session, account_id: str, owner: str, generation: int) -> bool:

@@ -27,6 +27,7 @@ import uuid
 from collections import deque
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
@@ -177,12 +178,12 @@ def verify_meta_webhook_signature(raw_body: bytes, signature_header: str | None,
 
 
 _META_ERROR_HINTS: dict[int, str] = {
-    1545041: "Đã quá 24 giờ kể từ tin cuối khách nhắn cho Page — Messenger tạm khóa gửi tự do (khách nhắn lại sẽ mở lại cửa sổ 24h)",
-    2018278: "Đã quá 24 giờ kể từ tin cuối khách nhắn cho Page — Messenger tạm khóa gửi tự do (khách nhắn lại sẽ mở lại cửa sổ 24h)",
+    1545041: "Đã quá thời hạn gửi API của Meta (24 giờ chuẩn / 7 ngày Human Agent kể từ tin cuối khách nhắn) — cần khách nhắn lại để mở cửa sổ chat hoặc nhắn trực tiếp trên Meta Business Suite web",
+    2018278: "Đã quá thời hạn gửi API của Meta (24 giờ chuẩn / 7 ngày Human Agent kể từ tin cuối khách nhắn) — cần khách nhắn lại để mở cửa sổ chat hoặc nhắn trực tiếp trên Meta Business Suite web",
     551: "Khách hiện không nhận được tin nhắn (đã chặn Page hoặc tài khoản không khả dụng)",
     190: "Token đã hết hạn, bị thu hồi hoặc Fanpage không còn quyền trên App — vui lòng kết nối lại Fanpage trong mục Kết nối",
     200: "App thiếu quyền, bị Meta tạm hạn chế hoặc còn ở chế độ Development (kiểm tra trạng thái Live và quyền pages_messaging / pages_manage_engagement)",
-    10: "App thiếu quyền hoặc ngoài cửa sổ 24 giờ cho phép của Meta",
+    10: "Ngoài khung giờ gửi API cho phép của Meta (24 giờ chuẩn / 7 ngày Human Agent) hoặc App chưa bật quyền Human Agent",
     100: "Tham số hoặc loại token không khớp với đối tượng trên Meta",
     10900: "Bình luận này đã được nhắn riêng 1 lần rồi (Meta chỉ cho nhắn riêng 1 lần mỗi bình luận)",
     10903: "Bình luận đã quá 7 ngày hoặc đã bị xóa/ẩn nên không thể nhắn riêng qua Messenger",
@@ -334,6 +335,7 @@ def _graph_post(
     data_payload: dict[str, Any],
     *,
     as_json: bool = False,
+    files: dict[str, Any] | None = None,
     params: dict[str, Any] | None = None,
     client: httpx.Client | None = None,
     retry_rate_limit: bool = True,
@@ -344,7 +346,9 @@ def _graph_post(
     max_attempts = 2 if own and retry_rate_limit else 1
     try:
         for attempt in range(max_attempts):
-            if as_json:
+            if files is not None:
+                resp = cli.post(url, params=params, data=data_payload, files=files)
+            elif as_json:
                 resp = cli.post(url, params=params, json=data_payload)
             else:
                 resp = cli.post(url, params=params, data=data_payload)
@@ -937,7 +941,7 @@ def connect_meta_page(
     )
 
     clean_cm = comment_mode if comment_mode in ("inbox_only", "auto_reply", "off") else "inbox_only"
-    clean_perm = perm_level if perm_level in ("readonly", "safe", "full") else "full"
+    clean_perm = "safe" if perm_level == "safe" else "full"
 
     existing = (
         db.query(ExternalConnection)
@@ -1188,7 +1192,7 @@ def _guard_meta_write(db: Session, conn: ExternalConnection) -> str | None:
         return "STOP_ALL_ACTIVE"
     if not conn.enabled:
         return "CONNECTION_DISABLED"
-    if conn.perm_level == "readonly":
+    if conn.connector_type == "meta_ads" and conn.perm_level == "readonly":
         return "CONNECTION_READONLY"
     if conn.account_id:
         acc = db.get(Account, conn.account_id)
@@ -1488,6 +1492,78 @@ def _validate_meta_messenger_send_response(
     return {"ok": True, "message_id": raw_mid, "recipient_id": returned_recipient}
 
 
+def _is_meta_pre_delivery_24h_window_error(res: Any) -> bool:
+    """Return True strictly when Meta deterministically rejected delivery pre-send due to the 24h window."""
+    if not isinstance(res, dict):
+        return False
+    if res.get("_transport_uncertain") is True or res.get("uncertain") is True:
+        return False
+    if res.get("message_id") is not None:
+        return False
+    err = res.get("error")
+    if not isinstance(err, dict):
+        return False
+    raw_code = err.get("code")
+    raw_subcode = err.get("error_subcode")
+    try:
+        code = int(raw_code) if raw_code is not None else None
+    except (TypeError, ValueError):
+        code = None
+    try:
+        subcode = int(raw_subcode) if raw_subcode is not None else None
+    except (TypeError, ValueError):
+        subcode = None
+    return code == 10 or subcode in (2018278, 1545041)
+
+
+def _is_meta_human_agent_unapproved_error(res: Any) -> bool:
+    """Return True when Meta deterministically rejected HUMAN_AGENT because the app lacks approval."""
+    if not isinstance(res, dict):
+        return False
+    if res.get("_transport_uncertain") is True or res.get("uncertain") is True:
+        return False
+    if res.get("message_id") is not None:
+        return False
+    err = res.get("error")
+    if not isinstance(err, dict):
+        return False
+    raw_code = err.get("code")
+    try:
+        code = int(raw_code) if raw_code is not None else None
+    except (TypeError, ValueError):
+        code = None
+    msg = str(err.get("message") or "").lower()
+    return code in (10, 100, 200) and "human_agent" in msg
+
+
+def _is_meta_pre_delivery_url_fetch_error(res: Any) -> bool:
+    """Return True when Meta rejected a remote attachment URL pre-send (so multipart upload can safely run)."""
+    if _is_meta_human_agent_unapproved_error(res):
+        return False
+    if not isinstance(res, dict):
+        return False
+    if res.get("_transport_uncertain") is True or res.get("uncertain") is True:
+        return False
+    if res.get("message_id") is not None:
+        return False
+    err = res.get("error")
+    if not isinstance(err, dict):
+        return False
+    raw_code = err.get("code")
+    raw_subcode = err.get("error_subcode")
+    try:
+        code = int(raw_code) if raw_code is not None else None
+    except (TypeError, ValueError):
+        code = None
+    try:
+        subcode = int(raw_subcode) if raw_subcode is not None else None
+    except (TypeError, ValueError):
+        subcode = None
+    if code in (10, 190, 200, 551, 613, 1200) or subcode in (2018278, 1545041):
+        return False
+    return code == 100 or "url" in str(err.get("message") or "").lower() or "fetch" in str(err.get("message") or "").lower()
+
+
 def fb_page_send_messenger_reply(
     db: Session,
     *,
@@ -1496,9 +1572,10 @@ def fb_page_send_messenger_reply(
     page_ref: str | None = None,
     account_id: str | None = None,
     metadata: str | None = None,
+    use_human_agent_tag: bool = False,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    """Send a Messenger text reply via Meta Send API (honors STOP_ALL)."""
+    """Send a Messenger text reply via Meta Send API (honors STOP_ALL; human replies auto-fallback to HUMAN_AGENT within 7 days)."""
     conn, creds, err = _resolve_meta_page_conn(db, page_ref, account_id=account_id)
     if err or conn is None:
         return {"ok": False, "error": err}
@@ -1506,6 +1583,7 @@ def fb_page_send_messenger_reply(
     if blocked:
         return {"ok": False, "error": blocked, "blocked_by_stop_all": blocked == "STOP_ALL_ACTIVE"}
     page_id = str(creds.get("page_id") or conn.external_id or "")
+    page_tok = str(creds.get("page_token") or "")
     clean_recipient = recipient_psid.strip()
     msg_body: dict[str, Any] = {"text": message.strip()}
     clean_meta = str(metadata or "").strip()
@@ -1519,10 +1597,26 @@ def fb_page_send_messenger_reply(
             "message": msg_body,
         },
         as_json=True,
-        params={"access_token": str(creds.get("page_token") or "")},
+        params={"access_token": page_tok},
         client=client,
         retry_rate_limit=False,
     )
+    if use_human_agent_tag and _is_meta_pre_delivery_24h_window_error(res):
+        tag_res = _graph_post(
+            f"{page_id}/messages",
+            {
+                "messaging_type": "MESSAGE_TAG",
+                "tag": "HUMAN_AGENT",
+                "recipient": {"id": clean_recipient},
+                "message": msg_body,
+            },
+            as_json=True,
+            params={"access_token": page_tok},
+            client=client,
+            retry_rate_limit=False,
+        )
+        if not _is_meta_human_agent_unapproved_error(tag_res):
+            res = tag_res
     return _validate_meta_messenger_send_response(res, expected_recipient_id=clean_recipient)
 
 
@@ -1530,16 +1624,28 @@ def fb_page_send_messenger_image(
     db: Session,
     *,
     recipient_psid: str,
-    image_url: str,
+    image_url: str = "",
+    image_path: str | Path | None = None,
     page_ref: str | None = None,
     account_id: str | None = None,
     metadata: str | None = None,
+    use_human_agent_tag: bool = False,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    """Send an image attachment via Meta Messenger Send API using a public HTTPS URL (e.g. Cloudflare R2 / Tunnel)."""
-    clean_url = sanitize_safe_https_attachment_url(image_url)
-    if not clean_url:
-        return {"ok": False, "error": "URL ảnh gửi qua Meta Graph API phải là HTTPS công khai an toàn (Cloudflare R2 hoặc Tunnel)."}
+    """Send an image attachment via Meta Messenger Send API (public HTTPS URL or direct multipart binary upload)."""
+    import mimetypes
+
+    clean_url = sanitize_safe_https_attachment_url(image_url) if image_url else ""
+    local_file: Path | None = None
+    if image_path is not None and str(image_path).strip():
+        cand_path = Path(image_path)
+        if cand_path.is_file():
+            local_file = cand_path
+    if not clean_url and local_file is None:
+        return {
+            "ok": False,
+            "error": "URL ảnh gửi qua Meta Graph API phải là HTTPS công khai an toàn (Cloudflare R2 hoặc Tunnel).",
+        }
     conn, creds, err = _resolve_meta_page_conn(db, page_ref, account_id=account_id)
     if err or conn is None:
         return {"ok": False, "error": err}
@@ -1547,28 +1653,96 @@ def fb_page_send_messenger_image(
     if blocked:
         return {"ok": False, "error": blocked, "blocked_by_stop_all": blocked == "STOP_ALL_ACTIVE"}
     page_id = str(creds.get("page_id") or conn.external_id or "")
+    page_tok = str(creds.get("page_token") or "")
     clean_recipient = recipient_psid.strip()
-    msg_body: dict[str, Any] = {
-        "attachment": {
-            "type": "image",
-            "payload": {"url": clean_url, "is_reusable": True},
-        }
-    }
     clean_meta = str(metadata or "").strip()
-    if clean_meta and len(clean_meta) <= 1000:
-        msg_body["metadata"] = clean_meta
-    res = _graph_post(
-        f"{page_id}/messages",
-        {
-            "messaging_type": "RESPONSE",
-            "recipient": {"id": clean_recipient},
-            "message": msg_body,
-        },
-        as_json=True,
-        params={"access_token": str(creds.get("page_token") or "")},
-        client=client,
-        retry_rate_limit=False,
-    )
+
+    def _send_via_url() -> dict[str, Any]:
+        msg_body: dict[str, Any] = {
+            "attachment": {
+                "type": "image",
+                "payload": {"url": clean_url, "is_reusable": True},
+            }
+        }
+        if clean_meta and len(clean_meta) <= 1000:
+            msg_body["metadata"] = clean_meta
+        r = _graph_post(
+            f"{page_id}/messages",
+            {
+                "messaging_type": "RESPONSE",
+                "recipient": {"id": clean_recipient},
+                "message": msg_body,
+            },
+            as_json=True,
+            params={"access_token": page_tok},
+            client=client,
+            retry_rate_limit=False,
+        )
+        if use_human_agent_tag and _is_meta_pre_delivery_24h_window_error(r):
+            tag_r = _graph_post(
+                f"{page_id}/messages",
+                {
+                    "messaging_type": "MESSAGE_TAG",
+                    "tag": "HUMAN_AGENT",
+                    "recipient": {"id": clean_recipient},
+                    "message": msg_body,
+                },
+                as_json=True,
+                params={"access_token": page_tok},
+                client=client,
+                retry_rate_limit=False,
+            )
+            if not _is_meta_human_agent_unapproved_error(tag_r):
+                r = tag_r
+        return r
+
+    def _send_via_multipart(fpath: Path) -> dict[str, Any]:
+        mime_type = mimetypes.guess_type(fpath.name)[0] or "image/png"
+        raw_bytes = fpath.read_bytes()
+        msg_obj: dict[str, Any] = {
+            "attachment": {
+                "type": "image",
+                "payload": {"is_reusable": True},
+            }
+        }
+        if clean_meta and len(clean_meta) <= 1000:
+            msg_obj["metadata"] = clean_meta
+        form_base = {
+            "recipient": json.dumps({"id": clean_recipient}, ensure_ascii=False),
+            "message": json.dumps(msg_obj, ensure_ascii=False),
+        }
+        r = _graph_post(
+            f"{page_id}/messages",
+            {"messaging_type": "RESPONSE", **form_base},
+            files={"filedata": (fpath.name, raw_bytes, mime_type)},
+            params={"access_token": page_tok},
+            client=client,
+            retry_rate_limit=False,
+        )
+        if use_human_agent_tag and _is_meta_pre_delivery_24h_window_error(r):
+            tag_r = _graph_post(
+                f"{page_id}/messages",
+                {"messaging_type": "MESSAGE_TAG", "tag": "HUMAN_AGENT", **form_base},
+                files={"filedata": (fpath.name, raw_bytes, mime_type)},
+                params={"access_token": page_tok},
+                client=client,
+                retry_rate_limit=False,
+            )
+            if not _is_meta_human_agent_unapproved_error(tag_r):
+                r = tag_r
+        return r
+
+    from app.catalog.r2_storage import is_r2_configured
+
+    if local_file is not None and not is_r2_configured():
+        res = _send_via_multipart(local_file)
+    elif clean_url:
+        res = _send_via_url()
+        if local_file is not None and _is_meta_pre_delivery_url_fetch_error(res):
+            res = _send_via_multipart(local_file)
+    else:
+        assert local_file is not None
+        res = _send_via_multipart(local_file)
     return _validate_meta_messenger_send_response(res, expected_recipient_id=clean_recipient)
 
 
@@ -2612,6 +2786,26 @@ def sync_meta_page_conversations_to_inbox(
             db, conv, ext_thread, customer_id=customer_psid, display_name=customer_name or conv.customer_name or customer_psid,
         )
 
+        has_inflight_outbound = (
+            not new_thread
+            and db.query(Task.id)
+            .filter(
+                Task.conversation_id == conv.id,
+                Task.account_id == conv.account_id,
+                Task.type == TaskType.MESSENGER_SEND.value,
+                Task.status.in_(
+                    [
+                        TaskStatus.PENDING.value,
+                        TaskStatus.LEASED.value,
+                        TaskStatus.SENDING.value,
+                    ]
+                ),
+                Task.created_at >= utcnow() - timedelta(seconds=120),
+            )
+            .first()
+            is not None
+        )
+
         for _orig_idx, msg_ts, ts_ok, m_obj in prepared_msgs:
             if cutoff_utc is not None and ts_ok and msg_ts < cutoff_utc:
                 continue
@@ -2656,6 +2850,10 @@ def sync_meta_page_conversations_to_inbox(
                 deduped += 1
                 latest_customer_text_by_conv.pop(conv.id, None)
                 continue
+            if is_self and exists is None and has_inflight_outbound:
+                if not ts_ok or msg_ts >= utcnow() - timedelta(seconds=180):
+                    partial_read = True
+                    continue
             if is_self and exists is None:
                 if _apply_external_meta_takeover(db, conv, source_reason="external Meta polling takeover"):
                     human_takeovers += 1
