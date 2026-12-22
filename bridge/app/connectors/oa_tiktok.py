@@ -834,6 +834,7 @@ def ingest_tiktok_webhook_payload(db: Session, payload: dict[str, Any]) -> dict[
     """Ingest TikTok Business Messaging webhook event into CitiLap Inbox."""
     from app.autosale.closing_suite import capture_customer_phones_from_text
     from app.autosale.inbox_pro import mark_conversation_unread
+    from app.core.message_semantics import classify_message_content, upsert_message_content
 
     content_obj = payload.get("content")
     if isinstance(content_obj, str):
@@ -844,31 +845,34 @@ def ingest_tiktok_webhook_payload(db: Session, payload: dict[str, Any]) -> dict[
     if not isinstance(content_obj, dict):
         content_obj = payload
 
-    sender_id = str(content_obj.get("from_user_id") or payload.get("user_openid") or content_obj.get("sender_id") or "").strip()
+    sender_id = str(content_obj.get("from_user_id") or content_obj.get("sender_id") or payload.get("user_openid") or "").strip()
     conv_key = str(content_obj.get("conversation_id") or sender_id).strip()
     text = str(content_obj.get("text") or content_obj.get("body") or payload.get("text") or "").strip()
-    mid = str(content_obj.get("message_id") or payload.get("event_id") or f"tt_{uuid.uuid4().hex[:10]}")[:128]
-    if not conv_key or not text:
+    mid = str(content_obj.get("message_id") or payload.get("event_id") or "").strip()
+    if not conv_key or not text or not mid or len(mid) > 128:
         return {"ok": True, "ingested": 0, "skipped": "empty_tiktok_payload"}
 
-    conn = (
-        db.query(ExternalConnection)
-        .filter(ExternalConnection.connector_type == "tiktok_business")
-        .order_by(ExternalConnection.created_at.asc())
-        .first()
-    )
-    acc_id = conn.account_id if conn and conn.account_id else _ensure_channel_account(
-        db,
-        acc_id="acc_tiktok_default",
-        name="TikTok Business CitiLap",
-        channel_type=ChannelType.TIKTOK.value,
-    ).id
+    conn = _tiktok_connection(db, payload, content_obj)
+    if conn is None:
+        return {"ok": True, "ingested": 0, "skipped": "ambiguous_or_unmapped_tiktok_account"}
+    acc_id = str(conn.account_id or "").strip()
+    acc = db.get(Account, acc_id) if acc_id else None
+    if acc is None or acc.channel_type != ChannelType.TIKTOK.value:
+        return {"ok": True, "ingested": 0, "skipped": "tiktok_account_not_configured"}
 
-    ext_thread = f"tiktok:{conn.external_id if conn else 'biz'}:{conv_key}"
+    ext_thread = f"tiktok:{conn.external_id}:{conv_key}"
+    if len(ext_thread) > 128:
+        return {"ok": True, "ingested": 0, "skipped": "invalid_tiktok_thread"}
+    existing = db.query(Message).filter_by(
+        channel_type=ChannelType.TIKTOK.value, account_id=acc_id, external_msg_id=mid,
+    ).first()
+    if existing is not None:
+        return {"ok": True, "ingested": 0, "duplicate": True, "conversation_id": existing.conversation_id}
     conv = (
         db.query(Conversation)
         .filter(
             Conversation.channel_type == ChannelType.TIKTOK.value,
+            Conversation.account_id == acc_id,
             Conversation.external_thread_id == ext_thread,
         )
         .first()
@@ -891,29 +895,33 @@ def ingest_tiktok_webhook_payload(db: Session, payload: dict[str, Any]) -> dict[
         db.add(conv)
         db.flush()
 
-    exists = (
-        db.query(Message)
-        .filter(
-            Message.channel_type == ChannelType.TIKTOK.value,
-            Message.account_id == acc_id,
-            Message.external_msg_id == mid,
-        )
-        .first()
+    stored_message = Message(
+        id=f"msg_tt_{uuid.uuid4().hex[:10]}",
+        conversation_id=conv.id,
+        channel_type=ChannelType.TIKTOK.value,
+        account_id=acc_id,
+        external_msg_id=mid,
+        sender_origin=SenderOrigin.CUSTOMER.value,
+        content_text=text,
+        created_at=now,
     )
-    if exists is not None:
-        return {"ok": True, "ingested": 0, "duplicate": True, "conversation_id": conv.id}
-
-    db.add(
-        Message(
-            id=f"msg_tt_{uuid.uuid4().hex[:10]}",
-            conversation_id=conv.id,
-            channel_type=ChannelType.TIKTOK.value,
-            account_id=acc_id,
-            external_msg_id=mid,
-            sender_origin=SenderOrigin.CUSTOMER.value,
-            content_text=text,
-            created_at=now,
-        )
+    db.add(stored_message)
+    classification = classify_message_content(content_obj, text)
+    classification.update(
+        {
+            "source_provider": "tiktok_business",
+            "connection_id": conn.id,
+            "external_thread_id": ext_thread,
+            "remote_message_id": mid,
+            "is_historical": False,
+        }
+    )
+    upsert_message_content(
+        db,
+        message_id=stored_message.id,
+        classification=classification,
+        sender_id=sender_id,
+        sender_name=str(content_obj.get("sender_name") or ""),
     )
     conv.context_version = (conv.context_version or 1) + 1
     mark_conversation_unread(db, conv.id, increment=True, commit=False)
@@ -927,11 +935,32 @@ def ingest_tiktok_webhook_payload(db: Session, payload: dict[str, Any]) -> dict[
         account_id=acc_id,
         commit=False,
     )
-    if conn is not None:
-        conn.last_synced_at = now
+    conn.last_synced_at = now
     db.commit()
     publish_inbox_event(conv_id=conv.id, source="tiktok_business", imported=1)
     return {"ok": True, "ingested": 1, "conversation_id": conv.id}
+
+
+def _tiktok_connection(db: Session, payload: dict[str, Any], content: dict[str, Any]) -> ExternalConnection | None:
+    """Legacy events without a recipient require exactly one configured TikTok connection."""
+    matches = db.query(ExternalConnection).filter_by(connector_type="tiktok_business")
+    for obj in (payload, content):
+        for key in ("connection_id", "business_id", "business_account_id", "business_open_id", "open_id",
+                    "recipient_id", "to_open_id", "to_user_id", "recipient"):
+            if key not in obj:
+                continue
+            value = obj[key]
+            if key == "recipient" and isinstance(value, dict):
+                value = value.get("open_id") or value.get("id")
+            if isinstance(value, bool) or not isinstance(value, (str, int)) or not str(value).strip():
+                return None
+            field = ExternalConnection.id if key == "connection_id" else ExternalConnection.external_id
+            matches = matches.filter(field == str(value).strip())
+    rows = matches.limit(2).all()
+    if len(rows) != 1:
+        return None
+    conn = rows[0]
+    return conn if conn.enabled and conn.status == "CONNECTED" and conn.external_id else None
 
 
 def check_oa_tiktok_secret(raw_body: bytes, sig_header: str | None, secret: str) -> bool:

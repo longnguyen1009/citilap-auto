@@ -168,7 +168,7 @@ def test_multi_turn_autonomous_thinking_and_self_updating_living_context(
     sent_texts: list[str] = []
     monkeypatch.setattr(
         "app.connectors.meta_graph.fb_page_send_messenger_reply",
-        lambda db, *, recipient_psid, message, page_ref=None, client=None: (
+        lambda db, *, recipient_psid, message, page_ref=None, account_id=None, client=None: (
             sent_texts.append(message) or {"ok": True, "message_id": f"mid_deep_{len(sent_texts) + 1}"}
         ),
     )

@@ -70,7 +70,7 @@ from app.core.models import (
     utcnow,
 )
 from app.core.poc_runner import run_offline_poc_suite
-from app.core.sync import handle_chatwoot_message_webhook, observe_personal_messenger_event
+from app.core.sync import handle_chatwoot_message_webhook, observe_personal_messenger_event, resolve_conversation_inbox_type
 from app.core.worker import is_connector_outbound_target, worker_manager
 from app.db import SessionLocal, get_db
 from app.supervisor import supervisor
@@ -2019,18 +2019,9 @@ def set_conversation_outcome_endpoint(
     }
 
 
-@router.post("/api/chat/{conversation_id}/set-handoff")
-def set_conversation_handoff_state_endpoint(
-    request: Request,
-    conversation_id: str,
-    handoff_state: str = Form(...),
-    expected_handoff_version: int = Form(..., ge=0),
-    redirect_to: str = Form("/inbox"),
-    csrf_token: str | None = Form(None),
-    _auth: str = Depends(require_admin_read),
-    db: Session = Depends(get_db),
-):
-    verify_admin_form_csrf(request, csrf_token)
+def change_inbox_handoff(
+    db: Session, conversation_id: str, handoff_state: str, expected_handoff_version: int,
+) -> Conversation:
     allowed_handoff_states = {
         HandoffState.HUMAN_ACTIVE.value,
         HandoffState.AI_DRAFT.value,
@@ -2053,8 +2044,10 @@ def set_conversation_handoff_state_endpoint(
     conflict = "Quyền trả lời đã thay đổi. Kiểm tra chế độ hiện tại trước khi thao tác lại."
     if conv.handoff_version != expected_handoff_version:
         raise HTTPException(409, conflict)
-    ai_res: dict[str, Any] = {}
     if handoff_state == HandoffState.HUMAN_ACTIVE.value:
+        from app.autosale.inbox_pro import clear_conversation_ai_draft
+
+        clear_conversation_ai_draft(db, conv.id, commit=False)
         commit_takeover(db, conversation_id=conv.id, actor="chat_ui_operator")
     else:
         from app.autosale.smart_delay import cancel_inbound_message_batch
@@ -2071,34 +2064,51 @@ def set_conversation_handoff_state_endpoint(
             raise HTTPException(409, conflict)
         cancel_inbound_message_batch(db, conversation_id=conv.id)
         db.commit()
-        if handoff_state in (HandoffState.AI_DRAFT.value, HandoffState.AI_AUTO.value):
-            last_msg = (
-                db.query(Message)
-                .filter(Message.conversation_id == conv.id)
-                .order_by(Message.created_at.desc(), Message.id.desc())
-                .first()
-            )
-            if last_msg is not None and last_msg.sender_origin == SenderOrigin.CUSTOMER.value:
-                from app.autosale.inbox_pro import trigger_ai_for_inbound_conversation
+    return conv
 
-                try:
-                    ai_res = trigger_ai_for_inbound_conversation(
-                        db,
-                        conversation_id=conv.id,
-                        customer_text=last_msg.content_text or "",
-                        catalog_adapter=catalog_adapter,
-                        commit=True,
-                    )
-                except Exception as exc:
-                    db.rollback()
-                    ai_res = {
-                        "ok": False,
-                        "action": f"AI_TRIGGER_ERROR:{type(exc).__name__}",
-                        "error": f"AI chưa thể tạo gợi ý ({type(exc).__name__}).",
-                    }
+
+@router.post("/api/chat/{conversation_id}/set-handoff")
+def set_conversation_handoff_state_endpoint(
+    request: Request,
+    conversation_id: str,
+    handoff_state: str = Form(...),
+    expected_handoff_version: int = Form(..., ge=0),
+    redirect_to: str = Form("/inbox"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    verify_admin_form_csrf(request, csrf_token)
+    conv = change_inbox_handoff(db, conversation_id, handoff_state, expected_handoff_version)
+    ai_res: dict[str, Any] = {}
+    if handoff_state in (HandoffState.AI_DRAFT.value, HandoffState.AI_AUTO.value):
+        last_msg = (
+            db.query(Message)
+            .filter(Message.conversation_id == conv.id)
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .first()
+        )
+        if last_msg is not None and last_msg.sender_origin == SenderOrigin.CUSTOMER.value:
+            from app.autosale.inbox_pro import trigger_ai_for_inbound_conversation
+
+            try:
+                ai_res = trigger_ai_for_inbound_conversation(
+                    db,
+                    conversation_id=conv.id,
+                    customer_text=last_msg.content_text or "",
+                    catalog_adapter=catalog_adapter,
+                    commit=True,
+                )
+            except Exception as exc:
+                db.rollback()
+                ai_res = {
+                    "ok": False,
+                    "action": f"AI_TRIGGER_ERROR:{type(exc).__name__}",
+                    "error": f"AI chưa thể tạo gợi ý ({type(exc).__name__}).",
+                }
     db.refresh(conv)
     if conv.handoff_version != expected_handoff_version + 1:
-        raise HTTPException(409, conflict)
+        raise HTTPException(409, "Quyền trả lời đã thay đổi.")
     if "application/json" in (request.headers.get("Accept") or "").lower():
         ai_error = str(ai_res.get("error") or "")
         if not ai_error and ai_res.get("ok") is False and ai_res.get("action"):
@@ -2315,26 +2325,8 @@ def _map_task_status_to_delivery(
     return "queued", dispatch_detail
 
 
-def _resolve_conversation_inbox_type(conv: Conversation) -> str:
-    acc_id = str(conv.account_id or "")
-    ext_tid = str(conv.external_thread_id or "")
-    if acc_id.startswith("acc_pancake_") or ext_tid.startswith("pancake:"):
-        return "PANCAKE_API_CHANNEL"
-    if acc_id.startswith("acc_meta_") or ext_tid.startswith(("meta_msg:", "meta_cmt:")):
-        return "META_API_CHANNEL"
-    if conv.channel_type == ChannelType.ZALO.value:
-        return "ZALO_API_CHANNEL"
-    if conv.channel_type == ChannelType.TIKTOK.value:
-        return "TIKTOK_API_CHANNEL"
-    if conv.channel_type == ChannelType.WEBSITE.value:
-        return "WEBSITE_INBOX"
-    if conv.channel_type == ChannelType.PERSONAL.value:
-        return "PERSONAL_API_CHANNEL"
-    return "FANPAGE_NATIVE"
-
-
 def _send_private_comment_reply(
-    db: Session, conv: Conversation, target_id: str, page_id: str, text: str,
+    db: Session, conv: Conversation, target_id: str, page_id: str, text: str, *, request_digest: str = "",
 ) -> dict[str, Any]:
     from app.connectors.meta_graph import fb_page_private_reply_comment
     from app.core.engine import acquire_account_lock, complete_task_dispatch, release_account_lock
@@ -2364,12 +2356,20 @@ def _send_private_comment_reply(
             task = Task(id=owner, account_id=account_id, conversation_id=conv.id,
                         origin=TaskOrigin.HUMAN.value, type=TaskType.MESSENGER_SEND.value, idempotency_key=key)
             db.add(task)
+        task.payload_json = json.dumps({"desk_digest": request_digest}) if request_digest else "{}"
         task.status = TaskStatus.SENDING.value
         task.sending_started_at = utcnow()
         task.completed_at = task.error_message = None
         task.lease_owner = owner
         task.lease_generation = generation = (task.lease_generation or 0) + 1
         task.lease_until = lock.lock_until
+        db.flush()
+        dispatch = db.scalar(select(OutboundDispatch).where(OutboundDispatch.task_id == task.id))
+        if not dispatch:
+            dispatch = OutboundDispatch(dispatch_id=owner, source_id=f"br:{owner}", task_id=task.id,
+                                        account_id=account_id, channel_type=conv.channel_type)
+            db.add(dispatch)
+        dispatch.delivery_status = "sending"
         db.commit()
         try:
             result = fb_page_private_reply_comment(
@@ -2378,14 +2378,17 @@ def _send_private_comment_reply(
         except Exception:
             db.rollback()
             result = {"ok": False, "uncertain": True, "error": "Chưa xác nhận được kết quả từ Meta."}
+        if result.get("ok") and not str(result.get("message_id") or "").strip():
+            result = {"ok": False, "uncertain": True, "error": "Meta chưa xác nhận mã tin nhắn."}
         outcome = TaskStatus.SUCCEEDED if result.get("ok") else (
             TaskStatus.UNCERTAIN if result.get("uncertain") else TaskStatus.FAILED
         )
         complete_task_dispatch(
             db, task.id, outcome, worker_id=owner, task_lease_generation=generation,
             account_lock_generation=lock.lock_generation, error_message=result.get("error"),
+            external_msg_id=result.get("message_id") if result.get("ok") else None,
         )
-        return result
+        return {**result, "task_id": task.id}
     finally:
         db.rollback()
         # Synchronous HTTP only. No browser context survives this call.
@@ -2443,9 +2446,11 @@ def send_human_reply_from_chat_ui_endpoint(
     raw_media_ids = [m.strip() for m in (media_asset_ids_csv or "").split(",") if m.strip()]
     media_ids = list(dict.fromkeys(raw_media_ids))
     if conv.external_thread_id.startswith("zalo:"):
+        from app.connectors import ctdozlite
         from app.core.models import ExternalConnection
 
-        linked = db.get(ExternalConnection, conv.external_thread_id.split(":")[1])
+        parts = conv.external_thread_id.split(":", 2)
+        linked = db.get(ExternalConnection, parts[1]) if len(parts) > 1 else None
         if linked and linked.connector_type == "zalo_ctdozlite":
             from app.core.models import ConversationContext
 
@@ -2453,7 +2458,9 @@ def send_human_reply_from_chat_ui_endpoint(
             if (linked.perm_level not in ("safe", "full") or not linked.enabled or linked.account_id != conv.account_id
                     or not ctx or ctx.provider != "ctdozlite"):
                 raise HTTPException(403, "Kết nối ctdozlite đang tắt hoặc chỉ đọc.")
-            if media_ids or reply_to_id:
+            if reply_to_id:
+                raise HTTPException(422, "ctdozlite chưa hỗ trợ trích dẫn tin nhắn qua REST.")
+            if media_ids and not ctdozlite.supports_v2_api(linked):
                 raise HTTPException(422, "ctdozlite chỉ hỗ trợ gửi văn bản qua REST.")
     if len(media_ids) > max_reply_media:
         raise HTTPException(
@@ -2582,7 +2589,9 @@ def send_human_reply_from_chat_ui_endpoint(
         else f"cw:human_ui:{uuid.uuid4().hex[:8]}"
     )
 
-    inbox_type = _resolve_conversation_inbox_type(conv)
+    inbox_type = resolve_conversation_inbox_type(conv)
+    if not inbox_type or inbox_type == "TIKTOK_API_CHANNEL":
+        raise HTTPException(422, "Kênh này chưa hỗ trợ gửi tin.")
     outcome = handle_chatwoot_message_webhook(
         db,
         inbox_type=inbox_type,
@@ -3004,6 +3013,9 @@ def list_inbox_conversations_live_endpoint(
     handoff: str = "",
     outcome: str = "",
     who: str = "",
+    tag: str = "",
+    unread_only: bool = False,
+    cursor: str = Query(default="", max_length=128),
     limit: int = Query(default=60, ge=1, le=300),
     _auth: str = Depends(require_admin_read),
     db: Session = Depends(get_db),
@@ -3011,59 +3023,67 @@ def list_inbox_conversations_live_endpoint(
     from app.api.templating import HANDOFF_STATE_LABELS
     from app.autosale.inbox_pro import (
         compute_conversation_who_state,
-        fetch_latest_messages_and_counts,
-        find_matched_message_snippets_by_conv,
         format_inbox_vn_timestamp,
-        get_conversation_yield_map,
-        get_effective_ai_activities_map,
-        inbox_window_metadata,
-        normalize_utc_datetime,
-        query_inbox_conversations_window,
-        summarize_who_counts,
+        inbox_conversation_page,
     )
+    from app.autosale.inbox_projection import (
+        build_thread_contract,
+        channel_short_label,
+        load_thread_window_context,
+    )
+    from app.core.models import ExternalConnection
 
     accounts = db.query(Account).all()
     accounts_map = {a.id: (a.name or a.id) for a in accounts}
     accounts_obj_map = {a.id: a for a in accounts}
+    connections = db.query(ExternalConnection).all()
     stop_all_now = is_stop_all_enabled(db)
     safe_limit = min(300, max(1, int(limit)))
-    raw_convs = query_inbox_conversations_window(
-        db,
-        channel=channel,
-        peer=peer,
-        account_id=account_id,
-        q=q,
-        handoff=handoff,
-        outcome=outcome,
-        limit=safe_limit + 1,
-    )
-    has_more = len(raw_convs) > safe_limit
-    convs = raw_convs[:safe_limit]
+    try:
+        convs, who_counts, total, next_cursor = inbox_conversation_page(
+            db,
+            channel=channel,
+            peer=peer,
+            account_id=account_id,
+            q=q,
+            handoff=handoff,
+            outcome=outcome,
+            limit=safe_limit,
+            offset=0,
+            cursor=cursor,
+            stop_all=stop_all_now,
+            who=who,
+            tag=tag,
+            unread_only=unread_only,
+            unread_first=True,
+        )
+    except (ValueError, OverflowError) as exc:
+        raise HTTPException(400, "Con trỏ danh sách hội thoại không hợp lệ.") from exc
     conv_ids = [c.id for c in convs]
-    from app.core.message_semantics import conversation_context_map
+    (
+        contexts,
+        inbox_states_map,
+        sla_map,
+        tags_by_conv,
+        yield_map,
+        last_msg_by_conv,
+        msg_count_by_conv,
+        ai_activity_map,
+        matched_snippets,
+    ) = load_thread_window_context(db, conv_ids, q)
 
-    contexts = conversation_context_map(db, conv_ids)
-    inbox_states_map, sla_map, tags_by_conv = inbox_window_metadata(db, conv_ids)
-    yield_map = get_conversation_yield_map(db, conv_ids)
-    last_msg_by_conv, msg_count_by_conv = fetch_latest_messages_and_counts(db, conv_ids)
-    ai_activity_map = get_effective_ai_activities_map(db, conv_ids, last_msg_by_conv)
-
-    clean_search_q = q.strip()
-    matched_snippets = find_matched_message_snippets_by_conv(db, conv_ids, clean_search_q) if clean_search_q else {}
     cw_base = settings.chatwoot_base_url.rstrip("/")
     items: list[dict[str, Any]] = []
     for c in convs:
         last_m = last_msg_by_conv.get(c.id)
         ist = inbox_states_map.get(c.id) or {}
-        is_pancake = str(c.account_id or "").startswith("acc_pancake_") or str(c.external_thread_id or "").startswith("pancake:")
-        ch_short = (
-            "Pancake"
-            if is_pancake
-            else (
-                "Messenger"
-                if c.channel_type == ChannelType.PERSONAL.value
-                else ("Fanpage" if c.channel_type == ChannelType.FANPAGE.value else c.channel_type)
-            )
+        ch_short, is_pancake = channel_short_label(c)
+        contract = build_thread_contract(
+            c,
+            accounts_obj_map.get(c.account_id),
+            contexts.get(c.id),
+            connections,
+            stop_all_now,
         )
         cw_url = (
             f"{cw_base}/app/accounts/{settings.chatwoot_account_id}/conversations/{c.chatwoot_conversation_id}"
@@ -3071,10 +3091,6 @@ def list_inbox_conversations_live_endpoint(
             else cw_base
         )
         hmeta = HANDOFF_STATE_LABELS.get(c.handoff_state, {"label": c.handoff_state, "badge": "neutral"})
-        sort_dt = normalize_utc_datetime(last_m.created_at if (last_m and last_m.created_at) else c.created_at)
-        sort_ts = sort_dt.timestamp() if sort_dt is not None else 0.0
-        conv_created_dt = normalize_utc_datetime(c.created_at)
-        conv_created_ts = conv_created_dt.timestamp() if conv_created_dt is not None else 0.0
         who_info = compute_conversation_who_state(
             c,
             account=accounts_obj_map.get(c.account_id),
@@ -3090,8 +3106,12 @@ def list_inbox_conversations_live_endpoint(
                 "external_thread_id": c.external_thread_id,
                 "channel_type": c.channel_type,
                 "channel_short": ch_short,
-                "peer_kind": contexts[c.id].peer_kind if c.id in contexts else "PERSON",
+                "peer_kind": contract["peer_kind"],
+                "thread_type": contract["thread_type"],
                 "is_pancake": is_pancake,
+                "capabilities": contract["capabilities"],
+                "source_refs": contract["source_refs"],
+                "send_block_reason": contract["send_block_reason"],
                 "account_id": c.account_id,
                 "account_name": accounts_map.get(c.account_id, c.account_id),
                 "handoff_state": c.handoff_state,
@@ -3114,30 +3134,13 @@ def list_inbox_conversations_live_endpoint(
                 "ai_draft_text": str(ist.get("ai_draft_text") or ""),
                 "ai_activity": ai_activity_map.get(c.id),
                 **who_info,
-                "_sort_ts": sort_ts,
-                "_conv_created_ts": conv_created_ts,
             }
         )
-    items.sort(
-        key=lambda row: (
-            1 if row["is_unread"] else 0,
-            row["_sort_ts"],
-            row["_conv_created_ts"],
-            row["id"],
-        ),
-        reverse=True,
-    )
-    for row in items:
-        row.pop("_sort_ts", None)
-        row.pop("_conv_created_ts", None)
-    who_counts = summarize_who_counts(items)
-    clean_who = (who or "").strip().lower()
-    if clean_who in ("you", "ai", "owner", "log"):
-        items = [row for row in items if row.get("who") == clean_who]
-    items = items[:safe_limit]
     return {
         "ok": True,
-        "has_more": has_more,
+        "has_more": next_cursor is not None,
+        "next_cursor": next_cursor,
+        "total": total,
         "limit": safe_limit,
         "waiting_human_count": sum(1 for row in items if row["handoff_state"] == HandoffState.WAITING_HUMAN.value),
         "unread_total_count": sum(1 for row in items if row["is_unread"]),
@@ -4691,32 +4694,21 @@ def _decode_message_cursor(cursor: str, expected_conversation_id: str) -> tuple[
     return norm_dt, cur_id
 
 
-@router.get("/api/chat/{conversation_id}/messages")
-def get_conversation_messages_endpoint(
-    conversation_id: str,
-    limit: int = Query(default=100, ge=1, le=200),
-    before: str | None = Query(default=None),
-    after: str | None = Query(default=None),
-    overlap: int = Query(default=0, ge=0, le=100),
-    _auth: str = Depends(require_admin_read),
-    db: Session = Depends(get_db),
-) -> dict[str, Any]:
+def fetch_message_history(
+    db: Session,
+    conv: Conversation,
+    *,
+    limit: int,
+    before: str | None,
+    after: str | None,
+    overlap: int,
+    account: Account | None,
+    stop_all: bool,
+) -> tuple[list[Message], dict[str, tuple[str, str | None]], dict[str, Any]]:
+    """Return chronological rows, per-message delivery and shared Inbox/Desk page fields."""
     from sqlalchemy import and_, or_
 
-    from app.autosale.inbox_pro import (
-        compute_conversation_who_state,
-        format_utc_iso_timestamp,
-        get_account_yield_minutes,
-        get_conversation_yield_until,
-        get_effective_conversation_ai_activity,
-        get_inbox_states_map,
-        normalize_utc_datetime,
-    )
-    from app.core.message_semantics import conversation_context_map, message_content_map
-
-    conv = db.get(Conversation, conversation_id)
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    from app.autosale.inbox_pro import normalize_utc_datetime
 
     if before is not None and after is not None:
         raise HTTPException(status_code=400, detail="Cannot combine 'before' and 'after' cursors")
@@ -4784,30 +4776,8 @@ def get_conversation_messages_endpoint(
             else None
         )
 
-    acc_ids = {conv.account_id} | {m.account_id for m in msgs if m.account_id}
-    accounts_map = {
-        a.id: (a.name or a.id)
-        for a in db.query(Account).filter(Account.id.in_(list(acc_ids))).all()
-    }
-    cust_display = conv.customer_name or conv.external_thread_id or "Khách hàng"
-    conv_acc_name = accounts_map.get(conv.account_id, conv.account_id)
-    ist = get_inbox_states_map(db, [conv.id]).get(conv.id) or {}
-    stop_all_now = is_stop_all_enabled(db)
-    conv_acc_obj = db.get(Account, conv.account_id)
-    conv_acc_inactive_reason = _resolve_account_inactive_reason(conv_acc_obj)
-    context = conversation_context_map(db, [conv.id]).get(conv.id)
-    content_meta = message_content_map(db, [m.id for m in msgs])
-
+    conv_acc_inactive_reason = _resolve_account_inactive_reason(account)
     msg_delivery_map: dict[str, tuple[str, str | None]] = {}
-    unresolved_send = db.scalar(
-        select(Task.id)
-        .where(
-            Task.conversation_id == conv.id,
-            Task.type == TaskType.MESSENGER_SEND.value,
-            Task.status.in_([TaskStatus.SENDING.value, TaskStatus.UNCERTAIN.value, TaskStatus.QUARANTINED_RESTORE.value]),
-        )
-        .limit(1)
-    )
     conv_tasks = (
         db.query(Task.payload_json, Task.status, Task.error_message)
         .filter(Task.conversation_id == conv.id)
@@ -4825,10 +4795,73 @@ def get_conversation_messages_endpoint(
             msg_delivery_map[local_mid] = _map_task_status_to_delivery(
                 t.status,
                 dispatch_detail=t.error_message,
-                stop_all_enabled=stop_all_now,
+                stop_all_enabled=stop_all,
                 account_inactive_reason=conv_acc_inactive_reason,
             )
 
+    latest_cursor = _encode_message_cursor(conv.id, msgs[-1].created_at, msgs[-1].id) if msgs else None
+    return msgs, msg_delivery_map, {
+        "delta": is_delta,
+        "delivery_updates": {
+            mid: {"delivery_status": st[0], "delivery_error": st[1]}
+            for mid, st in list(msg_delivery_map.items())[:30]
+        },
+        "latest_cursor": latest_cursor,
+        "has_more": has_more,
+        "next_cursor": latest_cursor if is_delta and has_more else next_cursor,
+    }
+
+
+@router.get("/api/chat/{conversation_id}/messages")
+def get_conversation_messages_endpoint(
+    conversation_id: str,
+    limit: int = Query(default=100, ge=1, le=200),
+    before: str | None = Query(default=None),
+    after: str | None = Query(default=None),
+    overlap: int = Query(default=0, ge=0, le=100),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.inbox_pro import (
+        compute_conversation_who_state,
+        format_utc_iso_timestamp,
+        get_account_yield_minutes,
+        get_conversation_yield_until,
+        get_effective_conversation_ai_activity,
+        get_inbox_states_map,
+    )
+    from app.core.message_semantics import conversation_context_map, message_content_map
+
+    conv = db.get(Conversation, conversation_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    stop_all_now = is_stop_all_enabled(db)
+    conv_acc_obj = db.get(Account, conv.account_id)
+    msgs, msg_delivery_map, page = fetch_message_history(
+        db, conv, limit=limit, before=before, after=after, overlap=overlap,
+        account=conv_acc_obj, stop_all=stop_all_now,
+    )
+    acc_ids = {conv.account_id} | {m.account_id for m in msgs if m.account_id}
+    accounts_map = {
+        a.id: (a.name or a.id)
+        for a in db.query(Account).filter(Account.id.in_(list(acc_ids))).all()
+    }
+    cust_display = conv.customer_name or conv.external_thread_id or "Khách hàng"
+    conv_acc_name = accounts_map.get(conv.account_id, conv.account_id)
+    ist = get_inbox_states_map(db, [conv.id]).get(conv.id) or {}
+    context = conversation_context_map(db, [conv.id]).get(conv.id)
+    content_meta = message_content_map(db, [m.id for m in msgs])
+
+    unresolved_send = db.scalar(
+        select(Task.id)
+        .where(
+            Task.conversation_id == conv.id,
+            Task.type == TaskType.MESSENGER_SEND.value,
+            Task.status.in_([TaskStatus.SENDING.value, TaskStatus.UNCERTAIN.value, TaskStatus.QUARANTINED_RESTORE.value]),
+        )
+        .limit(1)
+    )
     who_info = compute_conversation_who_state(
         conv,
         account=conv_acc_obj,
@@ -4867,27 +4900,22 @@ def get_conversation_messages_endpoint(
         acc_label = accounts_map.get(m.account_id) or conv_acc_name
         return acc_label or "Sale CitiLap"
 
+    from app.connectors import ctdozlite
     from app.core.models import ExternalConnection
 
     native_mode = ""
+    native_v2 = False
     if conv.external_thread_id.startswith("zalo:"):
-        linked = db.get(ExternalConnection, conv.external_thread_id.split(":")[1])
+        parts = conv.external_thread_id.split(":", 2)
+        linked = db.get(ExternalConnection, parts[1]) if len(parts) > 1 else None
         if linked and linked.connector_type == "zalo_ctdozlite":
             native_mode = "text" if (linked.enabled and linked.perm_level in ("safe", "full")
                                      and context and context.provider == "ctdozlite") else "readonly"
-    delivery_updates = {
-        mid: {"delivery_status": st[0], "delivery_error": st[1]}
-        for mid, st in list(msg_delivery_map.items())[:30]
-    }
-    latest_cursor = (
-        _encode_message_cursor(conv.id, msgs[-1].created_at, msgs[-1].id)
-        if msgs
-        else None
-    )
+            native_v2 = bool(ctdozlite.supports_v2_api(linked))
 
     return {
         "ok": True,
-        "delta": is_delta,
+        **page,
         "conversation": {
             "id": conv.id,
             "customer_name": cust_display,
@@ -4909,6 +4937,7 @@ def get_conversation_messages_endpoint(
             "ai_draft_updated_at": str(ist.get("ai_draft_updated_at") or ""),
             "is_fanpage_comment": bool((conv.external_thread_id or "").startswith("meta_cmt:")),
             "ctdozlite_mode": native_mode,
+            "ctdozlite_v2": native_v2,
             "peer_kind": context.peer_kind if context is not None else "PERSON",
             "thread_type": context.thread_type if context is not None else None,
             "native_thread_id": context.native_thread_id if context is not None else None,
@@ -4936,10 +4965,6 @@ def get_conversation_messages_endpoint(
             }
             for m in msgs
         ],
-        "delivery_updates": delivery_updates,
-        "latest_cursor": latest_cursor,
-        "has_more": has_more,
-        "next_cursor": latest_cursor if is_delta and has_more else next_cursor,
     }
 
 

@@ -98,7 +98,7 @@ def is_connector_outbound_target(
     if channel_type == ChannelType.ZALO.value:
         return True
     ext_tid = str(external_thread_id or "").strip()
-    if ext_tid.startswith(("meta_msg:", "meta_cmt:", "pancake:")):
+    if ext_tid.startswith(("meta_msg:", "meta_cmt:", "meta:", "pancake:")):
         return True
     acc_id = str(account_id or "")
     return acc_id.startswith(("acc_meta_", "acc_pancake_"))
@@ -155,8 +155,11 @@ class AccountWorkerOrchestrator:
 
         from app.autosale.schedule import is_account_in_active_hours
 
+        target_for_schedule = session.get(Task, only_task_id) if only_task_id else None
+        human_send = bool(target_for_schedule and target_for_schedule.origin == TaskOrigin.HUMAN.value
+                         and target_for_schedule.type == TaskType.MESSENGER_SEND.value)
         in_hours, _is_golden, sched_reason = is_account_in_active_hours(session, account_id=account_id)
-        if not in_hours:
+        if not in_hours and not human_send:
             return {
                 "ok": True,
                 "account_id": account_id,
@@ -204,7 +207,7 @@ class AccountWorkerOrchestrator:
                     return {"account_id": account_id, "ok": ok,
                             "action": "BROWSER_STARTING" if ok else "BROWSER_START_FAILED"}
                 return {"account_id": account_id, "ok": True, "action": "SKIPPED_NOT_LOGGED_IN"}
-            return self._execute_locked_account_tick(
+            result = self._execute_locked_account_tick(
                 session,
                 acc=acc,
                 account_id=account_id,
@@ -217,6 +220,13 @@ class AccountWorkerOrchestrator:
                 http_client=http_client,
                 max_post_age_hours=max_post_age_hours,
             )
+            if result.get("action") in ("EXECUTED_CONNECTOR_REPLY", "EXECUTED_MESSENGER_SEND"):
+                from app.core.realtime_bus import publish_inbox_event
+
+                completed = session.get(Task, result["task_id"])
+                if completed and completed.origin == TaskOrigin.HUMAN.value and completed.conversation_id:
+                    publish_inbox_event(conv_id=completed.conversation_id, source="human_delivery", imported=0)
+            return result
         finally:
             try:
                 if session.in_transaction():
@@ -491,6 +501,11 @@ class AccountWorkerOrchestrator:
             # Use the task that actually won the lease, not a guess based on the pending queue.
             page = page_selector(task.type == TaskType.MESSENGER_SEND.value)
         if page is None:
+            if task.status == TaskStatus.LEASED.value and task.lease_owner == wid:
+                task.status = TaskStatus.PENDING.value
+                task.lease_owner = None
+                task.lease_until = None
+                session.commit()
             return {
                 "ok": True,
                 "account_id": account_id,
@@ -646,7 +661,7 @@ class AccountWorkerOrchestrator:
                     continue
                 if aid not in scheduled:
                     scheduled[aid] = is_account_in_active_hours(db, account_id=aid)[0]
-                if not scheduled[aid]:
+                if not scheduled[aid] and task.origin != TaskOrigin.HUMAN.value:
                     continue
                 if task.origin == TaskOrigin.AI.value and not str(payload.get("text") or "").strip():
                     cid = task.conversation_id
@@ -1231,6 +1246,9 @@ class AccountWorkerOrchestrator:
                     error_message=err[:240] if err else None,
                 )
 
+            if len(zoa_img_urls) != len(img_pat_zoa.findall(msg_text)):
+                _complete_zoa(TaskStatus.FAILED, err="MISSING_PUBLIC_IMAGE_URL")
+                return False, "MISSING_PUBLIC_IMAGE_URL"
             sent_zoa_ids: list[str] = []
             if clean_zoa_text:
                 res_zoa = zalo_oa_send_message(
@@ -1369,20 +1387,25 @@ class AccountWorkerOrchestrator:
                     error_message=err[:240] if err else None,
                 )
 
+            from app.connectors import ctdozlite
             from app.core.models import ExternalConnection
 
             linked = session.get(ExternalConnection, conn_id) if conn_id else None
             native = linked is not None and linked.connector_type == "zalo_ctdozlite"
-            if native and (zl_image_paths or payload.get("zalo_reply_to") or not conv or not is_human_origin):
+            native_v2 = bool(native and linked is not None and ctdozlite.supports_v2_api(linked))
+            if native and (
+                (zl_image_paths and not native_v2)
+                or payload.get("zalo_reply_to")
+                or not conv
+                or not is_human_origin
+            ):
                 _complete_zalo(TaskStatus.FAILED, err="CTDOZLITE_HUMAN_TEXT_ONLY")
                 return False, "CTDOZLITE_HUMAN_TEXT_ONLY"
             sent_zl_ids: list[str] = []
             if clean_zl_text:
                 try:
                     if native and linked and conv:
-                        from app.connectors.ctdozlite import dispatch_text
-
-                        res = dispatch_text(session, linked, conv, clean_zl_text, "HUMAN" if is_human_origin else "AI")
+                        res = ctdozlite.dispatch_text(session, linked, conv, clean_zl_text, "HUMAN" if is_human_origin else "AI")
                     else:
                         res = zalo_send_message(
                             session,
@@ -1421,14 +1444,17 @@ class AccountWorkerOrchestrator:
 
             for z_mid, z_fpath in zl_image_paths:
                 try:
-                    res_img_zl = zalo_send_image(
-                        session,
-                        thread_id=raw_tid,
-                        image_path=z_fpath,
-                        thread_type=zalo_thread_type,
-                        connection_id=conn_id,
-                        sender_origin="HUMAN" if is_human_origin else "AI",
-                    )
+                    if native and linked and conv:
+                        res_img_zl = ctdozlite.dispatch_file(session, linked, conv, z_fpath, origin="HUMAN")
+                    else:
+                        res_img_zl = zalo_send_image(
+                            session,
+                            thread_id=raw_tid,
+                            image_path=z_fpath,
+                            thread_type=zalo_thread_type,
+                            connection_id=conn_id,
+                            sender_origin="HUMAN" if is_human_origin else "AI",
+                        )
                 except Exception as exc:
                     if sent_zl_ids:
                         payload["sent_meta_message_ids"] = list(sent_zl_ids)
@@ -1506,22 +1532,41 @@ class AccountWorkerOrchestrator:
             _complete_zalo(TaskStatus.SUCCEEDED, ext_mid=ext_mid)
             return True, ext_mid
 
-        if ext_thread.startswith(("meta_msg:", "meta_cmt:")) or (
+        if ext_thread.startswith(("meta_msg:", "meta_cmt:", "meta:")) or (
             acc.id.startswith("acc_meta_") and not ext_thread.startswith("pancake:")
         ):
+            import inspect as _inspect
             import re as _re
 
             from app.catalog.r2_storage import build_r2_public_url
             from app.connectors.meta_graph import (
+                build_meta_task_metadata,
                 fb_page_reply_comment,
                 fb_page_send_messenger_image,
                 fb_page_send_messenger_reply,
+                page_remote_id,
                 sanitize_safe_https_attachment_url,
             )
             from app.core.models import MediaAsset
 
+            def _meta_metadata_kwargs(fn: Any, *, single_part: bool) -> dict[str, Any]:
+                if not single_part:
+                    return {}
+                meta_tag = build_meta_task_metadata(task.id, str(payload.get("dispatch_id") or ""))
+                if not meta_tag:
+                    return {}
+                try:
+                    sig = _inspect.signature(fn)
+                except (TypeError, ValueError):
+                    return {}
+                if "metadata" in sig.parameters or any(
+                    p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    return {"metadata": meta_tag}
+                return {}
+
             def _is_uncertain_meta_err(res_obj: dict[str, Any]) -> bool:
-                if res_obj.get("uncertain") is True:
+                if res_obj.get("uncertain") is True or res_obj.get("ok") is not False:
                     return True
                 err_low = str(res_obj.get("error") or "").lower()
                 return any(
@@ -1535,6 +1580,10 @@ class AccountWorkerOrchestrator:
                         "connection reset",
                         "connecterror",
                         "network error",
+                        "unconfirmed",
+                        "uncertain",
+                        "non_json",
+                        "transport_error",
                         "quá thời gian",
                     )
                 )
@@ -1566,17 +1615,20 @@ class AccountWorkerOrchestrator:
                         comment_id=target_cmt,
                         message=clean_text or msg_text,
                         page_ref=page_ref_m,
+                        account_id=acc.id,
                     )
                 except Exception as exc:
                     err_c = f"META_COMMENT_SEND_UNCERTAIN:{type(exc).__name__}:{exc}"[:240]
                     _complete_meta(TaskStatus.UNCERTAIN, err=err_c)
                     return False, err_c
-                if not res_cmt.get("ok"):
+                if not isinstance(res_cmt, dict):
+                    res_cmt = {}
+                if res_cmt.get("ok") is not True or res_cmt.get("uncertain") or res_cmt.get("error"):
                     err_c = str(res_cmt.get("error") or "META_COMMENT_SEND_FAILED")[:240]
                     status_c = TaskStatus.UNCERTAIN if _is_uncertain_meta_err(res_cmt) else TaskStatus.FAILED
                     _complete_meta(status_c, err=err_c)
                     return False, err_c
-                raw_cmt_mid = str(res_cmt.get("reply_id") or res_cmt.get("message_id") or "").strip()
+                raw_cmt_mid = page_remote_id(res_cmt.get("reply_id") or res_cmt.get("message_id"))
                 if not raw_cmt_mid:
                     err_c = "META_COMMENT_MISSING_REPLY_ID"
                     _complete_meta(TaskStatus.UNCERTAIN, err=err_c)
@@ -1630,17 +1682,21 @@ class AccountWorkerOrchestrator:
                         recipient_psid=recip_psid,
                         message=clean_text,
                         page_ref=page_ref_m,
+                        account_id=acc.id,
+                        **_meta_metadata_kwargs(fb_page_send_messenger_reply, single_part=not resolved_images),
                     )
                 except Exception as exc:
                     err_t = f"META_TEXT_SEND_UNCERTAIN:{type(exc).__name__}:{exc}"[:240]
                     _complete_meta(TaskStatus.UNCERTAIN, err=err_t)
                     return False, err_t
-                if not res_txt.get("ok"):
+                if not isinstance(res_txt, dict):
+                    res_txt = {}
+                if res_txt.get("ok") is not True or res_txt.get("uncertain") or res_txt.get("error"):
                     err_t = str(res_txt.get("error") or "META_TEXT_SEND_FAILED")[:240]
                     status_t = TaskStatus.UNCERTAIN if _is_uncertain_meta_err(res_txt) else TaskStatus.FAILED
                     _complete_meta(status_t, err=err_t)
                     return False, err_t
-                txt_mid = str(res_txt.get("message_id") or "").strip()
+                txt_mid = page_remote_id(res_txt.get("message_id"))
                 if not txt_mid:
                     err_t = "META_TEXT_MISSING_MESSAGE_ID"
                     _complete_meta(TaskStatus.UNCERTAIN, err=err_t)
@@ -1654,6 +1710,11 @@ class AccountWorkerOrchestrator:
                         recipient_psid=recip_psid,
                         image_url=pub_img_url,
                         page_ref=page_ref_m,
+                        account_id=acc.id,
+                        **_meta_metadata_kwargs(
+                            fb_page_send_messenger_image,
+                            single_part=not clean_text and len(resolved_images) == 1,
+                        ),
                     )
                 except Exception as exc:
                     if sent_mids:
@@ -1666,7 +1727,9 @@ class AccountWorkerOrchestrator:
                     _complete_meta(TaskStatus.UNCERTAIN, err=err_i)
                     return False, err_i
 
-                if not res_img.get("ok"):
+                if not isinstance(res_img, dict):
+                    res_img = {}
+                if res_img.get("ok") is not True or res_img.get("uncertain") or res_img.get("error"):
                     raw_err = str(res_img.get("error") or "META_IMAGE_SEND_FAILED")
                     if sent_mids:
                         payload["sent_meta_message_ids"] = list(sent_mids)
@@ -1682,7 +1745,7 @@ class AccountWorkerOrchestrator:
                     _complete_meta(status_i, err=err_i)
                     return False, err_i
 
-                img_mid = str(res_img.get("message_id") or "").strip()
+                img_mid = page_remote_id(res_img.get("message_id"))
                 if not img_mid:
                     if sent_mids:
                         payload["sent_meta_message_ids"] = list(sent_mids)
@@ -2389,6 +2452,189 @@ class BackgroundWorkerManager:
             sent += self.orchestrator._send_ready(session_factory, aid, tid)
         return sent
 
+    _CHANNEL_LATENCY_WINDOW = 64
+    _CHANNEL_HEALTH_MAX_ENTRIES = 512
+    _ALLOWED_SINGLE_ERROR_CODES = frozenset({
+        "TIMEOUT",
+        "OFFLINE",
+        "ERROR",
+        "UNAUTHORIZED",
+        "FORBIDDEN",
+        "RATE_LIMITED",
+        "NOT_FOUND",
+        "CONFLICT",
+        "NEEDS_AUTH",
+        "UNKNOWN",
+    })
+
+    @classmethod
+    def normalize_health_error_code(cls, raw: Any) -> str | None:
+        """Map connector errors/exceptions to a safe non-secret ASCII error code."""
+        if raw is None:
+            return None
+        if isinstance(raw, BaseException):
+            name = type(raw).__name__.lower()
+            if "timeout" in name or isinstance(raw, TimeoutError):
+                return "TIMEOUT"
+            if "connect" in name or "network" in name or isinstance(raw, ConnectionError):
+                return "NETWORK_ERROR"
+            if "httpstatus" in name:
+                return "UPSTREAM_HTTP_ERROR"
+            if isinstance(raw, PermissionError):
+                return "PERMISSION_DENIED"
+            if isinstance(raw, ValueError):
+                return "VALIDATION_ERROR"
+            return "CONNECTOR_EXCEPTION"
+        if isinstance(raw, dict):
+            raw = raw.get("code") or raw.get("message") or ""
+        if not isinstance(raw, str):
+            return "CONNECTOR_ERROR"
+        text = raw.strip()
+        if not text:
+            return None
+        head = text.split(":", 1)[0].strip()
+        if head in cls._ALLOWED_SINGLE_ERROR_CODES:
+            return head
+        if len(head) <= 48 and "_" in head:
+            parts = head.split("_")
+            if len(parts) >= 2 and all(
+                len(p) >= 2 and p.isascii() and p.isalpha() and p.isupper() for p in parts
+            ):
+                if any(p in ("SECRET", "PASSWORD", "COOKIE", "BEARER", "CREDENTIAL") for p in parts):
+                    return "AUTH_ERROR"
+                return head
+        low = text.lower()
+        if any(k in low for k in ("401", "unauthorized", "access_token", "token", "auth", "đăng nhập", "expired", "hết hạn")):
+            return "AUTH_ERROR"
+        if any(k in low for k in ("403", "forbidden", "permission", "readonly", "quyền")):
+            return "PERMISSION_DENIED"
+        if any(k in low for k in ("429", "rate limit", "too many")):
+            return "RATE_LIMITED"
+        if "timeout" in low or "timed out" in low:
+            return "TIMEOUT"
+        if "offline" in low or "ngoại tuyến" in low:
+            return "OFFLINE"
+        if any(k in low for k in ("500", "502", "503", "504", "http ")):
+            return "UPSTREAM_HTTP_ERROR"
+        if any(k in low for k in ("network", "connect", "dns", "socket")):
+            return "NETWORK_ERROR"
+        return "CONNECTOR_ERROR"
+
+    def _update_channel_health_locked(
+        self,
+        entry: dict[str, Any],
+        *,
+        state: str,
+        checked_mono: float,
+        duration_ms: int | None = None,
+        error_code: Any = None,
+        ingested: int | None = None,
+        deduped: int | None = None,
+        now_utc: datetime | None = None,
+    ) -> None:
+        entry["state"] = state
+        entry["checked"] = checked_mono
+        if duration_ms is not None:
+            dur = max(0, int(duration_ms))
+            entry["duration_ms"] = dur
+            durs = entry.get("durations")
+            if not isinstance(durs, deque):
+                durs = deque(maxlen=self._CHANNEL_LATENCY_WINDOW)
+                entry["durations"] = durs
+            durs.append(dur)
+        if state == "OK":
+            entry["success"] = checked_mono
+            entry["success_at"] = _to_utc(now_utc) if now_utc is not None else utcnow()
+            entry["last_error_code"] = None
+        elif error_code is not None:
+            entry["last_error_code"] = self.normalize_health_error_code(error_code)
+        elif state == "ERROR":
+            entry["last_error_code"] = entry.get("last_error_code") or "CONNECTOR_ERROR"
+        if ingested is not None:
+            entry["ingested_count"] = int(entry.get("ingested_count") or 0) + max(0, int(ingested))
+        if deduped is not None:
+            entry["deduped_count"] = int(entry.get("deduped_count") or 0) + max(0, int(deduped))
+
+    def record_channel_health_sample(
+        self,
+        *,
+        connection_id: str,
+        kind: str,
+        label: str,
+        state: str,
+        duration_ms: int | None = None,
+        error_code: Any = None,
+        ingested: int | None = None,
+        deduped: int | None = None,
+        now_mono: float | None = None,
+        now_utc: datetime | None = None,
+    ) -> None:
+        """Record a bounded in-memory health sample for one connector connection."""
+        checked = time.monotonic() if now_mono is None else float(now_mono)
+        key = f"{kind}:{connection_id}"
+        with self._in_flight_lock:
+            if key not in self._channel_health and len(self._channel_health) >= self._CHANNEL_HEALTH_MAX_ENTRIES:
+                oldest_key = min(
+                    self._channel_health,
+                    key=lambda k: float(self._channel_health[k].get("checked") or 0.0),
+                )
+                del self._channel_health[oldest_key]
+            entry = self._channel_health.setdefault(
+                key,
+                {"connection_id": connection_id, "kind": kind, "label": label, "checked": checked, "state": state},
+            )
+            entry["connection_id"] = connection_id
+            entry["kind"] = kind
+            entry["label"] = label
+            self._update_channel_health_locked(
+                entry,
+                state=state,
+                checked_mono=checked,
+                duration_ms=duration_ms,
+                error_code=error_code,
+                ingested=ingested,
+                deduped=deduped,
+                now_utc=now_utc,
+            )
+
+    def reset_channel_health(self) -> None:
+        """Clear in-memory connector health metrics (offline tests)."""
+        with self._in_flight_lock:
+            self._channel_health.clear()
+
+    def channel_health_snapshot(self, *, now_mono: float | None = None) -> dict[str, dict[str, Any]]:
+        """Return a read-only copy of in-memory connector health keyed by connection_id."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        stale_after = max(15, 3 * settings.connector_sync_interval_seconds)
+        with self._in_flight_lock:
+            snapshot: dict[str, dict[str, Any]] = {}
+            for key, entry in self._channel_health.items():
+                cid = str(entry.get("connection_id") or key.partition(":")[2] or key)
+                checked = float(entry.get("checked", now))
+                age_checked = now - checked
+                last = entry.get("success")
+                durs_raw = entry.get("durations")
+                if isinstance(durs_raw, deque):
+                    durations = list(durs_raw)
+                elif entry.get("duration_ms") is not None:
+                    durations = [max(0, int(entry["duration_ms"]))]
+                else:
+                    durations = []
+                snapshot[cid] = {
+                    "connection_id": cid,
+                    "label": entry.get("label", ""),
+                    "kind": entry.get("kind", ""),
+                    "state": "STALE" if age_checked > stale_after else entry.get("state", "UNKNOWN"),
+                    "age": max(0, int(now - last)) if last is not None else None,
+                    "duration_ms": entry.get("duration_ms"),
+                    "durations_ms": durations,
+                    "last_success_at": entry.get("success_at"),
+                    "last_error_code": entry.get("last_error_code"),
+                    "ingested_count": entry.get("ingested_count"),
+                    "deduped_count": entry.get("deduped_count"),
+                }
+            return snapshot
+
     def inbox_channel_health(self) -> list[dict[str, Any]]:
         now = time.monotonic()
         with self._in_flight_lock:
@@ -2433,6 +2679,9 @@ class BackgroundWorkerManager:
             start = time.monotonic()
             state = "ERROR"
             widen = False
+            err_code: Any = None
+            ingested: int | None = None
+            deduped: int | None = None
             try:
                 with session_factory() as session:
                     if kind == "meta":
@@ -2477,17 +2726,35 @@ class BackgroundWorkerManager:
                     state = "OFFLINE"
                 elif res.get("ok"):
                     state = "PARTIAL" if res.get("partial_read") else "OK"
-                return kind, int(res.get("messages_imported" if kind == "pk" else "imported_messages") or 0)
-            except Exception:
+                else:
+                    err_code = res.get("error") or "CONNECTOR_ERROR"
+                imported_count = int(res.get("messages_imported" if kind == "pk" else "imported_messages") or 0)
+                if res.get("ok"):
+                    ingested = imported_count
+                    if "deduped_messages" in res:
+                        deduped = int(res.get("deduped_messages") or 0)
+                    elif "skipped_duplicates" in res:
+                        deduped = int(res.get("skipped_duplicates") or 0)
+                return kind, imported_count
+            except Exception as exc:
+                err_code = exc
                 return kind, 0
             finally:
                 end = time.monotonic()
                 with self._in_flight_lock:
                     entry = self._channel_health.get(key)
                     if entry:
-                        entry.update(state=state, checked=end, widen=widen, duration_ms=round((end - start) * 1000))
-                        if state == "OK":
-                            entry["success"] = end
+                        entry["connection_id"] = row.id
+                        entry["widen"] = widen
+                        self._update_channel_health_locked(
+                            entry,
+                            state=state,
+                            checked_mono=end,
+                            duration_ms=round((end - start) * 1000),
+                            error_code=err_code,
+                            ingested=ingested,
+                            deduped=deduped,
+                        )
                     self._in_flight_connectors.discard(key)
 
         # Daemon submits at most one job per connection. Manual cycles wait for their own totals.
@@ -2698,6 +2965,98 @@ class BackgroundWorkerManager:
 
         return job_results
 
+    @staticmethod
+    def _select_or_open_role_page(ctx: Any, fallback_page: Any, *, want_messenger: bool) -> Any:
+        """
+        Maintain separate persistent tabs inside a Sale's BrowserContext:
+        - Tab A (`facebook.com`) for Group comments, posts, and Radar scans
+        - Tab B (`messenger.com`) for Personal Messenger polling & replies
+        Eliminates suspicious back-and-forth full-page reloads every 30s!
+        """
+        pages_attr = getattr(ctx, "pages", None)
+        pages_list = pages_attr() if callable(pages_attr) else pages_attr
+        if not isinstance(pages_list, list):
+            return fallback_page
+        domain = "messenger.com" if want_messenger else "facebook.com"
+        for p in pages_list:
+            host = urlsplit(str(getattr(p, "url", "") or "")).hostname or ""
+            if host == domain or host.endswith("." + domain):
+                return p
+        new_page_fn = getattr(ctx, "new_page", None)
+        if callable(new_page_fn) and len(pages_list) < 3:
+            try:
+                mp = new_page_fn()
+                goto_fn = getattr(mp, "goto", None)
+                if callable(goto_fn):
+                    goto_fn(f"https://www.{domain}/", wait_until="domcontentloaded", timeout=10000)
+                return mp
+            except Exception:
+                return None
+        return None
+
+    def dispatch_personal_human_task(
+        self,
+        account_id: str,
+        task_id: str,
+        *,
+        session_factory: Any | None = None,
+        async_dispatch: bool = True,
+    ) -> bool:
+        """Dispatch one newly queued HUMAN Personal Messenger task on an already-live managed browser.
+
+        Never starts the global worker loop, never launches a new browser, and never replays older
+        queued tasks. Fails closed when no live managed browser session exists for `account_id`.
+        """
+        if not self.orchestrator.supervisor.has_live_managed_session(account_id):
+            return False
+        factory = session_factory or db_mod.SessionLocal
+
+        def _run_once() -> bool:
+            conv_id_for_event: str | None = None
+            with factory() as pre_db:
+                t = pre_db.get(Task, task_id)
+                if (
+                    t is None
+                    or t.account_id != account_id
+                    or t.origin != TaskOrigin.HUMAN.value
+                    or t.type != TaskType.MESSENGER_SEND.value
+                    or t.status != TaskStatus.PENDING.value
+                ):
+                    return False
+                conv_id_for_event = t.conversation_id
+
+            def _exec_on_live_browser(_ctx: Any, live_page: Any) -> dict[str, Any]:
+                with factory() as pw_session:
+                    return self.orchestrator.run_account_tick(
+                        pw_session,
+                        account_id=account_id,
+                        only_task_id=task_id,
+                        page_selector=lambda want_msg_tab: self._select_or_open_role_page(
+                            _ctx, live_page, want_messenger=want_msg_tab,
+                        ),
+                    )
+
+            cmd_ok, cmd_res = self.orchestrator.supervisor.run_on_account_page(
+                account_id,
+                _exec_on_live_browser,
+                timeout=45.0,
+            )
+            action = str(cmd_res.get("action") or "") if isinstance(cmd_res, dict) else ""
+            if conv_id_for_event and (not cmd_ok or action != "EXECUTED_MESSENGER_SEND"):
+                from app.core.realtime_bus import publish_inbox_event
+
+                publish_inbox_event(conv_id=conv_id_for_event, source="human_delivery", imported=0)
+            return bool(cmd_ok and isinstance(cmd_res, dict) and action == "EXECUTED_MESSENGER_SEND" and cmd_res.get("ok"))
+
+        if not async_dispatch:
+            return _run_once()
+        threading.Thread(
+            target=_run_once,
+            name=f"citilap-personal-send-{task_id[:8]}",
+            daemon=True,
+        ).start()
+        return True
+
     def run_single_cycle(
         self,
         session_factory: Any | None = None,
@@ -2736,32 +3095,7 @@ class BackgroundWorkerManager:
                 )
 
                 def _select_or_open_role_page(ctx: Any, fallback_page: Any, *, want_messenger: bool) -> Any:
-                    """
-                    Maintain separate persistent tabs inside a Sale's BrowserContext:
-                    - Tab A (`facebook.com`) for Group comments, posts, and Radar scans
-                    - Tab B (`messenger.com`) for Personal Messenger polling & replies
-                    Eliminates suspicious back-and-forth full-page reloads every 30s!
-                    """
-                    pages_attr = getattr(ctx, "pages", None)
-                    pages_list = pages_attr() if callable(pages_attr) else pages_attr
-                    if not isinstance(pages_list, list):
-                        return fallback_page
-                    domain = "messenger.com" if want_messenger else "facebook.com"
-                    for p in pages_list:
-                        host = urlsplit(str(getattr(p, "url", "") or "")).hostname or ""
-                        if host == domain or host.endswith("." + domain):
-                            return p
-                    new_page_fn = getattr(ctx, "new_page", None)
-                    if callable(new_page_fn) and len(pages_list) < 3:
-                        try:
-                            mp = new_page_fn()
-                            goto_fn = getattr(mp, "goto", None)
-                            if callable(goto_fn):
-                                goto_fn(f"https://www.{domain}/", wait_until="domcontentloaded", timeout=10000)
-                            return mp
-                        except Exception:
-                            return None
-                    return None
+                    return self._select_or_open_role_page(ctx, fallback_page, want_messenger=want_messenger)
 
                 def _run_one_account(acc_id: str, acc_channel: str) -> tuple[dict[str, Any], int]:
                     page: Any | None = None

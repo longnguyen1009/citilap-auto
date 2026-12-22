@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageOps
-from sqlalchemy import and_, case, exists, func, inspect, not_, or_, select
+from sqlalchemy import and_, case, exists, func, inspect, literal, not_, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from app.autosale.brand_policy import CITILAP_BRAND, get_spec_card_showroom_line, get_spec_card_warranty_line
@@ -1192,6 +1192,7 @@ def _collect_folded_search_matched_conv_ids(
     db: Session,
     candidate_convs: list[tuple[str, str | None, str | None, str | None, str | None]],
     folded_q: str,
+    full_search: bool = False,
 ) -> set[str]:
     """Scan bounded candidates for accent-insensitive matches across conversations, messages, notes & profiles."""
     if not folded_q or not candidate_convs:
@@ -1209,8 +1210,8 @@ def _collect_folded_search_matched_conv_ids(
             db.query(Message.conversation_id, Message.content_text)
             .filter(Message.conversation_id.in_(remaining))
             .order_by(Message.created_at.desc(), Message.id.desc())
-            .limit(2000)
-            .all()
+            .limit(None if full_search else 2000)
+            .yield_per(500)
         ):
             if cid not in matched_ids and folded_q in fold_vietnamese_search_text(msg_txt):
                 matched_ids.add(cid)
@@ -1221,8 +1222,8 @@ def _collect_folded_search_matched_conv_ids(
             db.query(ConversationInternalNote.conversation_id, ConversationInternalNote.note_text)
             .filter(ConversationInternalNote.conversation_id.in_(remaining),
                     ~ConversationInternalNote.id.startswith("pref_"))
-            .limit(1000)
-            .all()
+            .limit(None if full_search else 1000)
+            .yield_per(500)
         ):
             if cid not in matched_ids and folded_q in fold_vietnamese_search_text(note_txt):
                 matched_ids.add(cid)
@@ -1530,7 +1531,7 @@ def list_active_inbox_accounts(db: Session) -> list[dict[str, str]]:
     return items
 
 
-def query_inbox_conversations_window(
+def _inbox_query(
     db: Session,
     *,
     channel: str | None = "",
@@ -1539,14 +1540,9 @@ def query_inbox_conversations_window(
     q: str = "",
     handoff: str = "",
     outcome: str = "",
-    limit: int = 60,
     include_disconnected: bool = False,
-) -> list[Conversation]:
-    """
-    Select the bounded Inbox conversation window with SQL-side filtering and ordering
-    BEFORE applying `limit`, so returning customers with recent messages or unread state
-    never disappear behind a Conversation.created_at cutoff.
-    """
+    full_search: bool = False,
+) -> tuple[Any, Any]:
     valid_channels = (
         ChannelType.PERSONAL.value,
         ChannelType.FANPAGE.value,
@@ -1631,28 +1627,31 @@ def query_inbox_conversations_window(
         folded_q = fold_vietnamese_search_text(search_q)
         extra_ids: set[str] = set()
         if folded_q:
-            candidate_rows = (
+            from itertools import batched
+
+            candidates = (
                 query.with_entities(
-                    Conversation.id,
-                    Conversation.customer_name,
-                    Conversation.external_thread_id,
-                    Conversation.order_code,
-                    Conversation.source_tag,
+                    Conversation.id, Conversation.customer_name, Conversation.external_thread_id,
+                    Conversation.order_code, Conversation.source_tag,
                 )
                 .order_by(activity_at.desc().nullslast(), Conversation.created_at.desc().nullslast(), Conversation.id.desc())
-                .limit(500)
-                .all()
+                .limit(None if full_search else 500)
+                .yield_per(500)
             )
-            extra_ids = _collect_folded_search_matched_conv_ids(
-                db,
-                [(r[0], r[1], r[2], r[3], r[4]) for r in candidate_rows],
-                folded_q,
-            )
+            for batch in batched(candidates, 500):
+                extra_ids.update(_collect_folded_search_matched_conv_ids(
+                    db, [(r[0], r[1], r[2], r[3], r[4]) for r in batch], folded_q, full_search,
+                ))
         if extra_ids:
             query = query.filter(or_(sql_search_clause, Conversation.id.in_(extra_ids)))
         else:
             query = query.filter(sql_search_clause)
 
+    return query, activity_at
+
+
+def query_inbox_conversations_window(db: Session, *, limit: int = 60, **filters: Any) -> list[Conversation]:
+    query, activity_at = _inbox_query(db, **filters)
     order_clauses: list[Any] = []
     if _has_inbox_state_table(db):
         query = query.outerjoin(
@@ -1671,6 +1670,108 @@ def query_inbox_conversations_window(
 
     safe_limit = max(1, int(limit))
     return query.order_by(*order_clauses).limit(safe_limit).all()
+
+
+def inbox_conversation_page(
+    db: Session, *, stop_all: bool, cursor: str, limit: int, offset: int, who: str,
+    tag: str, unread_only: bool, unread_first: bool = False, **filters: Any,
+) -> tuple[list[Conversation], dict[str, int], int, str | None]:
+    """Count filtered roles before seeking through the Inbox or Desk conversation list."""
+    from app.core.models import SystemFlag
+
+    query, activity = _inbox_query(db, full_search=True, **filters)
+    state = ConversationInboxState
+    query = query.join(Account, Account.id == Conversation.account_id).outerjoin(
+        state, state.conversation_id == Conversation.id,
+    )
+    unread = state.is_unread.is_(True)
+    unread_rank = case((unread, 1), else_=0)
+    if unread_only:
+        query = query.filter(unread)
+    if tag.strip():
+        query = query.filter(exists().where(
+            ConversationTagAssignment.conversation_id == Conversation.id,
+            func.lower(ConversationTagAssignment.tag_key) == tag.strip().lower(),
+        ))
+    human = Conversation.handoff_state == HandoffState.HUMAN_ACTIVE.value
+    paused = or_(literal(stop_all), Account.stop_flag.is_(True), Account.status != AccountStatus.ACTIVE.value)
+    yielding = exists().where(
+        SystemFlag.key == "yield_until:" + Conversation.id,
+        SystemFlag.value > utcnow().isoformat(),
+    )
+    # Same priority as compute_conversation_who_state.
+    role = case(
+        (Conversation.handoff_state == HandoffState.WAITING_HUMAN.value, "you"),
+        (func.trim(state.ai_draft_text) != "", "you"),
+        (and_(unread, or_(human, paused)), "you"),
+        (human, "owner"),
+        (paused, "log"),
+        (and_(Conversation.handoff_state == HandoffState.AI_AUTO.value, yielding), "owner"),
+        else_="ai",
+    ).label("role")
+    counts = {**summarize_who_counts([]), "unread": 0}
+    grouped = query.with_entities(role, state.unread_count, unread.label("unread")).subquery()
+    for key, count, n in db.query(grouped.c.role, func.count(), func.sum(
+        case((grouped.c.unread, grouped.c.unread_count), else_=0)
+    )).group_by(grouped.c.role):
+        counts[key] = count
+        counts["all"] += count
+        counts["unread"] += int(n or 0)
+    role_filter = who.strip().lower()
+    if role_filter in {"you", "ai", "log", "owner"}:
+        query = query.filter(role == role_filter)
+    else:
+        role_filter = "all"
+    if unread_first:
+        if cursor:
+            parts = cursor.split("|")
+            if len(parts) != 3:
+                raise ValueError("Invalid conversation cursor")
+            unread_flag, stamp, cid = parts
+            if unread_flag not in ("0", "1") or not cid or len(cid) > 64 or offset:
+                raise ValueError("Invalid conversation cursor")
+            ts = normalize_utc_datetime(datetime.fromisoformat(stamp))
+            if ts is None:
+                raise ValueError("Invalid conversation cursor")
+            cursor_unread = int(unread_flag)
+            cursor_created = db.scalar(
+                select(Conversation.created_at).where(Conversation.id == cid)
+            )
+            cursor_created_utc = normalize_utc_datetime(cursor_created)
+            if cursor_created_utc is not None:
+                query = query.filter(
+                    tuple_(unread_rank, activity, Conversation.created_at, Conversation.id)
+                    < (cursor_unread, ts, cursor_created_utc, cid)
+                )
+            else:
+                query = query.filter(
+                    tuple_(unread_rank, activity, Conversation.id) < (cursor_unread, ts, cid)
+                )
+        page_unread = (
+            query.add_columns(unread_rank, activity)
+            .order_by(unread_rank.desc(), activity.desc(), Conversation.created_at.desc(), Conversation.id.desc())
+            .offset(offset)
+            .limit(limit + 1)
+            .all()
+        )
+        next_cursor = None
+        if len(page_unread) > limit:
+            tail, last_unread, last_activity = page_unread[limit - 1]
+            next_cursor = f"{1 if last_unread else 0}|{format_utc_iso_timestamp(last_activity)}|{tail.id}"
+        return [c for c, _, _ in page_unread[:limit]], counts, counts[role_filter], next_cursor
+    if cursor:
+        stamp, _, cid = cursor.partition("|")
+        ts = normalize_utc_datetime(datetime.fromisoformat(stamp))
+        if not cid or len(cid) > 64 or offset or ts is None:
+            raise ValueError("Invalid conversation cursor")
+        query = query.filter(tuple_(activity, Conversation.id) < (ts, cid))
+    page = (query.add_columns(activity).order_by(activity.desc(), Conversation.id.desc())
+            .offset(offset).limit(limit + 1).all())
+    next_cursor = None
+    if len(page) > limit:
+        tail, last_activity = page[limit - 1]
+        next_cursor = f"{format_utc_iso_timestamp(last_activity)}|{tail.id}"
+    return [c for c, _ in page[:limit]], counts, counts[role_filter], next_cursor
 
 
 def humanize_ai_failure_reason(raw_error: str) -> str:

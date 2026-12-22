@@ -112,6 +112,8 @@ def test_desk_threads_messages_send_handoff_tags_notes(db_session):
         payload_json='{"text":"draft"}',
         created_at=utcnow(),
     )
+    acc.channel_type = ChannelType.FANPAGE.value
+    db_session.add(ExternalConnection(id="conn_1", connector_type="meta_page", external_id="page1", account_id=acc.id))
     db_session.add_all([acc, conv, msg, pending_ai])
     db_session.commit()
     mark_conversation_unread(db_session, conv.id, commit=True)
@@ -160,7 +162,7 @@ def test_desk_threads_messages_send_handoff_tags_notes(db_session):
         r_ho = client.post(
             f"/api/desk/v1/threads/{conv.id}/handoff",
             headers=headers,
-            json={"state": "HUMAN_ACTIVE"},
+            json={"state": "HUMAN_ACTIVE", "expected_handoff_version": detail["conversation"]["handoff_version"]},
         )
         assert r_ho.status_code == 200
         assert r_ho.json()["handoff_state"] == "HUMAN_ACTIVE"
@@ -177,11 +179,14 @@ def test_desk_threads_messages_send_handoff_tags_notes(db_session):
         assert r_blocked.status_code == 423
         set_stop_all(db_session, False, actor="test")
 
-        # Send + approve draft succeeds and clears draft
+        # Takeover blocks AI approval but still permits a human reply.
+        stale = client.post(f"/api/desk/v1/threads/{conv.id}/send", headers=headers,
+                            json={"text":"Nháp cũ", "approve_draft":True})
+        assert stale.status_code == 409
         r_send = client.post(
             f"/api/desk/v1/threads/{conv.id}/send",
             headers=headers,
-            json={"text": "Dạ mời anh ghé shop test ThinkPad T14 ạ!", "sender_name": "Minh", "approve_draft": True},
+            json={"text": "Dạ mời anh ghé shop test ThinkPad T14 ạ!", "sender_name": "Minh"},
         )
         assert r_send.status_code == 200
         assert r_send.json()["ok"] is True
@@ -215,6 +220,8 @@ def test_desk_catalog_truth_guardrail_and_spec_card(db_session, monkeypatch, tmp
         sync_state=SyncState.READY.value,
         created_at=utcnow(),
     )
+    acc.channel_type = ChannelType.FANPAGE.value
+    db_session.add(ExternalConnection(id="conn_2", connector_type="meta_page", external_id="page2", account_id=acc.id))
     db_session.add_all([acc, conv])
     db_session.commit()
 
@@ -245,6 +252,7 @@ def test_desk_catalog_truth_guardrail_and_spec_card(db_session, monkeypatch, tmp
     from app.config import settings
 
     monkeypatch.setattr(settings, "spec_cards_dir", str(tmp_path))
+    monkeypatch.setattr("app.autosale.inbox_pro.MEDIA_LIBRARY_DIR", tmp_path / "media")
 
     client = _make_client(db_session)
     try:
@@ -264,12 +272,17 @@ def test_desk_catalog_truth_guardrail_and_spec_card(db_session, monkeypatch, tmp
         r_ok = client.post(
             f"/api/desk/v1/threads/{conv.id}/send-spec-card",
             headers=headers,
-            json={"sku": "TP-T14-G3", "persona_id": "sale_1", "sender_name": "Lan"},
+            json={"sku": "TP-T14-G3", "persona_id": "sale_1", "sender_name": "Lan", "client_request_id":"card_1"},
         )
         assert r_ok.status_code == 200
         data = r_ok.json()
         assert data["price_vnd"] == 14500000
         assert Path(data["spec_card_path"]).is_file()
+        task = db_session.get(Task, data["created_task_id"])
+        assert "/api/media/files/" in task.payload_json and "TP-T14-G3" in task.catalog_snapshot_json
+        again = client.post(f"/api/desk/v1/threads/{conv.id}/send-spec-card", headers=headers,
+                            json={"sku":"TP-T14-G3", "sender_name":"Lan", "client_request_id":"card_1"})
+        assert again.json()["created_task_id"] == task.id and db_session.query(Task).count() == 1
     finally:
         app.dependency_overrides.clear()
 
@@ -398,6 +411,8 @@ def test_desk_outcome_private_reply_and_media_library(db_session, monkeypatch, t
         sha256_hex="abc123",
         created_at=utcnow(),
     )
+    acc.channel_type = ChannelType.FANPAGE.value
+    db_session.add(ExternalConnection(id="conn_3", connector_type="meta_page", external_id="conn_meta_1", account_id=acc.id))
     db_session.add_all([acc, conv, folder])
     db_session.flush()
     db_session.add(asset)
@@ -439,14 +454,18 @@ def test_desk_outcome_private_reply_and_media_library(db_session, monkeypatch, t
             headers=headers,
             json={"text": "Gửi anh ảnh thật máy ạ", "media_asset_ids": [asset.id]},
         )
-        assert r_media_send.status_code == 200
-        assert r_media_send.json()["ok"] is True
+        # The Meta comment transport sends text only. Never silently strip an image.
+        assert r_media_send.status_code == 403
+        assert db_session.query(Task).filter_by(conversation_id=conv.id).count() == 0
 
+        db_session.add(Message(id="comment_1", external_msg_id="external_1", conversation_id=conv.id,
+                               channel_type=conv.channel_type, account_id=acc.id, sender_origin="CUSTOMER"))
+        db_session.commit()
         # Private reply from Fanpage comment
         r_priv = client.post(
             f"/api/desk/v1/threads/{conv.id}/private-reply",
             headers=headers,
-            json={"text": "Chào anh, em inbox riêng báo giá ThinkPad T14 ạ!", "sender_name": "Lan"},
+            json={"comment_id": "comment_1", "text": "Chào anh, em inbox riêng báo giá ThinkPad T14 ạ!", "sender_name": "Lan"},
         )
         assert r_priv.status_code == 200
         assert r_priv.json()["delivery_status"] == "sent"

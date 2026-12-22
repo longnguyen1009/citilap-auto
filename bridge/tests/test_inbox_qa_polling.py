@@ -377,7 +377,7 @@ def test_meta_trial_only_answers_new_verified_turn(db_session, catalog_fixture, 
                         lambda *a, **kw: (True, {"reply_text": "Anh cần máy dùng việc gì ạ?"}, "ok"))
     sent = []
 
-    def send(db, *, page_ref, recipient_psid, message):
+    def send(db, *, page_ref, recipient_psid, message, account_id=None):
         sent.append((page_ref, recipient_psid))
         return {"ok": True, "message_id": "out"}
 

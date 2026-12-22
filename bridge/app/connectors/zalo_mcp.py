@@ -1844,6 +1844,9 @@ def sync_zalo_messages_to_inbox(
     acc_id = conn.account_id or _ensure_zalo_sale_account(db, own_id=conn.external_id or conn.id, label=conn.label).id
 
     native = conn.connector_type == "zalo_ctdozlite"
+    native_uid = conn.external_id
+    poll_offset = None
+    poll_version_meta: dict[str, Any] | None = None
     poll_res: dict[str, Any] = {}
     items: list[dict[str, Any]]
     if native and raw_messages is not None and not allow_desk_push:
@@ -1855,7 +1858,16 @@ def sync_zalo_messages_to_inbox(
             if native:
                 from app.connectors.ctdozlite import poll_messages
 
+                before_poll = json.loads(conn.meta_json or "{}")
                 poll_res = poll_messages(conn, history=history)
+                after_poll = json.loads(conn.meta_json or "{}")
+                poll_offset = after_poll.get("offset")
+                if "api_version" in after_poll or "supports_v2_api" in after_poll:
+                    poll_version_meta = {
+                        "api_version": str(after_poll.get("api_version") or ""),
+                        "supports_v2_api": bool(after_poll.get("supports_v2_api")),
+                    }
+                history = True  # REST returns stored history, never a live delivery.
             else:
                 if not conn.home_dir:
                     return {"ok": False, "error": "Thiếu thư mục phiên Zalo."}
@@ -1876,6 +1888,36 @@ def sync_zalo_messages_to_inbox(
             return {"ok": False, "connection_id": conn.id, "error": f"Lỗi đọc Zalo Live MCP: {str(exc)[:240]}"}
 
     if native:
+        # Serialize concurrent REST and Desk batches only after all provider IO is complete.
+        db.refresh(conn, with_for_update=True)
+        if (not conn.enabled or conn.account_id != acc_id or conn.external_id != native_uid
+                or conn.connector_type != "zalo_ctdozlite"):
+            return {"ok": False, "error": "CTDOZLITE_ACCOUNT_CHANGED"}
+        if raw_messages is None:
+            current = json.loads(conn.meta_json or "{}")
+            if current.get("api_port") != before_poll.get("api_port"):
+                return {"ok": False, "error": "CTDOZLITE_ACCOUNT_CHANGED"}
+            updated_meta = dict(current)
+            meta_changed = False
+            # refresh discards the unflushed rotating cursor and detected version metadata.
+            # Keep newer settings and competing polls.
+            if poll_offset is not None and current.get("offset") == before_poll.get("offset"):
+                if updated_meta.get("offset") != poll_offset:
+                    updated_meta["offset"] = poll_offset
+                    meta_changed = True
+            if (
+                poll_version_meta is not None
+                and current.get("api_version") == before_poll.get("api_version")
+                and current.get("supports_v2_api") == before_poll.get("supports_v2_api")
+            ):
+                if (
+                    updated_meta.get("api_version") != poll_version_meta["api_version"]
+                    or updated_meta.get("supports_v2_api") is not poll_version_meta["supports_v2_api"]
+                ):
+                    updated_meta.update(poll_version_meta)
+                    meta_changed = True
+            if meta_changed:
+                conn.meta_json = json.dumps(updated_meta)
         # Skip previously imported history in batches before conversation/profile work.
         ids = [x["msgId"] for x in items]
         known = {mid for i in range(0, len(ids), 500) for (mid,) in db.query(Message.external_msg_id).filter(
@@ -1889,7 +1931,11 @@ def sync_zalo_messages_to_inbox(
                 Conversation.account_id == acc_id, ConversationContext.provider == "ctdozlite"
             ).statement
         ))
+        items_before = len(items)
         items = [x for x in items if x["msgId"] not in known or x["threadId"] not in confirmed]
+        deduped = items_before - len(items)
+    else:
+        deduped = 0
     imported = 0
     touched_convs: set[str] = set()
     from datetime import datetime
@@ -1985,12 +2031,12 @@ def sync_zalo_messages_to_inbox(
                 remote_msg_id=mid,
             )
             if matched_own_echo is not None:
-                if str(matched_own_echo.external_msg_id or "").startswith(("m_hum_ui_", "m_ai_", "zalo_sent_")):
+                if str(matched_own_echo.external_msg_id or "").startswith(("m_hum_ui_", "m_desk_", "m_ai_", "zalo_sent_")):
                     matched_own_echo.external_msg_id = mid[:128]
                 exists = matched_own_echo
 
         ledger_hit: dict[str, Any] | None = None
-        if is_self and exists is None and matched_own_echo is None:
+        if not history and is_self and exists is None and matched_own_echo is None:
             # Javis OS #1775: echo of something CitiLap itself sent (AI reply, AI Director tool, follow-up,
             # Closing-Suite greeting) that arrived before/without a local Message row, or came back cut/tagged.
             from app.connectors import zalo_sent_ledger
@@ -2004,7 +2050,7 @@ def sync_zalo_messages_to_inbox(
             )
 
         # Only an AI-origin ledger echo skips the takeover; a HUMAN-origin send keeps the conservative behaviour.
-        if is_self and exists is None and matched_own_echo is None and (ledger_hit is None or ledger_hit.get("origin") != "AI"):
+        if not history and is_self and exists is None and matched_own_echo is None and (ledger_hit is None or ledger_hit.get("origin") != "AI"):
             from app.autosale.smart_delay import cancel_inbound_message_batch
 
             cancel_inbound_message_batch(db, conversation_id=conv.id)
@@ -2050,10 +2096,18 @@ def sync_zalo_messages_to_inbox(
                 created_at=msg_ts,
             )
             db.add(stored_message)
+            classification = classify_message_content(item, text)
+            classification.update({
+                "caption_text": raw_caption, "is_historical": history,
+                "source_provider": conn.connector_type, "connection_id": conn.id,
+            })
+            reply = item.get("replyToId") or item.get("reply_to_id")
+            if isinstance(reply, (str, int)) and reply:
+                classification["reply_to_id"] = str(reply)[:128]
             upsert_message_content(
                 db,
                 message_id=stored_message.id,
-                classification=classify_message_content(item, text),
+                classification=classification,
                 sender_id=str(item.get("senderId") or item.get("sender_id") or ""),
                 sender_name=sender_name,
             )
@@ -2061,7 +2115,7 @@ def sync_zalo_messages_to_inbox(
             db.flush()
             imported += 1
             touched_convs.add(conv.id)
-            if not is_self:
+            if not is_self and not history:
                 from app.autosale.closing_suite import capture_customer_phones_from_text
 
                 mark_conversation_unread(db, conv.id, increment=True, commit=False)
@@ -2080,8 +2134,10 @@ def sync_zalo_messages_to_inbox(
                         account_id=acc_id,
                         commit=False,
                     )
-        elif is_self:
-            latest_customer_text_by_conv.pop(conv.id, None)
+        else:
+            deduped += 1
+            if is_self:
+                latest_customer_text_by_conv.pop(conv.id, None)
 
     for conv_id in touched_convs:
         refresh_customer_profile(db, conversation_id=conv_id, on_sync=True)
@@ -2093,7 +2149,7 @@ def sync_zalo_messages_to_inbox(
         poll_res["acknowledge"]()
 
     # Desktop REST exposes a history window, not a live inbound event.
-    if native:
+    if native or history:
         latest_customer_text_by_conv.clear()
     for cid, (cust_txt, sent_at) in latest_customer_text_by_conv.items():
         if poll_res.get("partial_read") or not can_reply_to_import(db, cid, sent_at):
@@ -2123,6 +2179,7 @@ def sync_zalo_messages_to_inbox(
         "ok": True,
         "connection_id": conn.id,
         "imported_messages": imported,
+        "deduped_messages": deduped,
         "partial_read": bool(poll_res.get("partial_read")),
         "conversations_updated": len(touched_convs),
     }

@@ -829,6 +829,13 @@ def _parse_chatwoot_timestamp(raw_ts: Any, *, fallback: datetime | None = None) 
     return fallback or utcnow()
 
 
+def _chatwoot_id(value: Any) -> int | None:
+    # Chatwoot keys use SQLAlchemy Integer (signed int4 on PostgreSQL).
+    if isinstance(value, str) and len(value) <= 10 and value.isascii() and value.isdecimal():
+        value = int(value)
+    return value if type(value) is int and 0 < value < 2**31 else None
+
+
 def pull_recent_conversations_from_chatwoot(
     db: Session,
     *,
@@ -842,10 +849,14 @@ def pull_recent_conversations_from_chatwoot(
     """
     from datetime import timedelta
 
+    from app.core.message_semantics import classify_message_content, upsert_message_content
+
     cw = chatwoot_client or ChatwootClient(dry_run=not bool(settings.chatwoot_api_access_token.strip()))
     if cw.dry_run:
         return {"ok": False, "skipped": "dry_run", "conversations_imported": 0, "messages_imported": 0}
 
+    configured_account = cw.chatwoot_account_id
+    tenant = _chatwoot_id(configured_account)
     chk = cw.check_connection()
     if not chk.get("ok"):
         return {
@@ -855,14 +866,14 @@ def pull_recent_conversations_from_chatwoot(
             "messages_imported": 0,
         }
 
+    if tenant is None or cw.chatwoot_account_id != tenant or _chatwoot_id(chk.get("account_id", tenant)) != tenant:
+        cw.chatwoot_account_id = configured_account
+        return {"ok": False, "skipped": "chatwoot_account_mismatch", "conversations_imported": 0, "messages_imported": 0}
+
     cutoff_dt = utcnow() - timedelta(days=max(1, int(lookback_days)))
     cutoff_epoch = cutoff_dt.timestamp()
-    accounts = db.query(Account).order_by(Account.id).all()
-    acc_by_inbox_id = {int(a.chatwoot_inbox_id): a for a in accounts if a.chatwoot_inbox_id is not None}
-    fallback_acc = next((a for a in accounts if a.channel_type == ChannelType.PERSONAL.value), None) or (
-        accounts[0] if accounts else None
-    )
-    if fallback_acc is None:
+    acc_by_inbox_id = {a.chatwoot_inbox_id: a for a in db.query(Account).filter(Account.chatwoot_inbox_id > 0)}
+    if not acc_by_inbox_id:
         return {"ok": True, "conversations_imported": 0, "messages_imported": 0}
 
     convs_imported = 0
@@ -895,10 +906,9 @@ def pull_recent_conversations_from_chatwoot(
         for c_item in cw_convs:
             if not isinstance(c_item, dict):
                 continue
-            cw_cid = c_item.get("id")
-            if not isinstance(cw_cid, int) or isinstance(cw_cid, bool) or cw_cid in seen_cw_conv_ids:
+            cw_cid = _chatwoot_id(c_item.get("id"))
+            if cw_cid is None or cw_cid in seen_cw_conv_ids:
                 continue
-            seen_cw_conv_ids.add(cw_cid)
 
             last_act = c_item.get("last_activity_at") or c_item.get("updated_at") or c_item.get("created_at")
             if last_act is not None:
@@ -907,23 +917,36 @@ def pull_recent_conversations_from_chatwoot(
                     reached_cutoff = True
                     continue
 
-            inbox_id_raw = c_item.get("inbox_id")
-            acc = acc_by_inbox_id.get(int(inbox_id_raw)) if isinstance(inbox_id_raw, int) else None
-            if acc is None:
-                acc = fallback_acc
+            contact = _as_dict(c_item.get("contact_inbox"))
+            inbox_id = _chatwoot_id(c_item.get("inbox_id"))
+            acc = acc_by_inbox_id.get(inbox_id)
+            if (acc is None or inbox_id is None
+                    or _chatwoot_id(contact.get("inbox_id", inbox_id)) != inbox_id
+                    or _chatwoot_id(_as_dict(c_item.get("inbox")).get("id", inbox_id)) != inbox_id
+                    or _chatwoot_id(c_item.get("account_id", tenant)) != tenant):
+                continue
 
             raw_meta = c_item.get("meta")
             meta = raw_meta if isinstance(raw_meta, dict) else {}
             raw_sender = meta.get("sender")
             sender_meta = raw_sender if isinstance(raw_sender, dict) else {}
             cust_name = str(sender_meta.get("name") or "").strip() or None
-            ext_thread = str(sender_meta.get("identifier") or "").strip() or f"cw:{cw_cid}"
+            raw_thread = contact.get("source_id") or sender_meta.get("identifier") or ""
+            if not isinstance(raw_thread, (str, int)) or isinstance(raw_thread, bool):
+                continue
+            thread_ref = str(raw_thread).strip()
+            if len(thread_ref) > 128 or "\0" in thread_ref:
+                continue
+            ext_thread = thread_ref or f"cw_conv_{cw_cid}"
 
             conv = (
                 db.query(Conversation)
                 .filter(Conversation.chatwoot_conversation_id == cw_cid)
                 .first()
             )
+            if conv is not None and (conv.account_id != acc.id or conv.channel_type != acc.channel_type
+                                     or (thread_ref and conv.external_thread_id != thread_ref)):
+                continue
             if conv is None:
                 conv = (
                     db.query(Conversation)
@@ -934,12 +957,15 @@ def pull_recent_conversations_from_chatwoot(
                     )
                     .first()
                 )
+                if conv is not None and conv.chatwoot_conversation_id not in (None, cw_cid):
+                    continue
+            seen_cw_conv_ids.add(cw_cid)
             if conv is None:
                 conv = Conversation(
                     id=f"conv_cw_{cw_cid}",
                     channel_type=acc.channel_type,
                     account_id=acc.id,
-                    external_thread_id=ext_thread[:128],
+                    external_thread_id=ext_thread,
                     customer_name=cust_name[:256] if cust_name else None,
                     chatwoot_conversation_id=cw_cid,
                     source_tag="src:chatwoot_sync",
@@ -974,34 +1000,33 @@ def pull_recent_conversations_from_chatwoot(
             for m_obj in m_list:
                 if not isinstance(m_obj, dict) or m_obj.get("private") is True:
                     continue
-                cw_mid = m_obj.get("id")
+                cw_mid = _chatwoot_id(m_obj.get("id"))
+                if (cw_mid is None or _chatwoot_id(m_obj.get("conversation_id", cw_cid)) != cw_cid
+                        or _chatwoot_id(m_obj.get("inbox_id", inbox_id)) != inbox_id
+                        or _chatwoot_id(m_obj.get("account_id", tenant)) != tenant):
+                    continue
                 src_id = str(m_obj.get("source_id") or "").strip() or None
                 if src_id and src_id.startswith("br:"):
                     continue
                 m_type = m_obj.get("message_type")
                 is_incoming = m_type in (0, "incoming")
                 is_outgoing = m_type in (1, "outgoing")
-                if not (is_incoming or is_outgoing):
+                if isinstance(m_type, bool) or not (is_incoming or is_outgoing):
                     continue
                 content = str(m_obj.get("content") or "").strip()
-                if not content:
+                media = m_obj.get("attachments")
+                attachments = [
+                    {"type": a.get("file_type") or a.get("type"), "url": a.get("data_url") or a.get("url")}
+                    for a in media if isinstance(a, dict)
+                ] if isinstance(media, list) else []
+                if not content and not attachments:
                     continue
                 m_ts = _parse_chatwoot_timestamp(m_obj.get("created_at"))
                 if m_ts.timestamp() < cutoff_epoch:
                     continue
 
-                ext_mid = (
-                    f"cw_msg_{cw_mid}"
-                    if isinstance(cw_mid, int) and not isinstance(cw_mid, bool)
-                    else f"cw_msg_{uuid.uuid4().hex[:10]}"
-                )
-                exists_msg = None
-                if isinstance(cw_mid, int) and not isinstance(cw_mid, bool):
-                    exists_msg = (
-                        db.query(Message)
-                        .filter(Message.chatwoot_message_id == cw_mid)
-                        .first()
-                    )
+                ext_mid = f"cw_msg_{cw_mid}"
+                exists_msg = db.query(Message).filter_by(chatwoot_message_id=cw_mid).first()
                 if exists_msg is None:
                     exists_msg = (
                         db.query(Message)
@@ -1013,25 +1038,38 @@ def pull_recent_conversations_from_chatwoot(
                         .first()
                     )
                 if exists_msg is not None:
-                    if exists_msg.chatwoot_message_id is None and isinstance(cw_mid, int) and not isinstance(cw_mid, bool):
+                    if exists_msg.chatwoot_message_id is None and exists_msg.conversation_id == conv.id:
                         exists_msg.chatwoot_message_id = cw_mid
                     continue
 
-                db.add(
-                    Message(
-                        id=f"msg_cw_{uuid.uuid4().hex[:10]}",
-                        conversation_id=conv.id,
-                        channel_type=conv.channel_type,
-                        account_id=conv.account_id,
-                        external_msg_id=ext_mid[:128],
-                        chatwoot_message_id=cw_mid if isinstance(cw_mid, int) and not isinstance(cw_mid, bool) else None,
-                        sender_origin=SenderOrigin.CUSTOMER.value if is_incoming else SenderOrigin.HUMAN_CHATWOOT.value,
-                        source_id=src_id[:128] if src_id else None,
-                        content_text=content,
-                        created_at=m_ts,
-                    )
+                stored = Message(
+                    id=f"msg_cw_{uuid.uuid4().hex[:10]}",
+                    conversation_id=conv.id,
+                    channel_type=conv.channel_type,
+                    account_id=conv.account_id,
+                    external_msg_id=ext_mid,
+                    chatwoot_message_id=cw_mid,
+                    sender_origin=SenderOrigin.CUSTOMER.value if is_incoming else SenderOrigin.HUMAN_CHATWOOT.value,
+                    source_id=src_id[:128] if src_id else None,
+                    content_text=content,
+                    created_at=m_ts,
+                )
+                db.add(stored)
+                sender = _as_dict(m_obj.get("sender")) or (sender_meta if is_incoming else {})
+                classification = classify_message_content({"attachments": attachments}, content)
+                classification.update({
+                    "source_provider": "chatwoot", "is_historical": True, "inbox_id": inbox_id,
+                    "chatwoot_account_id": tenant, "external_thread_id": conv.external_thread_id,
+                    "chatwoot_conversation_id": cw_cid, "remote_message_id": cw_mid,
+                    "reply_to_id": _chatwoot_id(_as_dict(m_obj.get("content_attributes")).get("in_reply_to")),
+                })
+                upsert_message_content(
+                    db, message_id=stored.id, classification=classification,
+                    sender_id=str(sender.get("id") or m_obj.get("sender_id") or ""),
+                    sender_name=str(sender.get("name") or ""),
                 )
                 conv.context_version = (conv.context_version or 1) + 1
+                db.flush()
                 msgs_imported += 1
 
         if reached_cutoff:

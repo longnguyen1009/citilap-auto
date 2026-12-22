@@ -25,33 +25,45 @@ import threading
 import time
 import uuid
 from collections import deque
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import httpx
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.brain.customer_profiles import refresh_customer_profile
 from app.config import settings
 from app.connectors.secrets_store import decrypt_credentials_dict, encrypt_credentials_dict
 from app.core.engine import is_stop_all_enabled
+from app.core.message_semantics import (
+    classify_message_content,
+    initial_handoff_state,
+    upsert_conversation_context,
+    upsert_message_content,
+)
 from app.core.models import (
     Account,
     AccountStatus,
+    AuditLog,
     ChannelType,
     Conversation,
+    ConversationContext,
     ExternalConnection,
     GroupMode,
     HandoffState,
     Message,
     MessengerMode,
+    OutboundDispatch,
+    PageInboundReceipt,
     SenderOrigin,
     SyncState,
     Task,
     TaskOrigin,
     TaskStatus,
+    TaskType,
     utcnow,
 )
 
@@ -1059,13 +1071,28 @@ def connect_meta_ads(
 # ==================== Meta Pages & Ads Operational Tools ====================
 
 
-def _resolve_meta_page_conn(db: Session, page_ref: str | None = None) -> tuple[ExternalConnection | None, dict[str, Any], str]:
-    rows = (
-        db.query(ExternalConnection)
-        .filter(ExternalConnection.connector_type == "meta_page", ExternalConnection.enabled.is_(True))
-        .order_by(ExternalConnection.created_at.asc())
-        .all()
+def _resolve_meta_page_conn(
+    db: Session, page_ref: str | None = None, *, account_id: str | None = None
+) -> tuple[ExternalConnection | None, dict[str, Any], str]:
+    query = db.query(ExternalConnection).filter(
+        ExternalConnection.connector_type == "meta_page", ExternalConnection.enabled.is_(True)
     )
+    if account_id is not None:
+        ref = (page_ref or "").strip()
+        if not ref:
+            return None, {}, "Thiếu page_ref để xác định Fanpage."
+        rows = (
+            query.filter(ExternalConnection.account_id == account_id)
+            .order_by(ExternalConnection.created_at.asc())
+            .all()
+        )
+        matches = [r for r in rows if r.id == ref or r.external_id == ref]
+        if not matches:
+            return None, {}, f"Không tìm thấy Fanpage khớp '{ref}' cho tài khoản."
+        if len(matches) > 1:
+            return None, {}, f"Trùng kết nối Fanpage cho '{ref}'."
+        return matches[0], decrypt_credentials_dict(matches[0].credentials_encrypted), ""
+    rows = query.order_by(ExternalConnection.created_at.asc()).all()
     if not rows:
         return None, {}, "Chưa kết nối Fanpage Meta nào. Vào trang Kết nối (/connections) để đấu nối."
     ref = (page_ref or "").strip()
@@ -1218,9 +1245,10 @@ def fb_page_reply_comment(
     comment_id: str,
     message: str,
     page_ref: str | None = None,
+    account_id: str | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    conn, creds, err = _resolve_meta_page_conn(db, page_ref)
+    conn, creds, err = _resolve_meta_page_conn(db, page_ref, account_id=account_id)
     if err or conn is None:
         return {"ok": False, "error": err}
     blocked = _guard_meta_write(db, conn)
@@ -1255,20 +1283,31 @@ def fb_page_private_reply_comment(
     """
     clean_cid = (comment_id or "").strip()
     clean_msg = (message or "").strip()
+    clean_ref = (page_ref or "").strip()
     if not clean_cid or not clean_msg or len(clean_msg) > 1900:
         return {"ok": False, "error": "Mã bình luận hoặc độ dài tin nhắn riêng không hợp lệ."}
-    conn = db.query(ExternalConnection).filter_by(
-        connector_type="meta_page", external_id=page_ref, account_id=account_id, enabled=True,
-    ).populate_existing().one_or_none()
-    if not conn or not account_id or db.get(Account, account_id, populate_existing=True) is None:
+    matches = (
+        db.query(ExternalConnection)
+        .filter(
+            ExternalConnection.connector_type == "meta_page",
+            ExternalConnection.account_id == account_id,
+            ExternalConnection.enabled.is_(True),
+            (ExternalConnection.id == clean_ref) | (ExternalConnection.external_id == clean_ref),
+        )
+        .populate_existing()
+        .limit(2)
+        .all()
+    )
+    if len(matches) != 1 or not account_id or db.get(Account, account_id, populate_existing=True) is None:
         return {"ok": False, "error": "Không tìm thấy kết nối đúng Fanpage và tài khoản."}
+    conn = matches[0]
     creds = decrypt_credentials_dict(conn.credentials_encrypted)
-    if str(creds.get("page_id") or conn.external_id) != page_ref or not creds.get("page_token"):
+    page_id = str(creds.get("page_id") or conn.external_id or "").strip()
+    if not page_id or clean_ref not in (conn.id, conn.external_id or "", page_id) or not creds.get("page_token"):
         return {"ok": False, "error": "Thông tin kết nối Fanpage không khớp."}
     blocked = _guard_meta_write(db, conn)
     if blocked:
         return {"ok": False, "error": blocked, "blocked_by_stop_all": blocked == "STOP_ALL_ACTIVE"}
-    page_id = str(creds.get("page_id") or conn.external_id or "")
     res = _graph_post(
         f"{page_id}/messages",
         {
@@ -1373,39 +1412,118 @@ def fb_page_hide_comment(
     return {"ok": True, "comment_id": comment_id, "is_hidden": is_hidden}
 
 
+_META_OUTBOUND_DISPATCH_PREFIX = "meta_out_"
+_META_MAX_MESSAGE_ID_LEN = 128 - len(_META_OUTBOUND_DISPATCH_PREFIX)
+_META_PLACEHOLDER_IDS = frozenset({
+    "0",
+    "null",
+    "none",
+    "undefined",
+    "nan",
+    "false",
+    "true",
+    "nil",
+    "n/a",
+    "unknown",
+})
+
+
+def _is_valid_meta_message_id(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    if not value or len(value) > _META_MAX_MESSAGE_ID_LEN:
+        return False
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return False
+    return value.casefold() not in _META_PLACEHOLDER_IDS
+
+
+def _validate_meta_messenger_send_response(
+    res: Any,
+    *,
+    expected_recipient_id: str,
+) -> dict[str, Any]:
+    if not isinstance(res, dict):
+        return {
+            "ok": False,
+            "uncertain": True,
+            "error": "Phản hồi từ Meta không hợp lệ — cần đối soát trước khi gửi lại.",
+        }
+    if res.get("_transport_uncertain") is True or res.get("uncertain") is True:
+        err_msg = str(
+            sanitize_graph_output(
+                _explain_meta_error(res, "Chưa xác nhận được kết quả gửi tin từ Meta.")
+            )
+        )
+        return {"ok": False, "uncertain": True, "error": err_msg}
+    if res.get("error"):
+        err_msg = str(sanitize_graph_output(_explain_meta_error(res)))
+        has_contradictory_mid = "message_id" in res and res.get("message_id") is not None
+        return {
+            "ok": False,
+            "uncertain": has_contradictory_mid,
+            "error": err_msg,
+        }
+    raw_mid = res.get("message_id")
+    if not _is_valid_meta_message_id(raw_mid):
+        return {
+            "ok": False,
+            "uncertain": True,
+            "error": "Meta không trả về mã tin nhắn hợp lệ — cần đối soát trước khi gửi lại.",
+        }
+    returned_recipient: str | None = None
+    if "recipient_id" in res and res.get("recipient_id") is not None:
+        raw_recipient = res.get("recipient_id")
+        if (
+            not isinstance(raw_recipient, str)
+            or not raw_recipient
+            or raw_recipient != expected_recipient_id
+        ):
+            return {
+                "ok": False,
+                "uncertain": True,
+                "error": "Meta trả về mã người nhận không khớp — cần đối soát trước khi gửi lại.",
+            }
+        returned_recipient = raw_recipient
+    return {"ok": True, "message_id": raw_mid, "recipient_id": returned_recipient}
+
+
 def fb_page_send_messenger_reply(
     db: Session,
     *,
     recipient_psid: str,
     message: str,
     page_ref: str | None = None,
+    account_id: str | None = None,
+    metadata: str | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """Send a Messenger text reply via Meta Send API (honors STOP_ALL)."""
-    conn, creds, err = _resolve_meta_page_conn(db, page_ref)
+    conn, creds, err = _resolve_meta_page_conn(db, page_ref, account_id=account_id)
     if err or conn is None:
         return {"ok": False, "error": err}
     blocked = _guard_meta_write(db, conn)
     if blocked:
         return {"ok": False, "error": blocked, "blocked_by_stop_all": blocked == "STOP_ALL_ACTIVE"}
     page_id = str(creds.get("page_id") or conn.external_id or "")
+    clean_recipient = recipient_psid.strip()
+    msg_body: dict[str, Any] = {"text": message.strip()}
+    clean_meta = str(metadata or "").strip()
+    if clean_meta and len(clean_meta) <= 1000:
+        msg_body["metadata"] = clean_meta
     res = _graph_post(
         f"{page_id}/messages",
         {
             "messaging_type": "RESPONSE",
-            "recipient": {"id": recipient_psid.strip()},
-            "message": {"text": message.strip()},
+            "recipient": {"id": clean_recipient},
+            "message": msg_body,
         },
         as_json=True,
         params={"access_token": str(creds.get("page_token") or "")},
         client=client,
+        retry_rate_limit=False,
     )
-    if res.get("error"):
-        out: dict[str, Any] = {"ok": False, "error": _explain_meta_error(res)}
-        if res.get("_transport_uncertain"):
-            out["uncertain"] = True
-        return out
-    return {"ok": True, "message_id": res.get("message_id"), "recipient_id": res.get("recipient_id")}
+    return _validate_meta_messenger_send_response(res, expected_recipient_id=clean_recipient)
 
 
 def fb_page_send_messenger_image(
@@ -1414,41 +1532,44 @@ def fb_page_send_messenger_image(
     recipient_psid: str,
     image_url: str,
     page_ref: str | None = None,
+    account_id: str | None = None,
+    metadata: str | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """Send an image attachment via Meta Messenger Send API using a public HTTPS URL (e.g. Cloudflare R2 / Tunnel)."""
     clean_url = sanitize_safe_https_attachment_url(image_url)
     if not clean_url:
         return {"ok": False, "error": "URL ảnh gửi qua Meta Graph API phải là HTTPS công khai an toàn (Cloudflare R2 hoặc Tunnel)."}
-    conn, creds, err = _resolve_meta_page_conn(db, page_ref)
+    conn, creds, err = _resolve_meta_page_conn(db, page_ref, account_id=account_id)
     if err or conn is None:
         return {"ok": False, "error": err}
     blocked = _guard_meta_write(db, conn)
     if blocked:
         return {"ok": False, "error": blocked, "blocked_by_stop_all": blocked == "STOP_ALL_ACTIVE"}
     page_id = str(creds.get("page_id") or conn.external_id or "")
+    clean_recipient = recipient_psid.strip()
+    msg_body: dict[str, Any] = {
+        "attachment": {
+            "type": "image",
+            "payload": {"url": clean_url, "is_reusable": True},
+        }
+    }
+    clean_meta = str(metadata or "").strip()
+    if clean_meta and len(clean_meta) <= 1000:
+        msg_body["metadata"] = clean_meta
     res = _graph_post(
         f"{page_id}/messages",
         {
             "messaging_type": "RESPONSE",
-            "recipient": {"id": recipient_psid.strip()},
-            "message": {
-                "attachment": {
-                    "type": "image",
-                    "payload": {"url": clean_url, "is_reusable": True},
-                }
-            },
+            "recipient": {"id": clean_recipient},
+            "message": msg_body,
         },
         as_json=True,
         params={"access_token": str(creds.get("page_token") or "")},
         client=client,
+        retry_rate_limit=False,
     )
-    if res.get("error"):
-        out: dict[str, Any] = {"ok": False, "error": _explain_meta_error(res)}
-        if res.get("_transport_uncertain"):
-            out["uncertain"] = True
-        return out
-    return {"ok": True, "message_id": res.get("message_id"), "recipient_id": res.get("recipient_id")}
+    return _validate_meta_messenger_send_response(res, expected_recipient_id=clean_recipient)
 
 
 def _parse_meta_created_time_utc(raw_value: Any) -> tuple[datetime, bool]:
@@ -1571,17 +1692,728 @@ def _apply_external_meta_takeover(
     return transitioned
 
 
+def page_remote_id(value: Any) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return ""
+    value = str(value).strip()
+    return "" if value.lower() in ("0", "null", "none", "undefined") or "\0" in value else value
+
+
+def _page_event_key(page_id: str, message_id: str) -> str:
+    return hashlib.sha256(f"{page_id}\0{message_id}".encode()).hexdigest()
+
+
 def claim_page_inbound(db: Session, page_id: str, message_id: str, conversation_id: str) -> bool:
     """Reserve the same Page + native message ID in the import transaction."""
     from sqlalchemy.dialects.postgresql import insert as pg_insert
     from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-    from app.core.models import PageInboundReceipt
-
     insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
-    key = hashlib.sha256(f"{page_id}\0{message_id}".encode()).hexdigest()
+    key = _page_event_key(page_id, message_id)
     stmt = insert(PageInboundReceipt).values(event_key=key, conversation_id=conversation_id)
     return db.scalar(stmt.on_conflict_do_nothing().returning(PageInboundReceipt.event_key)) is not None
+
+
+class PageThreadConflict(ValueError):
+    """Conflicting provider evidence must never reassign a thread."""
+
+
+def page_thread_owner(
+    db: Session, account_id: str, thread: str, native_ids: list[str], *, meta_thread: str = "",
+) -> Conversation | None:
+    """Resolve a whole provider batch before inserting even its first new message."""
+    provider, page, peer = thread.split(":", 2)
+    if not page or not peer or len(thread) > 128 or len(meta_thread) > 128:
+        raise PageThreadConflict
+    direct_rows = db.query(Conversation).filter_by(
+        channel_type=ChannelType.FANPAGE.value, external_thread_id=thread,
+    ).limit(2).all()
+    if len(direct_rows) > 1 or (direct_rows and direct_rows[0].account_id != account_id):
+        raise PageThreadConflict
+    other = "pancake" if provider == "meta_msg" else "meta_msg"
+    keys = [_page_event_key(page, mid) for mid in native_ids if mid]
+    owners = select(PageInboundReceipt.conversation_id).where(PageInboundReceipt.event_key.in_(keys))
+    paired = json.dumps({"paired_thread": thread}, ensure_ascii=False)[1:-1]
+    evidence = ConversationContext.evidence_json.contains(paired, autoescape=True)
+    if provider == "pancake":
+        # Older Meta imports and sent messages can predate the shared receipt.
+        evidence |= (Conversation.external_thread_id == meta_thread) | select(Message.id).where(
+            Message.channel_type == ChannelType.FANPAGE.value, Message.account_id == Conversation.account_id,
+            Message.conversation_id == Conversation.id, Message.external_msg_id.in_([mid for mid in native_ids if mid]),
+        ).exists()
+    candidates = (
+        db.query(Conversation)
+        .outerjoin(ConversationContext)
+        .filter(
+            Conversation.channel_type == ChannelType.FANPAGE.value,
+            ((Conversation.external_thread_id == thread) & (Conversation.account_id == account_id))
+            | Conversation.id.in_(owners)
+            | (Conversation.external_thread_id.startswith(f"{other}:{page}:", autoescape=True) & evidence),
+        )
+        .limit(2).all()
+    )
+    if not candidates:
+        return None
+    owner = candidates[0]
+    if len(candidates) > 1:
+        raise PageThreadConflict
+    if owner.external_thread_id == thread:
+        if owner.account_id != account_id:
+            raise PageThreadConflict
+        expected = meta_thread
+    else:
+        if (not owner.external_thread_id.startswith(f"{other}:{page}:")
+                or (meta_thread and owner.external_thread_id != meta_thread)):
+            raise PageThreadConflict
+        expected = thread
+    if expected and _page_evidence(db, owner).get("paired_thread") not in (None, expected):
+        raise PageThreadConflict
+    return owner
+
+
+def _page_evidence(db: Session, owner: Conversation) -> dict[str, Any]:
+    ctx = db.get(ConversationContext, owner.id)
+    try:
+        data = json.loads(ctx.evidence_json) if ctx else {}
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def record_page_thread(
+    db: Session, owner: Conversation, thread: str, *, customer_id: str, display_name: str,
+    peer_kind: str = "PERSON", meta_thread: str = "",
+) -> None:
+    """Remember a verified alias without changing the owner's original route or peer."""
+    evidence = _page_evidence(db, owner)
+    provider, page, peer = owner.external_thread_id.split(":", 2)
+    meta = provider == "meta_msg"
+    if thread != owner.external_thread_id:
+        if evidence.get("paired_thread") == thread:
+            return
+        evidence["paired_thread"] = thread
+        ctx = db.get(ConversationContext, owner.id)
+        if ctx:
+            ctx.evidence_json = json.dumps(evidence, ensure_ascii=False)
+            db.flush()
+            return
+        display_name = owner.customer_name or peer
+        customer_id = peer if meta else ""
+    elif meta_thread:
+        evidence["paired_thread"] = meta_thread
+    evidence["page_id"] = page
+    if customer_id:
+        evidence["participant_id" if meta else "customer_id"] = customer_id[:128]
+    upsert_conversation_context(
+        db, conversation_id=owner.id, peer_kind=peer_kind, native_thread_id=peer,
+        thread_type="messenger" if meta else ("group" if peer_kind == "GROUP" else "dm"),
+        display_name=display_name, provider="meta" if meta else "pancake", evidence=evidence,
+    )
+    db.flush()
+
+
+def find_page_echo(db: Session, conv: Conversation, mid: str) -> Message | None:
+    """Match an outbound bubble only through its provider receipt or exact dispatch linkage."""
+    outgoing = db.query(Message).filter(
+        Message.conversation_id == conv.id, Message.account_id == conv.account_id,
+        Message.sender_origin != SenderOrigin.CUSTOMER.value,
+    )
+    is_pancake = conv.external_thread_id.startswith("pancake:")
+    prefix = "pk_out_" if is_pancake else "meta_out_"
+    ids = [mid, f"{prefix}{mid}"]
+    if is_pancake:
+        parts = conv.external_thread_id.split(":", 2)
+        if len(parts) == 3 and parts[1].strip():
+            ids.append(f"pk_{parts[1]}_{mid}")
+    existing = outgoing.filter(Message.external_msg_id.in_(ids)).first()
+    if existing:
+        return existing
+    tasks = (
+        db.query(Task, OutboundDispatch)
+        .outerjoin(OutboundDispatch, OutboundDispatch.task_id == Task.id)
+        .filter(
+            Task.conversation_id == conv.id, Task.account_id == conv.account_id,
+            OutboundDispatch.external_msg_id.in_(ids) | Task.payload_json.contains(json.dumps(mid), autoescape=True),
+        )
+    )
+    for task, dispatch in tasks:
+        try:
+            payload = json.loads(task.payload_json)
+        except ValueError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        sent = payload.get("sent_meta_message_ids")
+        if dispatch and (dispatch.account_id != conv.account_id or dispatch.channel_type != conv.channel_type):
+            continue
+        if not (dispatch and dispatch.external_msg_id in ids) and not (isinstance(sent, list) and mid in sent):
+            continue
+        sources = [f"br:meta:{task.id}"]
+        if dispatch:
+            sources.append(dispatch.source_id)
+        return outgoing.filter(
+            (Message.id == str(payload.get("local_message_id") or "")) | Message.source_id.in_(sources)
+        ).first()
+    return None
+
+
+_META_TASK_METADATA_RE = re.compile(r"^citilap:task:([A-Za-z0-9_-]{4,80}):dsp:([A-Za-z0-9_-]{4,80})$")
+_FANPAGE_MEDIA_TAG_RE = re.compile(r"\[Ảnh đính kèm:[^\]]*\]\(/api/media/files/([A-Za-z0-9_-]+)\)")
+_FANPAGE_VALID_PREFIXES = frozenset({"meta_msg", "meta_cmt", "meta", "pancake"})
+_STALE_ECHO_SKEW_SECONDS = 60
+
+
+def build_meta_task_metadata(task_id: str, dispatch_id: str | None) -> str:
+    """Build exact per-task Meta Send API `message.metadata` correlation token."""
+    tid = str(task_id or "").strip()
+    did = str(dispatch_id or "").strip()
+    if not tid or not did:
+        return ""
+    candidate = f"citilap:task:{tid}:dsp:{did}"
+    return candidate if _META_TASK_METADATA_RE.fullmatch(candidate) else ""
+
+
+def parse_meta_task_metadata(raw_metadata: Any) -> tuple[str, str] | None:
+    """Parse exact per-task Meta echo metadata into `(task_id, dispatch_id)` or None."""
+    if not isinstance(raw_metadata, str):
+        return None
+    clean = raw_metadata.strip()
+    if not clean or len(clean) > 1000:
+        return None
+    match = _META_TASK_METADATA_RE.fullmatch(clean)
+    if match:
+        return match.group(1), match.group(2)
+    if clean.startswith("{"):
+        try:
+            obj = json.loads(clean)
+        except ValueError:
+            return None
+        if isinstance(obj, dict):
+            tid = str(obj.get("citilap_task_id") or "").strip()
+            did = str(obj.get("dispatch_id") or "").strip()
+            if tid and did and _META_TASK_METADATA_RE.fullmatch(f"citilap:task:{tid}:dsp:{did}"):
+                return tid, did
+    return None
+
+
+def _extract_fanpage_thread_identity(external_thread_id: str | None) -> tuple[str, str, str] | None:
+    raw = str(external_thread_id or "").strip()
+    parts = raw.split(":", 2)
+    if len(parts) != 3:
+        return None
+    prefix, page_id, peer_id = parts[0].strip(), parts[1].strip(), parts[2].strip()
+    if prefix not in _FANPAGE_VALID_PREFIXES or not page_id or not peer_id:
+        return None
+    return prefix, page_id, peer_id
+
+
+def _canonical_fanpage_receipt_id(provider_prefix: str, raw_mid: Any) -> tuple[str, str] | None:
+    """Validate provider message ID and return `(raw_mid, canonical_dispatch_receipt)` or None."""
+    if provider_prefix == "pancake":
+        mid = page_remote_id(raw_mid)
+        if not mid or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in mid):
+            return None
+        canonical = f"pk_out_{mid}"
+        if len(canonical) > 128:
+            return None
+        return mid, canonical
+    if not _is_valid_meta_message_id(raw_mid):
+        return None
+    mid = str(raw_mid)
+    return mid, f"{_META_OUTBOUND_DISPATCH_PREFIX}{mid}"
+
+
+def _strip_fanpage_receipt_prefix(provider_prefix: str, page_id: str, raw_id: str) -> str:
+    clean = str(raw_id or "").strip()
+    if not clean:
+        return ""
+    if provider_prefix == "pancake":
+        for pfx in ("pk_out_", f"pk_{page_id}_", f"pk_sent_{page_id}_"):
+            if clean.startswith(pfx):
+                return clean[len(pfx):]
+        return clean
+    if clean.startswith(_META_OUTBOUND_DISPATCH_PREFIX):
+        return clean[len(_META_OUTBOUND_DISPATCH_PREFIX):]
+    return clean
+
+
+def _expected_fanpage_send_parts(provider_prefix: str, payload: dict[str, Any]) -> int:
+    if provider_prefix in ("pancake", "meta_cmt"):
+        return 1
+    msg_text = str(payload.get("text") or "").strip()
+    if not msg_text:
+        return 1
+    media_ids = _FANPAGE_MEDIA_TAG_RE.findall(msg_text)[:4] if "_trial_mid" not in payload else []
+    clean_text = _FANPAGE_MEDIA_TAG_RE.sub("", msg_text).strip() if media_ids else msg_text
+    parts = len(media_ids) + (1 if clean_text else 0)
+    return max(1, parts)
+
+
+def _as_utc_dt(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _receipt_claimed_by_other_task(
+    db: Session,
+    *,
+    account_id: str,
+    task_id: str,
+    candidate_ids: set[str],
+) -> bool:
+    if not candidate_ids:
+        return False
+    other = db.scalar(
+        select(OutboundDispatch.task_id)
+        .where(
+            OutboundDispatch.account_id == account_id,
+            OutboundDispatch.channel_type == ChannelType.FANPAGE.value,
+            OutboundDispatch.task_id != task_id,
+            OutboundDispatch.external_msg_id.in_(candidate_ids),
+        )
+        .limit(1)
+    )
+    return other is not None
+
+
+def _atomic_resolve_fanpage_uncertain_task(
+    db: Session,
+    *,
+    conv: Conversation,
+    task: Task,
+    dispatch: OutboundDispatch | None,
+    payload: dict[str, Any],
+    provider_prefix: str,
+    page_id: str,
+    raw_mid: str,
+    canonical_receipt: str,
+    source: str,
+) -> bool:
+    """Atomically transition one verified Fanpage UNCERTAIN task to SUCCEEDED with audit trail."""
+    now = utcnow()
+    changed = db.scalar(
+        update(Task)
+        .where(
+            Task.id == task.id,
+            Task.account_id == conv.account_id,
+            Task.conversation_id == conv.id,
+            Task.type == TaskType.MESSENGER_SEND.value,
+            Task.status == TaskStatus.UNCERTAIN.value,
+            Task.lease_generation == task.lease_generation,
+        )
+        .values(
+            status=TaskStatus.SUCCEEDED.value,
+            completed_at=now,
+            error_message=None,
+        )
+        .returning(Task.id)
+    )
+    if not changed:
+        return False
+
+    if dispatch is not None:
+        dispatch.delivery_status = "sent"
+        if not (dispatch.external_msg_id or "").strip():
+            dispatch.external_msg_id = canonical_receipt
+
+    local_mid = str(payload.get("local_message_id") or "").strip()
+    if local_mid:
+        local_msg = db.get(Message, local_mid)
+        if (
+            local_msg is not None
+            and local_msg.conversation_id == conv.id
+            and local_msg.account_id == conv.account_id
+            and local_msg.sender_origin != SenderOrigin.CUSTOMER.value
+        ):
+            target_ext_id = f"pk_{page_id}_{raw_mid}"[:128] if provider_prefix == "pancake" else raw_mid[:128]
+            if str(local_msg.external_msg_id or "").startswith(("m_hum_ui_", "m_desk_", "m_ai_", "meta_out_", "pk_out_")):
+                dup_msg = (
+                    db.query(Message)
+                    .filter(
+                        Message.channel_type == local_msg.channel_type,
+                        Message.account_id == local_msg.account_id,
+                        Message.external_msg_id == target_ext_id,
+                        Message.id != local_msg.id,
+                    )
+                    .first()
+                )
+                if dup_msg is None:
+                    local_msg.external_msg_id = target_ext_id
+            if provider_prefix == "pancake":
+                local_msg.source_id = f"pancake:{page_id}:{raw_mid}"[:128]
+
+    db.add(
+        AuditLog(
+            actor="auto_reconcile",
+            action="RECONCILE_UNCERTAIN_FANPAGE",
+            account_id=conv.account_id,
+            task_id=task.id,
+            result=TaskStatus.SUCCEEDED.value,
+            details_json=json.dumps(
+                {
+                    "previous_status": TaskStatus.UNCERTAIN.value,
+                    "generation": task.lease_generation,
+                    "source": source,
+                    "provider_msg_id": raw_mid,
+                    "canonical_receipt": canonical_receipt,
+                    "conversation_id": conv.id,
+                    "page_id": page_id,
+                },
+                ensure_ascii=False,
+            ),
+            created_at=now,
+        )
+    )
+    db.flush()
+    return True
+
+
+def reconcile_fanpage_uncertain_task_from_echo(
+    db: Session,
+    *,
+    conv: Conversation,
+    page_id: str,
+    provider_msg_id: str,
+    source: str,
+    is_outbound_echo: bool,
+    echo_metadata: Any = None,
+    echo_page_id: str | None = None,
+    echo_thread_id: str | None = None,
+    echo_timestamp_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    Fail-closed reconciliation of a single Fanpage `MESSENGER_SEND` `TaskStatus.UNCERTAIN` task
+    from an exact outbound provider echo (Meta webhook `is_echo`, Meta poll `is_self`, or Pancake sale echo).
+    Never clears on customer messages, never infers by text/name, and never resends.
+    """
+    if not is_outbound_echo:
+        return {"resolved": False, "reason": "NOT_OUTBOUND_ECHO"}
+    if conv.channel_type != ChannelType.FANPAGE.value:
+        return {"resolved": False, "reason": "NOT_FANPAGE"}
+
+    ident = _extract_fanpage_thread_identity(conv.external_thread_id)
+    if ident is None:
+        return {"resolved": False, "reason": "INVALID_THREAD_IDENTITY"}
+    prefix, conv_page_id, _peer_id = ident
+    clean_page = str(page_id or "").strip()
+    if not clean_page or clean_page != conv_page_id:
+        return {"resolved": False, "reason": "CROSS_PAGE"}
+    if echo_page_id is not None and str(echo_page_id).strip() != conv_page_id:
+        return {"resolved": False, "reason": "CROSS_PAGE"}
+    if echo_thread_id is not None:
+        clean_echo_thread = str(echo_thread_id).strip()
+        paired_thread = str(_page_evidence(db, conv).get("paired_thread") or "").strip()
+        if clean_echo_thread != conv.external_thread_id and clean_echo_thread != paired_thread:
+            return {"resolved": False, "reason": "CROSS_THREAD"}
+
+    validated = _canonical_fanpage_receipt_id(prefix, provider_msg_id)
+    if validated is None:
+        return {"resolved": False, "reason": "INVALID_PROVIDER_MSG_ID"}
+    raw_mid, canonical_receipt = validated
+    parsed_meta = parse_meta_task_metadata(echo_metadata)
+
+    uncertain_tasks = (
+        db.scalars(
+            select(Task)
+            .where(
+                Task.conversation_id == conv.id,
+                Task.account_id == conv.account_id,
+                Task.type == TaskType.MESSENGER_SEND.value,
+                Task.status == TaskStatus.UNCERTAIN.value,
+            )
+            .order_by(Task.created_at.asc(), Task.id.asc())
+            .execution_options(populate_existing=True)
+        )
+        .all()
+    )
+    if not uncertain_tasks:
+        return {"resolved": False, "reason": "NO_UNCERTAIN_TASK"}
+
+    paired_thread = str(_page_evidence(db, conv).get("paired_thread") or "").strip()
+    matched: list[tuple[Task, OutboundDispatch | None, dict[str, Any]]] = []
+    reject_reason = "NO_MATCH"
+
+    for task in uncertain_tasks:
+        try:
+            payload = json.loads(task.payload_json or "{}")
+        except (TypeError, ValueError):
+            reject_reason = "INVALID_TASK_PAYLOAD"
+            continue
+        if not isinstance(payload, dict):
+            reject_reason = "INVALID_TASK_PAYLOAD"
+            continue
+        payload_channel = str(payload.get("channel_type") or "").strip()
+        if payload_channel and payload_channel != ChannelType.FANPAGE.value:
+            reject_reason = "CHANNEL_MISMATCH"
+            continue
+        payload_thread = str(payload.get("external_thread_id") or "").strip()
+        if payload_thread and payload_thread not in (conv.external_thread_id, paired_thread):
+            reject_reason = "CROSS_THREAD"
+            continue
+
+        dispatches = (
+            db.scalars(
+                select(OutboundDispatch)
+                .where(OutboundDispatch.task_id == task.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            .all()
+        )
+        expected_dispatch_id = str(payload.get("dispatch_id") or "").strip()
+        dispatch: OutboundDispatch | None = None
+        if expected_dispatch_id or task.origin == TaskOrigin.HUMAN.value:
+            if len(dispatches) != 1:
+                reject_reason = "DISPATCH_AMBIGUOUS_OR_MISSING"
+                continue
+            dispatch = dispatches[0]
+            if (
+                dispatch.account_id != conv.account_id
+                or dispatch.channel_type != ChannelType.FANPAGE.value
+                or (expected_dispatch_id and dispatch.dispatch_id != expected_dispatch_id)
+            ):
+                reject_reason = "DISPATCH_MISMATCH"
+                continue
+        elif dispatches:
+            if len(dispatches) != 1:
+                reject_reason = "DISPATCH_AMBIGUOUS_OR_MISSING"
+                continue
+            dispatch = dispatches[0]
+            if dispatch.account_id != conv.account_id or dispatch.channel_type != ChannelType.FANPAGE.value:
+                reject_reason = "DISPATCH_MISMATCH"
+                continue
+
+        if dispatch is not None and dispatch.delivery_status in ("failed", "cancelled"):
+            reject_reason = "CONTRADICTORY_DISPATCH_STATUS"
+            continue
+
+        saved_receipt_raw = str(dispatch.external_msg_id or "").strip() if dispatch is not None else ""
+        saved_mid = _strip_fanpage_receipt_prefix(prefix, conv_page_id, saved_receipt_raw) if saved_receipt_raw else ""
+
+        sent_ids_raw = payload.get("sent_meta_message_ids")
+        sent_ids = (
+            [str(x).strip() for x in sent_ids_raw if isinstance(x, str) and str(x).strip()]
+            if isinstance(sent_ids_raw, list)
+            else []
+        )
+
+        local_mid_match = False
+        local_msg_id = str(payload.get("local_message_id") or "").strip()
+        if local_msg_id:
+            lmsg = db.get(Message, local_msg_id)
+            if (
+                lmsg is not None
+                and lmsg.conversation_id == conv.id
+                and lmsg.account_id == conv.account_id
+                and lmsg.sender_origin != SenderOrigin.CUSTOMER.value
+            ):
+                lmsg_stripped = _strip_fanpage_receipt_prefix(prefix, conv_page_id, str(lmsg.external_msg_id or ""))
+                if lmsg_stripped == raw_mid:
+                    local_mid_match = True
+
+        receipt_id_match = (saved_mid != "" and saved_mid == raw_mid) or (raw_mid in sent_ids) or local_mid_match
+        metadata_match = bool(
+            parsed_meta is not None
+            and parsed_meta[0] == task.id
+            and dispatch is not None
+            and parsed_meta[1] == dispatch.dispatch_id
+        )
+
+        if not receipt_id_match and not metadata_match:
+            continue
+
+        if saved_mid and saved_mid != raw_mid:
+            reject_reason = "CONTRADICTORY_RECEIPT_ID"
+            continue
+
+        if echo_timestamp_utc is not None and task.created_at is not None:
+            created_utc = _as_utc_dt(task.created_at)
+            echo_utc = _as_utc_dt(echo_timestamp_utc)
+            if created_utc is not None and echo_utc is not None:
+                if echo_utc < created_utc - timedelta(seconds=_STALE_ECHO_SKEW_SECONDS):
+                    reject_reason = "STALE_ECHO_TIMESTAMP"
+                    continue
+
+        expected_parts = _expected_fanpage_send_parts(prefix, payload)
+        if expected_parts > 1 or payload.get("partial_sent_count") is not None:
+            confirmed_parts = set(sent_ids)
+            confirmed_parts.add(raw_mid)
+            if len(confirmed_parts) < expected_parts:
+                reject_reason = "PARTIAL_SEND_INCOMPLETE"
+                continue
+
+        matched.append((task, dispatch, payload))
+
+    if len(matched) > 1:
+        return {"resolved": False, "reason": "AMBIGUOUS_MATCH"}
+    if not matched:
+        return {"resolved": False, "reason": reject_reason}
+
+    task, dispatch, payload = matched[0]
+    claim_ids = {raw_mid, canonical_receipt}
+    if prefix == "pancake":
+        claim_ids.add(f"pk_{conv_page_id}_{raw_mid}")
+    if _receipt_claimed_by_other_task(db, account_id=conv.account_id, task_id=task.id, candidate_ids=claim_ids):
+        return {"resolved": False, "reason": "CONFLICTING_RECEIPT_OWNER"}
+
+    resolved = _atomic_resolve_fanpage_uncertain_task(
+        db,
+        conv=conv,
+        task=task,
+        dispatch=dispatch,
+        payload=payload,
+        provider_prefix=prefix,
+        page_id=conv_page_id,
+        raw_mid=raw_mid,
+        canonical_receipt=canonical_receipt,
+        source=source,
+    )
+    if not resolved:
+        return {"resolved": False, "reason": "STALE_TASK_STATE"}
+    return {
+        "resolved": True,
+        "task_id": task.id,
+        "status": TaskStatus.SUCCEEDED.value,
+        "canonical_receipt": canonical_receipt,
+        "source": source,
+    }
+
+
+def reconcile_fanpage_uncertain_tasks_with_recorded_receipts(
+    db: Session,
+    conv: Conversation,
+) -> list[str]:
+    """
+    Atomically reconcile Fanpage `TaskStatus.UNCERTAIN` tasks ONLY when `OutboundDispatch` already
+    holds an exact, verified, non-contradictory terminal provider receipt (`delivery_status == "sent"`
+    and valid non-placeholder `external_msg_id` on the same account/channel/thread/dispatch_id).
+    Never mutates on missing, uncertain, partial, cross-account, or contradictory evidence.
+    """
+    if conv.channel_type != ChannelType.FANPAGE.value:
+        return []
+    ident = _extract_fanpage_thread_identity(conv.external_thread_id)
+    if ident is None:
+        return []
+    prefix, conv_page_id, _peer_id = ident
+    paired_thread = str(_page_evidence(db, conv).get("paired_thread") or "").strip()
+
+    uncertain_tasks = (
+        db.scalars(
+            select(Task)
+            .where(
+                Task.conversation_id == conv.id,
+                Task.account_id == conv.account_id,
+                Task.type == TaskType.MESSENGER_SEND.value,
+                Task.status == TaskStatus.UNCERTAIN.value,
+            )
+            .order_by(Task.created_at.asc(), Task.id.asc())
+            .execution_options(populate_existing=True)
+        )
+        .all()
+    )
+    resolved_ids: list[str] = []
+    for task in uncertain_tasks:
+        try:
+            payload = json.loads(task.payload_json or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        payload_channel = str(payload.get("channel_type") or "").strip()
+        if payload_channel and payload_channel != ChannelType.FANPAGE.value:
+            continue
+        payload_thread = str(payload.get("external_thread_id") or "").strip()
+        if payload_thread and payload_thread not in (conv.external_thread_id, paired_thread):
+            continue
+        if _expected_fanpage_send_parts(prefix, payload) > 1 or payload.get("partial_sent_count") is not None:
+            continue
+
+        dispatches = (
+            db.scalars(
+                select(OutboundDispatch)
+                .where(OutboundDispatch.task_id == task.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            .all()
+        )
+        if len(dispatches) != 1:
+            continue
+        dispatch = dispatches[0]
+        expected_dispatch_id = str(payload.get("dispatch_id") or "").strip()
+        if (
+            dispatch.account_id != conv.account_id
+            or dispatch.channel_type != ChannelType.FANPAGE.value
+            or (expected_dispatch_id and dispatch.dispatch_id != expected_dispatch_id)
+            or dispatch.delivery_status != "sent"
+        ):
+            continue
+
+        saved_receipt = str(dispatch.external_msg_id or "").strip()
+        if not saved_receipt:
+            continue
+        stripped_mid = _strip_fanpage_receipt_prefix(prefix, conv_page_id, saved_receipt)
+        validated = _canonical_fanpage_receipt_id(prefix, stripped_mid)
+        if validated is None:
+            continue
+        raw_mid, canonical_receipt = validated
+        sent_ids_raw = payload.get("sent_meta_message_ids")
+        if isinstance(sent_ids_raw, list) and sent_ids_raw:
+            clean_sent = [str(x).strip() for x in sent_ids_raw if isinstance(x, str) and str(x).strip()]
+            if raw_mid not in clean_sent:
+                continue
+
+        claim_ids = {raw_mid, canonical_receipt}
+        if prefix == "pancake":
+            claim_ids.add(f"pk_{conv_page_id}_{raw_mid}")
+        if _receipt_claimed_by_other_task(db, account_id=conv.account_id, task_id=task.id, candidate_ids=claim_ids):
+            continue
+
+        if _atomic_resolve_fanpage_uncertain_task(
+            db,
+            conv=conv,
+            task=task,
+            dispatch=dispatch,
+            payload=payload,
+            provider_prefix=prefix,
+            page_id=conv_page_id,
+            raw_mid=raw_mid,
+            canonical_receipt=canonical_receipt,
+            source="recorded_provider_receipt",
+        ):
+            resolved_ids.append(task.id)
+    return resolved_ids
+
+
+def store_page_content(
+    db: Session, message: Message, raw: dict[str, Any], *, conn: ExternalConnection | None,
+    thread: str, mid: str, caption: str, sender_id: str, sender_name: str, historical: bool,
+) -> None:
+    provider, page, _ = thread.split(":", 2)
+    pancake = provider == "pancake"
+    if not pancake:
+        raw = {**raw, "attachments": [
+            {"type": a["type"], "url": sanitize_safe_https_attachment_url(a["payload"]["url"])}
+            for a in _normalize_graph_message_attachments(raw)
+        ]}
+    classification = classify_message_content(raw, caption)
+    classification["media_urls"] = [
+        sanitize_graph_output(url) for url in classification["media_urls"] if sanitize_safe_https_attachment_url(url)
+    ]
+    classification.update({
+        "source_provider": "pancake_chat" if pancake else "meta_page", "connection_id": conn.id if conn else None,
+        "page_id": page, "external_thread_id": thread, "remote_message_id": mid,
+        "native_message_id": raw.get("native_mid") if pancake else mid, "is_historical": historical,
+    })
+    reply = raw.get("reply_to") or raw.get("reply_to_id")
+    if isinstance(reply, dict):
+        reply = reply.get("mid") or reply.get("id")
+    if reply_id := page_remote_id(reply):
+        classification["reply_to_id"] = reply_id[:128]
+    upsert_message_content(
+        db, message_id=message.id, classification=classification, sender_id=sender_id, sender_name=sender_name,
+    )
 
 
 def sync_meta_page_conversations_to_inbox(
@@ -1602,11 +2434,9 @@ def sync_meta_page_conversations_to_inbox(
     """
     from app.autosale.closing_suite import capture_customer_phones_from_text
     from app.autosale.inbox_pro import (
-        find_matching_recent_outbound_message,
         mark_conversation_unread,
         trigger_ai_for_inbound_conversation,
     )
-    from app.core.message_semantics import classify_message_content, initial_handoff_state, upsert_conversation_context, upsert_message_content
 
     conn, creds, err = _resolve_meta_page_conn(db, connection_id)
     if err or conn is None:
@@ -1615,6 +2445,8 @@ def sync_meta_page_conversations_to_inbox(
     page_token = str(creds.get("page_token") or "").strip()
     if not page_id or not page_token:
         return {"ok": False, "error": "Thiếu page_id hoặc page_token của Fanpage."}
+    if ":" in page_id or (conn.external_id and page_id != conn.external_id):
+        return {"ok": False, "error": "META_PAGE_MISMATCH"}
 
     acc_id = conn.account_id or _ensure_fanpage_account(db, page_id=page_id, page_name=conn.label or page_id).id
     acc = db.get(Account, acc_id)
@@ -1685,7 +2517,9 @@ def sync_meta_page_conversations_to_inbox(
         after_cursor = next_after
 
     imported = 0
+    deduped = 0
     human_takeovers = 0
+    reconciled_uncertain = 0
     touched_convs: set[str] = set()
     latest_customer_text_by_conv: dict[str, str] = {}
     for c_row in all_conv_rows:
@@ -1707,48 +2541,6 @@ def sync_meta_page_conversations_to_inbox(
             ext_thread != only_thread or any(s.get("id") not in (page_id, user_id) for s in senders_list or [])
         ):
             continue
-        conv = (
-            db.query(Conversation)
-            .filter(
-                Conversation.channel_type == ChannelType.FANPAGE.value,
-                Conversation.account_id == acc_id,
-                Conversation.external_thread_id == ext_thread,
-            )
-            .first()
-        )
-        new_thread = conv is None
-        if conv is None and only_thread is not None:
-            continue
-        if conv is None:
-            conv = Conversation(
-                id=f"conv_meta_{uuid.uuid4().hex[:10]}",
-                channel_type=ChannelType.FANPAGE.value,
-                account_id=acc_id,
-                external_thread_id=ext_thread,
-                customer_name=(customer_name or f"Khách Messenger {customer_psid[-6:]}")[:200],
-                source_tag=f"src:meta_messenger:{page_id}",
-                handoff_state=initial_handoff_state(acc.messenger_mode if acc is not None else None),
-                handoff_version=1,
-                context_version=1,
-                sync_state=SyncState.READY.value,
-                created_at=utcnow(),
-            )
-            db.add(conv)
-            db.flush()
-        elif customer_name and conv.customer_name and conv.customer_name.startswith("Khách Messenger "):
-            conv.customer_name = customer_name[:200]
-
-        upsert_conversation_context(
-            db,
-            conversation_id=conv.id,
-            peer_kind="PERSON",
-            thread_type="messenger",
-            native_thread_id=customer_psid,
-            display_name=customer_name or conv.customer_name or customer_psid,
-            provider="meta",
-            evidence={"page_id": page_id, "participant_id": customer_psid},
-        )
-
         bundle = c_row.get("messages") or {}
         raw_msgs = list(bundle.get("data") or []) if isinstance(bundle, dict) else []
         # Follow only Graph cursors, never fetch a URL returned in paging.next.
@@ -1790,10 +2582,40 @@ def sync_meta_page_conversations_to_inbox(
         if all_ts_valid and len(prepared_msgs) > 1:
             prepared_msgs.sort(key=lambda item: (item[1], item[0]))
 
+        try:
+            conv = page_thread_owner(db, acc_id, ext_thread, [page_remote_id(m.get("id")) for _, _, _, m in prepared_msgs])
+        except PageThreadConflict:
+            partial_read = True
+            continue
+        if only_thread is not None and (conv is None or conv.external_thread_id != only_thread or conv.account_id != acc_id):
+            continue
+        new_thread = conv is None
+        if conv is None:
+            conv = Conversation(
+                id=f"conv_meta_{uuid.uuid4().hex[:10]}",
+                channel_type=ChannelType.FANPAGE.value,
+                account_id=acc_id,
+                external_thread_id=ext_thread,
+                customer_name=(customer_name or f"Khách Messenger {customer_psid[-6:]}")[:200],
+                source_tag=f"src:meta_messenger:{page_id}",
+                handoff_state=initial_handoff_state(acc.messenger_mode if acc is not None else None),
+                handoff_version=1,
+                context_version=1,
+                sync_state=SyncState.READY.value,
+                created_at=utcnow(),
+            )
+            db.add(conv)
+            db.flush()
+        elif customer_name and conv.customer_name and conv.customer_name.startswith("Khách Messenger "):
+            conv.customer_name = customer_name[:200]
+        record_page_thread(
+            db, conv, ext_thread, customer_id=customer_psid, display_name=customer_name or conv.customer_name or customer_psid,
+        )
+
         for _orig_idx, msg_ts, ts_ok, m_obj in prepared_msgs:
             if cutoff_utc is not None and ts_ok and msg_ts < cutoff_utc:
                 continue
-            mid = str(m_obj.get("id") or "").strip()
+            mid = page_remote_id(m_obj.get("id"))
             raw_caption = str(m_obj.get("message") or "").strip()
             norm_atts = _normalize_graph_message_attachments(m_obj)
             text, has_text_caption, _has_attachments = _format_meta_message_content(
@@ -1803,60 +2625,58 @@ def sync_meta_page_conversations_to_inbox(
                     "sticker_id": m_obj.get("sticker_id"),
                 }
             )
-            if not mid or not text:
+            if not mid or len(mid) > 128 or not text:
                 continue
             from_id = str((m_obj.get("from") or {}).get("id") or "").strip() if isinstance(m_obj.get("from"), dict) else ""
             is_self = from_id == page_id
 
-            exists = (
-                db.query(Message)
-                .filter(
-                    Message.channel_type == ChannelType.FANPAGE.value,
-                    Message.account_id == acc_id,
-                    Message.external_msg_id == mid,
-                )
-                .first()
-            )
-            matched_own_echo: Message | None = None
             if is_self:
-                matched_own_echo = exists or find_matching_recent_outbound_message(
+                rec = reconcile_fanpage_uncertain_task_from_echo(
                     db,
-                    conversation_id=conv.id,
-                    content_text=text,
-                    remote_msg_id=mid,
+                    conv=conv,
+                    page_id=page_id,
+                    provider_msg_id=mid,
+                    source="meta_poll_echo",
+                    is_outbound_echo=True,
+                    echo_page_id=from_id or page_id,
+                    echo_thread_id=ext_thread,
+                    echo_timestamp_utc=msg_ts if ts_ok else None,
                 )
-                if matched_own_echo is not None:
-                    if str(matched_own_echo.external_msg_id or "").startswith(("m_hum_ui_", "m_ai_", "meta_out_")):
-                        matched_own_echo.external_msg_id = mid[:128]
-                    exists = matched_own_echo
-
-            if is_self and exists is None and matched_own_echo is None:
-                # New external Sale reply observed via polling -> full HUMAN_ACTIVE takeover & cancel pending AI
+                if rec.get("resolved"):
+                    reconciled_uncertain += 1
+                    touched_convs.add(conv.id)
+            exists = db.query(Message).filter_by(
+                channel_type=conv.channel_type, account_id=conv.account_id, external_msg_id=mid,
+            ).first()
+            if is_self and exists is None:
+                exists = find_page_echo(db, conv, mid)
+                if exists and exists.external_msg_id.startswith(("m_hum_ui_", "m_desk_", "m_ai_", "meta_out_")):
+                    exists.external_msg_id = mid
+            if exists is None and not is_self and not claim_page_inbound(db, page_id, mid, conv.id):
+                deduped += 1
+                latest_customer_text_by_conv.pop(conv.id, None)
+                continue
+            if is_self and exists is None:
                 if _apply_external_meta_takeover(db, conv, source_reason="external Meta polling takeover"):
                     human_takeovers += 1
                 latest_customer_text_by_conv.pop(conv.id, None)
 
-            if exists is None and not is_self and not claim_page_inbound(db, page_id, mid, conv.id):
-                latest_customer_text_by_conv.pop(conv.id, None)
-                continue
             if exists is None:
                 stored_message = Message(
                     id=f"msg_meta_{time.time_ns()}_{uuid.uuid4().hex[:10]}",
                     conversation_id=conv.id,
                     channel_type=ChannelType.FANPAGE.value,
-                    account_id=acc_id,
+                    account_id=conv.account_id,
                     external_msg_id=mid,
                     sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if is_self else SenderOrigin.CUSTOMER.value,
                     content_text=text,
                     created_at=msg_ts,
                 )
                 db.add(stored_message)
-                upsert_message_content(
-                    db,
-                    message_id=stored_message.id,
-                    classification=classify_message_content(m_obj, text),
-                    sender_id=from_id,
-                    sender_name=customer_name if not is_self else "",
+                store_page_content(
+                    db, stored_message, m_obj, conn=conn, thread=ext_thread, mid=mid, caption=raw_caption,
+                    sender_id=from_id, sender_name=customer_name if not is_self else "",
+                    historical=not ts_ok or is_meta_event_late(msg_ts.timestamp() * 1000),
                 )
                 conv.context_version = (conv.context_version or 1) + 1
                 db.flush()
@@ -1877,10 +2697,11 @@ def sync_meta_page_conversations_to_inbox(
                             channel_type=ChannelType.FANPAGE.value,
                             customer_name=conv.customer_name or "",
                             source_label=f"Meta Page {conn.label}",
-                            account_id=acc_id,
+                            account_id=conv.account_id,
                             commit=False,
                         )
             else:
+                deduped += 1
                 # A known newer message also supersedes a newly imported older message with identical text.
                 latest_customer_text_by_conv.pop(conv.id, None)
 
@@ -1925,7 +2746,7 @@ def sync_meta_page_conversations_to_inbox(
                 except Exception:
                     pass
 
-    if imported > 0:
+    if imported > 0 or reconciled_uncertain > 0:
         from app.core.realtime_bus import publish_inbox_event
 
         publish_inbox_event(source="meta_poll", imported=imported)
@@ -1935,6 +2756,8 @@ def sync_meta_page_conversations_to_inbox(
         "connection_id": conn.id,
         "page_id": page_id,
         "imported_messages": imported,
+        "deduped_messages": deduped,
+        "reconciled_uncertain": reconciled_uncertain,
         "partial_read": partial_read,
         "page_cap": page_cap,
         "human_takeovers": human_takeovers,
@@ -1958,12 +2781,13 @@ def audit_meta_page_missed_messages(
     into Inbox WITHOUT triggering AI auto-replies on old messages.
     """
     from app.autosale.inbox_pro import mark_conversation_unread
-    from app.core.message_semantics import initial_handoff_state
 
     conn, creds, err = _resolve_meta_page_conn(db, connection_id)
     if err or conn is None:
         return {"ok": False, "error": err}
     page_id = str(creds.get("page_id") or conn.external_id or "")
+    if not page_id or ":" in page_id or (conn.external_id and page_id != conn.external_id):
+        return {"ok": False, "error": "META_PAGE_MISMATCH"}
     page_token = str(creds.get("page_token") or "")
     acc_id = conn.account_id or _ensure_fanpage_account(db, page_id=page_id, page_name=conn.label or page_id).id
     acc = db.get(Account, acc_id)
@@ -2000,33 +2824,24 @@ def audit_meta_page_missed_messages(
             continue
 
         ext_thread = f"meta_msg:{page_id}:{customer_psid}"
-        conv = (
-            db.query(Conversation)
-            .filter(
-                Conversation.channel_type == ChannelType.FANPAGE.value,
-                Conversation.account_id == acc_id,
-                Conversation.external_thread_id == ext_thread,
-            )
-            .first()
-        )
         raw_msgs = (c_row.get("messages") or {}).get("data") if isinstance(c_row.get("messages"), dict) else []
+        mids = [page_remote_id(m.get("id")) for m in raw_msgs or [] if isinstance(m, dict)]
+        try:
+            conv = page_thread_owner(db, acc_id, ext_thread, mids)
+        except PageThreadConflict:
+            continue
+        if conv and backfill:
+            record_page_thread(db, conv, ext_thread, customer_id=customer_psid, display_name=customer_name or customer_psid)
         for m_obj in reversed(raw_msgs or []):
             if not isinstance(m_obj, dict):
                 continue
-            mid = str(m_obj.get("id") or "").strip()
+            mid = page_remote_id(m_obj.get("id"))
             from_id = str((m_obj.get("from") or {}).get("id") or "").strip() if isinstance(m_obj.get("from"), dict) else ""
-            if not mid or from_id == page_id:
+            if not mid or len(mid) > 128 or from_id == page_id:
                 continue
-            exists = (
-                db.query(Message)
-                .filter(
-                    Message.channel_type == ChannelType.FANPAGE.value,
-                    Message.account_id == acc_id,
-                    Message.external_msg_id == mid,
-                )
-                .first()
-            )
-            if exists is not None:
+            if db.get(PageInboundReceipt, _page_event_key(page_id, mid)) or db.query(Message).filter_by(
+                channel_type=ChannelType.FANPAGE.value, account_id=conv.account_id if conv else acc_id, external_msg_id=mid,
+            ).first():
                 continue
 
             raw_caption = str(m_obj.get("message") or "").strip()
@@ -2047,6 +2862,7 @@ def audit_meta_page_missed_messages(
                 }
             )
             if backfill:
+                new_thread = conv is None
                 if conv is None:
                     conv = Conversation(
                         id=f"conv_meta_{uuid.uuid4().hex[:10]}",
@@ -2063,23 +2879,30 @@ def audit_meta_page_missed_messages(
                     )
                     db.add(conv)
                     db.flush()
-                db.add(
-                    Message(
-                        id=f"msg_meta_{uuid.uuid4().hex[:10]}",
-                        conversation_id=conv.id,
-                        channel_type=ChannelType.FANPAGE.value,
-                        account_id=acc_id,
-                        external_msg_id=mid,
-                        sender_origin=SenderOrigin.CUSTOMER.value,
-                        content_text=text,
-                        created_at=msg_ts,
+                    record_page_thread(
+                        db, conv, ext_thread, customer_id=customer_psid, display_name=customer_name or customer_psid,
                     )
+                if not claim_page_inbound(db, page_id, mid, conv.id):
+                    if new_thread:
+                        db.delete(conv)
+                        db.flush()
+                        conv = None
+                    continue
+                stored = Message(
+                    id=f"msg_meta_{uuid.uuid4().hex[:10]}", conversation_id=conv.id,
+                    channel_type=conv.channel_type, account_id=conv.account_id, external_msg_id=mid,
+                    sender_origin=SenderOrigin.CUSTOMER.value, content_text=text, created_at=msg_ts,
+                )
+                db.add(stored)
+                store_page_content(
+                    db, stored, m_obj, conn=conn, thread=ext_thread, mid=mid, caption=raw_caption,
+                    sender_id=from_id, sender_name=customer_name, historical=True,
                 )
                 conv.context_version = (conv.context_version or 1) + 1
                 mark_conversation_unread(db, conv.id, increment=True, commit=False)
                 imported += 1
 
-    if backfill and imported > 0:
+    if backfill:
         db.commit()
     return {
         "ok": True,
@@ -2329,25 +3152,24 @@ def ingest_meta_webhook_payload(
     """
     from app.autosale.closing_suite import capture_customer_phones_from_text
     from app.autosale.inbox_pro import (
-        find_matching_recent_outbound_message,
         mark_conversation_unread,
         trigger_ai_for_inbound_conversation,
     )
     from app.core.models import AuditLog
-    from app.core.message_semantics import classify_message_content, initial_handoff_state, upsert_conversation_context, upsert_message_content
 
     ingested_messages = 0
     ingested_comments = 0
     human_takeovers = 0
     hidden_phone_comments = 0
+    reconciled_uncertain = 0
     touched_conv_ids: set[str] = set()
     latest_webhook_customer_text: dict[str, str] = {}
 
     for entry in payload.get("entry") or []:
         if not isinstance(entry, dict):
             continue
-        page_id = str(entry.get("id") or "").strip()
-        if not page_id:
+        page_id = page_remote_id(entry.get("id"))
+        if not page_id or ":" in page_id:
             continue
         conn = (
             db.query(ExternalConnection)
@@ -2375,26 +3197,22 @@ def ingest_meta_webhook_payload(
             if ref_note and not bool(msg_obj.get("is_echo")):
                 text = f"{ref_note}\n{text}".strip() if text else ref_note
             raw_caption = str(msg_obj.get("text") or "").strip()
-            mid = str(msg_obj.get("mid") or "").strip()
-            if not mid or not text:
+            mid = page_remote_id(msg_obj.get("mid"))
+            if not mid or len(mid) > 128 or not text:
                 continue
             is_echo = bool(msg_obj.get("is_echo"))
             sender_id = str((event.get("sender") or {}).get("id") or "").strip()
             recip_id = str((event.get("recipient") or {}).get("id") or "").strip()
             customer_psid = recip_id if is_echo else sender_id
-            if not customer_psid or customer_psid == page_id:
+            event_page = sender_id if is_echo else recip_id
+            if not customer_psid or customer_psid == page_id or (event_page and event_page != page_id):
                 continue
 
             ext_thread = f"meta_msg:{page_id}:{customer_psid}"
-            conv = (
-                db.query(Conversation)
-                .filter(
-                    Conversation.channel_type == ChannelType.FANPAGE.value,
-                    Conversation.account_id == acc_id,
-                    Conversation.external_thread_id == ext_thread,
-                )
-                .first()
-            )
+            try:
+                conv = page_thread_owner(db, acc_id, ext_thread, [mid])
+            except PageThreadConflict:
+                continue
             new_thread = conv is None
             if conv is None:
                 conv = Conversation(
@@ -2412,68 +3230,71 @@ def ingest_meta_webhook_payload(
                 )
                 db.add(conv)
                 db.flush()
-            upsert_conversation_context(
-                db,
-                conversation_id=conv.id,
-                peer_kind="PERSON",
-                thread_type="messenger",
-                native_thread_id=customer_psid,
-                display_name=conv.customer_name or customer_psid,
-                provider="meta",
-                evidence={"page_id": page_id, "participant_id": customer_psid},
+            record_page_thread(
+                db, conv, ext_thread, customer_id=customer_psid, display_name=conv.customer_name or customer_psid,
             )
-            exists = (
-                db.query(Message)
-                .filter(
-                    Message.channel_type == ChannelType.FANPAGE.value,
-                    Message.account_id == acc_id,
-                    Message.external_msg_id == mid,
-                )
-                .first()
-            )
-            matched_own_echo: Message | None = None
             if is_echo:
-                matched_own_echo = exists or find_matching_recent_outbound_message(
+                echo_ts_utc: datetime | None = None
+                raw_ts = event.get("timestamp")
+                if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+                    try:
+                        echo_ts_utc = datetime.fromtimestamp(float(raw_ts) / 1000.0, tz=UTC)
+                    except (OverflowError, OSError, ValueError):
+                        echo_ts_utc = None
+                rec = reconcile_fanpage_uncertain_task_from_echo(
                     db,
-                    conversation_id=conv.id,
-                    content_text=text,
-                    remote_msg_id=mid,
+                    conv=conv,
+                    page_id=page_id,
+                    provider_msg_id=mid,
+                    source="meta_webhook_echo",
+                    is_outbound_echo=True,
+                    echo_metadata=msg_obj.get("metadata"),
+                    echo_page_id=event_page or page_id,
+                    echo_thread_id=ext_thread,
+                    echo_timestamp_utc=echo_ts_utc,
                 )
-                if matched_own_echo is not None:
-                    if str(matched_own_echo.external_msg_id or "").startswith(("m_hum_ui_", "m_ai_", "meta_out_")):
-                        matched_own_echo.external_msg_id = mid[:128]
-                    exists = matched_own_echo
-
-            if is_echo and matched_own_echo is None:
-                # Echo from external Meta Business Suite / human Sale -> apply takeover or configured Javis yield cooldown
-                if _apply_external_meta_takeover(db, conv, source_reason="external Meta echo takeover"):
-                    human_takeovers += 1
-                latest_webhook_customer_text.pop(conv.id, None)
-
-            if exists is None and not is_echo and not claim_page_inbound(db, page_id, mid, conv.id):
+                if rec.get("resolved"):
+                    reconciled_uncertain += 1
+                    touched_conv_ids.add(conv.id)
+            exists = db.query(Message).filter_by(
+                channel_type=conv.channel_type, account_id=conv.account_id, external_msg_id=mid,
+            ).first()
+            if is_echo and exists is None:
+                exists = find_page_echo(db, conv, mid)
+                if exists and exists.external_msg_id.startswith(("m_hum_ui_", "m_desk_", "m_ai_", "meta_out_")):
+                    exists.external_msg_id = mid
+            if exists is not None:
                 latest_webhook_customer_text.pop(conv.id, None)
                 if new_thread:
                     db.delete(conv)
                     db.flush()
                 continue
+            if not is_echo and not claim_page_inbound(db, page_id, mid, conv.id):
+                latest_webhook_customer_text.pop(conv.id, None)
+                if new_thread:
+                    db.delete(conv)
+                    db.flush()
+                continue
+            if is_echo:
+                if _apply_external_meta_takeover(db, conv, source_reason="external Meta echo takeover"):
+                    human_takeovers += 1
+                latest_webhook_customer_text.pop(conv.id, None)
+
             if exists is None:
                 stored_message = Message(
                     id=f"msg_meta_{uuid.uuid4().hex[:10]}",
                     conversation_id=conv.id,
                     channel_type=ChannelType.FANPAGE.value,
-                    account_id=acc_id,
+                    account_id=conv.account_id,
                     external_msg_id=mid,
                     sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if is_echo else SenderOrigin.CUSTOMER.value,
                     content_text=text,
                     created_at=utcnow(),
                 )
                 db.add(stored_message)
-                upsert_message_content(
-                    db,
-                    message_id=stored_message.id,
-                    classification=classify_message_content(msg_obj, text),
-                    sender_id=sender_id,
-                    sender_name="",
+                store_page_content(
+                    db, stored_message, msg_obj, conn=conn, thread=ext_thread, mid=mid, caption=raw_caption,
+                    sender_id=sender_id, sender_name="", historical=is_meta_event_late(event.get("timestamp")),
                 )
                 conv.context_version = (conv.context_version or 1) + 1
                 db.flush()
@@ -2497,7 +3318,7 @@ def ingest_meta_webhook_payload(
                             channel_type=ChannelType.FANPAGE.value,
                             customer_name=conv.customer_name or "",
                             source_label=f"Messenger Page {page_id}",
-                            account_id=acc_id,
+                            account_id=conv.account_id,
                         )
                 refresh_customer_profile(db, conversation_id=conv.id, on_sync=True)
 
@@ -2585,12 +3406,9 @@ def ingest_meta_webhook_payload(
                         created_at=utcnow(),
                     )
                     db.add(stored_message)
-                    upsert_message_content(
-                        db,
-                        message_id=stored_message.id,
-                        classification=classify_message_content(val, cmt_text),
-                        sender_id=author_id,
-                        sender_name=author_name,
+                    store_page_content(
+                        db, stored_message, val, conn=conn, thread=ext_thread, mid=cmt_id, caption=cmt_text,
+                        sender_id=author_id, sender_name=author_name, historical=False,
                     )
                     conv.context_version = (conv.context_version or 1) + 1
                     db.flush()
@@ -2657,7 +3475,7 @@ def ingest_meta_webhook_payload(
                     sync_single_conversation_to_chatwoot(db, c_obj)
                 except Exception:
                     pass
-    if ingested_messages > 0 or ingested_comments > 0:
+    if ingested_messages > 0 or ingested_comments > 0 or reconciled_uncertain > 0:
         from app.core.realtime_bus import publish_inbox_event
 
         publish_inbox_event(
@@ -2670,4 +3488,5 @@ def ingest_meta_webhook_payload(
         "ingested_comments": ingested_comments,
         "human_takeovers": human_takeovers,
         "hidden_phone_comments": hidden_phone_comments,
+        "reconciled_uncertain": reconciled_uncertain,
     }

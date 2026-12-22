@@ -1,4 +1,4 @@
 commands:
-  - name: Điều phối Astra
-    description: Mở GPT-6.3-Astra để lập kế hoạch và giao việc cho Astra và Gemini Neon.
-    command: orca agent launch --environment local --worktree current --agent codex --model gpt-6.3-astra --surface chat --focus
+  - name: Điều phối Gemini
+    description: Mở Orchestrator (Neon) (antigravity / gemini-pro-orchestrator-neon) để lập kế hoạch, điều phối và giao các worker Orchestrator (Neon) triển khai và kiểm chứng độc lập.
+    command: orca agent launch --environment local --worktree current --agent antigravity --model gemini-pro-orchestrator-neon --surface chat --focus

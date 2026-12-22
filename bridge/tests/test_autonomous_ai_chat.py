@@ -110,7 +110,7 @@ def test_autonomous_chat_sends_unfiltered_catalog_and_dispatches_natural_reply(
     sent_texts: list[str] = []
     monkeypatch.setattr(
         "app.connectors.meta_graph.fb_page_send_messenger_reply",
-        lambda db, *, recipient_psid, message, page_ref=None, client=None: (
+        lambda db, *, recipient_psid, message, page_ref=None, account_id=None, client=None: (
             sent_texts.append(message) or {"ok": True, "message_id": "mid_auto_y7000"}
         ),
     )
@@ -345,7 +345,7 @@ def test_autonomous_self_correction_retry_and_ai_auto_retention_on_error(
     sent_texts: list[str] = []
     monkeypatch.setattr(
         "app.connectors.meta_graph.fb_page_send_messenger_reply",
-        lambda db, *, recipient_psid, message, page_ref=None, client=None: (
+        lambda db, *, recipient_psid, message, page_ref=None, account_id=None, client=None: (
             sent_texts.append(message) or {"ok": True, "message_id": "mid_retry_ok"}
         ),
     )

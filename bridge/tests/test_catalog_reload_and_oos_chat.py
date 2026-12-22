@@ -231,6 +231,7 @@ def test_ai_auto_ai_draft_and_ai_suggest_reply_politely_when_catalog_empty(
         recipient_psid: str,
         message: str,
         page_ref: str | None = None,
+        account_id: str | None = None,
         client: Any = None,
     ) -> dict[str, Any]:
         sent_texts.append(message)

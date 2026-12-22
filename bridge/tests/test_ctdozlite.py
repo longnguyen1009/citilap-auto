@@ -201,3 +201,750 @@ def test_launcher_pins_binary_and_separates_account_secrets(monkeypatch, tmp_pat
         assert (kw["cwd"] / "api.key").read_text("ascii").startswith("enc:")
         assert argv == [str(binary), "--gui", "--api-port", str(port), "--data-dir", str(kw["cwd"])]
     assert ctdozlite._token(17890) != ctdozlite._token(17891)
+
+
+def test_desk_push_and_rest_poll_share_receipt(native, db_session, api_client, admin_headers):
+    body = {"uin":"111", "messages":[{
+        "threadId":"222", "threadType":1, "msgId":"10222", "msgType":"chat.photo",
+        "senderId":"555", "senderName":"An", "imageUrl":"https://photo.zdn.vn/a.jpg", "replyToId":"10220",
+    }]}
+    res = api_client.post("/api/desk/v1/zalo/events", json=body, headers=admin_headers)
+    assert res.json()["imported_messages"] == 1
+    assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=native["id"], history=True)["imported_messages"] == 1
+    assert db_session.query(Message).count() == 2
+    msg = db_session.query(Message).filter_by(external_msg_id="10222").one()
+    data = api_client.get(f"/api/desk/v1/threads/{msg.conversation_id}/messages", headers=admin_headers).json()
+    assert data["conversation"]["peer_kind"] == "GROUP"
+    media = data["messages"][0]
+    assert media["sender_id"] == "555" and media["caption_text"] == ""
+    assert media["media_urls"] == ["https://photo.zdn.vn/a.jpg"] and media["reply_to"] == "10220"
+    historical = db_session.query(Message).filter_by(external_msg_id="10333").one()
+    assert json.loads(db_session.get(MessageContent, historical.id).metadata_json)["is_historical"]
+    assert db_session.query(Task).count() == 0
+
+
+# ---------------------------------------------------------------------------
+# ctdozlite v0.2.0-beta (v2 APIs) regression & safety coverage
+# ---------------------------------------------------------------------------
+
+
+def _make_png_bytes() -> bytes:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (12, 12), color=(245, 158, 11)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+@pytest.fixture
+def native_v2(monkeypatch, db_session, tmp_path):
+    from app.autosale import inbox_pro
+    from app.config import settings
+    from app.connectors import zalo_sent_ledger
+
+    media_cache = tmp_path / "media_cache"
+    spec_cards = tmp_path / "spec_cards"
+    media_library = tmp_path / "media_library"
+    connectors_state = tmp_path / "connectors_state"
+    profiles_dir = tmp_path / "profiles"
+    brains_dir = tmp_path / "brains"
+    outside_dir = tmp_path / "outside"
+    for d in (media_cache, spec_cards, media_library, connectors_state, profiles_dir, brains_dir, outside_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(settings, "media_cache_dir", str(media_cache))
+    monkeypatch.setattr(settings, "spec_cards_dir", str(spec_cards))
+    monkeypatch.setattr(settings, "connectors_state_dir", str(connectors_state))
+    monkeypatch.setattr(settings, "profiles_base_dir", str(profiles_dir))
+    monkeypatch.setattr(settings, "brains_dir", str(brains_dir))
+    monkeypatch.setattr(inbox_pro, "MEDIA_LIBRARY_DIR", media_library.resolve())
+    zalo_sent_ledger.clear()
+
+    state = {
+        "uid": "111",
+        "version": "0.2.0-beta",
+        "sent": [],
+        "sent_files": [],
+        "read_calls": [],
+        "unread_calls": [],
+        "http_calls": [],
+        "receipt": "1234567",
+        "file_receipt": "7654321",
+        "file_status": 200,
+        "file_error": "",
+        "read_status": 200,
+        "unread_payload": None,
+        "threads": [
+            {"id": "222", "is_group": True, "name": "Nhóm A"},
+            {"id": "333", "is_group": False, "name": "Khách"},
+        ],
+        "dirs": {
+            "media_cache": media_cache,
+            "spec_cards": spec_cards,
+            "media_library": media_library,
+            "connectors_state": connectors_state,
+            "profiles": profiles_dir,
+            "brains": brains_dir,
+            "outside": outside_dir,
+        },
+    }
+    ts = int(utcnow().timestamp() * 1000)
+
+    def handle(req):
+        assert req.url.host == "127.0.0.1" and req.url.port == 17890
+        assert req.headers["Authorization"] == "Bearer test-only"
+        path = req.url.path
+        state["http_calls"].append((req.method, path))
+        if path == "/api/v1/status":
+            status_body = {
+                "ok": True, "app": "ctdozlite", "logged_in": True,
+                "uin": state["uid"], "display_name": "Test v2",
+            }
+            if state["version"] is not None:
+                status_body["version"] = state["version"]
+            return httpx.Response(200, json=status_body)
+        if path == "/api/v1/threads":
+            return httpx.Response(200, json={"threads": state["threads"]})
+        if path.endswith("/messages"):
+            tid = path.split("/")[-2]
+            return httpx.Response(200, json={"thread_id": tid, "messages": [{
+                "thread_id": tid, "ts": ts, "msg_id": "10" + tid, "text": "Chào",
+                "sender_id": "555", "sender_name": "An", "is_outgoing": tid == "333",
+                "msg_type": "webchat",
+            }]})
+        if path == "/api/v1/messages/send" and req.method == "POST":
+            body = json.loads(req.content)
+            state["sent"].append(body)
+            return httpx.Response(200, json={
+                "ok": True, "to_id": body["to_id"],
+                "response": {"error_code": 0, "data": {"msgId": state["receipt"]}},
+            })
+        if path == "/api/v1/messages/send-file" and req.method == "POST":
+            body = json.loads(req.content)
+            state["sent_files"].append(body)
+            if state["file_receipt"] == "timeout":
+                raise httpx.ReadTimeout("lost file response")
+            if state["file_status"] != 200:
+                return httpx.Response(state["file_status"], json={"error": state["file_error"]})
+            return httpx.Response(200, json={
+                "ok": True, "to_id": body["to_id"], "file_name": "img.png",
+                "response": {"error_code": 0, "data": {"msgId": state["file_receipt"]}},
+            })
+        if path.startswith("/api/v1/threads/") and path.endswith("/read") and req.method == "POST":
+            tid = path.split("/")[-2]
+            body = json.loads(req.content)
+            state["read_calls"].append((tid, body))
+            if state["read_status"] != 200:
+                return httpx.Response(state["read_status"], json={"error": "read failed"})
+            return httpx.Response(200, json={
+                "ok": True, "thread_id": tid, "msg_id": body.get("msg_id") or "10" + tid,
+                "is_group": bool(body.get("is_group", False)), "seen_receipt_sent": True,
+            })
+        if path == "/api/v1/unread" and req.method == "GET":
+            state["unread_calls"].append(req.url.params.get("limit"))
+            if state["unread_payload"] is not None:
+                return httpx.Response(200, json=state["unread_payload"])
+            return httpx.Response(200, json={
+                "ok": True, "total_unread": 3,
+                "threads": [{"thread_id": "222", "unread_count": 3}],
+            })
+        raise AssertionError(f"Unexpected request: {req.method} {req.url}")
+
+    monkeypatch.setattr(ctdozlite, "_client", lambda port: httpx.Client(
+        base_url=f"http://127.0.0.1:{port}/api/v1/", headers={"Authorization": "Bearer test-only"},
+        transport=httpx.MockTransport(handle),
+    ))
+    state["id"] = ctdozlite.bind(db_session, 17890, readonly=False)
+    try:
+        yield state
+    finally:
+        zalo_sent_ledger.clear()
+
+
+def test_v2_version_parsing_and_poll_updates_meta(native_v2, db_session):
+    assert ctdozlite.parse_version_tuple(None) is None
+    assert ctdozlite.parse_version_tuple("") is None
+    assert ctdozlite.parse_version_tuple("bad") is None
+    assert ctdozlite.parse_version_tuple("0.1.8") == (0, 1, 8)
+    assert ctdozlite.parse_version_tuple("0.2.0-beta") == (0, 2, 0)
+    assert ctdozlite.parse_version_tuple("v0.3.1+build.4") == (0, 3, 1)
+
+    assert ctdozlite.supports_v2_api(None) is False
+    assert ctdozlite.supports_v2_api({}) is False
+    assert ctdozlite.supports_v2_api({"supports_v2_api": True}) is False
+    assert ctdozlite.supports_v2_api({"api_version": "0.1.8", "supports_v2_api": True}) is False
+    assert ctdozlite.supports_v2_api({"api_version": "0.2.0-beta", "supports_v2_api": False}) is False
+    assert ctdozlite.supports_v2_api({"api_version": "0.2.0-beta"}) is True
+    assert ctdozlite.supports_v2_api({"api_version": "0.2.0", "supports_v2_api": True}) is True
+    assert ctdozlite.supports_v2_api({"api_version": "0.3.0", "supports_v2_api": True}) is True
+
+    conn = db_session.get(ExternalConnection, native_v2["id"])
+    meta = json.loads(conn.meta_json)
+    assert meta["api_version"] == "0.2.0-beta" and meta["supports_v2_api"] is True
+    assert ctdozlite.supports_v2_api(conn) is True
+
+    # Non-ctdozlite connector type fails closed even with v0.2.0 metadata
+    wrong_conn = ExternalConnection(
+        id="conn_wrong", connector_type="zalo_personal", meta_json=json.dumps({"api_version": "0.2.0", "supports_v2_api": True}),
+    )
+    assert ctdozlite.supports_v2_api(wrong_conn) is False
+
+    # poll_messages updates version on downgrade and upgrade while preserving offset
+    native_v2["threads"] = [{"id": str(1000 + i), "is_group": False, "name": f"T{i}"} for i in range(15)]
+    native_v2["version"] = "0.1.8"
+    assert ctdozlite.poll_messages(conn, history=False)["ok"] is True
+    meta_down = json.loads(conn.meta_json)
+    assert meta_down["api_version"] == "0.1.8" and meta_down["supports_v2_api"] is False
+    assert meta_down["offset"] == 12
+    assert ctdozlite.supports_v2_api(conn) is False
+
+    native_v2["version"] = "0.2.0"
+    assert ctdozlite.poll_messages(conn, history=False)["ok"] is True
+    meta_up = json.loads(conn.meta_json)
+    assert meta_up["api_version"] == "0.2.0" and meta_up["supports_v2_api"] is True
+    assert meta_up["offset"] == 9
+
+
+def test_allowed_file_roots_and_fork_launcher_env(monkeypatch, tmp_path):
+    import os
+
+    from app.autosale import inbox_pro
+    from app.config import REPO_ROOT, settings
+
+    media_cache = tmp_path / "media_cache"
+    spec_cards = tmp_path / "spec_cards"
+    media_library = tmp_path / "media_library"
+    connectors_state = tmp_path / "connectors_state"
+    profiles_dir = tmp_path / "profiles"
+    brains_dir = tmp_path / "brains"
+
+    monkeypatch.setattr(settings, "media_cache_dir", str(media_cache))
+    monkeypatch.setattr(settings, "spec_cards_dir", str(spec_cards))
+    monkeypatch.setattr(settings, "connectors_state_dir", str(connectors_state))
+    monkeypatch.setattr(settings, "profiles_base_dir", str(profiles_dir))
+    monkeypatch.setattr(settings, "brains_dir", str(brains_dir))
+    monkeypatch.setattr(inbox_pro, "MEDIA_LIBRARY_DIR", media_library.resolve())
+
+    roots = ctdozlite.allowed_file_roots()
+    assert roots == [media_cache.resolve(), spec_cards.resolve(), media_library.resolve()]
+    for forbidden in (connectors_state, profiles_dir, brains_dir, REPO_ROOT, REPO_ROOT / "data", connectors_state / "ctdozlite" / "17890"):
+        assert forbidden.resolve(strict=False) not in roots
+
+    # Pointing a media root at a secret/state dir or REPO_ROOT must be excluded
+    monkeypatch.setattr(settings, "media_cache_dir", str(connectors_state / "ctdozlite" / "17890"))
+    monkeypatch.setattr(settings, "spec_cards_dir", str(REPO_ROOT))
+    monkeypatch.setattr(inbox_pro, "MEDIA_LIBRARY_DIR", profiles_dir.resolve())
+    assert ctdozlite.allowed_file_roots() == []
+
+    if os.name == "nt":
+        monkeypatch.setattr(settings, "media_cache_dir", str(media_cache))
+        monkeypatch.setattr(settings, "spec_cards_dir", str(spec_cards))
+        monkeypatch.setattr(inbox_pro, "MEDIA_LIBRARY_DIR", media_library.resolve())
+        monkeypatch.setattr(settings, "offline_test_mode", False)
+        fake_fork = tmp_path / "ctdozlite.exe"
+        fake_fork.write_bytes(b"desk-fork")
+        monkeypatch.setattr(ctdozlite, "DESK_LOCAL_BINARIES", (fake_fork,))
+        launches = []
+        monkeypatch.setattr(ctdozlite.subprocess, "Popen", lambda args, **kw: launches.append((args, kw)))
+        ctdozlite.start(17890)
+        _argv, kw = launches[-1]
+        env_roots = kw["env"]["CTDOZLITE_MCP_FILE_ROOTS"].split(os.pathsep)
+        assert env_roots == [str(media_cache.resolve()), str(spec_cards.resolve()), str(media_library.resolve())]
+        assert str(connectors_state.resolve()) not in kw["env"]["CTDOZLITE_MCP_FILE_ROOTS"]
+        assert str(kw["cwd"].resolve()) not in kw["env"]["CTDOZLITE_MCP_FILE_ROOTS"]
+
+
+def test_v2_capabilities_and_quote_still_422(native_v2, api_client, admin_headers, db_session):
+    cid = native_v2["id"]
+    assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=cid)["ok"]
+    conv = db_session.query(Conversation).filter_by(external_thread_id=f"zalo:{cid}:222").one()
+    msg = db_session.query(Message).filter_by(conversation_id=conv.id).first()
+
+    desk_detail = api_client.get(f"/api/desk/v1/threads/{conv.id}/messages", headers=admin_headers).json()
+    caps = desk_detail["conversation"]["capabilities"]
+    assert caps["send_text"] is True
+    assert caps["send_media"] is True
+    assert caps["spec_card"] is True
+    assert caps["read_receipt"] is True
+    assert caps["quote"] is False
+
+    ops_detail = api_client.get(f"/api/chat/{conv.id}/messages", headers=admin_headers).json()
+    assert ops_detail["conversation"]["ctdozlite_mode"] == "text"
+    assert ops_detail["conversation"]["ctdozlite_v2"] is True
+
+    # reply_to_id must still return 422 on both Desk and Ops endpoints
+    assert api_client.post(
+        f"/api/desk/v1/threads/{conv.id}/send",
+        headers=admin_headers,
+        json={"text": "quote", "reply_to_id": msg.id},
+    ).status_code == 422
+    assert api_client.post(
+        f"/api/chat/{conv.id}/human-reply",
+        headers=admin_headers,
+        data={"csrf_token": _csrf(api_client, admin_headers), "reply_text": "quote", "reply_to_id": msg.id},
+    ).status_code == 422
+
+    # Downgrade metadata to v0.1.8: media/spec_card/read_receipt revert to False and media returns 422
+    conn = db_session.get(ExternalConnection, cid)
+    conn.meta_json = json.dumps({"api_port": 17890, "api_version": "0.1.8", "supports_v2_api": False})
+    db_session.commit()
+    legacy_caps = api_client.get(f"/api/desk/v1/threads/{conv.id}/messages", headers=admin_headers).json()["conversation"]["capabilities"]
+    assert legacy_caps["send_media"] is False
+    assert legacy_caps["spec_card"] is False
+    assert legacy_caps["read_receipt"] is False
+    assert api_client.get(f"/api/chat/{conv.id}/messages", headers=admin_headers).json()["conversation"]["ctdozlite_v2"] is False
+    assert api_client.post(
+        f"/api/chat/{conv.id}/human-reply",
+        headers=admin_headers,
+        data={"csrf_token": _csrf(api_client, admin_headers), "reply_text": "test", "media_asset_ids_csv": "med_1"},
+    ).status_code == 422
+    assert api_client.post(
+        f"/api/desk/v1/threads/{conv.id}/send",
+        headers=admin_headers,
+        json={"text": "test", "media_asset_ids": ["med_1"]},
+    ).status_code == 422
+
+
+def test_v2_dispatch_file_happy_paths_spec_card_and_ledger(native_v2, api_client, admin_headers, db_session, monkeypatch):
+    from pathlib import Path
+
+    from app.api.state import catalog_adapter
+    from app.catalog.adapter import CatalogItem, CatalogSnapshot, CatalogStatus
+    from app.connectors import zalo_sent_ledger
+
+    cid = native_v2["id"]
+    assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=cid)["ok"]
+    conv = db_session.query(Conversation).filter_by(external_thread_id=f"zalo:{cid}:222").one()
+    conn = db_session.get(ExternalConnection, cid)
+    worker = AccountWorkerOrchestrator(catalog_adapter=catalog_adapter)
+
+    up = api_client.post("/api/desk/v1/media/upload", headers=admin_headers, content=_make_png_bytes())
+    assert up.status_code == 200, up.text
+    asset_id = up.json()["id"]
+
+    # 1. Image-only via Desk /send
+    r_img = api_client.post(
+        f"/api/desk/v1/threads/{conv.id}/send",
+        headers=admin_headers,
+        json={"text": "", "media_asset_ids": [asset_id], "client_request_id": "v2_img_only"},
+    )
+    assert r_img.status_code == 200, r_img.text
+    t_img = r_img.json()["created_task_id"]
+    worker.run_account_tick(db_session, account_id=conv.account_id, only_task_id=t_img)
+    assert db_session.get(Task, t_img).status == "SUCCEEDED"
+    assert native_v2["sent"] == [] and len(native_v2["sent_files"]) == 1
+    assert native_v2["sent_files"][0]["to_id"] == "222" and native_v2["sent_files"][0]["is_group"] is True
+
+    # 2. Text + image via /api/chat/{id}/human-reply
+    native_v2["receipt"] = "1234568"
+    native_v2["file_receipt"] = "7654322"
+    r_both = api_client.post(
+        f"/api/chat/{conv.id}/human-reply",
+        headers={**admin_headers, "Accept": "application/json"},
+        data={"csrf_token": _csrf(api_client, admin_headers), "reply_text": "Gửi anh ảnh máy", "media_asset_ids_csv": asset_id},
+    )
+    assert r_both.status_code == 200, r_both.text
+    t_both = r_both.json()["created_task_id"]
+    worker.run_account_tick(db_session, account_id=conv.account_id, only_task_id=t_both)
+    assert db_session.get(Task, t_both).status == "SUCCEEDED"
+    assert len(native_v2["sent"]) == 1 and len(native_v2["sent_files"]) == 2
+
+    # 3. Spec-Card via Desk /send-spec-card
+    native_v2["receipt"] = "1234569"
+    native_v2["file_receipt"] = "7654323"
+    in_stock = CatalogItem(
+        sku="TP-T14-V2",
+        model_name="ThinkPad T14 Gen 3",
+        specs_summary="i5-1245U / 16GB / 512GB",
+        status=CatalogStatus.CON_HANG.value,
+        price_vnd=14500000,
+    )
+    snap = CatalogSnapshot(
+        items_by_sku={"TP-T14-V2": in_stock},
+        warnings=[],
+        fetched_at=utcnow(),
+        snapshot_version="v_test_v2",
+        policy_version=ctdozlite.settings.current_policy_version,
+    )
+    monkeypatch.setattr(catalog_adapter, "_snapshot", snap)
+    monkeypatch.setattr(catalog_adapter, "_last_refresh_error", None)
+    monkeypatch.setattr(catalog_adapter, "get_snapshot", lambda now=None, force_refresh=False: snap)
+    monkeypatch.setattr(catalog_adapter, "prepare_snapshot", lambda now=None, force_refresh=False: snap)
+    r_card = api_client.post(
+        f"/api/desk/v1/threads/{conv.id}/send-spec-card",
+        headers=admin_headers,
+        json={"sku": "TP-T14-V2", "persona_id": "sale_1", "client_request_id": "v2_spec_card"},
+    )
+    assert r_card.status_code == 200, r_card.text
+    assert r_card.json()["price_vnd"] == 14500000
+    t_card = r_card.json()["created_task_id"]
+    worker.run_account_tick(db_session, account_id=conv.account_id, only_task_id=t_card)
+    assert db_session.get(Task, t_card).status == "SUCCEEDED"
+    assert len(native_v2["sent_files"]) == 3
+    sent_card_path = Path(native_v2["sent_files"][2]["file_path"])
+    assert sent_card_path.is_file() and sent_card_path.is_relative_to(native_v2["dirs"]["media_library"].resolve())
+
+    # 4. Direct dispatch_file records msgId & media count in zalo_sent_ledger
+    zalo_sent_ledger.clear()
+    direct_img = native_v2["dirs"]["spec_cards"] / "direct_card.png"
+    direct_img.write_bytes(_make_png_bytes())
+    native_v2["file_receipt"] = "987654321"
+    res = ctdozlite.dispatch_file(db_session, conn, conv, direct_img, caption="Bảng giá chuẩn", origin="HUMAN")
+    assert res == {"ok": True, "message_id": "987654321"}
+    assert native_v2["sent_files"][-1]["caption"] == "Bảng giá chuẩn"
+    echo = zalo_sent_ledger.take(conn.id, "222", message_id="987654321", is_media=True)
+    assert echo is not None and echo["origin"] == "HUMAN"
+
+
+def test_v2_dispatch_file_pre_http_rejections(native_v2, db_session, monkeypatch):
+    from pathlib import Path
+
+    assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=native_v2["id"])["ok"]
+    conv = db_session.query(Conversation).filter_by(external_thread_id=f"zalo:{native_v2['id']}:222").one()
+    conn = db_session.get(ExternalConnection, native_v2["id"])
+    outside = native_v2["dirs"]["outside"] / "secret.png"
+    outside.write_bytes(_make_png_bytes())
+    assert ctdozlite.dispatch_file(db_session, conn, conv, outside) == {"ok": False, "error": "CTDOZLITE_INVALID_FILE"}
+
+    # Empty 0-byte file
+    empty = native_v2["dirs"]["media_cache"] / "empty.png"
+    empty.write_bytes(b"")
+    assert ctdozlite.dispatch_file(db_session, conn, conv, empty) == {"ok": False, "error": "CTDOZLITE_INVALID_FILE"}
+
+    # Windows ADS path
+    good = native_v2["dirs"]["media_cache"] / "good.png"
+    good.write_bytes(_make_png_bytes())
+    assert ctdozlite.dispatch_file(db_session, conn, conv, f"{good}:ads") == {"ok": False, "error": "CTDOZLITE_INVALID_FILE"}
+
+    # Sensitive filenames inside allowed root
+    for bad_name in (
+        "session.json", "session.json.bak", "app_settings.json", "my_cookie.png",
+        "session_vault.png", "store.db", "store.db-wal", "x.sqlite", "k.pem", "k.key",
+        "k.pfx", "k.p12", "app.log",
+    ):
+        bad_file = native_v2["dirs"]["media_cache"] / bad_name
+        bad_file.write_bytes(b"sensitive")
+        assert ctdozlite.dispatch_file(db_session, conn, conv, bad_file) == {"ok": False, "error": "CTDOZLITE_INVALID_FILE"}, bad_name
+
+    # Real symlink escape when OS allows creating symlinks
+    link_path = native_v2["dirs"]["media_cache"] / "escape_link.png"
+    try:
+        link_path.symlink_to(outside)
+    except OSError:
+        pass
+    else:
+        assert ctdozlite.dispatch_file(db_session, conn, conv, link_path) == {"ok": False, "error": "CTDOZLITE_INVALID_FILE"}
+
+    # Deterministic symlink-escape simulation (works on Windows without symlink privilege)
+    orig_resolve = Path.resolve
+    sym_target = native_v2["dirs"]["media_cache"] / "fake_symlink.png"
+    sym_target.write_bytes(_make_png_bytes())
+
+    def fake_resolve(self, strict=False):
+        if self == sym_target:
+            return orig_resolve(outside, strict=strict)
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    assert ctdozlite.dispatch_file(db_session, conn, conv, sym_target) == {"ok": False, "error": "CTDOZLITE_INVALID_FILE"}
+    monkeypatch.setattr(Path, "resolve", orig_resolve)
+
+    # Legacy v0.1.8 connection rejected before HTTP
+    conn.meta_json = json.dumps({"api_port": 17890, "api_version": "0.1.8", "supports_v2_api": False})
+    db_session.commit()
+    assert ctdozlite.dispatch_file(db_session, conn, conv, good) == {"ok": False, "error": "CTDOZLITE_V2_REQUIRED"}
+    assert native_v2["sent_files"] == []
+
+
+@pytest.mark.parametrize(("status_code", "err_text", "file_receipt", "expected_task_status", "expected_err", "expect_ledger_kept"), [
+    (400, "Tệp nằm ngoài thư mục được phép gửi (CTDOZLITE_MCP_FILE_ROOTS)", "7654321", "FAILED", "CTDOZLITE_FILE_REJECTED", False),
+    (400, "server error 500: upload failed", "7654321", "UNCERTAIN", "CTDOZLITE_FILE_UNCONFIRMED", True),
+    (502, "gateway error", "7654321", "UNCERTAIN", "CTDOZLITE_FILE_UNCONFIRMED", True),
+    (200, "", "timeout", "UNCERTAIN", "CTDOZLITE_FILE_UNCONFIRMED", True),
+    (200, "", None, "UNCERTAIN", "CTDOZLITE_FILE_UNCONFIRMED", True),
+    (200, "", "0", "UNCERTAIN", "CTDOZLITE_FILE_UNCONFIRMED", True),
+])
+def test_v2_dispatch_file_http_errors_and_single_attempt(
+    native_v2, api_client, admin_headers, db_session, status_code, err_text, file_receipt, expected_task_status, expected_err, expect_ledger_kept,
+):
+    from app.connectors import zalo_sent_ledger
+
+    assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=native_v2["id"])["ok"]
+    conv = db_session.query(Conversation).filter_by(external_thread_id=f"zalo:{native_v2['id']}:222").one()
+    conn = db_session.get(ExternalConnection, native_v2["id"])
+
+    # Direct check confirms ledger forget vs preserve
+    direct_img = native_v2["dirs"]["media_cache"] / "err_check.png"
+    direct_img.write_bytes(_make_png_bytes())
+    native_v2["file_status"] = status_code
+    native_v2["file_error"] = err_text
+    native_v2["file_receipt"] = file_receipt
+    zalo_sent_ledger.clear()
+    direct_res = ctdozlite.dispatch_file(db_session, conn, conv, direct_img)
+    assert direct_res["ok"] is False and direct_res["error"] == expected_err
+    assert bool(direct_res.get("uncertain")) is expect_ledger_kept
+    assert (zalo_sent_ledger.pending_count() > 0) is expect_ledger_kept
+
+    # Worker single-attempt invariant for image-only task
+    native_v2["sent_files"].clear()
+    up = api_client.post("/api/desk/v1/media/upload", headers=admin_headers, content=_make_png_bytes())
+    asset_id = up.json()["id"]
+    r_send = api_client.post(
+        f"/api/desk/v1/threads/{conv.id}/send",
+        headers=admin_headers,
+        json={"text": "", "media_asset_ids": [asset_id], "client_request_id": f"err_{status_code}_{str(file_receipt)}"},
+    )
+    tid = r_send.json()["created_task_id"]
+    worker = AccountWorkerOrchestrator()
+    for _ in range(2):
+        worker.run_account_tick(db_session, account_id=conv.account_id)
+    task = db_session.get(Task, tid)
+    assert task.status == expected_task_status, task.error_message
+    assert len(native_v2["sent_files"]) == 1
+
+
+def test_v2_partial_send_records_sent_text_and_marks_uncertain(native_v2, api_client, admin_headers, db_session):
+    assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=native_v2["id"])["ok"]
+    conv = db_session.query(Conversation).filter_by(external_thread_id=f"zalo:{native_v2['id']}:222").one()
+    up = api_client.post("/api/desk/v1/media/upload", headers=admin_headers, content=_make_png_bytes())
+    asset_id = up.json()["id"]
+    native_v2["file_status"] = 400
+    native_v2["file_error"] = "server error 500: attachment failed"
+    r_send = api_client.post(
+        f"/api/desk/v1/threads/{conv.id}/send",
+        headers=admin_headers,
+        json={"text": "Tin chữ đi trước", "media_asset_ids": [asset_id], "client_request_id": "v2_partial_1"},
+    )
+    tid = r_send.json()["created_task_id"]
+    AccountWorkerOrchestrator().run_account_tick(db_session, account_id=conv.account_id, only_task_id=tid)
+    task = db_session.get(Task, tid)
+    assert task.status == "UNCERTAIN"
+    saved = json.loads(task.payload_json)
+    assert saved["sent_meta_message_ids"] == ["1234567"]
+    assert saved["partial_sent_count"] == 1
+    assert len(native_v2["sent"]) == 1 and len(native_v2["sent_files"]) == 1
+
+
+def test_v2_dispatch_file_safety_blocks(native_v2, db_session):
+    assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=native_v2["id"])["ok"]
+    conv = db_session.query(Conversation).filter_by(external_thread_id=f"zalo:{native_v2['id']}:222").one()
+    conn = db_session.get(ExternalConnection, native_v2["id"])
+    acc = db_session.get(Account, conv.account_id)
+    img = native_v2["dirs"]["media_cache"] / "safe.png"
+    img.write_bytes(_make_png_bytes())
+
+    conn.perm_level = "readonly"
+    db_session.commit()
+    assert ctdozlite.dispatch_file(db_session, conn, conv, img)["error"] == "CTDOZLITE_SEND_BLOCKED"
+    conn.perm_level = "safe"
+    db_session.commit()
+
+    acc.stop_flag = True
+    db_session.commit()
+    assert ctdozlite.dispatch_file(db_session, conn, conv, img)["error"] == "CTDOZLITE_SEND_BLOCKED"
+    acc.stop_flag = False
+    db_session.commit()
+
+    set_stop_all(db_session, enabled=True, actor="test")
+    assert ctdozlite.dispatch_file(db_session, conn, conv, img)["error"] == "CTDOZLITE_SEND_BLOCKED"
+    set_stop_all(db_session, enabled=False, actor="test")
+
+    native_v2["uid"] = "999"
+    assert ctdozlite.dispatch_file(db_session, conn, conv, img)["error"] == "CTDOZLITE_NOT_READY"
+    assert native_v2["sent_files"] == []
+
+
+def test_v2_mark_read_and_desk_best_effort_sync(native_v2, api_client, admin_headers, db_session):
+    from app.autosale.inbox_pro import mark_conversation_unread
+
+    cid = native_v2["id"]
+    assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=cid)["ok"]
+    conv = db_session.query(Conversation).filter_by(external_thread_id=f"zalo:{cid}:222").one()
+    conn = db_session.get(ExternalConnection, cid)
+    acc = db_session.get(Account, conv.account_id)
+
+    ok_res = ctdozlite.mark_read(db_session, conn, conv, msg_id="10222")
+    assert ok_res == {"ok": True, "thread_id": "222", "msg_id": "10222", "is_group": True, "seen_receipt_sent": True}
+    assert native_v2["read_calls"][-1] == ("222", {"is_group": True, "msg_id": "10222"})
+
+    # Non-numeric msg_id is omitted rather than failing or injecting junk
+    assert ctdozlite.mark_read(db_session, conn, conv, msg_id="not_a_num")["ok"] is True
+    assert native_v2["read_calls"][-1] == ("222", {"is_group": True})
+
+    # Safety blocks
+    acc.stop_flag = True
+    db_session.commit()
+    assert ctdozlite.mark_read(db_session, conn, conv, msg_id="10222")["ok"] is False
+    acc.stop_flag = False
+    db_session.commit()
+
+    set_stop_all(db_session, enabled=True, actor="test")
+    assert ctdozlite.mark_read(db_session, conn, conv, msg_id="10222")["ok"] is False
+    set_stop_all(db_session, enabled=False, actor="test")
+
+    native_v2["uid"] = "999"
+    assert ctdozlite.mark_read(db_session, conn, conv, msg_id="10222")["ok"] is False
+    native_v2["uid"] = "111"
+
+    # Desk /read happy path syncs read receipt
+    mark_conversation_unread(db_session, conv.id, commit=True)
+    d1 = api_client.get(f"/api/desk/v1/threads/{conv.id}/messages", headers=admin_headers).json()["conversation"]
+    r1 = api_client.post(f"/api/desk/v1/threads/{conv.id}/read", headers=admin_headers, json={
+        "expected_context_version": d1["context_version"],
+        "expected_unread_version": d1["unread_version"],
+        "last_seen_message_id": d1["last_message_id"],
+    })
+    assert r1.status_code == 200 and r1.json()["provider_read_synced"] is True
+
+    # Desk /read still succeeds in Bridge DB if ctdozlite returns 502
+    native_v2["read_status"] = 502
+    mark_conversation_unread(db_session, conv.id, commit=True)
+    d2 = api_client.get(f"/api/desk/v1/threads/{conv.id}/messages", headers=admin_headers).json()["conversation"]
+    r2 = api_client.post(f"/api/desk/v1/threads/{conv.id}/read", headers=admin_headers, json={
+        "expected_context_version": d2["context_version"],
+        "expected_unread_version": d2["unread_version"],
+        "last_seen_message_id": d2["last_message_id"],
+    })
+    assert r2.status_code == 200 and r2.json()["provider_read_synced"] is False
+    d2_after = api_client.get(f"/api/desk/v1/threads/{conv.id}/messages", headers=admin_headers).json()["conversation"]
+    assert d2_after["is_unread"] is False
+
+    # Legacy v0.1.8 skips provider read sync cleanly
+    conn.meta_json = json.dumps({"api_port": 17890, "api_version": "0.1.8", "supports_v2_api": False})
+    db_session.commit()
+    assert ctdozlite.mark_read(db_session, conn, conv, msg_id="10222")["error"] == "CTDOZLITE_V2_REQUIRED"
+
+
+def test_v2_list_unread(native_v2, db_session):
+    conn = db_session.get(ExternalConnection, native_v2["id"])
+    res = ctdozlite.list_unread(conn, limit=0)
+    assert res == {"ok": True, "total_unread": 3, "threads": [{"thread_id": "222", "unread_count": 3}]}
+    assert native_v2["unread_calls"][-1] == "1"
+
+    assert ctdozlite.list_unread(conn, limit=999)["ok"] is True
+    assert native_v2["unread_calls"][-1] == "500"
+
+    native_v2["unread_payload"] = {"ok": True, "total_unread": "bad", "threads": []}
+    assert ctdozlite.list_unread(conn) == {"ok": False, "error": "CTDOZLITE_LIST_UNREAD_FAILED"}
+
+    native_v2["unread_payload"] = {"ok": True, "total_unread": True, "threads": []}
+    assert ctdozlite.list_unread(conn) == {"ok": False, "error": "CTDOZLITE_LIST_UNREAD_FAILED"}
+
+    native_v2["unread_payload"] = None
+    native_v2["uid"] = "999"
+    assert ctdozlite.list_unread(conn) == {"ok": False, "error": "CTDOZLITE_LIST_UNREAD_FAILED"}
+    native_v2["uid"] = "111"
+
+    conn.meta_json = json.dumps({"api_port": 17890, "api_version": "0.1.8", "supports_v2_api": False})
+    db_session.commit()
+    assert ctdozlite.list_unread(conn) == {"ok": False, "error": "CTDOZLITE_V2_REQUIRED"}
+
+
+def test_v2_sync_zalo_messages_persists_version_upgrade_and_downgrade(native_v2, db_session):
+    cid = native_v2["id"]
+    conn = db_session.get(ExternalConnection, cid)
+    conn.meta_json = json.dumps({"api_port": 17890, "api_version": "0.1.8", "supports_v2_api": False})
+    db_session.commit()
+
+    # Initial sync on legacy v0.1.8 stays v0.1.8 / False in DB
+    native_v2["version"] = "0.1.8"
+    assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=cid)["ok"] is True
+    db_session.expire_all()
+    meta = json.loads(db_session.get(ExternalConnection, cid).meta_json)
+    assert meta["api_version"] == "0.1.8" and meta["supports_v2_api"] is False
+
+    # Upgrade via sync_zalo_messages_to_inbox persists across db.refresh(with_for_update=True)
+    native_v2["version"] = "0.2.0-beta"
+    assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=cid)["ok"] is True
+    db_session.expire_all()
+    meta_up = json.loads(db_session.get(ExternalConnection, cid).meta_json)
+    assert meta_up["api_version"] == "0.2.0-beta" and meta_up["supports_v2_api"] is True
+
+    # Downgrade to v0.1.8 persists across db.refresh
+    native_v2["version"] = "0.1.8"
+    assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=cid)["ok"] is True
+    db_session.expire_all()
+    meta_down = json.loads(db_session.get(ExternalConnection, cid).meta_json)
+    assert meta_down["api_version"] == "0.1.8" and meta_down["supports_v2_api"] is False
+
+    # Re-upgrade then remove version field from /status -> persists empty api_version & False
+    native_v2["version"] = "0.2.0-beta"
+    assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=cid)["ok"] is True
+    db_session.expire_all()
+    assert json.loads(db_session.get(ExternalConnection, cid).meta_json)["supports_v2_api"] is True
+
+    native_v2["version"] = None
+    assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=cid)["ok"] is True
+    db_session.expire_all()
+    meta_missing = json.loads(db_session.get(ExternalConnection, cid).meta_json)
+    assert meta_missing["api_version"] == "" and meta_missing["supports_v2_api"] is False
+
+
+def test_v2_readonly_blocks_mark_read_and_read_receipt(native_v2, api_client, admin_headers, db_session):
+    from app.autosale.inbox_pro import mark_conversation_unread
+
+    cid = native_v2["id"]
+    assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=cid)["ok"]
+    conv = db_session.query(Conversation).filter_by(external_thread_id=f"zalo:{cid}:222").one()
+    conn = db_session.get(ExternalConnection, cid)
+    conn.perm_level = "readonly"
+    db_session.commit()
+
+    # readonly v2 reports capabilities.read_receipt == False
+    detail = api_client.get(f"/api/desk/v1/threads/{conv.id}/messages", headers=admin_headers).json()["conversation"]
+    assert detail["capabilities"]["read_receipt"] is False
+
+    # Desk /read marks Bridge DB read WITHOUT calling ctdozlite HTTP
+    mark_conversation_unread(db_session, conv.id, commit=True)
+    d_unread = api_client.get(f"/api/desk/v1/threads/{conv.id}/messages", headers=admin_headers).json()["conversation"]
+    native_v2["http_calls"].clear()
+    native_v2["read_calls"].clear()
+    res = api_client.post(f"/api/desk/v1/threads/{conv.id}/read", headers=admin_headers, json={
+        "expected_context_version": d_unread["context_version"],
+        "expected_unread_version": d_unread["unread_version"],
+        "last_seen_message_id": d_unread["last_message_id"],
+    })
+    assert res.status_code == 200 and res.json()["provider_read_synced"] is False
+    assert native_v2["http_calls"] == [] and native_v2["read_calls"] == []
+    d_after = api_client.get(f"/api/desk/v1/threads/{conv.id}/messages", headers=admin_headers).json()["conversation"]
+    assert d_after["is_unread"] is False
+
+    # Direct ctdozlite.mark_read refuses readonly without HTTP call
+    assert ctdozlite.mark_read(db_session, conn, conv, msg_id="10222") == {"ok": False, "error": "CTDOZLITE_READ_BLOCKED"}
+    assert native_v2["http_calls"] == []
+
+
+def test_v2_invalid_native_thread_ids_rejected_pre_http(native_v2, db_session):
+    conn = db_session.get(ExternalConnection, native_v2["id"])
+    img = native_v2["dirs"]["media_cache"] / "valid_tid_test.png"
+    img.write_bytes(_make_png_bytes())
+
+    for idx, bad_tid in enumerate(("group_222", "../222")):
+        conv = Conversation(
+            id=f"conv_bad_tid_{idx}",
+            channel_type="ZALO",
+            account_id=conn.account_id,
+            external_thread_id=f"zalo:{conn.id}:{bad_tid}",
+            customer_name="Bad TID",
+            created_at=utcnow(),
+        )
+        ctx = ConversationContext(
+            conversation_id=conv.id,
+            provider="ctdozlite",
+            peer_kind="PERSON",
+            native_thread_id=bad_tid,
+        )
+        db_session.add_all([conv, ctx])
+        db_session.commit()
+        native_v2["http_calls"].clear()
+        assert ctdozlite.dispatch_file(db_session, conn, conv, img) == {
+            "ok": False,
+            "error": "CTDOZLITE_INVALID_TARGET_OR_TEXT",
+        }
+        assert ctdozlite.mark_read(db_session, conn, conv, msg_id="10222") == {
+            "ok": False,
+            "error": "CTDOZLITE_INVALID_TARGET",
+        }
+        assert native_v2["http_calls"] == []

@@ -759,7 +759,7 @@ def check_parallel_load(SessionFactory, customers, tmp_path, monkeypatch, delay=
     sent_by_psid: dict[str, list[str]] = {}
     send_lock = threading.Lock()
 
-    def _mock_meta_send(db, *, recipient_psid, message, page_ref=None, client=None):
+    def _mock_meta_send(db, *, recipient_psid, message, page_ref=None, account_id=None, client=None):
         with send_lock:
             sent_by_psid.setdefault(recipient_psid, []).append(message)
             cnt = sum(len(v) for v in sent_by_psid.values())

@@ -128,7 +128,7 @@ def test_consultation_catalog_includes_incoming_sap_ve_without_unverified_price(
     sent_texts: list[str] = []
     monkeypatch.setattr(
         "app.connectors.meta_graph.fb_page_send_messenger_reply",
-        lambda db, *, recipient_psid, message, page_ref=None, client=None: (
+        lambda db, *, recipient_psid, message, page_ref=None, account_id=None, client=None: (
             sent_texts.append(message) or {"ok": True, "message_id": "mid_sapve_1"}
         ),
     )
@@ -410,7 +410,7 @@ def test_ai_pause_reason_persisted_across_profile_refresh_and_cleared_on_resume(
     )
     monkeypatch.setattr(
         "app.connectors.meta_graph.fb_page_send_messenger_reply",
-        lambda db, *, recipient_psid, message, page_ref=None, client=None: {"ok": True, "message_id": "mid_resumed"},
+        lambda db, *, recipient_psid, message, page_ref=None, account_id=None, client=None: {"ok": True, "message_id": "mid_resumed"},
     )
     conv.handoff_state = HandoffState.AI_AUTO.value
     conv.handoff_version = (conv.handoff_version or 1) + 1

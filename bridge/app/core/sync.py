@@ -64,6 +64,23 @@ _BRIDGED_OUTGOING_INBOXES: frozenset[str] = frozenset({
 })
 
 
+def resolve_conversation_inbox_type(conv: Conversation) -> str:
+    """Route by provider thread and channel. An account name is not routing evidence."""
+    ext = conv.external_thread_id or ""
+    if conv.channel_type == ChannelType.FANPAGE.value:
+        if ext.startswith("pancake:"):
+            return InboxType.PANCAKE_API_CHANNEL.value
+        if ext.startswith(("meta_msg:", "meta_cmt:", "meta:")):
+            return InboxType.META_API_CHANNEL.value
+        return InboxType.FANPAGE_NATIVE.value
+    return {
+        ChannelType.PERSONAL.value: InboxType.PERSONAL_API_CHANNEL.value,
+        ChannelType.ZALO.value: InboxType.ZALO_API_CHANNEL.value,
+        ChannelType.WEBSITE.value: InboxType.WEBSITE_WIDGET.value,
+        ChannelType.TIKTOK.value: InboxType.TIKTOK_API_CHANNEL.value,
+    }.get(conv.channel_type, "")
+
+
 def _default_handoff_state_for_account(acc: Account | None) -> str:
     """Resolve initial Conversation handoff_state from Account.messenger_mode."""
     if acc is not None:
@@ -103,6 +120,13 @@ def handle_chatwoot_message_webhook(
     learn_customer_id: str | None = None,
     edit_reason: str = "",
     zalo_reply_to: str = "",
+    idempotency_key: str | None = None,
+    request_digest: str = "",
+    catalog_snapshot: dict | None = None,
+    policy_version: str | None = None,
+    desk_media_ids: list[str] | None = None,
+    desk_reply_id: str = "",
+    desk_caption: str = "",
 ) -> WebhookRouteOutcome:
     """
     05-data-and-contracts.md §3.1 & §3.3:
@@ -294,7 +318,7 @@ def handle_chatwoot_message_webhook(
         # Create P0 HUMAN task + OutboundDispatch (delivery_status='queued')
         task_id = f"tsk_hum_{uuid.uuid4().hex[:10]}"
         disp_id = f"dsp_{uuid.uuid4().hex[:10]}"
-        idem_key = f"human_msg:{conv.id}:{external_msg_id}"
+        idem_key = idempotency_key or f"human_msg:{conv.id}:{external_msg_id}"
         human_task = Task(
             id=task_id,
             account_id=account_id,
@@ -303,6 +327,9 @@ def handle_chatwoot_message_webhook(
             type=TaskType.MESSENGER_SEND.value,
             priority=0,  # P0 absolute priority for human messages
             idempotency_key=idem_key,
+            referenced_skus_json=json.dumps(list(catalog_snapshot or {})),
+            catalog_snapshot_json=json.dumps(catalog_snapshot) if catalog_snapshot else None,
+            expected_policy_v=policy_version,
             status=TaskStatus.PENDING.value,
             payload_json=json.dumps(
                 {
@@ -312,6 +339,7 @@ def handle_chatwoot_message_webhook(
                     "chatwoot_message_id": chatwoot_message_id,
                     "dispatch_id": disp_id,
                     "local_message_id": msg.id,
+                    **({"desk_digest": request_digest} if request_digest else {}),
                     **({"zalo_reply_to": zalo_reply_to} if zalo_reply_to else {}),
                     **({"learn_customer_id": learn_customer_id, "edit_reason": edit_reason} if learn_customer_id else {}),
                 }
@@ -320,6 +348,14 @@ def handle_chatwoot_message_webhook(
         )
         session.add(human_task)
         session.flush()
+        if desk_media_ids or desk_reply_id:
+            from app.core.message_semantics import upsert_message_content
+
+            upsert_message_content(session, message_id=msg.id, classification={
+                "content_kind": "IMAGE" if desk_media_ids else "TEXT",
+                "media_urls": [f"/api/media/files/{mid}" for mid in desk_media_ids or []],
+                "caption_text": desk_caption, "reply_to_id": desk_reply_id, "source_provider": "desk",
+            })
         dispatch = OutboundDispatch(
             dispatch_id=disp_id,
             task_id=task_id,

@@ -60,7 +60,7 @@ def test_alembic_0003_idempotent_on_preexisting_create_all_tables_and_roundtrip(
         command.upgrade(cfg, "head")
         with eng.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0019_inbox_thread_indexes"
+            assert ver == "0020_customer_identity_links"
 
         # Downgrade head -> 0002 drops auxiliary tables cleanly, then re-upgrade recreates them
         command.downgrade(cfg, "0002_ai_usage_nullable")
@@ -71,6 +71,7 @@ def test_alembic_0003_idempotent_on_preexisting_create_all_tables_and_roundtrip(
         assert not insp_down.has_table("deal_pipeline_activities")
         assert not insp_down.has_table("customer_profiles")
         assert not insp_down.has_table("external_connections")
+        assert not insp_down.has_table("customer_identity_links")
         assert insp_down.has_table("accounts")
 
         command.upgrade(cfg, "head")
@@ -92,6 +93,7 @@ def test_alembic_0003_idempotent_on_preexisting_create_all_tables_and_roundtrip(
             "deal_pipeline_activities",
             "customer_profiles",
             "external_connections",
+            "customer_identity_links",
         ):
             assert insp_up.has_table(tbl)
     finally:
@@ -138,7 +140,7 @@ def test_r9_alembic_0004_full_metadata_parity_fks_indexes_unique_and_downgrade_0
 
         with eng.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0019_inbox_thread_indexes"
+            assert ver == "0020_customer_identity_links"
             assert insp.get_pk_constraint("hunt_progress")["constrained_columns"] == ["account_id", "group_id"]
             assert {fk["referred_table"] for fk in insp.get_foreign_keys("hunt_progress")} == {"accounts", "groups"}
             assert len(ver) <= 32

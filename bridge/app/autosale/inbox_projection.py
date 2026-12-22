@@ -1,0 +1,201 @@
+"""Shared omnichannel Inbox & Desk thread projection helpers.
+
+Single source of truth for channel labels, capability/routing contracts, and
+bounded batch context loading used by both `/api/desk/v1/threads` and
+`/api/inbox/live`.
+"""
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from app.autosale.inbox_pro import (
+    fetch_latest_messages_and_counts,
+    find_matched_message_snippets_by_conv,
+    get_conversation_yield_map,
+    get_effective_ai_activities_map,
+    inbox_window_metadata,
+)
+from app.config import settings
+from app.connectors import ctdozlite
+from app.core.message_semantics import conversation_context_map
+from app.core.models import (
+    Account,
+    AccountStatus,
+    ChannelType,
+    Conversation,
+    ConversationContext,
+    ExternalConnection,
+    HandoffState,
+    Message,
+)
+from app.core.sync import InboxType, resolve_conversation_inbox_type
+from app.core.worker import worker_manager
+
+
+def channel_short_label(conv: Conversation) -> tuple[str, bool]:
+    is_pancake = resolve_conversation_inbox_type(conv) == InboxType.PANCAKE_API_CHANNEL
+    if is_pancake:
+        return "Pancake", True
+    if conv.channel_type == ChannelType.PERSONAL.value:
+        return "Messenger", False
+    if conv.channel_type == ChannelType.FANPAGE.value:
+        return "Fanpage", False
+    if conv.channel_type == ChannelType.ZALO.value:
+        return "Zalo", False
+    if conv.channel_type == ChannelType.TIKTOK.value:
+        return "TikTok", False
+    if conv.channel_type == ChannelType.WEBSITE.value:
+        return "Website", False
+    return str(conv.channel_type or "OTHER"), False
+
+
+def build_thread_contract(
+    conv: Conversation,
+    acc: Account | None,
+    ctx: ConversationContext | None,
+    connections: list[ExternalConnection],
+    stopped: bool,
+) -> dict[str, Any]:
+    route = resolve_conversation_inbox_type(conv)
+    prefix, _, tail = conv.external_thread_id.partition(":")
+    ref, _, peer = tail.partition(":")
+    kinds = {
+        "meta_msg": ("meta_page",),
+        "meta_cmt": ("meta_page",),
+        "meta": ("meta_page",),
+        "pancake": ("pancake_chat",),
+        "zalo": ("zalo_ctdozlite", "zalo_personal"),
+        "zalo_oa": ("zalo_oa",),
+        "tiktok": ("tiktok_business",),
+    }.get(prefix, ())
+    matches = [
+        c
+        for c in connections
+        if c.connector_type in kinds
+        and c.enabled
+        and ref
+        and (c.id == ref or (prefix != "zalo" and c.external_id == ref))
+    ]
+    conn = matches[0] if len(matches) == 1 and matches[0].account_id == conv.account_id else None
+    native = bool(conn and conn.connector_type == "zalo_ctdozlite")
+    native_v2 = bool(native and conn and ctdozlite.supports_v2_api(conn))
+    active = bool(
+        acc
+        and acc.channel_type == conv.channel_type
+        and not acc.stop_flag
+        and acc.status == AccountStatus.ACTIVE.value
+        and not stopped
+    )
+    valid_route = (
+        (route == InboxType.META_API_CHANNEL and prefix in {"meta_msg", "meta_cmt", "meta"})
+        or (route == InboxType.PANCAKE_API_CHANNEL and prefix == "pancake")
+        or (route == InboxType.ZALO_API_CHANNEL and prefix in {"zalo", "zalo_oa"})
+    )
+    connected = bool(
+        conn
+        and conn.perm_level in ("safe", "full")
+        and conn.status == "CONNECTED"
+        and peer.strip()
+        and (not native or (ctx and ctx.provider == "ctdozlite"))
+    )
+    personal = bool(
+        route == InboxType.PERSONAL_API_CHANNEL
+        and not kinds
+        and prefix != "cw"
+        and conv.external_thread_id.strip()
+        and acc
+        and acc.channel_type == ChannelType.PERSONAL.value
+    )
+    reason = ""
+    if not active:
+        reason = "Tài khoản đang tạm dừng hoặc đã khóa gửi."
+    elif personal:
+        if (
+            not re.fullmatch(r"[\w.-]+", conv.external_thread_id)
+            or conv.external_thread_id.startswith(("fb_thread_", "temp_"))
+            or (
+                (conv.source_tag or "").startswith("src:group:")
+                and (conv.customer_name or "").strip().casefold()
+                in {"người tham gia ẩn danh", "anonymous participant"}
+            )
+        ):
+            reason = "Chưa xác định được người nhận Messenger từ bài nhóm. Cần khách nhắn trực tiếp."
+        elif not worker_manager.orchestrator.supervisor.has_live_managed_session(conv.account_id):
+            reason = "Mở trình duyệt và đăng nhập Facebook đúng tài khoản Sale trong mục Tài khoản của Bridge."
+    elif not (valid_route and connected):
+        reason = "Kết nối của hội thoại chưa sẵn sàng hoặc không có quyền gửi."
+    text = not reason
+    media = text and (not native or native_v2) and prefix in {"meta_msg", "meta", "zalo", "zalo_oa"}
+    read_receipt = bool(connected and active and native_v2)
+    provider = conn.connector_type if conn else (ctx.provider if ctx and ctx.provider else route)
+    return {
+        "account": {
+            "id": conv.account_id,
+            "name": acc.name if acc else conv.account_id,
+            "status": acc.status if acc else "MISSING",
+            "stop_flag": bool(not acc or acc.stop_flag),
+        },
+        "peer_kind": ctx.peer_kind if ctx else ("COMMENT" if prefix == "meta_cmt" else "PERSON"),
+        "thread_type": ctx.thread_type if ctx else None,
+        "source_refs": {
+            "provider": provider,
+            "connection_id": conn.id if conn else None,
+            "external_thread_id": conv.external_thread_id,
+            "account_id": conv.account_id,
+        },
+        "handoff_version": conv.handoff_version,
+        "context_version": conv.context_version,
+        "stop_all": stopped,
+        "send_block_reason": reason,
+        "capabilities": {
+            "send_text": text,
+            "send_media": media,
+            "spec_card": media,
+            "private_reply": text and prefix == "meta_cmt",
+            "approve_draft": text and not native and conv.handoff_state == HandoffState.AI_DRAFT.value,
+            "quote": text and prefix == "zalo" and not native and settings.ai_provider_mode != "heuristic_fallback",
+            "reaction": False,
+            "read_receipt": read_receipt,
+            "call": False,
+        },
+    }
+
+
+def load_thread_window_context(
+    db: Session,
+    conv_ids: list[str],
+    search_q: str = "",
+) -> tuple[
+    dict[str, ConversationContext],
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    dict[str, list[dict[str, str]]],
+    dict[str, datetime | None],
+    dict[str, Message],
+    dict[str, int],
+    dict[str, dict[str, Any]],
+    dict[str, str],
+]:
+    """Batch-load context, unread/SLA/tags, yield timers, latest messages, AI activity, and search snippets."""
+    contexts = conversation_context_map(db, conv_ids)
+    inbox_states_map, sla_map, tags_by_conv = inbox_window_metadata(db, conv_ids)
+    yield_map = get_conversation_yield_map(db, conv_ids)
+    last_msg_by_conv, msg_count_by_conv = fetch_latest_messages_and_counts(db, conv_ids)
+    ai_activity_map = get_effective_ai_activities_map(db, conv_ids, last_msg_by_conv)
+    clean_q = (search_q or "").strip()
+    matched_snippets = find_matched_message_snippets_by_conv(db, conv_ids, clean_q) if clean_q else {}
+    return (
+        contexts,
+        inbox_states_map,
+        sla_map,
+        tags_by_conv,
+        yield_map,
+        last_msg_by_conv,
+        msg_count_by_conv,
+        ai_activity_map,
+        matched_snippets,
+    )

@@ -40,6 +40,7 @@ from app.core.models import (
     MediaFolder,
     Message,
     MessengerMode,
+    OutboundDispatch,
     SenderOrigin,
     SyncState,
     Task,
@@ -216,7 +217,11 @@ def test_meta_webhook_echo_does_not_duplicate_human_reply(
     )
     assert r_send.status_code == 200
 
-    # Simulate Meta webhook echo arriving with Meta's real mid for the exact same message
+    # Offline worker receipt links this echo to the exact dispatch.
+    dispatch = db_session.query(OutboundDispatch).filter_by(task_id=r_send.json()["created_task_id"]).one()
+    dispatch.external_msg_id = "meta_out_m_real_meta_echo_001"
+    dispatch.delivery_status = "sent"
+    db_session.commit()
     payload = {
         "object": "page",
         "entry": [

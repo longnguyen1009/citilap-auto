@@ -344,7 +344,7 @@ def test_alembic_sqlite_upgrade_data_preservation_nullability_and_roundtrip(
         with SessionFactory() as sess:
             assert (
                 sess.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0019_inbox_thread_indexes"
+                == "0020_customer_identity_links"
             )
             for aux_tbl in (
                 "task_schedules",
@@ -364,6 +364,7 @@ def test_alembic_sqlite_upgrade_data_preservation_nullability_and_roundtrip(
                 "conversation_tag_assignments",
                 "conversation_internal_notes",
                 "customer_phone_identities",
+                "customer_identity_links",
                 "post_purchase_care_schedules",
                 "sale_qa_audit_reports",
                 "sync_checkpoints",
@@ -483,6 +484,7 @@ def test_postgres_schema_bridge_native_compile_and_engine_options() -> None:
     assert "CREATE TABLE media_folders" in up_sql
     assert "CREATE TABLE quick_reply_shortcuts" in up_sql
     assert "CREATE TABLE customer_phone_identities" in up_sql
+    assert "CREATE TABLE customer_identity_links" in up_sql
     assert "CREATE TABLE post_purchase_care_schedules" in up_sql
     assert "CREATE TABLE sale_qa_audit_reports" in up_sql
 
@@ -568,7 +570,7 @@ def test_pg_migrations_isolated_schema_opt_in() -> None:
         with SessionFactory() as sess:
             assert (
                 sess.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0019_inbox_thread_indexes"
+                == "0020_customer_identity_links"
             )
             row = sess.query(AuditLog).filter(AuditLog.workflow_run_id == "pg_legacy").one()
             assert row.tokens_in is None and row.tokens_out is None

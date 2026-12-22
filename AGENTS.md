@@ -4,14 +4,16 @@ Welcome! This file is the single source of truth for any AI coding agent (Antigr
 
 ## Orca coordination
 
-In Orca, use **Điều phối Astra** to open GPT-6.3-Astra as planner and coordinator. If you receive Task and Dispatch IDs, work only on that assignment, report evidence or blockers through Orca and do not delegate further.
+In Orca, use **Điều phối Gemini** to open **Orchestrator (Neon)** (`antigravity`, `gemini-pro-orchestrator-neon`) as planner and coordinator. The coordinator only plans, delegates via the `orchestration` skill, tracks progress, and summarizes worker reports. It does not implement, debug, review diffs, or rerun tests. Answer simple questions directly.
 
-For multi-step work, the coordinator outlines the plan and uses the `orchestration` skill to dispatch both workers. Give each a brief with scope, allowed files and acceptance checks. Run independent tasks in parallel and sequence edits to shared files.
+If you receive Task and Dispatch IDs, work only on that assignment, report evidence or blockers through Orca, and do not delegate further.
 
-- GPT-6.3-Astra handles implementation and debugging via `orca orchestration worker-start --environment local --worktree current --agent codex --model gpt-6.3-astra --spec-file <astra-brief>`.
-- Gemini Neon handles review, tests and scoped fixes via `orca orchestration worker-start --environment local --worktree current --agent antigravity --model gemini-4-neon --spec-file <neon-brief>`.
+For multi-step work, give each worker a bounded brief with scope, allowed files, and acceptance checks. Run independent tasks in parallel and sequence edits to shared files. Dispatch separate **Orchestrator (Neon)** (`antigravity`, `gemini-pro-orchestrator-neon`) workers via two fresh `worker-start` calls with different briefs and distinct sessions (do not pass `--effort` because `gemini-pro-orchestrator-neon` defines `efforts: []`):
 
-Preserve existing edits. Report unavailable models without silently substituting another. Check worker reports against the diff and relevant offline tests before accepting work. Answer simple questions directly.
+- Implementation, debugging, and tests: `orca orchestration worker-start --environment local --worktree current --agent antigravity --model gemini-pro-orchestrator-neon --spec-file <impl-brief>`.
+- Independent verification (after implementation; no reviewer self-review or edits): `orca orchestration worker-start --environment local --worktree current --agent antigravity --model gemini-pro-orchestrator-neon --spec-file <review-brief>`.
+
+The reviewer checks the diff and relevant offline tests, reporting evidence or issues. Return any issues to the implementer, then have an independent reviewer recheck. Preserve existing edits and report unavailable models without silently substituting another.
 
 ---
 

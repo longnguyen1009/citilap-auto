@@ -23,7 +23,7 @@ import threading
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -34,7 +34,17 @@ from app.autosale.semantic_memory import ingest_pancake_conversations_to_kb
 from app.brain import get_brain_root, run_learning_cycle
 from app.brain.customer_profiles import refresh_customer_profile
 from app.config import settings
-from app.connectors.meta_graph import sanitize_graph_output
+from app.connectors.meta_graph import (
+    PageThreadConflict,
+    claim_page_inbound,
+    find_page_echo,
+    page_remote_id,
+    page_thread_owner,
+    reconcile_fanpage_uncertain_task_from_echo,
+    record_page_thread,
+    sanitize_graph_output,
+    store_page_content,
+)
 from app.connectors.secrets_store import decrypt_credentials_dict, encrypt_credentials_dict
 from app.core.engine import is_stop_all_enabled
 from app.core.models import (
@@ -52,7 +62,7 @@ from app.core.models import (
     SyncState,
     utcnow,
 )
-from app.core.message_semantics import classify_message_content, initial_handoff_state, normalize_thread_kind, upsert_conversation_context, upsert_message_content
+from app.core.message_semantics import initial_handoff_state, normalize_thread_kind
 
 DEFAULT_PANCAKE_API_BASE = "https://pages.fm/api"
 ALLOWED_PANCAKE_ACTIONS = ("reply_inbox", "reply_comment")
@@ -795,6 +805,25 @@ def _pancake_peer_kind(item: dict[str, Any]) -> str:
         return "GROUP"
     return "PERSON"
 
+
+def _verified_meta_thread(item: dict[str, Any], page_id: str) -> str:
+    """A provider-qualified thread or explicit Page-scoped ID identifies a Facebook DM."""
+    if (str(item.get("platform") or item.get("page_platform") or "facebook").lower() != "facebook"
+            or str(item.get("type") or "INBOX").upper() != "INBOX" or _pancake_peer_kind(item) != "PERSON"):
+        return ""
+    for key in ("meta_thread_id", "facebook_thread_id", "facebook_conversation_id"):
+        value = page_remote_id(item.get(key))
+        if value.startswith(f"meta_msg:{page_id}:") and page_remote_id(value.split(":", 2)[2]):
+            return value
+    customer = item.get("customer")
+    if not isinstance(customer, dict):
+        customers = item.get("customers")
+        customer = customers[0] if isinstance(customers, list) and len(customers) == 1 else {}
+    psid = page_remote_id(item.get("psid") or item.get("customer_psid") or item.get("page_scoped_id")
+                          or (customer.get("psid") if isinstance(customer, dict) else None))
+    return f"meta_msg:{page_id}:{psid}" if psid and psid != page_id else ""
+
+
 def pancake_list_conversations(
     db: Session,
     *,
@@ -890,6 +919,7 @@ def pancake_list_conversations(
             {
                 "id": cid,
                 "customer_id": cust_id,
+                "meta_thread_id": _verified_meta_thread(item, page_id),
                 "customer_name": cust_name,
                 "snippet": str(item.get("snippet") or item.get("last_message") or "")[:300],
                 "type": str(item.get("type") or "INBOX"),
@@ -921,7 +951,9 @@ def pancake_list_conversations(
 def _normalize_pancake_message(raw_msg: dict[str, Any], *, page_id: str) -> dict[str, Any] | None:
     from app.connectors.meta_graph import sanitize_safe_https_attachment_url
 
-    mid = str(raw_msg.get("id") or "").strip()
+    if page_remote_id(raw_msg.get("page_id", page_id)) != page_id:
+        return None
+    mid = page_remote_id(raw_msg.get("id"))
     raw_caption = str(raw_msg.get("original_message") or raw_msg.get("message") or raw_msg.get("text") or "").strip()
     attachments_raw = raw_msg.get("attachments")
     attachments = attachments_raw if isinstance(attachments_raw, list) else []
@@ -979,18 +1011,17 @@ def _normalize_pancake_message(raw_msg: dict[str, Any], *, page_id: str) -> dict
         is_page = True
 
     role = "sale" if is_page else "customer"
-    native_mid = str(raw_msg.get("facebook_message_id") or raw_msg.get("mid") or "").strip()
-    if native_mid.lower() in ("null", "none", "undefined", "0"):
-        native_mid = ""
+    native_mid = page_remote_id(raw_msg.get("facebook_message_id") or raw_msg.get("mid"))
     if not native_mid and mid.startswith(("m_", "mid.")):
         native_mid = mid
-    if not mid:
-        digest = hashlib.sha256(f"{role}|{from_id}|{text}|{raw_msg.get('inserted_at', '')}".encode("utf-8")).hexdigest()[:16]
-        mid = f"pkmsg_{digest}"
+    mid = mid or native_mid
+    if not mid or len(mid) > 128 or len(native_mid) > 128:
+        return None
 
     return {
         "id": mid,
         "native_mid": native_mid,
+        "reply_to_id": raw_msg.get("reply_to_id") or raw_msg.get("reply_to"),
         "sender_role": role,
         "sender_name": from_name or ("Sale CitiLap" if role == "sale" else "Khách hàng"),
         "text": text,
@@ -1267,6 +1298,34 @@ def pancake_reply_conversation(
     )
 
 
+def _pancake_message_refs(
+    db: Session, conv: Conversation, page: str, message: dict[str, Any],
+) -> tuple[str, str, Message | None]:
+    mid = message["id"]
+    suffix = mid if len(f"pancake:{page}:{mid}") <= 128 else hashlib.sha256(mid.encode()).hexdigest()
+    external_id = f"pk_{page}_{suffix}"
+    source_id = f"pancake:{page}:{suffix}"
+    matches = (Message.source_id == source_id) | (Message.external_msg_id == external_id)
+    if conv.external_thread_id.startswith("meta_msg:") and message["native_mid"]:
+        matches |= (Message.conversation_id == conv.id) & (Message.external_msg_id == message["native_mid"])
+    existing = db.query(Message).filter(
+        Message.channel_type == conv.channel_type, Message.account_id == conv.account_id,
+        matches,
+    ).first()
+    if existing is None and message["sender_role"] == "sale":
+        local = conv.external_thread_id.startswith("pancake:")
+        echo_id = mid if local else message.get("native_mid")
+        existing = find_page_echo(db, conv, echo_id) if echo_id else None
+        if existing and local:
+            existing.source_id = source_id
+            if existing.external_msg_id.startswith(("m_hum_ui_", "m_desk_", "m_ai_", "pk_out_")):
+                existing.external_msg_id = external_id
+    if existing and existing.conversation_id == conv.id and message["native_mid"]:
+        # A later delivery may be the first one carrying both provider IDs.
+        claim_page_inbound(db, page, message["native_mid"], conv.id)
+    return external_id, source_id, existing
+
+
 def sync_pancake_to_inbox_and_kb(
     db: Session,
     *,
@@ -1291,8 +1350,11 @@ def sync_pancake_to_inbox_and_kb(
         return {"ok": False, "error": "Kết nối Pancake đang tạm tắt."}
 
     page_id, _tok, _base = _get_pancake_creds(conn)
-    acc = _ensure_pancake_account(db, page_id=page_id, label=conn.label)
-    if conn.account_id != acc.id:
+    if not page_id or ":" in page_id or (conn.external_id and conn.external_id != page_id):
+        return {"ok": False, "error": "PANCAKE_PAGE_MISMATCH"}
+    acc = db.get(Account, conn.account_id) if conn.account_id else None
+    if acc is None:
+        acc = _ensure_pancake_account(db, page_id=page_id, label=conn.label)
         conn.account_id = acc.id
         db.flush()
 
@@ -1322,12 +1384,13 @@ def sync_pancake_to_inbox_and_kb(
                  and oldest and (not last or oldest >= last.replace(tzinfo=UTC)))
     convs_synced = 0
     msgs_imported = 0
+    msgs_deduped = 0
+    reconciled_uncertain = 0
     kb_batch: list[dict[str, Any]] = []
     touched_conv_ids: list[str] = []
     latest_customer_text_by_conv: dict[str, tuple[str, datetime | None]] = {}
 
     from app.autosale.inbox_pro import (
-        find_matching_recent_outbound_message,
         mark_conversation_unread,
         can_reply_to_import,
         trigger_ai_for_inbound_conversation,
@@ -1362,11 +1425,15 @@ def sync_pancake_to_inbox_and_kb(
             if first and (not last or first >= last.replace(tzinfo=UTC)):
                 widen = True
 
-        local_conv = (
-            db.query(Conversation)
-            .filter(Conversation.external_thread_id == ext_thread)
-            .first()
-        )
+        peer_kind = str(c_item.get("peer_kind") or "PERSON")
+        meta_thread = _verified_meta_thread(c_item, page_id)
+        try:
+            local_conv = page_thread_owner(
+                db, acc.id, ext_thread, [pm["native_mid"] for pm in p_msgs], meta_thread=meta_thread,
+            )
+        except PageThreadConflict:
+            partial_read = True
+            continue
         ad_ref_id = str(c_item.get("ad_ref_id") or "").strip()
         src_tag = f"src:pancake:{page_id}|ad:{ad_ref_id}"[:128] if ad_ref_id else f"src:pancake:{page_id}"
         now = utcnow()
@@ -1386,15 +1453,12 @@ def sync_pancake_to_inbox_and_kb(
             )
             db.add(local_conv)
             db.flush()
-        else:
-            if cust_name and cust_name != "Khách Pancake":
-                local_conv.customer_name = cust_name
+        elif local_conv.external_thread_id == ext_thread and cust_name and cust_name != "Khách Pancake":
+            local_conv.customer_name = cust_name
 
-        peer_kind = str(c_item.get("peer_kind") or "PERSON")
-        upsert_conversation_context(
-            db, conversation_id=local_conv.id, peer_kind=peer_kind, thread_type="group" if peer_kind == "GROUP" else "dm",
-            native_thread_id=p_cid, display_name=cust_name, provider="pancake",
-            evidence={"page_id": page_id, "customer_id": cust_id},
+        record_page_thread(
+            db, local_conv, ext_thread, peer_kind=peer_kind, customer_id=cust_id,
+            display_name=cust_name, meta_thread=meta_thread,
         )
 
         kb_turns: list[dict[str, str]] = []
@@ -1417,34 +1481,37 @@ def sync_pancake_to_inbox_and_kb(
             else:
                 kb_turns.append({"sender": role, "text": text[:3500]})
 
-            ext_msg_id = f"pk_{page_id}_{mid}"[:128]
-            src_id = f"pancake:{page_id}:{mid}"[:128]
-            existing_pk = db.query(Message).filter(Message.source_id == src_id).first()
-            if existing_pk is None and role == "sale":
-                matched_local = find_matching_recent_outbound_message(
-                    db,
-                    conversation_id=local_conv.id,
-                    content_text=text,
-                    remote_msg_id=mid,
-                )
-                if matched_local is not None:
-                    matched_local.source_id = src_id
-                    if str(matched_local.external_msg_id or "").startswith(("m_hum_ui_", "m_ai_", "pk_out_")):
-                        matched_local.external_msg_id = ext_msg_id
-                    existing_pk = matched_local
+            if role == "sale":
+                echo_id = mid if local_conv.external_thread_id.startswith("pancake:") else str(pm.get("native_mid") or "")
+                if echo_id:
+                    rec = reconcile_fanpage_uncertain_task_from_echo(
+                        db,
+                        conv=local_conv,
+                        page_id=page_id,
+                        provider_msg_id=echo_id,
+                        source="pancake_poll_echo",
+                        is_outbound_echo=True,
+                        echo_page_id=page_id,
+                        echo_thread_id=ext_thread,
+                        echo_timestamp_utc=sent_at,
+                    )
+                    if rec.get("resolved"):
+                        reconciled_uncertain += 1
+            ext_msg_id, src_id, existing_pk = _pancake_message_refs(db, local_conv, page_id, pm)
             if existing_pk is not None and role == "sale" and existing_pk.sender_origin == SenderOrigin.AI.value:
                 last_sale_was_ai_echo = True
-            if existing_pk is None and role == "customer" and pm.get("native_mid"):
-                from app.connectors.meta_graph import claim_page_inbound
-
+            if existing_pk is not None:
+                msgs_deduped += 1
+            if existing_pk is None and pm.get("native_mid"):
                 if not claim_page_inbound(db, page_id, pm["native_mid"], local_conv.id):
+                    msgs_deduped += 1
                     continue
             if existing_pk is None:
                 stored_message = Message(
                     id=f"msg_{uuid.uuid4().hex[:10]}",
                     conversation_id=local_conv.id,
                     channel_type=local_conv.channel_type,
-                    account_id=acc.id,
+                    account_id=local_conv.account_id,
                     external_msg_id=ext_msg_id,
                     sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if role == "sale" else SenderOrigin.CUSTOMER.value,
                     content_text=text,
@@ -1452,10 +1519,12 @@ def sync_pancake_to_inbox_and_kb(
                     created_at=msg_ts,
                 )
                 db.add(stored_message)
-                upsert_message_content(
-                    db, message_id=stored_message.id, classification=classify_message_content(pm, text),
-                    sender_id=str(pm.get("sender_id") or pm.get("from_id") or ""), sender_name=str(pm.get("sender_name") or ""),
+                store_page_content(
+                    db, stored_message, pm, conn=conn, thread=ext_thread, mid=mid,
+                    caption=pm["raw_caption"], sender_id=pm["sender_id"], sender_name=pm["sender_name"],
+                    historical=sent_at is None or (now - sent_at).total_seconds() > 3600,
                 )
+                db.flush()
                 local_conv.context_version = (local_conv.context_version or 1) + 1
                 if role != "sale":
                     from app.autosale.closing_suite import capture_customer_phones_from_text
@@ -1469,7 +1538,7 @@ def sync_pancake_to_inbox_and_kb(
                         channel_type=local_conv.channel_type,
                         customer_name=cust_name,
                         source_label=f"Pancake {conn.label}",
-                        account_id=acc.id,
+                        account_id=local_conv.account_id,
                         commit=False,
                     )
                 msgs_imported += 1
@@ -1502,7 +1571,7 @@ def sync_pancake_to_inbox_and_kb(
     conn.updated_at = utcnow()
     db.commit()
 
-    if msgs_imported > 0:
+    if msgs_imported > 0 or reconciled_uncertain > 0:
         from app.core.realtime_bus import publish_inbox_event
 
         publish_inbox_event(source="pancake_poll", imported=msgs_imported)
@@ -1563,6 +1632,8 @@ def sync_pancake_to_inbox_and_kb(
             "page_id": page_id,
             "conversations_synced": convs_synced,
             "messages_imported": msgs_imported,
+            "deduped_messages": msgs_deduped,
+            "reconciled_uncertain": int(reconciled_uncertain),
             "partial_read": partial_read,
             "widen": widen,
             "chatwoot_conversations_mirrored": cw_mirrored,
@@ -1597,7 +1668,6 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
     from app.autosale.closing_suite import capture_customer_phones_from_text
     from app.autosale.inbox_pro import (
         clear_conversation_ai_draft,
-        find_matching_recent_outbound_message,
         get_account_yield_minutes,
         is_likely_channel_auto_greeting,
         mark_conversation_read,
@@ -1608,14 +1678,18 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
     )
     from app.core.models import Task, TaskOrigin, TaskStatus
 
-    page_id = str(payload.get("page_id") or (payload.get("page") or {}).get("id") or "").strip()
-    conv_id = str(
-        payload.get("conversation_id")
-        or (payload.get("conversation") or {}).get("id")
-        or ""
-    ).strip()
-    if not page_id or not conv_id:
+    raw_page: Any = payload.get("page")
+    raw_conversation: Any = payload.get("conversation")
+    page: dict[str, Any] = cast(dict[str, Any], raw_page) if isinstance(raw_page, dict) else {}
+    conversation: dict[str, Any] = cast(dict[str, Any], raw_conversation) if isinstance(raw_conversation, dict) else {}
+    page_id = page_remote_id(payload.get("page_id") or page.get("id"))
+    conv_id = page_remote_id(payload.get("conversation_id") or conversation.get("id"))
+    if not page_id or ":" in page_id or not conv_id:
         return {"ok": True, "ingested": 0, "skipped": "missing_page_or_conversation_id"}
+    if (page_remote_id(page.get("id", page_id)) != page_id
+            or page_remote_id(conversation.get("page_id", page_id)) != page_id
+            or page_remote_id(conversation.get("id", conv_id)) != conv_id):
+        return {"ok": True, "ingested": 0, "skipped": "conflicting_page_thread"}
 
     conn = (
         db.query(ExternalConnection)
@@ -1626,7 +1700,9 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
         .first()
     )
     label = conn.label if conn is not None else f"Pancake Page {page_id}"
-    acc = _ensure_pancake_account(db, page_id=page_id, label=label)
+    acc = db.get(Account, conn.account_id) if conn and conn.account_id else None
+    if acc is None:
+        acc = _ensure_pancake_account(db, page_id=page_id, label=label)
 
     raw_msg_field = payload.get("message")
     msg_obj: dict[str, Any] = raw_msg_field if isinstance(raw_msg_field, dict) else payload
@@ -1646,7 +1722,13 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
     msg_ts = sent_at or utcnow()
     _ad_note, ad_ref_id = _extract_pancake_ad_context(payload)
     wh_source_tag = f"src:pancake:{page_id}|ad:{ad_ref_id}"[:128] if ad_ref_id else f"src:pancake:{page_id}"
-    local_conv = db.query(Conversation).filter(Conversation.external_thread_id == ext_thread).first()
+    info = {**payload, **conversation}
+    peer_kind = _pancake_peer_kind(info)
+    meta_thread = _verified_meta_thread(info, page_id)
+    try:
+        local_conv = page_thread_owner(db, acc.id, ext_thread, [norm["native_mid"]], meta_thread=meta_thread)
+    except PageThreadConflict:
+        return {"ok": True, "ingested": 0, "skipped": "conflicting_page_thread"}
     new_thread = local_conv is None
     if local_conv is None:
         local_conv = Conversation(
@@ -1665,54 +1747,43 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
         db.add(local_conv)
         db.flush()
 
-    conversation = payload.get("conversation")
-    peer_kind = _pancake_peer_kind(conversation if isinstance(conversation, dict) else payload)
-    upsert_conversation_context(
-        db, conversation_id=local_conv.id, peer_kind=peer_kind,
-        thread_type="group" if peer_kind == "GROUP" else "dm", native_thread_id=conv_id,
-        display_name=cust_name, provider="pancake",
-        evidence={"page_id": page_id, "customer_id": str(payload.get("customer_id") or "")},
+    record_page_thread(
+        db, local_conv, ext_thread, peer_kind=peer_kind, display_name=cust_name,
+        customer_id=str(info.get("customer_id") or ""), meta_thread=meta_thread,
     )
-
-    ext_msg_id = f"pk_{page_id}_{norm['id']}"[:128]
-    src_id = f"pancake:{page_id}:{norm['id']}"[:128]
-    existing_msg = (
-        db.query(Message)
-        .filter((Message.source_id == src_id) | (Message.external_msg_id == ext_msg_id))
-        .first()
-    )
-    matched_own: Message | None = None
-    if existing_msg is None and norm["sender_role"] == "sale":
-        matched_own = find_matching_recent_outbound_message(
-            db,
-            conversation_id=local_conv.id,
-            content_text=norm["text"],
-            remote_msg_id=norm["id"],
-        )
-        if matched_own is not None:
-            matched_own.source_id = src_id
-            if str(matched_own.external_msg_id or "").startswith(("m_hum_ui_", "m_ai_", "pk_out_")):
-                matched_own.external_msg_id = ext_msg_id
-            existing_msg = matched_own
-
-    if existing_msg is not None:
+    reconciled_wh = False
+    if norm["sender_role"] == "sale":
+        echo_id = norm["id"] if local_conv.external_thread_id.startswith("pancake:") else str(norm.get("native_mid") or "")
+        if echo_id:
+            rec = reconcile_fanpage_uncertain_task_from_echo(
+                db,
+                conv=local_conv,
+                page_id=page_id,
+                provider_msg_id=echo_id,
+                source="pancake_webhook_echo",
+                is_outbound_echo=True,
+                echo_page_id=page_id,
+                echo_thread_id=ext_thread,
+                echo_timestamp_utc=sent_at,
+            )
+            reconciled_wh = bool(rec.get("resolved"))
+    ext_msg_id, src_id, existing_msg = _pancake_message_refs(db, local_conv, page_id, norm)
+    if existing_msg is not None or (norm["native_mid"] and not claim_page_inbound(db, page_id, norm["native_mid"], local_conv.id)):
+        if new_thread:
+            db.delete(local_conv)
         db.commit()
-        return {"ok": True, "ingested": 0, "duplicate": True, "conversation_id": local_conv.id}
+        if reconciled_wh:
+            from app.core.realtime_bus import publish_inbox_event
 
-    if norm["sender_role"] == "customer" and norm.get("native_mid"):
-        from app.connectors.meta_graph import claim_page_inbound
-
-        if not claim_page_inbound(db, page_id, norm["native_mid"], local_conv.id):
-            if new_thread:
-                db.delete(local_conv)
-            db.commit()
-            return {"ok": True, "ingested": 0, "duplicate": True}
+            publish_inbox_event(conv_id=local_conv.id, source="pancake_webhook", imported=0)
+        return {"ok": True, "ingested": 0, "duplicate": True, "reconciled_uncertain": int(reconciled_wh),
+                "conversation_id": existing_msg.conversation_id if existing_msg else local_conv.id}
 
     if norm["sender_role"] == "sale":
         from app.autosale.smart_delay import cancel_inbound_message_batch
 
         cancel_inbound_message_batch(db, conversation_id=local_conv.id)
-        yield_min = get_account_yield_minutes(db, acc.id)
+        yield_min = get_account_yield_minutes(db, local_conv.account_id)
         if yield_min < 0:
             local_conv.handoff_state = HandoffState.HUMAN_ACTIVE.value
             local_conv.takeover_acked_at = now
@@ -1737,7 +1808,7 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
         id=f"msg_{uuid.uuid4().hex[:10]}",
         conversation_id=local_conv.id,
         channel_type=local_conv.channel_type,
-        account_id=acc.id,
+        account_id=local_conv.account_id,
         external_msg_id=ext_msg_id,
         sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if norm["sender_role"] == "sale" else SenderOrigin.CUSTOMER.value,
         content_text=norm["text"],
@@ -1745,9 +1816,10 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
         created_at=msg_ts,
     )
     db.add(stored_message)
-    upsert_message_content(
-        db, message_id=stored_message.id, classification=classify_message_content(norm, norm["text"]),
-        sender_id=str(norm.get("sender_id") or ""), sender_name=str(norm.get("sender_name") or ""),
+    store_page_content(
+        db, stored_message, norm, conn=conn, thread=ext_thread, mid=norm["id"], caption=norm["raw_caption"],
+        sender_id=norm["sender_id"], sender_name=norm["sender_name"],
+        historical=sent_at is not None and (now - sent_at).total_seconds() > 3600,
     )
     local_conv.context_version = (local_conv.context_version or 1) + 1
     if norm["sender_role"] != "sale":
@@ -1761,7 +1833,7 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
                 channel_type=local_conv.channel_type,
                 customer_name=cust_name,
                 source_label=f"Pancake {label}",
-                account_id=acc.id,
+                account_id=local_conv.account_id,
                 commit=False,
             )
     if conn is not None:
@@ -1801,6 +1873,7 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
     return {
         "ok": True,
         "ingested": 1,
+        "reconciled_uncertain": int(reconciled_wh),
         "conversation_id": local_conv.id,
         "handoff_state": local_conv.handoff_state,
     }

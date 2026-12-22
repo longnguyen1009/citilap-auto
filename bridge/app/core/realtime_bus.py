@@ -27,6 +27,9 @@ _SUBSCRIBERS: dict[int, _Subscriber] = {}
 _REALTIME_SUBSCRIBERS: dict[int, _Subscriber] = {}
 _NEXT_SUB_ID = 1
 _EVENT_SEQ = 0
+_SSE_RECONNECT_COUNT = 0
+_SSE_RESYNC_COUNT = 0
+_SSE_OVERFLOW_COUNT = 0
 _WAKE_EVENT = threading.Event()
 _OUTBOUND_WAKE_EVENT = threading.Event()
 _AI_ACTIVITY_LOCK = threading.Lock()
@@ -229,6 +232,7 @@ class _Subscriber(queue.Queue[dict[str, Any]]):
         self.lock = threading.Lock()
 
     def notify(self, payload: dict[str, Any]) -> None:
+        overflowed = False
         with self.lock:
             loop = self.loop if self.empty() else None
             if self.full():
@@ -238,7 +242,10 @@ class _Subscriber(queue.Queue[dict[str, Any]]):
                     except queue.Empty:
                         break
                 payload = {"type": "resync", "seq": payload.get("seq")}
+                overflowed = True
             self.put_nowait(payload)
+        if overflowed:
+            _record_sse_overflow()
         if loop is not None:
             try:
                 loop.call_soon_threadsafe(self.ready.set)
@@ -367,6 +374,50 @@ def get_latest_inbox_seq() -> int:
     """Return the latest monotonic event sequence number."""
     with _BUS_LOCK:
         return _EVENT_SEQ
+
+
+def _record_sse_overflow() -> None:
+    global _SSE_OVERFLOW_COUNT
+    with _BUS_LOCK:
+        _SSE_OVERFLOW_COUNT += 1
+
+
+def record_sse_reconnect(*, resynced: bool = False) -> None:
+    """Record an SSE client reconnect (and optional missed-sequence resync)."""
+    global _SSE_RECONNECT_COUNT, _SSE_RESYNC_COUNT
+    with _BUS_LOCK:
+        _SSE_RECONNECT_COUNT += 1
+        if resynced:
+            _SSE_RESYNC_COUNT += 1
+
+
+def record_sse_resync() -> None:
+    """Record an explicit SSE resync event sent to a client."""
+    global _SSE_RESYNC_COUNT
+    with _BUS_LOCK:
+        _SSE_RESYNC_COUNT += 1
+
+
+def get_sse_metrics() -> dict[str, int]:
+    """Return read-only in-memory SSE subscriber and reconnect counters."""
+    with _BUS_LOCK:
+        return {
+            "active_subscribers": len(_SUBSCRIBERS),
+            "active_realtime_subscribers": len(_REALTIME_SUBSCRIBERS),
+            "reconnect_count": _SSE_RECONNECT_COUNT,
+            "resync_count": _SSE_RESYNC_COUNT,
+            "overflow_count": _SSE_OVERFLOW_COUNT,
+            "latest_seq": _EVENT_SEQ,
+        }
+
+
+def reset_sse_metrics() -> None:
+    """Reset SSE reconnect/resync/overflow counters (offline tests)."""
+    global _SSE_RECONNECT_COUNT, _SSE_RESYNC_COUNT, _SSE_OVERFLOW_COUNT
+    with _BUS_LOCK:
+        _SSE_RECONNECT_COUNT = 0
+        _SSE_RESYNC_COUNT = 0
+        _SSE_OVERFLOW_COUNT = 0
 
 
 def wake_omnichannel_sync() -> None:
