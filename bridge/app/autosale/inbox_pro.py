@@ -20,6 +20,9 @@ from typing import Any
 
 from PIL import Image, ImageOps
 from sqlalchemy import and_, case, exists, func, inspect, literal, not_, or_, select, tuple_
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.autosale.brand_policy import CITILAP_BRAND, get_spec_card_showroom_line, get_spec_card_warranty_line
@@ -141,85 +144,135 @@ def normalize_shortcut_key(raw: str) -> str:
     return cleaned
 
 
-def ensure_inbox_pro_defaults(db: Session) -> None:
-    """Idempotently seed default MediaFolders and canonical CitiLap '/' QuickReplyShortcuts."""
-    if db.query(MediaFolder).count() == 0:
-        for fid, name, slug, color, order in DEFAULT_MEDIA_FOLDERS:
-            db.add(
-                MediaFolder(
-                    id=fid,
-                    name=name,
-                    slug=slug,
-                    color=color,
-                    sort_order=order,
-                    created_at=utcnow(),
-                )
-            )
-        db.commit()
+def get_default_quick_reply_definitions() -> list[tuple[str, str, str, str]]:
+    """Canonical CitiLap '/' quick-reply templates (zero invented prices)."""
+    showroom_line = get_spec_card_showroom_line()
+    warranty_line = get_spec_card_warranty_line()
+    hotline = CITILAP_BRAND.get("hotline", "")
+    return [
+        (
+            "diachi",
+            "Địa chỉ Showroom & Giờ mở cửa",
+            "CHINH_SACH",
+            f"Dạ mời {{ten_khach}} ghé trực tiếp hệ thống CitiLap xem và test máy thoải mái ạ:\n📍 {showroom_line}\n☎️ Hotline hỗ trợ: {hotline}",
+        ),
+        (
+            "baohanh",
+            "Chính sách Bảo hành & Bao test",
+            "CHINH_SACH",
+            f"Dạ tại CitiLap mọi máy bán ra đều cam kết chuẩn chỉnh: {warranty_line}. Bên em hỗ trợ cài đặt phần mềm & vệ sinh máy miễn phí trọn đời ạ!",
+        ),
+        (
+            "shipcod",
+            "Ship COD toàn quốc được kiểm hàng",
+            "THANH_TOAN",
+            "Dạ ở tỉnh bên em có Ship COD toàn quốc — {ten_khach} nhận hàng được mở hộp kiểm tra ngoại hình, bật máy check đúng cấu hình & test pin ưng ý rồi mới thanh toán ạ!",
+        ),
+        (
+            "tragop",
+            "Hướng dẫn Trả góp CCCD / Thẻ tín dụng",
+            "THANH_TOAN",
+            "Dạ CitiLap hỗ trợ trả góp linh hoạt qua Thẻ tín dụng (kỳ hạn 3–6–9–12 tháng) hoặc duyệt nhanh qua CCCD gắn chip. {ten_khach} đang nhắm mẫu nào để em tính bảng góp chi tiết gửi mình xem luôn ạ?",
+        ),
+        (
+            "testmay",
+            "Hẹn quay Video test thực tế & Pin",
+            "CHOT_DON",
+            "Dạ máy hiện đang sẵn tại quầy, để em lấy máy chụp ảnh chi tiết 4 góc kèm thông số Health Pin thực tế gửi {ten_khach} xem ngay trong 3 phút nhé ạ!",
+        ),
+        (
+            "thucu",
+            "Tiếp nhận Thu cũ đổi mới (Định giá chuẩn)",
+            "CHOT_DON",
+            "Dạ bên em có hỗ trợ Thu cũ lên đời trợ giá tốt! {ten_khach} nhắn giúp em: (1) Tên model máy cũ, (2) Cấu hình CPU/RAM/SSD, và (3) Tình trạng ngoại hình/pin để kỹ thuật bên em báo khung thu nhé ạ.",
+        ),
+        (
+            "giu-may",
+            "Xác nhận giữ máy qua Showroom",
+            "CHAM_SOC",
+            "Dạ vâng ạ, em đã ghi chú giữ riêng mẫu này cho {ten_khach} để lát mình qua test trực tiếp. Khi nào gần tới cửa hàng mình nhắn em đón nhé ạ!",
+        ),
+    ]
 
-    if db.query(QuickReplyShortcut).count() == 0:
-        showroom_line = get_spec_card_showroom_line()
-        warranty_line = get_spec_card_warranty_line()
-        hotline = CITILAP_BRAND.get("hotline", "")
-        defaults = [
-            (
-                "diachi",
-                "Địa chỉ Showroom & Giờ mở cửa",
-                "CHINH_SACH",
-                f"Dạ mời {{ten_khach}} ghé trực tiếp hệ thống CitiLap xem và test máy thoải mái ạ:\n📍 {showroom_line}\n☎️ Hotline hỗ trợ: {hotline}",
-            ),
-            (
-                "baohanh",
-                "Chính sách Bảo hành & Bao test",
-                "CHINH_SACH",
-                f"Dạ tại CitiLap mọi máy bán ra đều cam kết chuẩn chỉnh: {warranty_line}. Bên em hỗ trợ cài đặt phần mềm & vệ sinh máy miễn phí trọn đời ạ!",
-            ),
-            (
-                "shipcod",
-                "Ship COD toàn quốc được kiểm hàng",
-                "THANH_TOAN",
-                "Dạ ở tỉnh bên em có Ship COD toàn quốc — {ten_khach} nhận hàng được mở hộp kiểm tra ngoại hình, bật máy check đúng cấu hình & test pin ưng ý rồi mới thanh toán ạ!",
-            ),
-            (
-                "tragop",
-                "Hướng dẫn Trả góp CCCD / Thẻ tín dụng",
-                "THANH_TOAN",
-                "Dạ CitiLap hỗ trợ trả góp linh hoạt qua Thẻ tín dụng (kỳ hạn 3–6–9–12 tháng) hoặc duyệt nhanh qua CCCD gắn chip. {ten_khach} đang nhắm mẫu nào để em tính bảng góp chi tiết gửi mình xem luôn ạ?",
-            ),
-            (
-                "testmay",
-                "Hẹn quay Video test thực tế & Pin",
-                "CHOT_DON",
-                "Dạ máy hiện đang sẵn tại quầy, để em lấy máy chụp ảnh chi tiết 4 góc kèm thông số Health Pin thực tế gửi {ten_khach} xem ngay trong 3 phút nhé ạ!",
-            ),
-            (
-                "thucu",
-                "Tiếp nhận Thu cũ đổi mới (Định giá chuẩn)",
-                "CHOT_DON",
-                "Dạ bên em có hỗ trợ Thu cũ lên đời trợ giá tốt! {ten_khach} nhắn giúp em: (1) Tên model máy cũ, (2) Cấu hình CPU/RAM/SSD, và (3) Tình trạng ngoại hình/pin để kỹ thuật bên em báo khung thu nhé ạ.",
-            ),
-            (
-                "giu-may",
-                "Xác nhận giữ máy qua Showroom",
-                "CHAM_SOC",
-                "Dạ vâng ạ, em đã ghi chú giữ riêng mẫu này cho {ten_khach} để lát mình qua test trực tiếp. Khi nào gần tới cửa hàng mình nhắn em đón nhé ạ!",
-            ),
+
+def default_quick_replies_readonly() -> list[dict[str, Any]]:
+    """Return canonical default quick replies in memory without writing to the DB."""
+    return [
+        {
+            "id": f"qr_{sc}",
+            "shortcut": sc,
+            "title": title,
+            "category": cat,
+            "body_text": body,
+            "usage_count": 0,
+        }
+        for sc, title, cat, body in get_default_quick_reply_definitions()
+    ]
+
+
+def default_media_folders_readonly() -> list[dict[str, Any]]:
+    """Return canonical default media folders in memory without writing to the DB."""
+    return [
+        {"id": fid, "name": name, "slug": slug, "color": color}
+        for fid, name, slug, color, _order in DEFAULT_MEDIA_FOLDERS
+    ]
+
+
+def ensure_inbox_pro_defaults(db: Session) -> None:
+    """Idempotently and conflict-safely seed default MediaFolders and canonical CitiLap '/' QuickReplyShortcuts."""
+    bind = db.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else ""
+
+    if db.query(MediaFolder.id).limit(1).first() is None:
+        now = utcnow()
+        folder_rows = [
+            {
+                "id": fid,
+                "name": name,
+                "slug": slug,
+                "color": color,
+                "sort_order": order,
+                "created_at": now,
+            }
+            for fid, name, slug, color, order in DEFAULT_MEDIA_FOLDERS
         ]
-        for sc, title, cat, body in defaults:
-            db.add(
-                QuickReplyShortcut(
-                    id=f"qr_{sc}",
-                    shortcut=sc,
-                    title=title,
-                    category=cat,
-                    body_text=body,
-                    media_asset_ids_json="[]",
-                    usage_count=0,
-                    created_at=utcnow(),
-                    updated_at=utcnow(),
-                )
-            )
-        db.commit()
+        if dialect_name == "postgresql":
+            db.execute(pg_insert(MediaFolder).values(folder_rows).on_conflict_do_nothing())
+        elif dialect_name == "sqlite":
+            db.execute(sqlite_insert(MediaFolder).values(folder_rows).on_conflict_do_nothing())
+        else:
+            db.add_all([MediaFolder(**row) for row in folder_rows])
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+
+    if db.query(QuickReplyShortcut.id).limit(1).first() is None:
+        now = utcnow()
+        qr_rows = [
+            {
+                "id": f"qr_{sc}",
+                "shortcut": sc,
+                "title": title,
+                "category": cat,
+                "body_text": body,
+                "media_asset_ids_json": "[]",
+                "usage_count": 0,
+                "created_at": now,
+                "updated_at": now,
+            }
+            for sc, title, cat, body in get_default_quick_reply_definitions()
+        ]
+        if dialect_name == "postgresql":
+            db.execute(pg_insert(QuickReplyShortcut).values(qr_rows).on_conflict_do_nothing())
+        elif dialect_name == "sqlite":
+            db.execute(sqlite_insert(QuickReplyShortcut).values(qr_rows).on_conflict_do_nothing())
+        else:
+            db.add_all([QuickReplyShortcut(**row) for row in qr_rows])
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
 
 
 def list_quick_replies_and_catalog_slash(
@@ -917,6 +970,14 @@ def _has_inbox_state_table(db: Session) -> bool:
         return False
 
 
+def conversation_unread_version(row: ConversationInboxState | None) -> str | None:
+    """A row created only to store a draft has no read/unread watermark yet."""
+    if row is None or not (row.is_unread or row.marked_unread_manually or row.unread_count
+                           or row.last_read_at or row.last_customer_message_at):
+        return None
+    return format_utc_iso_timestamp(row.updated_at)
+
+
 def mark_conversation_unread(
     db: Session,
     conversation_id: str,
@@ -984,6 +1045,7 @@ def mark_conversation_read(
             "marked_unread_manually": False,
             "marked_read": True,
             "stale": False,
+            "unread_version": None,
         }
     clean_last_seen = (last_seen_message_id or "").strip()
     has_watermark = expected_context_version is not None or bool(clean_last_seen) or expected_unread_version is not None
@@ -1035,6 +1097,7 @@ def mark_conversation_read(
             "marked_read": False,
             "stale": True,
             "context_version": cur_cv,
+            "unread_version": conversation_unread_version(row),
         }
 
     now = utcnow()
@@ -1054,6 +1117,7 @@ def mark_conversation_read(
         row.marked_unread_manually = False
         row.last_read_at = now
         row.updated_at = now
+    unread_version = format_utc_iso_timestamp(row.updated_at)
     if commit:
         db.commit()
     else:
@@ -1065,6 +1129,7 @@ def mark_conversation_read(
         "marked_read": True,
         "stale": False,
         "context_version": cur_cv,
+        "unread_version": unread_version,
     }
 
 
@@ -1090,10 +1155,10 @@ def save_conversation_ai_draft(
         )
         db.add(row)
     else:
+        # updated_at is the unread watermark. Only draft fields change here.
         row.ai_draft_text = (draft_text or "").strip()[:3000]
         row.ai_draft_context_version = context_version
         row.ai_draft_updated_at = now
-        row.updated_at = now
     if commit:
         db.commit()
     else:
@@ -1112,7 +1177,6 @@ def clear_conversation_ai_draft(
     if row is not None and row.ai_draft_text:
         row.ai_draft_text = None
         row.ai_draft_updated_at = utcnow()
-        row.updated_at = utcnow()
         if commit:
             db.commit()
         else:
@@ -1135,7 +1199,7 @@ def _inbox_state(r: ConversationInboxState) -> dict[str, Any]:
         "is_unread": bool(r.is_unread),
         "unread_count": int(r.unread_count or 0),
         "marked_unread_manually": bool(r.marked_unread_manually),
-        "unread_version": format_utc_iso_timestamp(r.updated_at),
+        "unread_version": conversation_unread_version(r),
         "ai_draft_text": (r.ai_draft_text or "").strip(),
         "ai_draft_context_version": r.ai_draft_context_version,
         "ai_draft_updated_at": format_inbox_vn_timestamp(r.ai_draft_updated_at),

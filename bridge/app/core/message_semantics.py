@@ -9,16 +9,95 @@ import json
 import re
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.catalog.media import is_safe_external_https_url
 from app.core.models import ConversationContext, HandoffState, MessengerMode, MessageContent
 
 
 URL_RE = re.compile(r"https?://\S+", re.I)
+SAFE_INBOUND_MEDIA_PATH_RE = re.compile(r"\A/api/media/inbound/inb_[0-9a-f]{16}\.(?:jpg|png|gif|webp)\Z")
+_UNSAFE_URL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\s<>\"'`()\[\]\\]")
+_LOCAL_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
+_LOCAL_HOST_EXACT = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"})
+_IMAGE_EXT_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif")
+_AUDIO_EXT_SUFFIXES = (".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac", ".amr")
+_VIDEO_EXT_SUFFIXES = (".mp4", ".mov", ".webm", ".mkv", ".avi", ".3gp")
+_FILE_EXT_SUFFIXES = (".pdf", ".doc", ".docx", ".xls", ".xlsx", ".csv", ".zip", ".rar", ".txt", ".ppt", ".pptx")
 GROUP_VALUES = {"1", "group", "groups", "groupchat", "supergroup"}
 PERSON_VALUES = {"0", "dm", "private", "user", "friend", "person"}
+
+
+def is_safe_inbound_media_path(raw_url: str | None) -> bool:
+    """Return True only for exact same-origin cached inbound image paths."""
+    return isinstance(raw_url, str) and bool(SAFE_INBOUND_MEDIA_PATH_RE.fullmatch(raw_url))
+
+
+def _has_unsafe_url_path(path: str) -> bool:
+    cur = path
+    for _ in range(4):
+        if "\\" in cur or any(seg in (".", "..") for seg in cur.split("/")):
+            return True
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return "\\" in cur or any(seg in (".", "..") for seg in cur.split("/"))
+
+
+def sanitize_message_media_url(raw_url: str | None) -> str | None:
+    """Allow exact cached `/api/media/inbound/...` paths or safe public HTTPS URLs without traversal."""
+    if not isinstance(raw_url, str) or not raw_url:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_url):
+        return None
+    candidate = raw_url.strip()
+    if not candidate or len(candidate) > 2048 or _UNSAFE_URL_CHARS_RE.search(candidate):
+        return None
+    if is_safe_inbound_media_path(candidate):
+        return candidate
+    ok_https, _ = is_safe_external_https_url(candidate)
+    if not ok_https:
+        return None
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host in _LOCAL_HOST_EXACT or host.endswith(_LOCAL_HOST_SUFFIXES) or "." not in host:
+        return None
+    if _has_unsafe_url_path(parsed.path):
+        return None
+    return candidate
+
+
+def _is_image_media_url(safe_url: str) -> bool:
+    if is_safe_inbound_media_path(safe_url):
+        return True
+    try:
+        path_lower = urlsplit(safe_url).path.lower()
+    except ValueError:
+        return False
+    return path_lower.endswith(_IMAGE_EXT_SUFFIXES)
+
+
+def _classify_safe_media_url_kind(safe_url: str) -> str:
+    if _is_image_media_url(safe_url):
+        return "IMAGE"
+    try:
+        path_lower = urlsplit(safe_url).path.lower()
+    except ValueError:
+        return "LINK"
+    if path_lower.endswith(_AUDIO_EXT_SUFFIXES):
+        return "AUDIO"
+    if path_lower.endswith(_VIDEO_EXT_SUFFIXES):
+        return "VIDEO"
+    if path_lower.endswith(_FILE_EXT_SUFFIXES):
+        return "FILE"
+    return "LINK"
 
 
 def initial_handoff_state(messenger_mode: str | None, *, is_echo: bool = False) -> str:
@@ -85,12 +164,23 @@ def classify_message_content(raw: Mapping[str, Any] | None, text: str = "") -> d
     if attachments and not kinds:
         kinds.append("MIXED")
     attachment_kinds: list[str] = []
+    valid_attachment_count = 0
     for attachment in attachments:
+        if isinstance(attachment, str):
+            safe_str_url = sanitize_message_media_url(attachment)
+            if safe_str_url:
+                valid_attachment_count += 1
+                attachment_kinds.append(_classify_safe_media_url_kind(safe_str_url))
+            continue
         if not isinstance(attachment, Mapping):
             continue
+        valid_attachment_count += 1
         attachment_probe = " ".join(
             str(attachment.get(k) or "")
-            for k in ("type", "kind", "mime_type", "mimeType", "name", "url", "href")
+            for k in (
+                "type", "kind", "mime_type", "mimeType", "name",
+                "url", "href", "file_url", "image_url", "hd", "thumb",
+            )
         ).lower()
         if any(x in attachment_probe for x in ("audio", "voice")):
             attachment_kinds.append("AUDIO")
@@ -102,12 +192,24 @@ def classify_message_content(raw: Mapping[str, Any] | None, text: str = "") -> d
             attachment_kinds.append("FILE")
         elif any(x in attachment_probe for x in ("image", "photo", "picture", "jpg", "jpeg", "png", "webp", "gif")):
             attachment_kinds.append("IMAGE")
+        else:
+            raw_att_url = (
+                attachment.get("url")
+                or attachment.get("href")
+                or attachment.get("file_url")
+                or attachment.get("image_url")
+                or attachment.get("hd")
+                or attachment.get("thumb")
+            )
+            safe_att_url = sanitize_message_media_url(raw_att_url if isinstance(raw_att_url, str) else None)
+            if safe_att_url:
+                attachment_kinds.append(_classify_safe_media_url_kind(safe_att_url))
     if attachment_kinds:
         unique_attachment_kinds = set(attachment_kinds)
-        if len(attachments) > 1 and unique_attachment_kinds == {"IMAGE"}:
-            kinds = ["IMAGE_LIST"]
-        elif len(unique_attachment_kinds) > 1:
+        if len(unique_attachment_kinds) > 1 or len(attachment_kinds) < valid_attachment_count:
             kinds = ["MIXED"]
+        elif unique_attachment_kinds == {"IMAGE"}:
+            kinds = ["IMAGE_LIST"] if len(attachment_kinds) > 1 else ["IMAGE"]
         else:
             kinds = [attachment_kinds[0]]
     clean_text = str(text or "").strip()
@@ -117,8 +219,8 @@ def classify_message_content(raw: Mapping[str, Any] | None, text: str = "") -> d
         kinds.append("TEXT")
     if not kinds:
         kinds.append("UNKNOWN")
-    # Multiple provider attachments are one user turn. Preserve that fact.
-    if len(attachments) > 1 and all(k == "IMAGE" for k in kinds):
+    # Multiple provider attachments are one user turn. Preserve that fact without masking mixed/invalid items.
+    if not attachment_kinds and valid_attachment_count > 1 and all(k == "IMAGE" for k in kinds):
         kind = "IMAGE_LIST"
     elif len(kinds) > 1:
         kind = "MIXED"
@@ -135,9 +237,16 @@ def classify_message_content(raw: Mapping[str, Any] | None, text: str = "") -> d
                 or value.get("hd")
                 or value.get("thumb")
             )
-        value = str(value or "").strip()
-        if value.startswith(("https://", "http://")) and value not in urls:
-            urls.append(value[:1024])
+        safe_url = sanitize_message_media_url(value if isinstance(value, str) else None)
+        if safe_url and safe_url not in urls:
+            urls.append(safe_url[:1024])
+    if (
+        not attachments
+        and kind in {"TEXT", "UNKNOWN"}
+        and urls
+        and all(_is_image_media_url(u) for u in urls)
+    ):
+        kind = "IMAGE_LIST" if len(urls) > 1 else "IMAGE"
     return {
         "content_kind": kind,
         "media_urls": urls[:20],

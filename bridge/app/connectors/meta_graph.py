@@ -42,6 +42,8 @@ from app.core.engine import is_stop_all_enabled
 from app.core.message_semantics import (
     classify_message_content,
     initial_handoff_state,
+    is_safe_inbound_media_path,
+    sanitize_message_media_url,
     upsert_conversation_context,
     upsert_message_content,
 )
@@ -2454,6 +2456,54 @@ def reconcile_fanpage_uncertain_task_from_echo(
     }
 
 
+def _is_own_meta_task_echo(
+    db: Session,
+    conv: Conversation,
+    echo_metadata: Any,
+    *,
+    provider_msg_id: str,
+) -> bool:
+    """Return True strictly when echo metadata matches an active/completed Meta send task and dispatch."""
+    parsed_meta = parse_meta_task_metadata(echo_metadata)
+    if parsed_meta is None:
+        return False
+    if not _is_valid_meta_message_id(provider_msg_id):
+        return False
+    clean_mid = str(provider_msg_id)
+    task_id, dispatch_id = parsed_meta
+    task = db.get(Task, task_id, populate_existing=True)
+    if (
+        task is None
+        or task.conversation_id != conv.id
+        or task.account_id != conv.account_id
+        or task.type != TaskType.MESSENGER_SEND.value
+        or task.status not in (TaskStatus.SENDING.value, TaskStatus.SUCCEEDED.value)
+    ):
+        return False
+    disp = db.scalar(
+        select(OutboundDispatch)
+        .where(
+            OutboundDispatch.task_id == task.id,
+            OutboundDispatch.dispatch_id == dispatch_id,
+            OutboundDispatch.account_id == conv.account_id,
+            OutboundDispatch.channel_type == ChannelType.FANPAGE.value,
+        )
+        .execution_options(populate_existing=True)
+        .limit(1)
+    )
+    if disp is None:
+        return False
+    saved_raw = str(disp.external_msg_id or "").strip()
+    saved_mid = _strip_fanpage_receipt_prefix("meta_msg", "", saved_raw) if saved_raw else ""
+    if task.status == TaskStatus.SENDING.value:
+        if disp.delivery_status != "sending":
+            return False
+        if saved_mid and saved_mid != clean_mid:
+            return False
+        return True
+    return disp.delivery_status == "sent" and bool(saved_mid) and saved_mid == clean_mid
+
+
 def reconcile_fanpage_uncertain_tasks_with_recorded_receipts(
     db: Session,
     conv: Conversation,
@@ -2560,6 +2610,16 @@ def reconcile_fanpage_uncertain_tasks_with_recorded_receipts(
     return resolved_ids
 
 
+def _safe_page_media_url(raw_url: str | None) -> str | None:
+    """Allow exact cached inbound image paths or validated public HTTPS URLs without traversal/credentials."""
+    if is_safe_inbound_media_path(raw_url):
+        return raw_url
+    safe_ext = sanitize_safe_https_attachment_url(raw_url)
+    if safe_ext is None:
+        return None
+    return sanitize_message_media_url(safe_ext)
+
+
 def store_page_content(
     db: Session, message: Message, raw: dict[str, Any], *, conn: ExternalConnection | None,
     thread: str, mid: str, caption: str, sender_id: str, sender_name: str, historical: bool,
@@ -2568,13 +2628,19 @@ def store_page_content(
     pancake = provider == "pancake"
     if not pancake:
         raw = {**raw, "attachments": [
-            {"type": a["type"], "url": sanitize_safe_https_attachment_url(a["payload"]["url"])}
+            {"type": a["type"], "url": _safe_page_media_url(a["payload"]["url"])}
             for a in _normalize_graph_message_attachments(raw)
         ]}
     classification = classify_message_content(raw, caption)
-    classification["media_urls"] = [
-        sanitize_graph_output(url) for url in classification["media_urls"] if sanitize_safe_https_attachment_url(url)
-    ]
+    safe_media_urls: list[str] = []
+    for url in classification["media_urls"]:
+        if is_safe_inbound_media_path(url):
+            safe_media_urls.append(url)
+        else:
+            safe_ext = _safe_page_media_url(url)
+            if safe_ext:
+                safe_media_urls.append(sanitize_graph_output(safe_ext))
+    classification["media_urls"] = safe_media_urls
     classification.update({
         "source_provider": "pancake_chat" if pancake else "meta_page", "connection_id": conn.id if conn else None,
         "page_id": page, "external_thread_id": thread, "remote_message_id": mid,
@@ -2786,25 +2852,24 @@ def sync_meta_page_conversations_to_inbox(
             db, conv, ext_thread, customer_id=customer_psid, display_name=customer_name or conv.customer_name or customer_psid,
         )
 
-        has_inflight_outbound = (
-            not new_thread
-            and db.query(Task.id)
-            .filter(
-                Task.conversation_id == conv.id,
-                Task.account_id == conv.account_id,
-                Task.type == TaskType.MESSENGER_SEND.value,
-                Task.status.in_(
-                    [
-                        TaskStatus.PENDING.value,
-                        TaskStatus.LEASED.value,
-                        TaskStatus.SENDING.value,
-                    ]
-                ),
-                Task.created_at >= utcnow() - timedelta(seconds=120),
-            )
-            .first()
-            is not None
-        )
+        inflight_started_at: datetime | None = None
+        if not new_thread:
+            inflight_cutoff = utcnow() - timedelta(seconds=120)
+            inflight_starts = [
+                started_dt
+                for s_at, c_at in db.query(Task.sending_started_at, Task.created_at)
+                .filter(
+                    Task.conversation_id == conv.id,
+                    Task.account_id == conv.account_id,
+                    Task.type == TaskType.MESSENGER_SEND.value,
+                    Task.status == TaskStatus.SENDING.value,
+                )
+                .all()
+                for started_dt in (_as_utc_dt(s_at) or _as_utc_dt(c_at),)
+                if started_dt is not None and started_dt >= inflight_cutoff
+            ]
+            if inflight_starts:
+                inflight_started_at = min(inflight_starts)
 
         for _orig_idx, msg_ts, ts_ok, m_obj in prepared_msgs:
             if cutoff_utc is not None and ts_ok and msg_ts < cutoff_utc:
@@ -2823,6 +2888,7 @@ def sync_meta_page_conversations_to_inbox(
                 continue
             from_id = str((m_obj.get("from") or {}).get("id") or "").strip() if isinstance(m_obj.get("from"), dict) else ""
             is_self = from_id == page_id
+            reconciled_task_id: str | None = None
 
             if is_self:
                 rec = reconcile_fanpage_uncertain_task_from_echo(
@@ -2837,6 +2903,7 @@ def sync_meta_page_conversations_to_inbox(
                     echo_timestamp_utc=msg_ts if ts_ok else None,
                 )
                 if rec.get("resolved"):
+                    reconciled_task_id = str(rec.get("task_id") or "") or None
                     reconciled_uncertain += 1
                     touched_convs.add(conv.id)
             exists = db.query(Message).filter_by(
@@ -2850,23 +2917,36 @@ def sync_meta_page_conversations_to_inbox(
                 deduped += 1
                 latest_customer_text_by_conv.pop(conv.id, None)
                 continue
-            if is_self and exists is None and has_inflight_outbound:
-                if not ts_ok or msg_ts >= utcnow() - timedelta(seconds=180):
+            if is_self and exists is None and not reconciled_task_id and inflight_started_at is not None:
+                msg_utc = _as_utc_dt(msg_ts) if ts_ok else None
+                if msg_utc is None or msg_utc >= inflight_started_at - timedelta(seconds=_STALE_ECHO_SKEW_SECONDS):
                     partial_read = True
+                    latest_customer_text_by_conv.pop(conv.id, None)
                     continue
             if is_self and exists is None:
-                if _apply_external_meta_takeover(db, conv, source_reason="external Meta polling takeover"):
-                    human_takeovers += 1
+                if not reconciled_task_id:
+                    if _apply_external_meta_takeover(db, conv, source_reason="external Meta polling takeover"):
+                        human_takeovers += 1
                 latest_customer_text_by_conv.pop(conv.id, None)
 
             if exists is None:
+                reconciled_task = db.get(Task, reconciled_task_id) if (is_self and reconciled_task_id) else None
+                stored_origin = (
+                    SenderOrigin.CUSTOMER.value
+                    if not is_self
+                    else (
+                        SenderOrigin.AI.value
+                        if reconciled_task is not None and reconciled_task.origin == TaskOrigin.AI.value
+                        else SenderOrigin.HUMAN_CHATWOOT.value
+                    )
+                )
                 stored_message = Message(
                     id=f"msg_meta_{time.time_ns()}_{uuid.uuid4().hex[:10]}",
                     conversation_id=conv.id,
                     channel_type=ChannelType.FANPAGE.value,
                     account_id=conv.account_id,
                     external_msg_id=mid,
-                    sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if is_self else SenderOrigin.CUSTOMER.value,
+                    sender_origin=stored_origin,
                     content_text=text,
                     created_at=msg_ts,
                 )
@@ -3284,6 +3364,7 @@ def _format_meta_message_content(
     msg_obj: dict[str, Any],
     *,
     cache_live_images: bool = False,
+    cached_urls_out: dict[str, str] | None = None,
 ) -> tuple[str, bool, bool]:
     """Return `(content_text, has_text_caption, has_attachments)` from a Meta Messenger message object."""
     raw_text = str(msg_obj.get("text") or "").strip()
@@ -3313,8 +3394,11 @@ def _format_meta_message_content(
                     from app.autosale.inbox_pro import cache_inbound_remote_image
 
                     cached_path, _err = cache_inbound_remote_image(safe_url)
-                    if cached_path:
+                    if is_safe_inbound_media_path(cached_path):
+                        assert cached_path is not None
                         final_url = cached_path
+                        if cached_urls_out is not None:
+                            cached_urls_out[safe_url] = cached_path
                 att_lines.append(f"[Ảnh đính kèm: Ảnh Messenger]({final_url})")
             else:
                 att_lines.append("[Ảnh đính kèm từ Messenger (URL không hợp lệ hoặc bị ẩn)]")
@@ -3387,9 +3471,11 @@ def ingest_meta_webhook_payload(
             if not isinstance(msg_obj, dict):
                 continue
             should_cache_img = client is None and settings.ai_provider_mode != "heuristic_fallback"
+            cached_img_urls: dict[str, str] = {}
             text, has_text_caption, has_attachments = _format_meta_message_content(
                 msg_obj,
                 cache_live_images=should_cache_img,
+                cached_urls_out=cached_img_urls,
             )
             ref_note = extract_meta_referral_and_story_note(event)
             if ref_note and not bool(msg_obj.get("is_echo")):
@@ -3431,6 +3517,7 @@ def ingest_meta_webhook_payload(
             record_page_thread(
                 db, conv, ext_thread, customer_id=customer_psid, display_name=conv.customer_name or customer_psid,
             )
+            reconciled_task_id: str | None = None
             if is_echo:
                 echo_ts_utc: datetime | None = None
                 raw_ts = event.get("timestamp")
@@ -3452,6 +3539,7 @@ def ingest_meta_webhook_payload(
                     echo_timestamp_utc=echo_ts_utc,
                 )
                 if rec.get("resolved"):
+                    reconciled_task_id = str(rec.get("task_id") or "") or None
                     reconciled_uncertain += 1
                     touched_conv_ids.add(conv.id)
             exists = db.query(Message).filter_by(
@@ -3467,6 +3555,14 @@ def ingest_meta_webhook_payload(
                     db.delete(conv)
                     db.flush()
                 continue
+            if is_echo and not reconciled_task_id and _is_own_meta_task_echo(
+                db, conv, msg_obj.get("metadata"), provider_msg_id=mid
+            ):
+                latest_webhook_customer_text.pop(conv.id, None)
+                if new_thread:
+                    db.delete(conv)
+                    db.flush()
+                continue
             if not is_echo and not claim_page_inbound(db, page_id, mid, conv.id):
                 latest_webhook_customer_text.pop(conv.id, None)
                 if new_thread:
@@ -3474,24 +3570,50 @@ def ingest_meta_webhook_payload(
                     db.flush()
                 continue
             if is_echo:
-                if _apply_external_meta_takeover(db, conv, source_reason="external Meta echo takeover"):
-                    human_takeovers += 1
+                if not reconciled_task_id:
+                    if _apply_external_meta_takeover(db, conv, source_reason="external Meta echo takeover"):
+                        human_takeovers += 1
                 latest_webhook_customer_text.pop(conv.id, None)
 
             if exists is None:
+                reconciled_task = db.get(Task, reconciled_task_id) if (is_echo and reconciled_task_id) else None
+                stored_origin = (
+                    SenderOrigin.CUSTOMER.value
+                    if not is_echo
+                    else (
+                        SenderOrigin.AI.value
+                        if reconciled_task is not None and reconciled_task.origin == TaskOrigin.AI.value
+                        else SenderOrigin.HUMAN_CHATWOOT.value
+                    )
+                )
                 stored_message = Message(
                     id=f"msg_meta_{uuid.uuid4().hex[:10]}",
                     conversation_id=conv.id,
                     channel_type=ChannelType.FANPAGE.value,
                     account_id=conv.account_id,
                     external_msg_id=mid,
-                    sender_origin=SenderOrigin.HUMAN_CHATWOOT.value if is_echo else SenderOrigin.CUSTOMER.value,
+                    sender_origin=stored_origin,
                     content_text=text,
                     created_at=utcnow(),
                 )
                 db.add(stored_message)
+                raw_for_store = msg_obj
+                if cached_img_urls and isinstance(msg_obj.get("attachments"), list):
+                    patched_atts: list[Any] = []
+                    for att in msg_obj["attachments"]:
+                        if (
+                            isinstance(att, dict)
+                            and str(att.get("type") or "").strip().lower() == "image"
+                            and isinstance(att.get("payload"), dict)
+                        ):
+                            safe_u = sanitize_safe_https_attachment_url(att["payload"].get("url"))
+                            mapped = cached_img_urls.get(safe_u) if safe_u else None
+                            if mapped:
+                                att = {**att, "payload": {**att["payload"], "url": mapped}}
+                        patched_atts.append(att)
+                    raw_for_store = {**msg_obj, "attachments": patched_atts}
                 store_page_content(
-                    db, stored_message, msg_obj, conn=conn, thread=ext_thread, mid=mid, caption=raw_caption,
+                    db, stored_message, raw_for_store, conn=conn, thread=ext_thread, mid=mid, caption=raw_caption,
                     sender_id=sender_id, sender_name="", historical=is_meta_event_late(event.get("timestamp")),
                 )
                 conv.context_version = (conv.context_version or 1) + 1

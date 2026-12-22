@@ -122,6 +122,7 @@ def test_worker_pancake_uncertain_missing_id_exception_and_no_retry(
         AccountStatus,
         ChannelType,
         Conversation,
+        ExternalConnection,
         GroupMode,
         HandoffState,
         MessengerMode,
@@ -168,7 +169,19 @@ def test_worker_pancake_uncertain_missing_id_exception_and_no_retry(
         payload_json=json.dumps({"text": "Chao anh"}, ensure_ascii=False),
         created_at=utcnow(),
     )
-    db_session.add_all([acc, conv, task])
+    conn = ExternalConnection(
+        id="conn_pk_ci02c",
+        connector_type="pancake_chat",
+        label="Pancake CI02C",
+        account_id=acc.id,
+        external_id="ci02c_page",
+        perm_level="full",
+        enabled=True,
+        status="CONNECTED",
+        created_at=utcnow(),
+        updated_at=utcnow(),
+    )
+    db_session.add_all([acc, conn, conv, task])
     db_session.commit()
 
     calls = []

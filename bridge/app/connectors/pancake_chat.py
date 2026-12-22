@@ -27,7 +27,7 @@ from typing import Any, cast
 from urllib.parse import urlsplit
 
 import httpx
-from sqlalchemy import inspect, select
+from sqlalchemy import inspect, or_, select
 from sqlalchemy.orm import Session
 
 from app.autosale.semantic_memory import ingest_pancake_conversations_to_kb
@@ -356,7 +356,31 @@ def _ensure_pancake_account(db: Session, *, page_id: str, label: str) -> Account
     return acc
 
 
-def _resolve_pancake_connection(db: Session, connection_id: str | None = None) -> ExternalConnection | None:
+def _resolve_pancake_connection(
+    db: Session,
+    connection_id: str | None = None,
+    *,
+    account_id: str | None = None,
+) -> ExternalConnection | None:
+    if account_id is not None:
+        if not connection_id:
+            return None
+        rows = (
+            db.query(ExternalConnection)
+            .filter(
+                ExternalConnection.connector_type == "pancake_chat",
+                ExternalConnection.account_id == account_id,
+                or_(
+                    ExternalConnection.id == connection_id,
+                    ExternalConnection.external_id == connection_id,
+                ),
+            )
+            .all()
+        )
+        exact_id = [r for r in rows if r.id == connection_id]
+        if exact_id:
+            return exact_id[0] if len(exact_id) == 1 else None
+        return rows[0] if len(rows) == 1 else None
     if connection_id:
         row = db.get(ExternalConnection, connection_id)
         if row is not None and row.connector_type == "pancake_chat":
@@ -1105,6 +1129,7 @@ def pancake_reply_conversation(
     action: str = "reply_inbox",
     comment_id: str | None = None,
     connection_id: str | None = None,
+    account_id: str | None = None,
     allow_human_active: bool = False,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
@@ -1119,21 +1144,34 @@ def pancake_reply_conversation(
     if is_stop_all_enabled(db):
         return {"ok": False, "error": "STOP_ALL_ACTIVE", "blocked_by_stop_all": True}
 
-    conn = _resolve_pancake_connection(db, connection_id)
+    conn = (
+        _resolve_pancake_connection(db, connection_id, account_id=account_id)
+        if account_id is not None
+        else _resolve_pancake_connection(db, connection_id)
+    )
     if conn is None:
         return {"ok": False, "error": "Chưa kết nối Pancake Hội thoại nào."}
+    if account_id is not None and conn.account_id != account_id:
+        return {"ok": False, "error": f"PANCAKE_CONNECTION_ACCOUNT_MISMATCH:{account_id}"}
     if not conn.enabled:
         return {"ok": False, "error": "Kết nối Pancake đang tạm tắt."}
+    if account_id is not None and conn.status != "CONNECTED":
+        return {"ok": False, "error": f"PANCAKE_CONNECTION_NOT_CONNECTED:{conn.id}"}
 
-    if conn.account_id:
+    target_acc_id = account_id or conn.account_id
+    if target_acc_id:
         acc = (
             db.execute(
                 select(Account)
-                .where(Account.id == conn.account_id)
+                .where(Account.id == target_acc_id)
                 .execution_options(populate_existing=True)
             )
             .scalar_one_or_none()
         )
+        if account_id is not None and acc is None:
+            return {"ok": False, "error": f"ACCOUNT_STOPPED:{account_id}"}
+        if account_id is not None and acc is not None and acc.channel_type != ChannelType.FANPAGE.value:
+            return {"ok": False, "error": "PANCAKE_CHANNEL_MISMATCH"}
         if acc is not None and (acc.stop_flag or acc.status != AccountStatus.ACTIVE.value):
             return {"ok": False, "error": f"ACCOUNT_STOPPED:{acc.id}"}
 
@@ -1178,12 +1216,11 @@ def pancake_reply_conversation(
         return {"ok": False, "error": "Thiếu thông tin xác thực Pancake."}
 
     ext_thread = f"pancake:{page_id}:{clean_cid}"
+    conv_stmt = select(Conversation).where(Conversation.external_thread_id == ext_thread)
+    if account_id is not None:
+        conv_stmt = conv_stmt.where(Conversation.account_id == account_id)
     local_conv = (
-        db.execute(
-            select(Conversation)
-            .where(Conversation.external_thread_id == ext_thread)
-            .execution_options(populate_existing=True)
-        )
+        db.execute(conv_stmt.execution_options(populate_existing=True))
         .scalars()
         .first()
     )

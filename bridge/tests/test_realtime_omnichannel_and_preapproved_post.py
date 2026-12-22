@@ -32,6 +32,7 @@ from app.core.models import (
     Base,
     ChannelType,
     Conversation,
+    ExternalConnection,
     FacebookGroup,
     GroupMode,
     HandoffState,
@@ -270,6 +271,20 @@ def test_pancake_and_zalo_two_way_chatwoot_sync_and_echo_filter(rt_env, monkeypa
             created_at=utcnow(),
         )
         db.merge(pk_acc)
+        db.merge(
+            ExternalConnection(
+                id="conn_pk_1263399453516317",
+                connector_type="pancake_chat",
+                label="Pancake — CitiLap Ultrabook",
+                account_id=pk_acc.id,
+                external_id="1263399453516317",
+                perm_level="full",
+                enabled=True,
+                status="CONNECTED",
+                created_at=utcnow(),
+                updated_at=utcnow(),
+            )
+        )
         db.commit()
 
         # 1. Mirrored message from Bridge (`br:sync:...`) MUST be ignored as echo

@@ -4,12 +4,14 @@ from __future__ import annotations
 import json
 import logging
 import random
+import re
 import threading
 import time
 import uuid
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -103,6 +105,133 @@ def is_connector_outbound_target(
         return True
     acc_id = str(account_id or "")
     return acc_id.startswith(("acc_meta_", "acc_pancake_"))
+
+
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+
+
+@dataclass(frozen=True)
+class PancakeOutboundRoute:
+    """Resolved outbound routing contract for a `pancake:<page>:<peer>` thread."""
+
+    provider: str  # "pancake_chat" | "meta_page" | "blocked"
+    connection: ExternalConnection | None = None
+    page_ref: str = ""
+    peer_id: str = ""
+    meta_psid: str | None = None
+    reason: str = ""
+
+
+def parse_pancake_thread_target(external_thread_id: str) -> tuple[str, str] | None:
+    """Parse canonical `pancake:<page_ref>:<peer_id>` without trimming whitespace."""
+    if not external_thread_id.startswith("pancake:"):
+        return None
+    parts = external_thread_id.split(":", 2)
+    if len(parts) != 3:
+        return None
+    ref, peer = parts[1], parts[2]
+    if not ref or not peer or ref != ref.strip() or peer != peer.strip():
+        return None
+    if any(ch.isspace() for ch in ref):
+        return None
+    return ref, peer
+
+
+def extract_pancake_meta_psid(page_ref: str, peer: str) -> str | None:
+    """Extract an exact ASCII-digit PSID from `<page_ref>_<psid>`."""
+    if not page_ref or not peer.startswith(f"{page_ref}_"):
+        return None
+    psid = peer[len(page_ref) + 1 :]
+    return psid if _ASCII_DIGITS_RE.fullmatch(psid) else None
+
+
+def resolve_pancake_outbound_route(
+    *,
+    account_id: str,
+    account_channel_type: str | None,
+    conversation_channel_type: str | None,
+    external_thread_id: str,
+    connections: list[ExternalConnection],
+    allow_meta_fallback: bool = True,
+) -> PancakeOutboundRoute:
+    """Resolve outbound route for a Pancake thread fail-closed across accounts and channels."""
+    parsed = parse_pancake_thread_target(external_thread_id)
+    if parsed is None:
+        return PancakeOutboundRoute(provider="blocked", reason="UNSUPPORTED_CONNECTOR_TARGET")
+    ref, peer = parsed
+    if (
+        account_channel_type != ChannelType.FANPAGE.value
+        or conversation_channel_type != ChannelType.FANPAGE.value
+    ):
+        return PancakeOutboundRoute(
+            provider="blocked", page_ref=ref, peer_id=peer, reason="PANCAKE_CHANNEL_MISMATCH"
+        )
+    enabled_pk = [
+        c for c in connections
+        if c.connector_type == "pancake_chat" and c.enabled and (c.id == ref or c.external_id == ref)
+    ]
+    enabled_meta = [
+        c for c in connections
+        if c.connector_type == "meta_page" and c.enabled and (c.id == ref or c.external_id == ref)
+    ]
+
+    if len(enabled_pk) > 1:
+        return PancakeOutboundRoute(
+            provider="blocked", page_ref=ref, peer_id=peer, reason="PANCAKE_CONNECTION_AMBIGUOUS"
+        )
+    if len(enabled_pk) == 1:
+        pk_conn = enabled_pk[0]
+        if pk_conn.account_id != account_id:
+            return PancakeOutboundRoute(
+                provider="blocked", page_ref=ref, peer_id=peer, reason="PANCAKE_CONNECTION_ACCOUNT_MISMATCH"
+            )
+        if pk_conn.status != "CONNECTED":
+            return PancakeOutboundRoute(
+                provider="blocked",
+                connection=pk_conn,
+                page_ref=ref,
+                peer_id=peer,
+                reason="PANCAKE_CONNECTION_NOT_CONNECTED",
+            )
+        return PancakeOutboundRoute(
+            provider="pancake_chat", connection=pk_conn, page_ref=ref, peer_id=peer
+        )
+
+    if allow_meta_fallback:
+        psid = extract_pancake_meta_psid(ref, peer)
+        if psid is not None:
+            if len(enabled_meta) > 1:
+                return PancakeOutboundRoute(
+                    provider="blocked", page_ref=ref, peer_id=peer, reason="META_FALLBACK_AMBIGUOUS"
+                )
+            if len(enabled_meta) == 1:
+                meta_conn = enabled_meta[0]
+                if meta_conn.account_id != account_id:
+                    return PancakeOutboundRoute(
+                        provider="blocked", page_ref=ref, peer_id=peer, reason="CROSS_ACCOUNT_FALLBACK_BLOCKED"
+                    )
+                if meta_conn.external_id != ref:
+                    return PancakeOutboundRoute(
+                        provider="blocked", page_ref=ref, peer_id=peer, reason="META_FALLBACK_PAGE_MISMATCH"
+                    )
+                if meta_conn.status != "CONNECTED":
+                    return PancakeOutboundRoute(
+                        provider="blocked", page_ref=ref, peer_id=peer, reason="META_FALLBACK_NOT_CONNECTED"
+                    )
+                return PancakeOutboundRoute(
+                    provider="meta_page",
+                    connection=meta_conn,
+                    page_ref=ref,
+                    peer_id=peer,
+                    meta_psid=psid,
+                )
+
+    reason = (
+        "CROSS_ACCOUNT_FALLBACK_BLOCKED"
+        if allow_meta_fallback and enabled_meta and any(c.account_id != account_id for c in enabled_meta)
+        else "PANCAKE_CONNECTION_UNAVAILABLE"
+    )
+    return PancakeOutboundRoute(provider="blocked", page_ref=ref, peer_id=peer, reason=reason)
 
 
 class AccountWorkerOrchestrator:
@@ -940,7 +1069,8 @@ class AccountWorkerOrchestrator:
         payload = _task_payload(task)
         conv = session.get(Conversation, task.conversation_id) if task.conversation_id else None
         msg_text = str(payload.get("text") or "").strip()
-        ext_thread = str(payload.get("external_thread_id") or (conv.external_thread_id if conv else "") or "").strip()
+        raw_ext_thread = str(payload.get("external_thread_id") or (conv.external_thread_id if conv else "") or "")
+        ext_thread = raw_ext_thread.strip()
 
         if not msg_text and task.origin == TaskOrigin.AI.value and str(payload.get("customer_text") or "").strip():
             from app.ai.client import StatelessAIOrchestrator
@@ -1401,7 +1531,6 @@ class AccountWorkerOrchestrator:
                 )
 
             from app.connectors import ctdozlite
-            from app.core.models import ExternalConnection
 
             linked = session.get(ExternalConnection, conn_id) if conn_id else None
             native = linked is not None and linked.connector_type == "zalo_ctdozlite"
@@ -1578,39 +1707,118 @@ class AccountWorkerOrchestrator:
             _complete_zalo(TaskStatus.SUCCEEDED, ext_mid=ext_mid)
             return True, ext_mid
 
-        meta_target_account_id: str | None = acc.id
-        if ext_thread.startswith("pancake:"):
-            from app.core.models import ExternalConnection as _ExtConn
-
-            pk_check_parts = ext_thread.split(":", 2)
-            if len(pk_check_parts) == 3 and pk_check_parts[1].strip() and pk_check_parts[2].strip():
-                pk_pid = pk_check_parts[1].strip()
-                pk_cid = pk_check_parts[2].strip()
-                has_active_pk = (
-                    session.query(_ExtConn.id)
+        pk_route: PancakeOutboundRoute | None = None
+        is_prefixed_pk = ext_thread.startswith("pancake:")
+        is_legacy_pk = (
+            not is_prefixed_pk
+            and acc.id.startswith("acc_pancake_")
+            and not ext_thread.startswith(("meta_msg:", "meta_cmt:", "meta:"))
+        )
+        if is_prefixed_pk or is_legacy_pk:
+            if conv is not None and conv.account_id != acc.id:
+                complete_task_dispatch(
+                    session,
+                    task_id=task.id,
+                    outcome=TaskStatus.FAILED,
+                    worker_id=worker_id,
+                    task_lease_generation=task_lease_generation,
+                    account_lock_generation=account_lock_generation,
+                    error_message="CONVERSATION_ACCOUNT_MISMATCH",
+                )
+                return False, "CONVERSATION_ACCOUNT_MISMATCH"
+            if is_prefixed_pk:
+                pk_target_thread = raw_ext_thread
+            else:
+                legacy_page_id = acc.id.removeprefix("acc_pancake_")
+                if (
+                    not legacy_page_id
+                    or any(ch.isspace() for ch in legacy_page_id)
+                    or not raw_ext_thread
+                    or raw_ext_thread != ext_thread
+                    or ":" in raw_ext_thread
+                ):
+                    pk_target_thread = ""
+                else:
+                    pk_target_thread = f"pancake:{legacy_page_id}:{raw_ext_thread}"
+            parsed_pk = parse_pancake_thread_target(pk_target_thread)
+            candidate_conns: list[ExternalConnection] = []
+            if parsed_pk is not None:
+                pk_pid = parsed_pk[0]
+                candidate_conns = (
+                    session.query(ExternalConnection)
                     .filter(
-                        _ExtConn.connector_type == "pancake_chat",
-                        _ExtConn.external_id == pk_pid,
-                        _ExtConn.enabled.is_(True),
+                        ExternalConnection.connector_type.in_(("pancake_chat", "meta_page")),
+                        or_(
+                            ExternalConnection.id == pk_pid,
+                            ExternalConnection.external_id == pk_pid,
+                        ),
+                    )
+                    .all()
+                )
+            payload_channel = str(payload.get("channel_type") or "").strip()
+            conv_channel = (
+                payload_channel
+                if payload_channel and payload_channel != ChannelType.FANPAGE.value
+                else (conv.channel_type if conv is not None else (payload_channel or acc.channel_type))
+            )
+            pk_route = resolve_pancake_outbound_route(
+                account_id=acc.id,
+                account_channel_type=acc.channel_type,
+                conversation_channel_type=conv_channel,
+                external_thread_id=pk_target_thread,
+                connections=candidate_conns,
+                allow_meta_fallback=is_prefixed_pk,
+            )
+            if pk_route.provider == "blocked":
+                err_route = pk_route.reason or "PANCAKE_CONNECTION_UNAVAILABLE"
+                complete_task_dispatch(
+                    session,
+                    task_id=task.id,
+                    outcome=TaskStatus.FAILED,
+                    worker_id=worker_id,
+                    task_lease_generation=task_lease_generation,
+                    account_lock_generation=account_lock_generation,
+                    error_message=err_route[:240],
+                )
+                return False, err_route
+            if payload.get("sent_meta_message_ids") or payload.get("partial_sent_count") is not None:
+                err_sub = "NO_TRANSPORT_SUBSTITUTION_AFTER_PARTIAL_SEND"
+                complete_task_dispatch(
+                    session,
+                    task_id=task.id,
+                    outcome=TaskStatus.FAILED,
+                    worker_id=worker_id,
+                    task_lease_generation=task_lease_generation,
+                    account_lock_generation=account_lock_generation,
+                    error_message=err_sub,
+                )
+                return False, err_sub
+            if conv is not None:
+                has_ambiguous = (
+                    session.query(Task.id)
+                    .filter(
+                        Task.conversation_id == conv.id,
+                        Task.id != task.id,
+                        Task.type == TaskType.MESSENGER_SEND.value,
+                        Task.status.in_([TaskStatus.UNCERTAIN.value, TaskStatus.QUARANTINED_RESTORE.value]),
                     )
                     .first()
                     is not None
                 )
-                if not has_active_pk and pk_cid.startswith(f"{pk_pid}_"):
-                    psid_fallback = pk_cid[len(pk_pid) + 1 :].strip()
-                    if psid_fallback.isdigit():
-                        live_meta_conn = (
-                            session.query(_ExtConn)
-                            .filter(
-                                _ExtConn.connector_type == "meta_page",
-                                _ExtConn.external_id == pk_pid,
-                                _ExtConn.enabled.is_(True),
-                            )
-                            .first()
-                        )
-                        if live_meta_conn is not None:
-                            ext_thread = f"meta_msg:{pk_pid}:{psid_fallback}"
-                            meta_target_account_id = live_meta_conn.account_id
+                if has_ambiguous:
+                    err_sub = "NO_TRANSPORT_SUBSTITUTION_AFTER_UNCERTAIN_SEND"
+                    complete_task_dispatch(
+                        session,
+                        task_id=task.id,
+                        outcome=TaskStatus.FAILED,
+                        worker_id=worker_id,
+                        task_lease_generation=task_lease_generation,
+                        account_lock_generation=account_lock_generation,
+                        error_message=err_sub,
+                    )
+                    return False, err_sub
+            if pk_route.provider == "meta_page":
+                ext_thread = f"meta_msg:{pk_route.page_ref}:{pk_route.meta_psid}"
 
         if ext_thread.startswith(("meta_msg:", "meta_cmt:", "meta:")) or (
             acc.id.startswith("acc_meta_") and not ext_thread.startswith("pancake:")
@@ -1796,7 +2004,7 @@ class AccountWorkerOrchestrator:
                         recipient_psid=recip_psid,
                         message=clean_text,
                         page_ref=page_ref_m,
-                        account_id=meta_target_account_id,
+                        account_id=acc.id,
                         **_meta_opt_kwargs(
                             fb_page_send_messenger_reply,
                             use_human_agent_tag=True if is_human_origin else None,
@@ -1831,7 +2039,7 @@ class AccountWorkerOrchestrator:
                         recipient_psid=recip_psid,
                         image_url=pub_img_url,
                         page_ref=page_ref_m,
-                        account_id=meta_target_account_id,
+                        account_id=acc.id,
                         **_meta_opt_kwargs(
                             fb_page_send_messenger_image,
                             image_path=local_img_path,
@@ -1906,16 +2114,8 @@ class AccountWorkerOrchestrator:
             _complete_meta(TaskStatus.SUCCEEDED, ext_mid=ext_meta_mid)
             return True, ext_meta_mid
 
-        # Pancake outbound reply ("pancake:<page_id>:<conv_id>") or legacy acc_pancake_*
-        pk_parts = ext_thread.split(":", 2)
-        is_canonical_pk = (
-            ext_thread.startswith("pancake:")
-            and len(pk_parts) == 3
-            and bool(pk_parts[1].strip())
-            and bool(pk_parts[2].strip())
-        )
-        is_legacy_pk = acc.id.startswith("acc_pancake_") and not ext_thread.startswith("pancake:")
-        if not (is_canonical_pk or is_legacy_pk):
+        # Pancake outbound reply — only executes when the single fail-closed resolver authorized pancake_chat
+        if pk_route is None or pk_route.provider != "pancake_chat" or pk_route.connection is None:
             err_unknown = "UNSUPPORTED_CONNECTOR_TARGET"
             complete_task_dispatch(
                 session,
@@ -1930,14 +2130,15 @@ class AccountWorkerOrchestrator:
 
         from app.connectors.pancake_chat import pancake_reply_conversation
 
-        pk_page_id = pk_parts[1].strip() if is_canonical_pk else acc.id.removeprefix("acc_pancake_")
-        pk_conv_id = pk_parts[2].strip() if is_canonical_pk else ext_thread
+        pk_page_id = pk_route.page_ref
+        pk_conv_id = pk_route.peer_id
         try:
             res_pk = pancake_reply_conversation(
                 session,
                 conversation_id=pk_conv_id,
                 message=msg_text,
-                connection_id=pk_page_id,
+                connection_id=pk_route.connection.id,
+                account_id=acc.id,
                 allow_human_active=is_human_origin,
             )
         except Exception as exc:

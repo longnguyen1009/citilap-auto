@@ -253,7 +253,7 @@ def test_timeout_produces_uncertain_with_metadata_then_exact_webhook_echo_resolv
     assert tick_retry["action"] == "IDLE_NO_TASKS"
     assert len(provider_calls) == 1
 
-    # 4. GET /messages exposes real task metadata without locking chat composer
+    # 4. GET /messages exposes real task metadata & blocks send without mutating DB
     m_res = desk_client.get(
         f"/api/desk/v1/threads/{conv.id}/messages",
         headers=_auth_headers(),
@@ -263,22 +263,24 @@ def test_timeout_produces_uncertain_with_metadata_then_exact_webhook_echo_resolv
     m_body = m_res.json()
     assert m_body["conversation"]["has_unresolved_send"] is True
     assert m_body["conversation"]["previous_send_uncertain"] is True
-    assert m_body["conversation"]["capabilities"]["send_text"] is True
+    assert m_body["conversation"]["capabilities"]["send_text"] is False
+    assert m_body["conversation"]["capabilities"]["send_media"] is False
+    assert m_body["conversation"]["capabilities"]["spec_card"] is False
+    assert old_task_id in m_body["conversation"]["send_block_reason"]
     assert m_body["conversation"]["unresolved_send_task"]["task_id"] == old_task_id
     assert m_body["conversation"]["unresolved_send_task"]["status"] == "UNCERTAIN"
     assert m_body["conversation"]["unresolved_send_task"]["has_provider_receipt"] is False
     assert m_body["request_receipt"]["client_request_id"] == "req_first_001"
     assert m_body["request_receipt"]["delivery_status"] == "uncertain"
 
-    # 5. Next different HUMAN send is NOT blocked by old UNCERTAIN; creates a fresh task while old stays UNCERTAIN
-    r2_ok_early = desk_client.post(
+    # 5. Next different HUMAN send is blocked with 409 naming old_task_id while old stays UNCERTAIN
+    r2_blocked = desk_client.post(
         f"/api/desk/v1/threads/{conv.id}/send",
         headers=_auth_headers(),
         json={"text": "Anh ghé shop xem máy nhé", "sender_name": "Lan", "client_request_id": "req_second_002"},
     )
-    assert r2_ok_early.status_code == 200
-    second_task_id = r2_ok_early.json()["created_task_id"]
-    assert second_task_id != old_task_id
+    assert r2_blocked.status_code == 409
+    assert old_task_id in r2_blocked.json()["detail"]
     db_session.expire_all()
     assert db_session.get(Task, old_task_id).status == TaskStatus.UNCERTAIN.value
 
@@ -316,14 +318,17 @@ def test_timeout_produces_uncertain_with_metadata_then_exact_webhook_echo_resolv
     audit = db_session.query(AuditLog).filter_by(action="RECONCILE_UNCERTAIN_FANPAGE", task_id=old_task_id).one()
     assert audit.result == TaskStatus.SUCCEEDED.value
 
-    # 7. Now exact request_receipt reports sent and replaying req_second_002 returns the created task
+    # 7. Now exact request_receipt reports sent and next HUMAN send succeeds (1 new provider call, old NEVER resent)
     m_after = desk_client.get(
         f"/api/desk/v1/threads/{conv.id}/messages",
         headers=_auth_headers(),
         params={"client_request_id": "req_first_001"},
     ).json()
+    assert m_after["conversation"]["has_unresolved_send"] is False
     assert m_after["conversation"]["previous_send_uncertain"] is False
+    assert m_after["conversation"]["unresolved_send_task"] is None
     assert m_after["conversation"]["capabilities"]["send_text"] is True
+    assert m_after["conversation"]["send_block_reason"] == ""
     assert m_after["request_receipt"]["delivery_status"] == "sent"
 
     def _ok_handler(req: httpx.Request) -> httpx.Response:
@@ -339,7 +344,6 @@ def test_timeout_produces_uncertain_with_metadata_then_exact_webhook_echo_resolv
     )
     assert r2_ok.status_code == 200
     new_task_id = r2_ok.json()["created_task_id"]
-    assert new_task_id == second_task_id
     assert new_task_id != old_task_id
 
     tick2 = orch.run_account_tick(db_session, account_id=acc.id, only_task_id=new_task_id)
@@ -604,13 +608,13 @@ def test_unsafe_or_mismatched_evidence_stays_fail_closed_409(
     db_session.expire_all()
     assert db_session.get(Task, task.id).status == TaskStatus.UNCERTAIN.value
 
-    r_send = desk_client.post(
+    r_blocked = desk_client.post(
         f"/api/desk/v1/threads/{conv.id}/send",
         headers=_auth_headers(),
         json={"text": "Thử gửi tin mới", "sender_name": "Sale", "client_request_id": f"req_blk_{case[:18]}"},
     )
-    assert r_send.status_code == 200
-    assert r_send.json()["created_task_id"] != task.id
+    assert r_blocked.status_code == 409
+    assert task.id in r_blocked.json()["detail"]
     db_session.expire_all()
     assert db_session.get(Task, task.id).status == TaskStatus.UNCERTAIN.value
 
@@ -640,13 +644,13 @@ def test_cross_account_and_multiple_uncertain_tasks_remain_blocked(
     assert db_session.get(Task, t1.id).status == TaskStatus.SUCCEEDED.value
     assert db_session.get(Task, t2.id).status == TaskStatus.UNCERTAIN.value
 
-    r_send = desk_client.post(
+    r_blocked = desk_client.post(
         f"/api/desk/v1/threads/{conv1.id}/send",
         headers=_auth_headers(),
         json={"text": "Tin mới", "sender_name": "Sale", "client_request_id": "req_multi_next"},
     )
-    assert r_send.status_code == 200
-    assert r_send.json()["created_task_id"] not in (t1.id, t2.id)
+    assert r_blocked.status_code == 409
+    assert t2.id in r_blocked.json()["detail"]
     db_session.expire_all()
     assert db_session.get(Task, t2.id).status == TaskStatus.UNCERTAIN.value
 

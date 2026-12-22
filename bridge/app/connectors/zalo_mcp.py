@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from sqlalchemy import and_, case, func, literal, not_
 from sqlalchemy.orm import Session
 
 from app.brain.customer_profiles import refresh_customer_profile
@@ -1705,6 +1706,217 @@ def _parse_zalo_item_timestamp(item: dict[str, Any]):
     return None
 
 
+_ZALO_NUMERIC_MSG_ID_RE = re.compile(r"[1-9][0-9]{0,127}")
+_ZALO_UIN_RE = re.compile(r"[1-9][0-9]{0,23}")
+
+
+def _first_present(item: dict[str, Any], *keys: str) -> Any:
+    """Return the first field value that is neither None nor empty string (preserves 0/False)."""
+    for key in keys:
+        val = item.get(key)
+        if val is not None and val != "":
+            return val
+    return None
+
+
+def _extract_reply_to_id(item: dict[str, Any]) -> str | None:
+    cand = _first_present(item, "replyToId", "reply_to_id", "reply_to")
+    if isinstance(cand, dict):
+        cand = _first_present(cand, "msgId", "msg_id", "id")
+    if isinstance(cand, bool) or not isinstance(cand, (str, int)):
+        return None
+    cleaned = str(cand).strip()
+    return cleaned[:128] if cleaned else None
+
+
+def _is_numeric_msg_id_gt(candidate: str, baseline: str) -> bool:
+    if not (
+        isinstance(candidate, str)
+        and isinstance(baseline, str)
+        and _ZALO_NUMERIC_MSG_ID_RE.fullmatch(candidate)
+        and _ZALO_NUMERIC_MSG_ID_RE.fullmatch(baseline)
+    ):
+        return False
+    return (len(candidate), candidate) > (len(baseline), baseline)
+
+
+def _max_numeric_msg_id(a: str | None, b: str | None) -> str | None:
+    valid_a = a if (isinstance(a, str) and _ZALO_NUMERIC_MSG_ID_RE.fullmatch(a)) else None
+    valid_b = b if (isinstance(b, str) and _ZALO_NUMERIC_MSG_ID_RE.fullmatch(b)) else None
+    if valid_a is None:
+        return valid_b
+    if valid_b is None:
+        return valid_a
+    return valid_a if (len(valid_a), valid_a) >= (len(valid_b), valid_b) else valid_b
+
+
+def _normalize_utc_dt(raw: Any):
+    from datetime import UTC, datetime
+
+    if isinstance(raw, datetime):
+        return raw.replace(tzinfo=UTC) if raw.tzinfo is None else raw.astimezone(UTC)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        except (ValueError, OverflowError):
+            return None
+    return None
+
+
+def _max_utc_dt(a: Any, b: Any):
+    dt_a = _normalize_utc_dt(a)
+    dt_b = _normalize_utc_dt(b)
+    if dt_a is None:
+        return dt_b
+    if dt_b is None:
+        return dt_a
+    return dt_a if dt_a >= dt_b else dt_b
+
+
+def _load_prior_message_watermarks(
+    db: Session,
+    conv_ids: list[str],
+    *,
+    fallback_recent_limit: int = 200,
+) -> tuple[dict[str, str], dict[str, str], dict[str, Any], dict[str, Any]]:
+    """Load max numeric external_msg_id and max created_at per conversation via bounded SQL."""
+    prior_max_any_mid: dict[str, str] = {}
+    prior_max_self_mid: dict[str, str] = {}
+    prior_max_any_ts: dict[str, Any] = {}
+    prior_max_self_ts: dict[str, Any] = {}
+    if not conv_ids:
+        return prior_max_any_mid, prior_max_self_mid, prior_max_any_ts, prior_max_self_ts
+
+    bind = db.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else ""
+    is_self_expr = case((Message.sender_origin != SenderOrigin.CUSTOMER.value, 1), else_=0)
+
+    if dialect_name in ("sqlite", "postgresql"):
+        if dialect_name == "sqlite":
+            is_valid_num = and_(
+                Message.external_msg_id != "",
+                func.length(Message.external_msg_id) <= 128,
+                Message.external_msg_id.op("NOT GLOB")("*[^0-9]*"),
+                not_(Message.external_msg_id.startswith("0")),
+            )
+            padded_num = func.substr(literal("0" * 128).concat(Message.external_msg_id), -128)
+        else:
+            is_valid_num = Message.external_msg_id.op("~")(r"^[1-9][0-9]{0,127}$")
+            padded_num = func.lpad(Message.external_msg_id, 128, "0")
+        max_num_expr = func.max(case((is_valid_num, padded_num), else_=None))
+        for i in range(0, len(conv_ids), 500):
+            chunk = conv_ids[i:i + 500]
+            rows = (
+                db.query(
+                    Message.conversation_id,
+                    is_self_expr.label("is_self"),
+                    max_num_expr.label("max_padded_id"),
+                    func.max(Message.created_at).label("max_ts"),
+                )
+                .filter(Message.conversation_id.in_(chunk))
+                .group_by(Message.conversation_id, is_self_expr)
+                .all()
+            )
+            for m_cid, is_self_flag, max_padded_id, max_ts in rows:
+                unpadded = str(max_padded_id).lstrip("0") if max_padded_id else None
+                best_any = _max_numeric_msg_id(prior_max_any_mid.get(m_cid), unpadded)
+                if best_any is not None:
+                    prior_max_any_mid[m_cid] = best_any
+                best_any_ts = _max_utc_dt(prior_max_any_ts.get(m_cid), max_ts)
+                if best_any_ts is not None:
+                    prior_max_any_ts[m_cid] = best_any_ts
+                if int(is_self_flag or 0) == 1:
+                    best_self = _max_numeric_msg_id(prior_max_self_mid.get(m_cid), unpadded)
+                    if best_self is not None:
+                        prior_max_self_mid[m_cid] = best_self
+                    best_self_ts = _max_utc_dt(prior_max_self_ts.get(m_cid), max_ts)
+                    if best_self_ts is not None:
+                        prior_max_self_ts[m_cid] = best_self_ts
+        return prior_max_any_mid, prior_max_self_mid, prior_max_any_ts, prior_max_self_ts
+
+    # Fallback for other dialects: bounded recent rows per conversation via ix_messages_thread_time.
+    row_limit = max(1, min(500, int(fallback_recent_limit)))
+    for m_cid in conv_ids:
+        recent_rows = (
+            db.query(Message.external_msg_id, Message.sender_origin, Message.created_at)
+            .filter(Message.conversation_id == m_cid)
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(row_limit)
+            .all()
+        )
+        for m_ext_id, m_origin, m_created_at in recent_rows:
+            best_any = _max_numeric_msg_id(prior_max_any_mid.get(m_cid), m_ext_id)
+            if best_any is not None:
+                prior_max_any_mid[m_cid] = best_any
+            best_any_ts = _max_utc_dt(prior_max_any_ts.get(m_cid), m_created_at)
+            if best_any_ts is not None:
+                prior_max_any_ts[m_cid] = best_any_ts
+            if m_origin != SenderOrigin.CUSTOMER.value:
+                best_self = _max_numeric_msg_id(prior_max_self_mid.get(m_cid), m_ext_id)
+                if best_self is not None:
+                    prior_max_self_mid[m_cid] = best_self
+                best_self_ts = _max_utc_dt(prior_max_self_ts.get(m_cid), m_created_at)
+                if best_self_ts is not None:
+                    prior_max_self_ts[m_cid] = best_self_ts
+    return prior_max_any_mid, prior_max_self_mid, prior_max_any_ts, prior_max_self_ts
+
+
+_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
+_VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv")
+_AUDIO_EXTS = (".m4a", ".mp3", ".wav", ".ogg", ".opus", ".aac")
+_FILE_EXTS = (".pdf", ".doc", ".docx", ".xls", ".xlsx", ".zip", ".rar", ".txt", ".csv")
+
+
+def _classify_zalo_attachment_kind(att_probe: str, msg_type_low: str, safe_url: str) -> str:
+    """Classify attachment kind strictly without forcing non-image zdn.vn URLs to IMAGE."""
+    probe = (att_probe or "").lower()
+    mtype = (msg_type_low or "").lower()
+    path_low = safe_url.lower().split("?", 1)[0]
+    if any(k in probe for k in ("audio", "voice")):
+        return "audio"
+    if any(k in probe for k in ("video", "clip")):
+        return "video"
+    if any(k in probe for k in ("file", "doc", "pdf", "spreadsheet", "application/")):
+        return "file"
+    if any(k in probe for k in ("link", "url", "recommended")):
+        return "link"
+    if any(k in probe for k in ("image", "photo", "gif")):
+        return "image"
+    if "audio" in mtype or "voice" in mtype:
+        return "audio"
+    if "video" in mtype:
+        return "video"
+    if "file" in mtype or "doc" in mtype:
+        return "file"
+    if "link" in mtype or "recommended" in mtype or "webcontent" in mtype:
+        return "link"
+    if any(k in mtype for k in ("photo", "image", "gif")):
+        return "image"
+    if path_low.endswith(_AUDIO_EXTS):
+        return "audio"
+    if path_low.endswith(_VIDEO_EXTS):
+        return "video"
+    if path_low.endswith(_FILE_EXTS):
+        return "file"
+    if path_low.endswith(_IMAGE_EXTS):
+        return "image"
+    return "file"
+
+
+def _format_zalo_attachment_tag(kind: str, safe_url: str, name: str = "") -> str:
+    clean_name = (name or "").strip()[:80]
+    if kind == "image":
+        return f"[Ảnh đính kèm: {clean_name or 'Ảnh Zalo'}]({safe_url})"
+    if kind == "audio":
+        return f"[Tin nhắn thoại từ Zalo]({safe_url})"
+    if kind == "video":
+        return f"[Video đính kèm]({safe_url})"
+    if kind == "link":
+        return f"[Liên kết: {clean_name}]({safe_url})" if clean_name else safe_url
+    return f"[Tệp đính kèm]({safe_url})"
+
+
 def _format_zalo_item_content(item: dict[str, Any]) -> tuple[str, str, bool]:
     """
     Ported from Javis OS `zalo_personal_channel.chuan_hoa_tin`:
@@ -1730,19 +1942,29 @@ def _format_zalo_item_content(item: dict[str, Any]) -> tuple[str, str, bool]:
     raw_content = item.get("content")
     raw_caption = ""
     att_lines: list[str] = []
+    seen_att_urls: set[str] = set()
+    msg_type_low = str(item.get("msgType") or item.get("type") or "").lower()
 
     if isinstance(raw_content, dict):
         raw_caption = str(raw_content.get("title") or raw_content.get("description") or raw_content.get("text") or "").strip()
         raw_img = str(raw_content.get("href") or raw_content.get("hd") or raw_content.get("thumb") or raw_content.get("url") or "").strip()
         safe_u = sanitize_safe_https_attachment_url(raw_img)
-        msg_type = str(item.get("msgType") or item.get("type") or "").lower()
-        if "sticker" in msg_type:
+        if "sticker" in msg_type_low:
             att_lines.append("[Sticker từ Zalo]")
         elif safe_u:
-            if "photo" in msg_type or "image" in msg_type or safe_u.lower().split("?", 1)[0].endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")) or "zdn.vn" in safe_u.lower():
-                att_lines.append(f"[Ảnh đính kèm: Ảnh Zalo]({safe_u})")
-            else:
-                att_lines.append(f"[Tệp đính kèm]({safe_u})")
+            kind = _classify_zalo_attachment_kind(
+                str(raw_content.get("type") or ""),
+                msg_type_low,
+                safe_u,
+            )
+            if kind == "file" and "zdn.vn" in safe_u.lower() and not any(
+                k in msg_type_low for k in ("file", "doc", "video", "audio", "voice", "link", "recommended")
+            ) and not any(h in safe_u.lower() for h in ("files.", "video.", "video-", "voice.", "audio.")):
+                kind = "image"
+            tag = _format_zalo_attachment_tag(kind, safe_u, str(raw_content.get("name") or ""))
+            if tag not in att_lines:
+                att_lines.append(tag)
+                seen_att_urls.add(safe_u)
     else:
         raw_caption = str(raw_content if raw_content is not None else (item.get("text") or item.get("message") or "")).strip()
 
@@ -1755,29 +1977,65 @@ def _format_zalo_item_content(item: dict[str, Any]) -> tuple[str, str, bool]:
         att_lines.append(describe_raw_kind(raw_kind))
         raw_caption = ""
 
+    is_explicit_non_image = any(
+        k in msg_type_low for k in ("file", "doc", "video", "audio", "voice", "link", "recommended", "webcontent")
+    )
     for img_key in ("imageUrl", "image_url", "photoUrl", "thumb"):
         u_cand = str(item.get(img_key) or "").strip()
         if u_cand:
             safe_img = sanitize_safe_https_attachment_url(u_cand)
-            if safe_img:
-                tag = f"[Ảnh đính kèm: Ảnh Zalo]({safe_img})"
+            if safe_img and safe_img not in seen_att_urls:
+                kind = _classify_zalo_attachment_kind("", msg_type_low, safe_img)
+                if not is_explicit_non_image and kind == "file":
+                    kind = "image"
+                tag = _format_zalo_attachment_tag(kind, safe_img, "Ảnh Zalo" if kind == "image" else "")
                 if tag not in att_lines:
                     att_lines.append(tag)
+                    seen_att_urls.add(safe_img)
                 break
 
     att_obj = item.get("attachment")
     if isinstance(att_obj, dict):
-        safe_att = sanitize_safe_https_attachment_url(str(att_obj.get("url") or att_obj.get("href") or "").strip())
-        if safe_att:
-            att_name = str(att_obj.get("name") or "Tệp Zalo").strip()[:80]
-            if safe_att.lower().split("?", 1)[0].endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")):
-                tag = f"[Ảnh đính kèm: {att_name}]({safe_att})"
-            else:
-                tag = f"[Tệp đính kèm]({safe_att})"
+        raw_att_url = str(
+            _first_present(att_obj, "url", "href", "file_url", "image_url", "hd", "thumb") or ""
+        ).strip()
+        safe_att = sanitize_safe_https_attachment_url(raw_att_url)
+        if safe_att and safe_att not in seen_att_urls:
+            att_probe = " ".join(str(att_obj.get(k) or "") for k in ("type", "kind", "mime_type", "mimeType"))
+            kind = _classify_zalo_attachment_kind(att_probe, msg_type_low, safe_att)
+            tag = _format_zalo_attachment_tag(kind, safe_att, str(att_obj.get("name") or ""))
             if tag not in att_lines:
                 att_lines.append(tag)
+                seen_att_urls.add(safe_att)
 
-    msg_type_low = str(item.get("msgType") or item.get("type") or "").lower()
+    raw_atts = item.get("attachments")
+    if isinstance(raw_atts, list):
+        for att_item in raw_atts:
+            if not isinstance(att_item, dict):
+                continue
+            raw_att_url = str(
+                _first_present(att_item, "url", "href", "file_url", "image_url", "hd", "thumb") or ""
+            ).strip()
+            safe_att = sanitize_safe_https_attachment_url(raw_att_url)
+            if not safe_att or safe_att in seen_att_urls:
+                continue
+            att_probe = " ".join(str(att_item.get(k) or "") for k in ("type", "kind", "mime_type", "mimeType"))
+            kind = _classify_zalo_attachment_kind(att_probe, msg_type_low, safe_att)
+            tag = _format_zalo_attachment_tag(kind, safe_att, str(att_item.get("name") or ""))
+            if tag not in att_lines:
+                att_lines.append(tag)
+                seen_att_urls.add(safe_att)
+
+    top_url = str(item.get("url") or "").strip()
+    if top_url:
+        safe_top = sanitize_safe_https_attachment_url(top_url)
+        if safe_top and safe_top not in seen_att_urls and safe_top not in raw_caption:
+            kind = _classify_zalo_attachment_kind("", msg_type_low or "link", safe_top)
+            tag = _format_zalo_attachment_tag(kind, safe_top, str(item.get("linkTitle") or ""))
+            if tag not in att_lines:
+                att_lines.append(tag)
+                seen_att_urls.add(safe_top)
+
     if "sticker" in msg_type_low and raw_caption and raw_caption.startswith("[") and raw_caption.endswith("]"):
         raw_caption = ""
         if "[Sticker từ Zalo]" not in att_lines:
@@ -1787,21 +2045,31 @@ def _format_zalo_item_content(item: dict[str, Any]) -> tuple[str, str, bool]:
             att_lines.append("[Sticker từ Zalo]")
         elif "voice" in msg_type_low or "audio" in msg_type_low:
             att_lines.append("[Tin nhắn thoại từ Zalo]")
+        elif "video" in msg_type_low:
+            att_lines.append("[Video từ Zalo]")
+        elif "file" in msg_type_low:
+            att_lines.append("[Tệp đính kèm từ Zalo]")
+        elif "link" in msg_type_low or "recommended" in msg_type_low:
+            att_lines.append("[Liên kết từ Zalo]")
         elif "photo" in msg_type_low or "image" in msg_type_low:
             att_lines.append("[Ảnh đính kèm từ Zalo]")
 
     if raw_caption and any(line.endswith(f"]({raw_caption})") for line in att_lines):
         raw_caption = ""
 
-    # If raw_caption itself is just a bare zdn.vn image URL, convert it into an image attachment tag
-    if raw_caption and not att_lines and raw_caption.startswith("https://"):
+    # If raw_caption itself is just a bare photo URL, convert it into an image attachment tag
+    if raw_caption and not att_lines and raw_caption.startswith("https://") and not is_explicit_non_image:
         safe_bare = sanitize_safe_https_attachment_url(raw_caption)
-        if safe_bare and (
-            safe_bare.lower().split("?", 1)[0].endswith((".jpg", ".jpeg", ".png", ".webp", ".gif"))
-            or "zdn.vn" in safe_bare.lower()
-        ):
-            att_lines.append(f"[Ảnh đính kèm: Ảnh Zalo]({safe_bare})")
-            raw_caption = ""
+        if safe_bare:
+            bare_low = safe_bare.lower()
+            bare_path = bare_low.split("?", 1)[0]
+            if bare_path.endswith(_IMAGE_EXTS) or (
+                "zdn.vn" in bare_low
+                and not bare_path.endswith(_FILE_EXTS + _VIDEO_EXTS + _AUDIO_EXTS)
+                and not any(h in bare_low for h in ("files.", "video.", "video-", "voice.", "audio."))
+            ):
+                att_lines.append(f"[Ảnh đính kèm: Ảnh Zalo]({safe_bare})")
+                raw_caption = ""
 
     parts = ([raw_caption] if raw_caption else []) + att_lines
     return "\n".join(parts).strip(), raw_caption, bool(att_lines)
@@ -1830,7 +2098,13 @@ def sync_zalo_messages_to_inbox(
         can_reply_to_import,
         trigger_ai_for_inbound_conversation,
     )
-    from app.core.models import Task, TaskOrigin, TaskStatus
+    from app.core.models import (
+        ConversationContext,
+        ConversationInboxState,
+        Task,
+        TaskOrigin,
+        TaskStatus,
+    )
 
     conn = db.get(ExternalConnection, connection_id)
     if conn is None or conn.connector_type not in ("zalo_personal", "zalo_ctdozlite"):
@@ -1838,6 +2112,7 @@ def sync_zalo_messages_to_inbox(
     acc_id = conn.account_id or _ensure_zalo_sale_account(db, own_id=conn.external_id or conn.id, label=conn.label).id
 
     native = conn.connector_type == "zalo_ctdozlite"
+    caller_history = bool(history)
     native_uid = conn.external_id
     poll_offset = None
     poll_version_meta: dict[str, Any] | None = None
@@ -1881,11 +2156,30 @@ def sync_zalo_messages_to_inbox(
                 return {"ok": False, "error": "Không đọc được ctdozlite. Kiểm tra ứng dụng và tài khoản đang đăng nhập."}
             return {"ok": False, "connection_id": conn.id, "error": f"Lỗi đọc Zalo Live MCP: {str(exc)[:240]}"}
 
+    unread_watermarks: dict[str, str] = {}
+    if native and raw_messages is None and not caller_history:
+        raw_wm = poll_res.get("unread_watermarks")
+        if isinstance(raw_wm, dict):
+            for wm_tid, wm_mid in raw_wm.items():
+                if (
+                    isinstance(wm_tid, str)
+                    and wm_tid.strip()
+                    and isinstance(wm_mid, str)
+                    and _ZALO_NUMERIC_MSG_ID_RE.fullmatch(wm_mid.strip())
+                ):
+                    unread_watermarks[wm_tid.strip()] = wm_mid.strip()
+
     if native:
         # Serialize concurrent REST and Desk batches only after all provider IO is complete.
         db.refresh(conn, with_for_update=True)
-        if (not conn.enabled or conn.account_id != acc_id or conn.external_id != native_uid
-                or conn.connector_type != "zalo_ctdozlite"):
+        if (
+            not conn.enabled
+            or conn.account_id != acc_id
+            or conn.external_id != native_uid
+            or conn.connector_type != "zalo_ctdozlite"
+            or not isinstance(conn.external_id, str)
+            or not _ZALO_UIN_RE.fullmatch(conn.external_id)
+        ):
             return {"ok": False, "error": "CTDOZLITE_ACCOUNT_CHANGED"}
         if raw_messages is None:
             current = json.loads(conn.meta_json or "{}")
@@ -1912,66 +2206,185 @@ def sync_zalo_messages_to_inbox(
                     meta_changed = True
             if meta_changed:
                 conn.meta_json = json.dumps(updated_meta)
-        # Skip previously imported history in batches before conversation/profile work.
-        ids = [x["msgId"] for x in items]
-        known = {mid for i in range(0, len(ids), 500) for (mid,) in db.query(Message.external_msg_id).filter(
-            Message.account_id == acc_id, Message.channel_type == "ZALO", Message.external_msg_id.in_(ids[i:i+500])
-        )}
-        # Confirm the provider on an existing thread even when all of its IDs were imported by javis-zalo.
-        from app.core.models import ConversationContext
 
-        confirmed = set(db.scalars(
-            db.query(ConversationContext.native_thread_id).join(Conversation).filter(
-                Conversation.account_id == acc_id, ConversationContext.provider == "ctdozlite"
-            ).statement
-        ))
-        items_before = len(items)
-        items = [x for x in items if x["msgId"] not in known or x["threadId"] not in confirmed]
-        deduped = items_before - len(items)
+    valid_items: list[tuple[dict[str, Any], str, str]] = []
+    for raw_item in items:
+        if not isinstance(raw_item, dict):
+            continue
+        raw_tid = _first_present(raw_item, "threadId", "thread_id")
+        raw_mid = _first_present(raw_item, "msgId", "msg_id", "id")
+        tid_s = str(raw_tid).strip() if raw_tid is not None and not isinstance(raw_tid, bool) else ""
+        mid_s = str(raw_mid).strip() if raw_mid is not None and not isinstance(raw_mid, bool) else ""
+        if not tid_s or not mid_s:
+            continue
+        valid_items.append((raw_item, tid_s, mid_s))
+
+    unique_mids = list(dict.fromkeys(mid_s for _, _, mid_s in valid_items))
+    known_ids: set[str] = set()
+    prior_max_any_mid_by_conv: dict[str, str] = {}
+    prior_max_self_mid_by_conv: dict[str, str] = {}
+    prior_max_any_ts_by_conv: dict[str, Any] = {}
+    prior_max_self_ts_by_conv: dict[str, Any] = {}
+    for i in range(0, len(unique_mids), 500):
+        for m_ext_id, m_cid, m_origin in db.query(
+            Message.external_msg_id, Message.conversation_id, Message.sender_origin
+        ).filter(
+            Message.account_id == acc_id,
+            Message.channel_type == ChannelType.ZALO.value,
+            Message.external_msg_id.in_(unique_mids[i:i + 500]),
+        ):
+            known_ids.add(m_ext_id)
+            if unread_watermarks and m_cid:
+                best_any = _max_numeric_msg_id(prior_max_any_mid_by_conv.get(m_cid), m_ext_id)
+                if best_any is not None:
+                    prior_max_any_mid_by_conv[m_cid] = best_any
+                if m_origin != SenderOrigin.CUSTOMER.value:
+                    best_self = _max_numeric_msg_id(prior_max_self_mid_by_conv.get(m_cid), m_ext_id)
+                    if best_self is not None:
+                        prior_max_self_mid_by_conv[m_cid] = best_self
+
+    batch_max_self_mid_by_tid: dict[str, str] = {}
+    if unread_watermarks:
+        for item, tid_s, mid_s in valid_items:
+            if bool(_first_present(item, "isSelf", "is_self", "is_outgoing")):
+                best = _max_numeric_msg_id(batch_max_self_mid_by_tid.get(tid_s), mid_s)
+                if best is not None:
+                    batch_max_self_mid_by_tid[tid_s] = best
+
+    confirmed_tids: set[str] = set()
+    deduped = 0
+    work_items: list[tuple[dict[str, Any], str, str]] = []
+    if native:
+        # Confirm the provider on an existing thread even when all of its IDs were imported by javis-zalo.
+        confirmed_tids = set(
+            db.scalars(
+                db.query(ConversationContext.native_thread_id)
+                .join(Conversation)
+                .filter(
+                    Conversation.account_id == acc_id,
+                    ConversationContext.provider == "ctdozlite",
+                )
+                .statement
+            )
+        )
+        for entry in valid_items:
+            _, tid_s, mid_s = entry
+            if mid_s in known_ids and tid_s in confirmed_tids:
+                deduped += 1
+            else:
+                work_items.append(entry)
     else:
-        deduped = 0
+        work_items = valid_items
+
+    conv_by_ext_thread: dict[str, Conversation] = {}
+    ctx_by_conv_id: dict[str, ConversationContext] = {}
+    prior_inbox_snapshot_by_conv: dict[str, tuple[bool, int]] = {}
+    acc_obj: Account | None = None
+
+    if work_items:
+        acc_obj = db.get(Account, acc_id)
+        ext_threads = list(dict.fromkeys(f"zalo:{conn.id}:{tid_s}" for _, tid_s, _ in work_items))
+        for i in range(0, len(ext_threads), 500):
+            for c_row in (
+                db.query(Conversation)
+                .filter(
+                    Conversation.channel_type == ChannelType.ZALO.value,
+                    Conversation.account_id == acc_id,
+                    Conversation.external_thread_id.in_(ext_threads[i:i + 500]),
+                )
+                .all()
+            ):
+                conv_by_ext_thread[c_row.external_thread_id] = c_row
+
+        conv_ids = [c_row.id for c_row in conv_by_ext_thread.values()]
+        for i in range(0, len(conv_ids), 500):
+            for ctx_row in (
+                db.query(ConversationContext)
+                .filter(ConversationContext.conversation_id.in_(conv_ids[i:i + 500]))
+                .all()
+            ):
+                ctx_by_conv_id[ctx_row.conversation_id] = ctx_row
+
+        if unread_watermarks:
+            wm_conv_ids = [
+                c_row.id
+                for ext, c_row in conv_by_ext_thread.items()
+                if ext.split(":", 2)[2] in unread_watermarks
+            ]
+            for i in range(0, len(wm_conv_ids), 500):
+                chunk = wm_conv_ids[i:i + 500]
+                for st_row in (
+                    db.query(ConversationInboxState)
+                    .filter(ConversationInboxState.conversation_id.in_(chunk))
+                    .all()
+                ):
+                    prior_inbox_snapshot_by_conv[st_row.conversation_id] = (
+                        bool(st_row.is_unread),
+                        int(st_row.unread_count or 0),
+                    )
+            agg_any_mid, agg_self_mid, agg_any_ts, agg_self_ts = _load_prior_message_watermarks(db, wm_conv_ids)
+            for m_cid, agg_id in agg_any_mid.items():
+                best_any = _max_numeric_msg_id(prior_max_any_mid_by_conv.get(m_cid), agg_id)
+                if best_any is not None:
+                    prior_max_any_mid_by_conv[m_cid] = best_any
+            for m_cid, agg_sid in agg_self_mid.items():
+                best_self = _max_numeric_msg_id(prior_max_self_mid_by_conv.get(m_cid), agg_sid)
+                if best_self is not None:
+                    prior_max_self_mid_by_conv[m_cid] = best_self
+            prior_max_any_ts_by_conv.update(agg_any_ts)
+            prior_max_self_ts_by_conv.update(agg_self_ts)
+
+    rest_unread_candidate_by_conv: dict[str, str] = {}
+
     imported = 0
     touched_convs: set[str] = set()
     from datetime import datetime
 
     latest_customer_text_by_conv: dict[str, tuple[str, datetime | None]] = {}
-    for item in items:
-        tid = str(item.get("threadId") or item.get("thread_id") or "").strip()
-        mid = str(item.get("msgId") or item.get("msg_id") or item.get("id") or "").strip()
-        text, raw_caption, has_attachments = _format_zalo_item_content(item)
-        if not tid or not mid or not text:
+    placeholder_prefixes = ("Khach Zalo ", "Khách Zalo ", "Nhom Zalo ")
+    upgrade_prefixes = ("Khach Zalo ", "Khách Zalo ", "Kh?ch Zalo ", "Nhom Zalo ")
+    expected_provider = "ctdozlite" if native else "zalo"
+
+    for item, tid, mid in work_items:
+        is_self = bool(_first_present(item, "isSelf", "is_self", "is_outgoing"))
+        if native and mid in known_ids and tid in confirmed_tids:
+            deduped += 1
             continue
-        thread_kind = normalize_thread_kind(
-            item.get("threadType") or item.get("thread_type") or item.get("chatType") or item.get("chat_type")
-        ) or "PERSON"
+        text, raw_caption, has_attachments = _format_zalo_item_content(item)
+        if not text:
+            continue
+
+        ext_thread = f"zalo:{conn.id}:{tid}"
+        conv = conv_by_ext_thread.get(ext_thread)
+        existing_ctx = ctx_by_conv_id.get(conv.id) if conv is not None else None
+
+        raw_thread_type = _first_present(item, "threadType", "thread_type", "chatType", "chat_type")
+        explicit_kind = normalize_thread_kind(raw_thread_type)
+        if explicit_kind is not None:
+            thread_kind = explicit_kind
+        elif existing_ctx is not None and existing_ctx.peer_kind in ("PERSON", "GROUP"):
+            thread_kind = existing_ctx.peer_kind
+        else:
+            thread_kind = "PERSON"
         is_group = thread_kind == "GROUP"
-        is_self = bool(item.get("isSelf") or item.get("is_self"))
+        peer_kind = "GROUP" if is_group else "PERSON"
+        thread_type_str = str(raw_thread_type) if raw_thread_type is not None else ("1" if is_group else "0")
+
         sent_at = _parse_zalo_item_timestamp(item)
         msg_ts = sent_at or utcnow()
         thread_name = str(item.get("threadName") or item.get("thread_name") or "").strip()
         sender_name = str(item.get("senderName") or item.get("sender_name") or item.get("dName") or "").strip()
         if is_group:
             display_name = thread_name or f"Nhom Zalo {tid[-6:]}"
-            sender_name = sender_name or str(item.get("fromName") or "").strip() or "Thanh vien nhom"
+            sender_name = sender_name or str(item.get("fromName") or "").strip() or ("" if is_self else "Thanh vien nhom")
         elif is_self:
             # Own message sender is Sale. Conversation identity remains customer thread.
             display_name = thread_name or f"Khach Zalo {tid[-6:]}"
-            sender_name = sender_name or display_name
         else:
             display_name = sender_name or thread_name or f"Khach Zalo {tid[-6:]}"
+        is_placeholder_display = display_name.startswith(placeholder_prefixes)
 
-        ext_thread = f"zalo:{conn.id}:{tid}"
-        conv = (
-            db.query(Conversation)
-            .filter(
-                Conversation.channel_type == ChannelType.ZALO.value,
-                Conversation.account_id == acc_id,
-                Conversation.external_thread_id == ext_thread,
-            )
-            .first()
-        )
         if conv is None:
-            acc_obj = db.get(Account, acc_id)
             init_ho = HandoffState.HUMAN_ACTIVE.value
             if not native and not is_self and acc_obj is not None:
                 if acc_obj.messenger_mode == MessengerMode.AI_AUTO.value:
@@ -1993,31 +2406,53 @@ def sync_zalo_messages_to_inbox(
             )
             db.add(conv)
             db.flush()
-        elif display_name and (not conv.customer_name or conv.customer_name.startswith(("Kh?ch Zalo ", "Nhom Zalo "))):
+            conv_by_ext_thread[ext_thread] = conv
+        elif display_name and not is_placeholder_display and (
+            not conv.customer_name
+            or conv.customer_name == tid
+            or conv.customer_name.startswith(upgrade_prefixes)
+        ):
             conv.customer_name = display_name[:200]
 
-        upsert_conversation_context(
-            db,
-            conversation_id=conv.id,
-            peer_kind="GROUP" if is_group else "PERSON",
-            thread_type=str(item.get("threadType") or item.get("thread_type") or (1 if is_group else 0)),
-            native_thread_id=tid,
-            display_name=display_name,
-            provider="ctdozlite" if native else "zalo",
-            evidence={"threadType": item.get("threadType") or item.get("thread_type"), "threadName": thread_name},
-        )
-
-        exists = (
-            db.query(Message)
-            .filter(
-                Message.channel_type == ChannelType.ZALO.value,
-                Message.account_id == acc_id,
-                Message.external_msg_id == mid,
+        needs_ctx_upsert = (
+            existing_ctx is None
+            or existing_ctx.peer_kind != peer_kind
+            or existing_ctx.provider != expected_provider
+            or existing_ctx.native_thread_id != tid
+            or (
+                bool(display_name)
+                and not is_placeholder_display
+                and existing_ctx.display_name != display_name[:256]
             )
-            .first()
+            or (raw_thread_type is not None and existing_ctx.thread_type != thread_type_str[:32])
         )
+        if needs_ctx_upsert:
+            existing_ctx = upsert_conversation_context(
+                db,
+                conversation_id=conv.id,
+                peer_kind=peer_kind,
+                thread_type=thread_type_str,
+                native_thread_id=tid,
+                display_name=display_name,
+                provider=expected_provider,
+                evidence={
+                    "threadType": raw_thread_type if raw_thread_type is not None else thread_type_str,
+                    "threadName": thread_name,
+                },
+            )
+            ctx_by_conv_id[conv.id] = existing_ctx
+            if native:
+                confirmed_tids.add(tid)
+
+        already_known = mid in known_ids
+        if already_known:
+            deduped += 1
+            if is_self:
+                latest_customer_text_by_conv.pop(conv.id, None)
+            continue
+
         matched_own_echo: Message | None = None
-        if exists is None and is_self:
+        if is_self:
             matched_own_echo = find_matching_recent_outbound_message(
                 db,
                 conversation_id=conv.id,
@@ -2027,10 +2462,13 @@ def sync_zalo_messages_to_inbox(
             if matched_own_echo is not None:
                 if str(matched_own_echo.external_msg_id or "").startswith(("m_hum_ui_", "m_desk_", "m_ai_", "zalo_sent_")):
                     matched_own_echo.external_msg_id = mid[:128]
-                exists = matched_own_echo
+                known_ids.add(mid)
+                deduped += 1
+                latest_customer_text_by_conv.pop(conv.id, None)
+                continue
 
         ledger_hit: dict[str, Any] | None = None
-        if not history and is_self and exists is None and matched_own_echo is None:
+        if not history and is_self:
             # Javis OS #1775: echo of something CitiLap itself sent (AI reply, AI Director tool, follow-up,
             # Closing-Suite greeting) that arrived before/without a local Message row, or came back cut/tagged.
             from app.connectors import zalo_sent_ledger
@@ -2044,7 +2482,7 @@ def sync_zalo_messages_to_inbox(
             )
 
         # Only an AI-origin ledger echo skips the takeover; a HUMAN-origin send keeps the conservative behaviour.
-        if not history and is_self and exists is None and matched_own_echo is None and (ledger_hit is None or ledger_hit.get("origin") != "AI"):
+        if not history and is_self and (ledger_hit is None or ledger_hit.get("origin") != "AI"):
             from app.autosale.smart_delay import cancel_inbound_message_batch
 
             cancel_inbound_message_batch(db, conversation_id=conv.id)
@@ -2071,67 +2509,96 @@ def sync_zalo_messages_to_inbox(
             mark_conversation_read(db, conv.id, commit=False)
             latest_customer_text_by_conv.pop(conv.id, None)
 
-        if exists is None:
-            if ledger_hit is not None:
-                own_origin = (
-                    SenderOrigin.AI.value if ledger_hit.get("origin") == "AI" else SenderOrigin.HUMAN_CHATWOOT.value
-                )
-            else:
-                own_origin = SenderOrigin.HUMAN_CHATWOOT.value
-            stored_message = Message(
-                id=f"msg_zalo_{uuid.uuid4().hex[:10]}",
-                conversation_id=conv.id,
-                channel_type=ChannelType.ZALO.value,
-                account_id=acc_id,
-                external_msg_id=mid,
-                sender_origin=own_origin if is_self else SenderOrigin.CUSTOMER.value,
-                source_id="zalo_ledger_echo" if ledger_hit is not None else None,
-                content_text=text,
-                created_at=msg_ts,
+        if ledger_hit is not None:
+            own_origin = (
+                SenderOrigin.AI.value if ledger_hit.get("origin") == "AI" else SenderOrigin.HUMAN_CHATWOOT.value
             )
-            db.add(stored_message)
-            classification = classify_message_content(item, text)
-            classification.update({
-                "caption_text": raw_caption, "is_historical": history,
-                "source_provider": conn.connector_type, "connection_id": conn.id,
-            })
-            reply = item.get("replyToId") or item.get("reply_to_id")
-            if isinstance(reply, (str, int)) and reply:
-                classification["reply_to_id"] = str(reply)[:128]
-            upsert_message_content(
-                db,
-                message_id=stored_message.id,
-                classification=classification,
-                sender_id=str(item.get("senderId") or item.get("sender_id") or ""),
-                sender_name=sender_name,
-            )
-            conv.context_version = (conv.context_version or 1) + 1
-            db.flush()
-            imported += 1
-            touched_convs.add(conv.id)
-            if not is_self and not history:
-                from app.autosale.closing_suite import capture_customer_phones_from_text
-
-                mark_conversation_unread(db, conv.id, increment=True, commit=False)
-                if has_attachments:
-                    latest_customer_text_by_conv.pop(conv.id, None)
-                elif raw_caption:
-                    latest_customer_text_by_conv[conv.id] = (raw_caption, sent_at)
-                if raw_caption:
-                    capture_customer_phones_from_text(
-                        db,
-                        text=raw_caption,
-                        conversation_id=conv.id,
-                        channel_type=ChannelType.ZALO.value,
-                        customer_name=conv.customer_name or "",
-                        source_label=f"Zalo {conn.label}",
-                        account_id=acc_id,
-                        commit=False,
-                    )
         else:
-            deduped += 1
-            if is_self:
+            own_origin = SenderOrigin.HUMAN_CHATWOOT.value
+        stored_message = Message(
+            id=f"msg_zalo_{uuid.uuid4().hex[:10]}",
+            conversation_id=conv.id,
+            channel_type=ChannelType.ZALO.value,
+            account_id=acc_id,
+            external_msg_id=mid,
+            sender_origin=own_origin if is_self else SenderOrigin.CUSTOMER.value,
+            source_id="zalo_ledger_echo" if ledger_hit is not None else None,
+            content_text=text,
+            created_at=msg_ts,
+        )
+        db.add(stored_message)
+        known_ids.add(mid)
+        classification = classify_message_content(item, text)
+        classification.update({
+            "caption_text": raw_caption, "is_historical": history,
+            "source_provider": conn.connector_type, "connection_id": conn.id,
+        })
+        reply_to_id = _extract_reply_to_id(item)
+        if reply_to_id:
+            classification["reply_to_id"] = reply_to_id
+        thumb_url = item.get("thumbnailUrl")
+        if isinstance(thumb_url, str) and thumb_url.strip():
+            classification["thumbnail_url"] = thumb_url.strip()[:1024]
+        upsert_message_content(
+            db,
+            message_id=stored_message.id,
+            classification=classification,
+            sender_id=str(item.get("senderId") or item.get("sender_id") or ""),
+            sender_name=sender_name,
+        )
+        conv.context_version = (conv.context_version or 1) + 1
+        db.flush()
+        imported += 1
+        touched_convs.add(conv.id)
+        if not is_self and not history:
+            from app.autosale.closing_suite import capture_customer_phones_from_text
+
+            mark_conversation_unread(db, conv.id, increment=True, commit=False)
+            if has_attachments:
                 latest_customer_text_by_conv.pop(conv.id, None)
+            elif raw_caption:
+                latest_customer_text_by_conv[conv.id] = (raw_caption, sent_at)
+            if raw_caption:
+                capture_customer_phones_from_text(
+                    db,
+                    text=raw_caption,
+                    conversation_id=conv.id,
+                    channel_type=ChannelType.ZALO.value,
+                    customer_name=conv.customer_name or "",
+                    source_label=f"Zalo {conn.label}",
+                    account_id=acc_id,
+                    commit=False,
+                )
+        elif not is_self and history and native and raw_messages is None and not caller_history:
+            watermark = unread_watermarks.get(tid)
+            batch_self = batch_max_self_mid_by_tid.get(tid)
+            prior_self = prior_max_self_mid_by_conv.get(conv.id)
+            prior_snapshot = prior_inbox_snapshot_by_conv.get(conv.id)
+            prior_any = prior_max_any_mid_by_conv.get(conv.id)
+            prior_any_ts = prior_max_any_ts_by_conv.get(conv.id)
+            prior_was_read = prior_snapshot is not None and prior_snapshot[0] is False
+            newer_than_prior_any = (
+                (prior_any is None or _is_numeric_msg_id_gt(mid, prior_any))
+                and (
+                    not prior_was_read
+                    or prior_any is not None
+                    or prior_any_ts is None
+                    or (sent_at is not None and sent_at > prior_any_ts)
+                )
+            )
+            if (
+                watermark is not None
+                and _is_numeric_msg_id_gt(mid, watermark)
+                and (batch_self is None or _is_numeric_msg_id_gt(mid, batch_self))
+                and (prior_self is None or _is_numeric_msg_id_gt(mid, prior_self))
+                and newer_than_prior_any
+            ):
+                best_cand = _max_numeric_msg_id(rest_unread_candidate_by_conv.get(conv.id), mid)
+                if best_cand is not None:
+                    rest_unread_candidate_by_conv[conv.id] = best_cand
+
+    for unread_conv_id in rest_unread_candidate_by_conv:
+        mark_conversation_unread(db, unread_conv_id, increment=True, commit=False)
 
     for conv_id in touched_convs:
         refresh_customer_profile(db, conversation_id=conv_id, on_sync=True)

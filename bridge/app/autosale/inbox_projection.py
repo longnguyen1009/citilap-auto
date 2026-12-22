@@ -33,7 +33,7 @@ from app.core.models import (
     Message,
 )
 from app.core.sync import InboxType, resolve_conversation_inbox_type
-from app.core.worker import worker_manager
+from app.core.worker import resolve_pancake_outbound_route, worker_manager
 
 
 def channel_short_label(conv: Conversation) -> tuple[str, bool]:
@@ -72,30 +72,27 @@ def build_thread_contract(
         "zalo_oa": ("zalo_oa",),
         "tiktok": ("tiktok_business",),
     }.get(prefix, ())
-    matches = [
-        c
-        for c in connections
-        if c.connector_type in kinds
-        and c.enabled
-        and ref
-        and (c.id == ref or (prefix != "zalo" and c.external_id == ref))
-    ]
-    conn = matches[0] if len(matches) == 1 and matches[0].account_id == conv.account_id else None
-    cross_meta_fallback = False
-    if conn is None and prefix == "pancake" and ref and peer.startswith(f"{ref}_"):
-        psid_candidate = peer[len(ref) + 1 :].strip()
-        if psid_candidate.isdigit():
-            meta_matches = [
-                c
-                for c in connections
-                if c.connector_type == "meta_page"
-                and c.enabled
-                and c.status == "CONNECTED"
-                and c.external_id == ref
-            ]
-            if len(meta_matches) == 1:
-                conn = meta_matches[0]
-                cross_meta_fallback = True
+    if prefix == "pancake":
+        pk_route = resolve_pancake_outbound_route(
+            account_id=conv.account_id,
+            account_channel_type=acc.channel_type if acc else None,
+            conversation_channel_type=conv.channel_type,
+            external_thread_id=conv.external_thread_id,
+            connections=connections,
+        )
+        conn = pk_route.connection
+        same_account_meta_fallback = pk_route.provider == "meta_page"
+    else:
+        matches = [
+            c
+            for c in connections
+            if c.connector_type in kinds
+            and c.enabled
+            and ref
+            and (c.id == ref or (prefix != "zalo" and c.external_id == ref))
+        ]
+        conn = matches[0] if len(matches) == 1 and matches[0].account_id == conv.account_id else None
+        same_account_meta_fallback = False
     native = bool(conn and conn.connector_type == "zalo_ctdozlite")
     native_v2 = bool(native and conn and ctdozlite.supports_v2_api(conn))
     active = bool(
@@ -160,7 +157,7 @@ def build_thread_contract(
             reason = "Kết nối của hội thoại chưa sẵn sàng."
     text = not reason
     media = text and (not native or native_v2) and (
-        prefix in {"meta_msg", "meta", "zalo", "zalo_oa"} or cross_meta_fallback
+        prefix in {"meta_msg", "meta", "zalo", "zalo_oa"} or same_account_meta_fallback
     )
     read_receipt = bool(connected and active and native_v2)
     provider = conn.connector_type if conn else (ctx.provider if ctx and ctx.provider else route)

@@ -36,6 +36,9 @@ async def lifespan(app: FastAPI):
         mark_crashed_sending_tasks_uncertain(session)
         clear_stale_idle_account_locks(session, actor="app_startup")
         seed_initial_demo_data(session)
+        from app.autosale.inbox_pro import ensure_inbox_pro_defaults
+
+        ensure_inbox_pro_defaults(session)
         worker_manager.restore_persisted_state(session)
     worker_manager.start_omnichannel_sync_daemon()
     sync_coordinator.start_background_7d_sync()

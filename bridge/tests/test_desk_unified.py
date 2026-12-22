@@ -101,17 +101,11 @@ def test_read_watermark_handoff_and_channel_capabilities(api_client, admin_heade
         body = send("custom", **data).json()
         assert body["delivery_status"] == delivery and body["created_task_id"] == task.id
         if status == "UNCERTAIN":
-            r_new = send("custom", text="Thử lại", client_request_id="new")
-            assert r_new.status_code == 200
-            new_tid = r_new.json()["created_task_id"]
-            assert new_tid != task.id
-            db_session.expire_all()
-            assert db_session.get(Task, task.id).status == "UNCERTAIN"
-            task = db_session.get(Task, task.id)
+            assert send("custom", text="Thử lại", client_request_id="new").status_code == 409
     assert send("custom", text="Nội dung khác", client_request_id="send_9000").status_code == 409
     assert send("custom", text="test", client_request_id="0/0").status_code == 422
-    assert db_session.query(Task).count() == 2
-    assert db_session.query(Message).filter_by(conversation_id="custom").count() == 3
+    assert db_session.query(Task).count() == 1
+    assert db_session.query(Message).filter_by(conversation_id="custom").count() == 2
 
 
 def test_sse_resync_and_image_upload(api_client, admin_headers, monkeypatch, tmp_path):

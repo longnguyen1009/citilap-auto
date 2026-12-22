@@ -529,3 +529,591 @@ def test_meta_nested_cursor_and_duplicate_pancake_webhook(db_session):
     payload["page_id"] = "101"
     ingest_pancake_webhook_payload(db_session, payload)
     assert db_session.query(Message).filter_by(content_text="same text").count() == 4
+
+
+def test_polling_pending_draft_and_leased_ai_do_not_silence_sale_reply(db_session):
+    from app.core.models import ConversationInboxState
+
+    account, connection = _seed_meta_page_env(db_session, page_id="qa_poll_draft_leased", messenger_mode="AI_AUTO")
+    conv = Conversation(
+        id="conv_poll_draft_leased",
+        account_id=account.id,
+        channel_type="FANPAGE",
+        external_thread_id="meta_msg:qa_poll_draft_leased:qa_customer",
+        handoff_state=HandoffState.AI_DRAFT.value,
+        handoff_version=1,
+        context_version=1,
+        created_at=utcnow(),
+    )
+    db_session.add(conv)
+    db_session.flush()
+    db_session.add(ConversationInboxState(conversation_id=conv.id, ai_draft_text="Nháp AI cũ"))
+    leased = Task(
+        id="tsk_poll_leased_ai",
+        account_id=account.id,
+        conversation_id=conv.id,
+        type=TaskType.MESSENGER_SEND.value,
+        origin=TaskOrigin.AI.value,
+        status=TaskStatus.LEASED.value,
+        idempotency_key="tsk_poll_leased_ai",
+        created_at=utcnow(),
+    )
+    db_session.add(leased)
+    db_session.commit()
+
+    res = _pull(db_session, connection, {
+        "id": "mid_sale_over_leased",
+        "message": "Sale đang nhắn thật",
+        "from": {"id": "qa_poll_draft_leased"},
+        "created_time": utcnow().isoformat(),
+    })
+    assert res["imported_messages"] == 1
+    assert res["partial_read"] is False
+    db_session.refresh(conv)
+    db_session.refresh(leased)
+    ist = db_session.get(ConversationInboxState, conv.id)
+    assert conv.handoff_state == HandoffState.HUMAN_ACTIVE.value
+    assert leased.status == TaskStatus.CANCELLED_STALE.value
+    assert ist is not None and not (ist.ai_draft_text or "")
+
+
+def test_polling_sending_guard_uses_sending_started_at_and_respects_committed_echo(db_session):
+    import json
+    from datetime import timedelta
+
+    from app.core.models import OutboundDispatch
+
+    now = utcnow()
+    # A. Active SENDING (created >120s ago, sending_started_at recent) defers recent unseen self msg,
+    #    still imports older external Sale reply (< sending_started_at - 60s), and never mutates SENDING.
+    acc_a, conn_a = _seed_meta_page_env(db_session, page_id="qa_poll_send_a", messenger_mode="AI_AUTO")
+    conv_a = Conversation(
+        id="conv_poll_send_a",
+        account_id=acc_a.id,
+        channel_type="FANPAGE",
+        external_thread_id="meta_msg:qa_poll_send_a:qa_customer",
+        handoff_state=HandoffState.AI_AUTO.value,
+        handoff_version=1,
+        context_version=1,
+        created_at=now - timedelta(minutes=10),
+    )
+    db_session.add(conv_a)
+    db_session.flush()
+    sending_task = Task(
+        id="tsk_poll_sending_a",
+        account_id=acc_a.id,
+        conversation_id=conv_a.id,
+        type=TaskType.MESSENGER_SEND.value,
+        origin=TaskOrigin.AI.value,
+        status=TaskStatus.SENDING.value,
+        idempotency_key="tsk_poll_sending_a",
+        created_at=now - timedelta(minutes=5),
+        sending_started_at=now - timedelta(seconds=10),
+    )
+    db_session.add(sending_task)
+    db_session.commit()
+
+    res_defer = _pull(db_session, conn_a, {
+        "id": "mid_inflight_recent",
+        "message": "Đang gửi",
+        "from": {"id": "qa_poll_send_a"},
+        "created_time": now.isoformat(),
+    })
+    assert res_defer["partial_read"] is True
+    assert res_defer["imported_messages"] == 0
+    db_session.refresh(conv_a)
+    db_session.refresh(sending_task)
+    assert conv_a.handoff_state == HandoffState.AI_AUTO.value
+    assert sending_task.status == TaskStatus.SENDING.value
+
+    res_older = _pull(db_session, conn_a, {
+        "id": "mid_sale_before_send",
+        "message": "Sale nhắn trước đó",
+        "from": {"id": "qa_poll_send_a"},
+        "created_time": (now - timedelta(minutes=3)).isoformat(),
+    })
+    assert res_older["imported_messages"] == 1
+    db_session.refresh(conv_a)
+    db_session.refresh(sending_task)
+    assert conv_a.handoff_state == HandoffState.HUMAN_ACTIVE.value
+    assert sending_task.status == TaskStatus.SENDING.value
+
+    # B. Once SENDING finishes with a committed receipt, polling suppresses it without takeover.
+    acc_b, conn_b = _seed_meta_page_env(db_session, page_id="qa_poll_send_b", messenger_mode="AI_AUTO")
+    conv_b = Conversation(
+        id="conv_poll_send_b",
+        account_id=acc_b.id,
+        channel_type="FANPAGE",
+        external_thread_id="meta_msg:qa_poll_send_b:qa_customer",
+        handoff_state=HandoffState.AI_AUTO.value,
+        handoff_version=1,
+        context_version=1,
+        created_at=now - timedelta(minutes=5),
+    )
+    db_session.add(conv_b)
+    db_session.flush()
+    local_b = Message(
+        id="msg_local_b",
+        conversation_id=conv_b.id,
+        channel_type="FANPAGE",
+        account_id=acc_b.id,
+        external_msg_id="m_ai_local_b",
+        sender_origin="AI",
+        content_text="AI đã gửi",
+        created_at=now - timedelta(seconds=5),
+    )
+    done_task = Task(
+        id="tsk_poll_done_b",
+        account_id=acc_b.id,
+        conversation_id=conv_b.id,
+        type=TaskType.MESSENGER_SEND.value,
+        origin=TaskOrigin.AI.value,
+        status=TaskStatus.SUCCEEDED.value,
+        idempotency_key="tsk_poll_done_b",
+        payload_json=json.dumps({"local_message_id": local_b.id, "sent_meta_message_ids": ["mid_done_b"]}),
+    )
+    db_session.add_all([local_b, done_task])
+    db_session.flush()
+    db_session.add(OutboundDispatch(
+        dispatch_id="dsp_done_b",
+        task_id=done_task.id,
+        channel_type="FANPAGE",
+        account_id=acc_b.id,
+        source_id="br:dsp_done_b",
+        delivery_status="sent",
+        external_msg_id="meta_out_mid_done_b",
+    ))
+    db_session.commit()
+
+    res_done = _pull(db_session, conn_b, {
+        "id": "mid_done_b",
+        "message": "AI đã gửi",
+        "from": {"id": "qa_poll_send_b"},
+        "created_time": now.isoformat(),
+    })
+    assert res_done["partial_read"] is False
+    assert res_done["imported_messages"] == 0
+    db_session.refresh(conv_b)
+    assert conv_b.handoff_state == HandoffState.AI_AUTO.value
+
+    # C. Stale crashed SENDING (sending_started_at >120s ago) must NOT silence real Sale replies.
+    acc_c, conn_c = _seed_meta_page_env(db_session, page_id="qa_poll_send_c", messenger_mode="AI_AUTO")
+    conv_c = Conversation(
+        id="conv_poll_send_c",
+        account_id=acc_c.id,
+        channel_type="FANPAGE",
+        external_thread_id="meta_msg:qa_poll_send_c:qa_customer",
+        handoff_state=HandoffState.AI_AUTO.value,
+        handoff_version=1,
+        context_version=1,
+        created_at=now - timedelta(minutes=10),
+    )
+    db_session.add(conv_c)
+    db_session.flush()
+    stale_sending = Task(
+        id="tsk_poll_stale_sending_c",
+        account_id=acc_c.id,
+        conversation_id=conv_c.id,
+        type=TaskType.MESSENGER_SEND.value,
+        origin=TaskOrigin.AI.value,
+        status=TaskStatus.SENDING.value,
+        idempotency_key="tsk_poll_stale_sending_c",
+        created_at=now - timedelta(minutes=10),
+        sending_started_at=now - timedelta(seconds=180),
+    )
+    db_session.add(stale_sending)
+    db_session.commit()
+
+    res_stale = _pull(db_session, conn_c, {
+        "id": "mid_sale_after_stale_send",
+        "message": "Sale trả lời thật",
+        "from": {"id": "qa_poll_send_c"},
+        "created_time": now.isoformat(),
+    })
+    assert res_stale["partial_read"] is False
+    assert res_stale["imported_messages"] == 1
+    db_session.refresh(conv_c)
+    db_session.refresh(stale_sending)
+    assert conv_c.handoff_state == HandoffState.HUMAN_ACTIVE.value
+    assert stale_sending.status == TaskStatus.SENDING.value
+
+
+def test_polling_and_webhook_uncertain_retention_and_exact_ai_reconcile(db_session):
+    import json
+
+    from app.connectors.meta_graph import build_meta_task_metadata, ingest_meta_webhook_payload
+    from app.core.models import OutboundDispatch, SenderOrigin
+
+    now = utcnow()
+    # 1. Unmatched external Sale reply (even identical text/time) retains UNCERTAIN and takes over.
+    acc1, conn1 = _seed_meta_page_env(db_session, page_id="qa_unc_keep", messenger_mode="AI_AUTO")
+    conv1 = Conversation(
+        id="conv_unc_keep",
+        account_id=acc1.id,
+        channel_type="FANPAGE",
+        external_thread_id="meta_msg:qa_unc_keep:qa_customer",
+        handoff_state=HandoffState.AI_AUTO.value,
+        handoff_version=1,
+        context_version=1,
+        created_at=now,
+    )
+    db_session.add(conv1)
+    db_session.flush()
+    t_unc1 = Task(
+        id="tsk_unc_keep_1",
+        account_id=acc1.id,
+        conversation_id=conv1.id,
+        type=TaskType.MESSENGER_SEND.value,
+        origin=TaskOrigin.AI.value,
+        status=TaskStatus.UNCERTAIN.value,
+        idempotency_key="tsk_unc_keep_1",
+        payload_json=json.dumps({"text": "Dạ máy sẵn kho"}),
+        created_at=now,
+    )
+    db_session.add(t_unc1)
+    db_session.commit()
+    r1 = _pull(db_session, conn1, {
+        "id": "mid_unmatched_same_text",
+        "message": "Dạ máy sẵn kho",
+        "from": {"id": "qa_unc_keep"},
+        "created_time": now.isoformat(),
+    })
+    assert r1["imported_messages"] == 1
+    db_session.refresh(t_unc1)
+    db_session.refresh(conv1)
+    assert t_unc1.status == TaskStatus.UNCERTAIN.value
+    assert conv1.handoff_state == HandoffState.HUMAN_ACTIVE.value
+
+    # 2. AI UNCERTAIN (no local_message_id) reconciled via exact saved receipt in polling keeps AI_AUTO & AI origin.
+    acc2, conn2 = _seed_meta_page_env(db_session, page_id="qa_unc_ai_poll", messenger_mode="AI_AUTO")
+    conv2 = Conversation(
+        id="conv_unc_ai_poll",
+        account_id=acc2.id,
+        channel_type="FANPAGE",
+        external_thread_id="meta_msg:qa_unc_ai_poll:qa_customer",
+        handoff_state=HandoffState.AI_AUTO.value,
+        handoff_version=1,
+        context_version=1,
+        created_at=now,
+    )
+    db_session.add(conv2)
+    db_session.flush()
+    t_unc2 = Task(
+        id="tsk_unc_ai_poll",
+        account_id=acc2.id,
+        conversation_id=conv2.id,
+        type=TaskType.MESSENGER_SEND.value,
+        origin=TaskOrigin.AI.value,
+        status=TaskStatus.UNCERTAIN.value,
+        idempotency_key="tsk_unc_ai_poll",
+        payload_json=json.dumps({"channel_type": "FANPAGE", "external_thread_id": conv2.external_thread_id, "dispatch_id": "dsp_ai_poll_1"}),
+        created_at=now,
+    )
+    db_session.add(t_unc2)
+    db_session.flush()
+    db_session.add(OutboundDispatch(
+        dispatch_id="dsp_ai_poll_1",
+        task_id=t_unc2.id,
+        channel_type="FANPAGE",
+        account_id=acc2.id,
+        source_id="br:dsp_ai_poll_1",
+        delivery_status="uncertain",
+        external_msg_id="meta_out_mid_ai_rec_poll",
+    ))
+    db_session.commit()
+    r2 = _pull(db_session, conn2, {
+        "id": "mid_ai_rec_poll",
+        "message": "AI tư vấn",
+        "from": {"id": "qa_unc_ai_poll"},
+        "created_time": now.isoformat(),
+    })
+    assert r2["reconciled_uncertain"] == 1
+    assert r2["human_takeovers"] == 0
+    db_session.refresh(t_unc2)
+    db_session.refresh(conv2)
+    msg2 = db_session.query(Message).filter_by(external_msg_id="mid_ai_rec_poll").one()
+    assert t_unc2.status == TaskStatus.SUCCEEDED.value
+    assert conv2.handoff_state == HandoffState.AI_AUTO.value
+    assert msg2.sender_origin == SenderOrigin.AI.value
+
+    # 3. AI UNCERTAIN (no local_message_id) reconciled via exact metadata in webhook keeps AI_AUTO & AI origin.
+    acc3, _conn3 = _seed_meta_page_env(db_session, page_id="qa_unc_ai_wh", messenger_mode="AI_AUTO")
+    conv3 = Conversation(
+        id="conv_unc_ai_wh",
+        account_id=acc3.id,
+        channel_type="FANPAGE",
+        external_thread_id="meta_msg:qa_unc_ai_wh:qa_customer",
+        handoff_state=HandoffState.AI_AUTO.value,
+        handoff_version=1,
+        context_version=1,
+        created_at=now,
+    )
+    db_session.add(conv3)
+    db_session.flush()
+    t_unc3 = Task(
+        id="tsk_unc_ai_wh",
+        account_id=acc3.id,
+        conversation_id=conv3.id,
+        type=TaskType.MESSENGER_SEND.value,
+        origin=TaskOrigin.AI.value,
+        status=TaskStatus.UNCERTAIN.value,
+        idempotency_key="tsk_unc_ai_wh",
+        payload_json=json.dumps({"channel_type": "FANPAGE", "external_thread_id": conv3.external_thread_id, "dispatch_id": "dsp_ai_wh_1"}),
+        created_at=now,
+    )
+    db_session.add(t_unc3)
+    db_session.flush()
+    disp3 = OutboundDispatch(
+        dispatch_id="dsp_ai_wh_1",
+        task_id=t_unc3.id,
+        channel_type="FANPAGE",
+        account_id=acc3.id,
+        source_id="br:dsp_ai_wh_1",
+        delivery_status="uncertain",
+    )
+    db_session.add(disp3)
+    db_session.commit()
+    meta_tok = build_meta_task_metadata(t_unc3.id, disp3.dispatch_id)
+    r3 = ingest_meta_webhook_payload(db_session, {
+        "object": "page",
+        "entry": [{
+            "id": "qa_unc_ai_wh",
+            "messaging": [{
+                "sender": {"id": "qa_unc_ai_wh"},
+                "recipient": {"id": "qa_customer"},
+                "timestamp": int(now.timestamp() * 1000),
+                "message": {"mid": "mid_ai_rec_wh", "text": "AI tư vấn WH", "is_echo": True, "metadata": meta_tok},
+            }],
+        }],
+    })
+    assert r3["reconciled_uncertain"] == 1
+    assert r3["human_takeovers"] == 0
+    db_session.refresh(t_unc3)
+    db_session.refresh(conv3)
+    msg3 = db_session.query(Message).filter_by(external_msg_id="mid_ai_rec_wh").one()
+    assert t_unc3.status == TaskStatus.SUCCEEDED.value
+    assert conv3.handoff_state == HandoffState.AI_AUTO.value
+    assert msg3.sender_origin == SenderOrigin.AI.value
+
+
+def test_webhook_own_sending_echo_suppressed_while_external_echo_with_pending_ai_takes_over(db_session):
+    from app.connectors.meta_graph import build_meta_task_metadata, ingest_meta_webhook_payload
+    from app.core.models import OutboundDispatch
+
+    now = utcnow()
+    # 1. Exact metadata for our SENDING task suppresses duplicate bubble and false takeover.
+    acc1, _conn1 = _seed_meta_page_env(db_session, page_id="qa_wh_own_send", messenger_mode="AI_AUTO")
+    conv1 = Conversation(
+        id="conv_wh_own_send",
+        account_id=acc1.id,
+        channel_type="FANPAGE",
+        external_thread_id="meta_msg:qa_wh_own_send:qa_customer",
+        handoff_state=HandoffState.AI_AUTO.value,
+        handoff_version=1,
+        context_version=1,
+        created_at=now,
+    )
+    db_session.add(conv1)
+    db_session.flush()
+    t_send = Task(
+        id="tsk_wh_sending_1",
+        account_id=acc1.id,
+        conversation_id=conv1.id,
+        type=TaskType.MESSENGER_SEND.value,
+        origin=TaskOrigin.AI.value,
+        status=TaskStatus.SENDING.value,
+        idempotency_key="tsk_wh_sending_1",
+        sending_started_at=now,
+        created_at=now,
+    )
+    db_session.add(t_send)
+    db_session.flush()
+    disp = OutboundDispatch(
+        dispatch_id="dsp_wh_sending_1",
+        task_id=t_send.id,
+        channel_type="FANPAGE",
+        account_id=acc1.id,
+        source_id="br:dsp_wh_sending_1",
+        delivery_status="sending",
+    )
+    db_session.add(disp)
+    db_session.commit()
+    meta_tok = build_meta_task_metadata(t_send.id, disp.dispatch_id)
+    r_own = ingest_meta_webhook_payload(db_session, {
+        "object": "page",
+        "entry": [{
+            "id": "qa_wh_own_send",
+            "messaging": [{
+                "sender": {"id": "qa_wh_own_send"},
+                "recipient": {"id": "qa_customer"},
+                "timestamp": int(now.timestamp() * 1000),
+                "message": {"mid": "mid_wh_own_echo", "text": "Đang gửi AI", "is_echo": True, "metadata": meta_tok},
+            }],
+        }],
+    })
+    assert r_own["ingested_messages"] == 0
+    assert r_own["human_takeovers"] == 0
+    db_session.refresh(conv1)
+    db_session.refresh(t_send)
+    assert conv1.handoff_state == HandoffState.AI_AUTO.value
+    assert t_send.status == TaskStatus.SENDING.value
+
+    # 2. Unmatched webhook echo with PENDING AI task imports, takes over, and cancels PENDING AI task.
+    acc2, _conn2 = _seed_meta_page_env(db_session, page_id="qa_wh_ext_pend", messenger_mode="AI_AUTO")
+    conv2 = Conversation(
+        id="conv_wh_ext_pend",
+        account_id=acc2.id,
+        channel_type="FANPAGE",
+        external_thread_id="meta_msg:qa_wh_ext_pend:qa_customer",
+        handoff_state=HandoffState.AI_AUTO.value,
+        handoff_version=1,
+        context_version=1,
+        created_at=now,
+    )
+    db_session.add(conv2)
+    db_session.flush()
+    t_pend = Task(
+        id="tsk_wh_pending_ai",
+        account_id=acc2.id,
+        conversation_id=conv2.id,
+        type=TaskType.MESSENGER_SEND.value,
+        origin=TaskOrigin.AI.value,
+        status=TaskStatus.PENDING.value,
+        idempotency_key="tsk_wh_pending_ai",
+        created_at=now,
+    )
+    db_session.add(t_pend)
+    db_session.commit()
+    r_ext = ingest_meta_webhook_payload(db_session, {
+        "object": "page",
+        "entry": [{
+            "id": "qa_wh_ext_pend",
+            "messaging": [{
+                "sender": {"id": "qa_wh_ext_pend"},
+                "recipient": {"id": "qa_customer"},
+                "timestamp": int(now.timestamp() * 1000),
+                "message": {"mid": "mid_wh_ext_sale", "text": "Sale rep tay", "is_echo": True},
+            }],
+        }],
+    })
+    assert r_ext["ingested_messages"] == 1
+    assert r_ext["human_takeovers"] == 1
+    db_session.refresh(conv2)
+    db_session.refresh(t_pend)
+    assert conv2.handoff_state == HandoffState.HUMAN_ACTIVE.value
+    assert t_pend.status == TaskStatus.CANCELLED_STALE.value
+
+
+def test_webhook_own_echo_requires_exact_mid_and_dispatch_status(db_session):
+    from app.connectors.meta_graph import build_meta_task_metadata, ingest_meta_webhook_payload
+    from app.core.models import OutboundDispatch
+
+    now = utcnow()
+    # 1. SUCCEEDED task with external_msg_id=meta_out_MID1 MUST NOT suppress distinct echo MID2.
+    acc1, _conn1 = _seed_meta_page_env(db_session, page_id="qa_wh_mid_check", messenger_mode="AI_AUTO")
+    conv1 = Conversation(
+        id="conv_wh_mid_check",
+        account_id=acc1.id,
+        channel_type="FANPAGE",
+        external_thread_id="meta_msg:qa_wh_mid_check:qa_customer",
+        handoff_state=HandoffState.AI_AUTO.value,
+        handoff_version=1,
+        context_version=1,
+        created_at=now,
+    )
+    db_session.add(conv1)
+    db_session.flush()
+    t_done = Task(
+        id="tsk_wh_done_mid1",
+        account_id=acc1.id,
+        conversation_id=conv1.id,
+        type=TaskType.MESSENGER_SEND.value,
+        origin=TaskOrigin.AI.value,
+        status=TaskStatus.SUCCEEDED.value,
+        idempotency_key="tsk_wh_done_mid1",
+        created_at=now,
+    )
+    db_session.add(t_done)
+    db_session.flush()
+    d_done = OutboundDispatch(
+        dispatch_id="dsp_wh_done_mid1",
+        task_id=t_done.id,
+        channel_type="FANPAGE",
+        account_id=acc1.id,
+        source_id="br:dsp_wh_done_mid1",
+        delivery_status="sent",
+        external_msg_id="meta_out_MID1",
+    )
+    db_session.add(d_done)
+    db_session.commit()
+    meta_done = build_meta_task_metadata(t_done.id, d_done.dispatch_id)
+    r_mid2 = ingest_meta_webhook_payload(db_session, {
+        "object": "page",
+        "entry": [{
+            "id": "qa_wh_mid_check",
+            "messaging": [{
+                "sender": {"id": "qa_wh_mid_check"},
+                "recipient": {"id": "qa_customer"},
+                "timestamp": int(now.timestamp() * 1000),
+                "message": {"mid": "MID2", "text": "Tin khác mang metadata cũ", "is_echo": True, "metadata": meta_done},
+            }],
+        }],
+    })
+    assert r_mid2["ingested_messages"] == 1
+    assert r_mid2["human_takeovers"] == 1
+    db_session.refresh(conv1)
+    assert conv1.handoff_state == HandoffState.HUMAN_ACTIVE.value
+
+    # 2. SENDING task with contradictory delivery_status=failed MUST NOT suppress echo.
+    acc2, _conn2 = _seed_meta_page_env(db_session, page_id="qa_wh_disp_fail", messenger_mode="AI_AUTO")
+    conv2 = Conversation(
+        id="conv_wh_disp_fail",
+        account_id=acc2.id,
+        channel_type="FANPAGE",
+        external_thread_id="meta_msg:qa_wh_disp_fail:qa_customer",
+        handoff_state=HandoffState.AI_AUTO.value,
+        handoff_version=1,
+        context_version=1,
+        created_at=now,
+    )
+    db_session.add(conv2)
+    db_session.flush()
+    t_bad = Task(
+        id="tsk_wh_sending_bad",
+        account_id=acc2.id,
+        conversation_id=conv2.id,
+        type=TaskType.MESSENGER_SEND.value,
+        origin=TaskOrigin.AI.value,
+        status=TaskStatus.SENDING.value,
+        idempotency_key="tsk_wh_sending_bad",
+        created_at=now,
+    )
+    db_session.add(t_bad)
+    db_session.flush()
+    d_bad = OutboundDispatch(
+        dispatch_id="dsp_wh_sending_bad",
+        task_id=t_bad.id,
+        channel_type="FANPAGE",
+        account_id=acc2.id,
+        source_id="br:dsp_wh_sending_bad",
+        delivery_status="failed",
+    )
+    db_session.add(d_bad)
+    db_session.commit()
+    meta_bad = build_meta_task_metadata(t_bad.id, d_bad.dispatch_id)
+    r_bad = ingest_meta_webhook_payload(db_session, {
+        "object": "page",
+        "entry": [{
+            "id": "qa_wh_disp_fail",
+            "messaging": [{
+                "sender": {"id": "qa_wh_disp_fail"},
+                "recipient": {"id": "qa_customer"},
+                "timestamp": int(now.timestamp() * 1000),
+                "message": {"mid": "MID_EXT_REAL", "text": "Sale rep tay", "is_echo": True, "metadata": meta_bad},
+            }],
+        }],
+    })
+    assert r_bad["ingested_messages"] == 1
+    assert r_bad["human_takeovers"] == 1
+    db_session.refresh(conv2)
+    assert conv2.handoff_state == HandoffState.HUMAN_ACTIVE.value

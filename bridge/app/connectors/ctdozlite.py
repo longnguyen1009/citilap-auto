@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from datetime import UTC
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -18,6 +20,7 @@ import subprocess
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import httpx
 from sqlalchemy.exc import IntegrityError
@@ -25,9 +28,10 @@ from sqlalchemy.orm import Session
 
 from app.config import REPO_ROOT, settings
 from app.connectors.secrets_store import decrypt_secret, encrypt_secret
-from app.core.engine import is_stop_all_enabled
+from app.core.engine import acquire_account_lock, is_stop_all_enabled, release_account_lock
 from app.core.models import (
     Account,
+    AccountLock,
     AccountStatus,
     ChannelType,
     Conversation,
@@ -48,6 +52,7 @@ MAX_SEND_FILE_BYTES = 100 * 1024 * 1024
 _VERSION_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z._-]+)?$")
 _THREAD_ID_RE = re.compile(r"(?:group_|g)?[1-9][0-9]{0,31}")
 _MSG_ID_RE = re.compile(r"[1-9][0-9]{0,127}")
+_UIN_RE = re.compile(r"[1-9][0-9]{0,23}")
 _SENSITIVE_FILE_SUFFIXES = (
     ".db",
     ".db-wal",
@@ -504,42 +509,54 @@ def _focus_existing_ctdozlite_window(port: int) -> bool:
     return _focus_window_for_pid(target_pid)
 
 
-def _write_local_desk_config(home: Path, bridge_url: str) -> None:
-    """Persist Bridge URL & token for the locally built CitiLap Desk fork only (never upstream v0.1.8)."""
-    clean_url = (bridge_url or "http://127.0.0.1:8080").strip().rstrip("/")
-    admin_tok = settings.admin_api_token.strip()
+_DEFAULT_BRIDGE_URL = "http://127.0.0.1:8080"
+
+
+def _clean_bridge_url(raw_url: str | None, native_token: str = "") -> str:
+    candidate = (raw_url or "").strip().rstrip("/") or _DEFAULT_BRIDGE_URL
+    tokens = (settings.admin_api_token.strip(), native_token)
+    try:
+        parsed = urlsplit(candidate)
+        if (
+            parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.port == 0
+            or parsed.username is not None or "%" in parsed.netloc
+            or any(c in candidate for c in "?#\\")
+            or not candidate.isprintable() or any(c.isspace() for c in candidate)
+            or any(t and (t in candidate or t in unquote(candidate)) for t in tokens)
+        ):
+            raise ValueError
+    except ValueError:
+        raise NativeError("Địa chỉ Bridge không hợp lệ.") from None
+    return candidate
+
+
+def _write_local_desk_config(home: Path, bridge_url: str) -> os.stat_result | None:
+    """Create non-secret defaults once. Existing config belongs to the user."""
+    clean_url = _clean_bridge_url(bridge_url)
     cfg_path = home / "citilap_desk_config.json"
-    existing: dict[str, Any] = {}
-    if cfg_path.is_file():
-        try:
-            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                existing = parsed
-        except (OSError, ValueError):
-            existing = {}
-    payload: dict[str, Any] = {
-        "base_url": clean_url,
-        "api_token": admin_tok or str(existing.get("api_token") or ""),
-        "sender_name": str(existing.get("sender_name") or "Sale CitiLap")[:64],
-    }
+    if home.is_symlink() or home.is_junction() or cfg_path.is_symlink():
+        return None
+
     try:
         home.mkdir(parents=True, exist_ok=True)
-        cfg_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        try:
-            os.chmod(cfg_path, 0o600)
-        except OSError:
-            pass
+        # Set permissions on creation. A later chmod could follow a swapped symlink.
+        fd = os.open(cfg_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            payload = {"base_url": clean_url, "sender_name": "Sale CitiLap"}
+            json.dump(payload, output, ensure_ascii=False, indent=2)
+            output.flush()
+            created = os.fstat(output.fileno())
+        # Windows finalizes the write timestamp when the handle closes.
+        saved = cfg_path.lstat()
+        return saved if os.path.samestat(saved, created) else None
     except OSError:
-        pass
+        return None
 
 
-def start(port: int, *, bridge_url: str = "http://127.0.0.1:8080") -> bool:
+def start(port: int, *, bridge_url: str = _DEFAULT_BRIDGE_URL) -> bool:
     if settings.offline_test_mode or os.name != "nt":
         raise NativeError("Cần chạy trên máy Windows của CitiLap.")
     home = _home(port)
-    _binary_chk, is_local_fork_chk = resolve_desk_binary(home)
-    if is_local_fork_chk:
-        _write_local_desk_config(home, bridge_url)
     if _focus_existing_ctdozlite_window(port):
         return False
     home.mkdir(parents=True, exist_ok=True)
@@ -554,8 +571,6 @@ def start(port: int, *, bridge_url: str = "http://127.0.0.1:8080") -> bool:
                 output.write(response.content)
         if hashlib.sha256(binary.read_bytes()).hexdigest() != SHA256:
             raise NativeError("Sai SHA-256 ctdozlite v0.1.8.")
-    else:
-        _write_local_desk_config(home, bridge_url)
     key = home / "api.key"
     if not key.exists():
         with key.open("x", encoding="ascii") as f:
@@ -566,8 +581,10 @@ def start(port: int, *, bridge_url: str = "http://127.0.0.1:8080") -> bool:
                "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "PROGRAMFILES", "COMSPEC", "HOMEDRIVE", "HOMEPATH"}
     env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
     child_env = dict(env, CTDOZLITE_API_TOKEN=_token(port))
+    created_cfg: os.stat_result | None = None
     if is_local_desk_fork:
-        child_env["CITILAP_BRIDGE_URL"] = bridge_url.rstrip("/")
+        clean_bridge_url = _clean_bridge_url(bridge_url, child_env["CTDOZLITE_API_TOKEN"])
+        child_env["CITILAP_BRIDGE_URL"] = clean_bridge_url
         admin_tok = settings.admin_api_token.strip()
         if admin_tok:
             child_env["CITILAP_BRIDGE_TOKEN"] = admin_tok
@@ -578,12 +595,28 @@ def start(port: int, *, bridge_url: str = "http://127.0.0.1:8080") -> bool:
         ]
         if roots:
             child_env["CTDOZLITE_MCP_FILE_ROOTS"] = os.pathsep.join(str(p) for p in roots)
+        created_cfg = _write_local_desk_config(home, clean_bridge_url)
     _allow_set_foreground_window()
-    subprocess.Popen(
-        [str(binary), "--gui", "--api-port", str(port), "--data-dir", str(home)],
-        cwd=home, env=child_env,
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    try:
+        subprocess.Popen(
+            [str(binary), "--gui", "--api-port", str(port), "--data-dir", str(home)],
+            cwd=home, env=child_env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        if created_cfg is not None:
+            try:
+                cfg_path = home / "citilap_desk_config.json"
+                current = cfg_path.lstat()
+                if (
+                    stat.S_ISREG(current.st_mode) and os.path.samestat(current, created_cfg)
+                    and current.st_size == created_cfg.st_size
+                    and current.st_mtime_ns == created_cfg.st_mtime_ns
+                ):
+                    cfg_path.unlink()
+            except OSError:
+                pass
+        raise
     return True
 
 
@@ -612,11 +645,17 @@ def _json(response: httpx.Response) -> dict[str, Any]:
     return data
 
 
+def _is_valid_uin(raw: Any) -> bool:
+    return isinstance(raw, str) and bool(_UIN_RE.fullmatch(raw))
+
+
 def _identity(client: httpx.Client, expected: str = "") -> dict[str, Any]:
+    if expected and not _is_valid_uin(expected):
+        raise NativeError("Chưa đăng nhập hoặc sai tài khoản ctdozlite.")
     data = _json(client.get("status"))
     uin = data.get("uin")
     if (data.get("app") != "ctdozlite" or data.get("logged_in") is not True
-            or not isinstance(uin, str) or not re.fullmatch(r"[1-9][0-9]{0,23}", uin)
+            or not _is_valid_uin(uin)
             or (expected and uin != expected)):
         raise NativeError("Chưa đăng nhập hoặc sai tài khoản ctdozlite.")
     return data
@@ -833,6 +872,268 @@ def bind(db: Session, port: int, readonly: bool = False) -> str:
     return row.id
 
 
+def _extract_native_message_fields(msg: dict[str, Any]) -> dict[str, Any]:
+    """Extract safe normalized media, attachment, location, quote, type, and text fields from Desk payloads."""
+    from app.connectors.meta_graph import sanitize_safe_https_attachment_url
+
+    raw_json_val = msg.get("raw_json")
+    raw: dict[str, Any] = {}
+    if isinstance(raw_json_val, dict):
+        raw = raw_json_val
+    elif isinstance(raw_json_val, str) and raw_json_val and len(raw_json_val) <= 65536:
+        try:
+            parsed = json.loads(raw_json_val)
+            if isinstance(parsed, dict):
+                raw = parsed
+        except ValueError:
+            raw = {}
+
+    vanished = raw.get("vanished") is True
+
+    reply_to_id: str | None = None
+    for source in (msg, raw):
+        for key in ("replyToId", "reply_to_id", "reply_to"):
+            cand = source.get(key)
+            if isinstance(cand, dict):
+                cand = cand.get("msgId") or cand.get("msg_id") or cand.get("id")
+            if isinstance(cand, bool) or not isinstance(cand, (str, int)):
+                continue
+            cleaned_reply = str(cand).strip()
+            if cleaned_reply:
+                reply_to_id = cleaned_reply[:128]
+                break
+        if reply_to_id is not None:
+            break
+
+    raw_msg_type = str(msg.get("msgType") or msg.get("msg_type") or "").strip()[:64]
+    raw_type_low = raw_msg_type.lower()
+
+    def _safe_url(value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            return ""
+        return sanitize_safe_https_attachment_url(value.strip()) or ""
+
+    photo = ""
+    thumbnail_url = ""
+    text_link_url = ""
+    text_link_title = ""
+    attachments: list[dict[str, Any]] = []
+    seen_att_urls: set[str] = set()
+    location_content: dict[str, Any] | None = None
+
+    link_url = _safe_url(raw.get("link_url"))
+    link_thumb = _safe_url(raw.get("link_thumb"))
+    photo_orig = _safe_url(raw.get("photo_original_url"))
+    link_src_low = str(raw.get("link_src") or "").strip().lower()
+    link_name = str(raw.get("link_title") or raw.get("link_desc") or "").strip()[:160]
+    explicit_image_url = ""
+    for img_cand in (msg.get("imageUrl"), msg.get("image_url"), msg.get("photoUrl")):
+        safe_u = _safe_url(img_cand)
+        if safe_u:
+            explicit_image_url = safe_u
+            break
+
+    is_voice = (
+        "voice" in raw_type_low
+        or "audio" in raw_type_low
+        or "thoại" in link_src_low
+        or "voice" in link_src_low
+    )
+    is_video = (not is_voice) and (
+        "video" in raw_type_low
+        or "video" in link_src_low
+        or (
+            bool(link_url)
+            and any(p in link_url.lower() for p in ("/video/", ".mp4", "video-", ".dlmd.me"))
+        )
+    )
+    is_file = (not is_voice and not is_video) and ("file" in raw_type_low or "doc" in raw_type_low)
+    is_location = "location" in raw_type_low or isinstance(raw.get("location"), dict)
+    is_sticker = "sticker" in raw_type_low or raw.get("stickerId") is not None
+    is_photo_type = (
+        not is_voice
+        and not is_video
+        and not is_file
+        and not is_location
+        and not is_sticker
+        and (
+            any(k in raw_type_low for k in ("photo", "image", "gif"))
+            or "hình ảnh" in link_src_low
+            or bool(photo_orig)
+            or bool(explicit_image_url)
+        )
+    )
+    is_link = (
+        not is_voice
+        and not is_video
+        and not is_file
+        and not is_location
+        and not is_sticker
+        and not is_photo_type
+        and (
+            "recommended" in raw_type_low
+            or "link" in raw_type_low
+            or "webcontent" in raw_type_low
+            or (bool(link_url) and raw_type_low in ("", "webchat", "chat.text"))
+        )
+    )
+
+    if not vanished:
+        if is_photo_type:
+            for cand_url in (explicit_image_url, photo_orig, link_url, link_thumb):
+                if cand_url:
+                    photo = cand_url
+                    seen_att_urls.add(photo)
+                    break
+            if link_thumb and link_thumb != photo:
+                thumbnail_url = link_thumb
+                seen_att_urls.add(thumbnail_url)
+        elif is_voice:
+            media_url = link_url or explicit_image_url
+            if media_url and media_url not in seen_att_urls:
+                att_entry_v: dict[str, Any] = {"type": "audio", "url": media_url}
+                if link_name:
+                    att_entry_v["name"] = link_name[:120]
+                attachments.append(att_entry_v)
+                seen_att_urls.add(media_url)
+        elif is_video:
+            media_url = link_url or explicit_image_url
+            if media_url and media_url not in seen_att_urls:
+                att_entry_vid: dict[str, Any] = {"type": "video", "url": media_url}
+                if link_name:
+                    att_entry_vid["name"] = link_name[:120]
+                attachments.append(att_entry_vid)
+                seen_att_urls.add(media_url)
+            if link_thumb and link_thumb != media_url:
+                thumbnail_url = link_thumb
+                seen_att_urls.add(thumbnail_url)
+        elif is_file:
+            media_url = link_url or explicit_image_url
+            if media_url and media_url not in seen_att_urls:
+                att_entry_f: dict[str, Any] = {"type": "file", "url": media_url}
+                if link_name:
+                    att_entry_f["name"] = link_name[:120]
+                attachments.append(att_entry_f)
+                seen_att_urls.add(media_url)
+            if link_thumb and link_thumb != media_url:
+                thumbnail_url = link_thumb
+                seen_att_urls.add(thumbnail_url)
+        elif is_link:
+            if link_url:
+                text_link_url = link_url
+                text_link_title = link_name
+                seen_att_urls.add(link_url)
+            if link_thumb and link_thumb != link_url:
+                thumbnail_url = link_thumb
+                seen_att_urls.add(thumbnail_url)
+        elif is_location:
+            loc = raw.get("location")
+            if isinstance(loc, dict):
+                lat = loc.get("lat")
+                lon = loc.get("lon") if loc.get("lon") is not None else loc.get("lng")
+                valid_coords = (
+                    not isinstance(lat, bool)
+                    and not isinstance(lon, bool)
+                    and isinstance(lat, (int, float))
+                    and isinstance(lon, (int, float))
+                    and math.isfinite(lat)
+                    and math.isfinite(lon)
+                    and -90.0 <= float(lat) <= 90.0
+                    and -180.0 <= float(lon) <= 180.0
+                    and (float(lat), float(lon)) != (0.0, 0.0)
+                )
+                params: dict[str, Any] = {}
+                if valid_coords:
+                    params["latitude"] = lat
+                    params["longitude"] = lon
+                label = str(loc.get("label") or loc.get("title") or "").strip()[:200]
+                address = str(loc.get("address") or loc.get("description") or "").strip()[:200]
+                map_url = _safe_url(loc.get("map_url"))
+                if valid_coords or "location" in raw_type_low:
+                    location_content = {
+                        "title": label or address,
+                        "description": address if (address and address != label) else map_url,
+                        "params": params,
+                    }
+                loc_thumb = _safe_url(loc.get("thumb_url")) or link_thumb
+                if loc_thumb:
+                    thumbnail_url = loc_thumb
+                    seen_att_urls.add(thumbnail_url)
+
+        raw_att_items: list[Any] = []
+        if isinstance(msg.get("attachments"), list):
+            raw_att_items.extend(msg["attachments"])
+        if isinstance(msg.get("attachment"), dict):
+            raw_att_items.append(msg["attachment"])
+        for att in raw_att_items:
+            if not isinstance(att, dict):
+                continue
+            att_url = ""
+            for uk in ("url", "href", "file_url", "image_url", "hd", "thumb"):
+                att_url = _safe_url(att.get(uk))
+                if att_url:
+                    break
+            if not att_url or att_url in seen_att_urls:
+                continue
+            seen_att_urls.add(att_url)
+            att_entry: dict[str, Any] = {"url": att_url}
+            for mk in ("type", "kind", "mime_type", "mimeType", "name"):
+                mv = att.get(mk)
+                if isinstance(mv, str) and mv.strip():
+                    att_entry[mk] = mv.strip()[:120]
+            attachments.append(att_entry)
+
+    if is_voice and not raw_msg_type:
+        final_msg_type = "chat.voice"
+    elif is_video and not raw_msg_type:
+        final_msg_type = "chat.video.msg"
+    elif is_file and not raw_msg_type:
+        final_msg_type = "chat.file"
+    elif location_content is not None and not raw_msg_type:
+        final_msg_type = "chat.location"
+    elif is_photo_type and (not raw_msg_type or raw_type_low in ("webchat", "chat.text")):
+        final_msg_type = "chat.photo"
+    elif is_link and not raw_msg_type:
+        final_msg_type = "chat.recommended"
+    else:
+        final_msg_type = raw_msg_type or "webchat"
+
+    raw_text = str(msg.get("text") or "")[:16000]
+    if raw_text:
+        final_text = raw_text
+    elif (
+        photo
+        or attachments
+        or location_content is not None
+        or text_link_url
+        or any(
+            k in final_msg_type.lower()
+            for k in ("sticker", "voice", "audio", "photo", "image", "video", "file", "link", "recommended")
+        )
+    ):
+        final_text = ""
+    else:
+        final_text = f"[{raw_msg_type or 'Zalo'}]"
+
+    out: dict[str, Any] = {
+        "msgType": final_msg_type,
+        "imageUrl": photo or None,
+        "replyToId": reply_to_id,
+        "text": final_text,
+    }
+    if attachments:
+        out["attachments"] = attachments
+    if location_content is not None:
+        out["content"] = location_content
+    if text_link_url:
+        out["url"] = text_link_url
+        if text_link_title:
+            out["linkTitle"] = text_link_title
+    if thumbnail_url:
+        out["thumbnailUrl"] = thumbnail_url
+    return out
+
+
 def ensure_thread_conversation(
     db: Session,
     conn: ExternalConnection,
@@ -994,20 +1295,8 @@ def ensure_thread_conversation(
                 is_self_val = raw_msg.get("is_self")
             if is_self_val is None:
                 is_self_val = raw_msg.get("is_outgoing")
-            photo = str(raw_msg.get("imageUrl") or raw_msg.get("image_url") or "").strip()[:2048]
-            raw_json_val = raw_msg.get("raw_json")
-            if not photo and isinstance(raw_json_val, str) and raw_json_val and len(raw_json_val) <= 32768:
-                try:
-                    raw_obj = json.loads(raw_json_val)
-                    if isinstance(raw_obj, dict):
-                        photo = str(raw_obj.get("photo_original_url") or "").strip()[:2048]
-                except ValueError:
-                    pass
-            msg_type = str(
-                raw_msg.get("msgType") or raw_msg.get("msg_type") or ("chat.photo" if photo else "webchat")
-            )[:64]
+            extracted = _extract_native_message_fields(raw_msg)
             item_tname = str(raw_msg.get("threadName") or raw_msg.get("thread_name") or "").strip()[:256]
-            reply_to_val = raw_msg.get("replyToId") or raw_msg.get("reply_to_id")
             norm_item: dict[str, Any] = {
                 "threadId": clean_tid,
                 "threadName": (clean_name or item_tname or conv.customer_name or "")[:256],
@@ -1017,10 +1306,7 @@ def ensure_thread_conversation(
                 "ts": raw_msg.get("ts"),
                 "senderId": str(raw_msg.get("senderId") or raw_msg.get("sender_id") or "")[:128],
                 "senderName": str(raw_msg.get("senderName") or raw_msg.get("sender_name") or "")[:256],
-                "msgType": "chat.photo" if photo else msg_type,
-                "imageUrl": photo or None,
-                "replyToId": str(reply_to_val)[:128] if reply_to_val else None,
-                "text": str(raw_msg.get("text") or "")[:16000],
+                **extracted,
             }
             normalized.append(norm_item)
 
@@ -1042,53 +1328,88 @@ def ensure_thread_conversation(
 
 
 def _port(conn: ExternalConnection) -> int:
-    if not conn.external_id or conn.account_id != f"acc_zalo_{conn.external_id}" or not conn.enabled:
+    if (
+        conn is None
+        or conn.connector_type != "zalo_ctdozlite"
+        or not _is_valid_uin(conn.external_id)
+        or conn.account_id != f"acc_zalo_{conn.external_id}"
+        or not conn.enabled
+    ):
         raise NativeError("Kết nối đã tắt hoặc sai tài khoản.")
-    return int(json.loads(conn.meta_json)["api_port"])
+    raw_port = _safe_meta_dict(conn.meta_json).get("api_port")
+    if isinstance(raw_port, bool) or not isinstance(raw_port, int) or not (17890 <= raw_port <= 17909):
+        raise NativeError("Cổng ctdozlite không hợp lệ.")
+    return raw_port
 
 
 def poll_messages(conn: ExternalConnection, *, history: bool = False) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
+    unread_watermarks: dict[str, str] = {}
     with _client(_port(conn)) as client:
         status = _identity(client, str(conn.external_id))
         ver_meta = _status_version_meta(status)
         cur_meta = _safe_meta_dict(conn.meta_json)
-        if (
-            cur_meta.get("api_version") != ver_meta["api_version"]
-            or cur_meta.get("supports_v2_api") is not ver_meta["supports_v2_api"]
-        ):
-            conn.meta_json = json.dumps({**cur_meta, **ver_meta})
         threads = _json(client.get("threads?limit=500")).get("threads")
         if not isinstance(threads, list) or (not threads and status.get("threads_in_db")):
             raise NativeError("Không đọc được danh sách hội thoại.")
         partial = len(threads) >= 500
+        threads_by_id: dict[str, dict[str, Any]] = {
+            t["id"]: t for t in threads if isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"]
+        }
+        unread_threads: list[dict[str, Any]] = []
+        if not history and ver_meta["supports_v2_api"]:
+            try:
+                unread_data = _json(client.get("unread?limit=50"))
+                raw_unread = unread_data.get("threads")
+                if isinstance(raw_unread, list):
+                    if len(raw_unread) >= 50:
+                        partial = True
+                    for u in raw_unread:
+                        if not isinstance(u, dict):
+                            continue
+                        utid = u.get("thread_id") or u.get("id")
+                        unread_count = u.get("unread_count")
+                        last_read_msg_id = str(u.get("last_read_msg_id") or "").strip()
+                        if (
+                            isinstance(utid, str)
+                            and _THREAD_ID_RE.fullmatch(utid)
+                            and isinstance(unread_count, int)
+                            and not isinstance(unread_count, bool)
+                            and unread_count > 0
+                            and _MSG_ID_RE.fullmatch(last_read_msg_id)
+                        ):
+                            unread_watermarks[utid] = last_read_msg_id
+                        if isinstance(utid, str) and utid in threads_by_id:
+                            unread_threads.append(threads_by_id[utid])
+                        elif isinstance(utid, str) and isinstance(u.get("is_group"), bool):
+                            unread_threads.append({"id": utid, "is_group": u["is_group"], "name": u.get("name") or ""})
+                        else:
+                            partial = True
+                else:
+                    partial = True
+            except (NativeError, httpx.HTTPError, OSError, ValueError):
+                unread_threads = []
+                unread_watermarks.clear()
+                partial = True
         # Always keep the newest 6 threads + any v2 unread threads hot, while rotating older threads by 12 per tick.
+        next_offset: int | None = None
         if not history and len(threads) > 12:
-            latest_meta = _safe_meta_dict(conn.meta_json)
             top_newest = threads[:6]
-            unread_rows: list[dict[str, Any]] = []
-            if ver_meta["supports_v2_api"]:
-                try:
-                    unread_data = _json(client.get("unread?limit=20"))
-                    raw_unread = unread_data.get("threads")
-                    if isinstance(raw_unread, list):
-                        unread_rows = [u for u in raw_unread if isinstance(u, dict)]
-                except (NativeError, httpx.HTTPError, OSError, ValueError):
-                    unread_rows = []
-            offset = int(latest_meta.get("offset", 0)) % len(threads)
+            offset = int(cur_meta.get("offset", 0)) % len(threads)
             rotated = (threads + threads)[offset:offset + 12]
-            conn.meta_json = json.dumps({**latest_meta, "offset": (offset + 12) % len(threads)})
-            seen_ids: set[str] = set()
-            batch = []
-            for cand in (*top_newest, *unread_rows, *rotated):
-                cand_id = cand.get("id") if isinstance(cand, dict) else None
-                if isinstance(cand_id, str) and cand_id in seen_ids:
-                    continue
-                if isinstance(cand_id, str):
-                    seen_ids.add(cand_id)
-                batch.append(cand)
+            next_offset = (offset + 12) % len(threads)
+            candidates = (*top_newest, *unread_threads, *rotated)
         else:
-            batch = threads
+            candidates = (*threads, *unread_threads)
+        seen_ids: set[str] = set()
+        batch: list[Any] = []
+        for cand in candidates:
+            cand_id = cand.get("id") if isinstance(cand, dict) else None
+            if isinstance(cand_id, str) and cand_id in seen_ids:
+                continue
+            if isinstance(cand_id, str):
+                seen_ids.add(cand_id)
+            batch.append(cand)
         limit = 500 if history else 50
         for thread in batch:
             tid = thread.get("id") if isinstance(thread, dict) else None
@@ -1108,20 +1429,29 @@ def poll_messages(conn: ExternalConnection, *, history: bool = False) -> dict[st
                         or not isinstance(msg.get("msg_id"), str) or not 1 <= len(msg["msg_id"]) <= 128):
                     partial = True
                     continue
-                try:
-                    raw = json.loads(msg.get("raw_json") or "{}")
-                except ValueError:
-                    raw = {}
-                photo = raw.get("photo_original_url") if isinstance(raw, dict) else ""
+                extracted = _extract_native_message_fields(msg)
                 items.append({
                     "threadId": tid, "threadName": thread.get("name"), "threadType": int(thread["is_group"]),
                     "msgId": msg["msg_id"], "isSelf": msg["is_outgoing"], "ts": msg.get("ts"),
                     "senderId": msg.get("sender_id"), "senderName": msg.get("sender_name"),
-                    "msgType": "chat.photo" if photo else msg.get("msg_type"), "imageUrl": photo,
-                    "text": msg.get("text") or ("" if photo else f"[{msg.get('msg_type') or 'Zalo'}]"),
+                    **extracted,
                 })
+        # Always validate identity after polling (including empty items) before mutating version metadata or offset.
         _identity(client, str(conn.external_id))
-    return {"ok": True, "messages": items, "partial_read": partial}
+        updated_meta = dict(cur_meta)
+        meta_dirty = False
+        if (
+            cur_meta.get("api_version") != ver_meta["api_version"]
+            or cur_meta.get("supports_v2_api") is not ver_meta["supports_v2_api"]
+        ):
+            updated_meta.update(ver_meta)
+            meta_dirty = True
+        if next_offset is not None and updated_meta.get("offset") != next_offset:
+            updated_meta["offset"] = next_offset
+            meta_dirty = True
+        if meta_dirty:
+            conn.meta_json = json.dumps(updated_meta)
+    return {"ok": True, "messages": items, "partial_read": partial, "unread_watermarks": unread_watermarks}
 
 
 def _ensure_live_ctdozlite_context(
@@ -1359,18 +1689,25 @@ def mark_read(
     *,
     msg_id: str = "",
 ) -> dict[str, Any]:
-    """Best-effort Zalo read receipt via ctdozlite v2 `POST /api/v1/threads/{tid}/read`."""
+    """Best-effort Zalo read receipt via ctdozlite v2 `POST /api/v1/threads/{tid}/read` under `AccountLock`."""
     try:
         if not supports_v2_api(conn):
             return {"ok": False, "error": "CTDOZLITE_V2_REQUIRED"}
-        ctx = _ensure_live_ctdozlite_context(db, conn, conv)
         if (
-            not ctx
-            or ctx.provider != "ctdozlite"
-            or ctx.peer_kind not in ("PERSON", "GROUP")
-            or not _is_valid_native_thread_id(ctx.native_thread_id, is_group=ctx.peer_kind == "GROUP")
+            conv is None
+            or conv.channel_type != ChannelType.ZALO.value
             or conv.account_id != conn.account_id
-            or conv.external_thread_id != f"zalo:{conn.id}:{ctx.native_thread_id}"
+            or not _is_valid_uin(conn.external_id)
+            or conn.account_id != f"acc_zalo_{conn.external_id}"
+            or not (conv.external_thread_id or "").startswith(f"zalo:{conn.id}:")
+        ):
+            return {"ok": False, "error": "CTDOZLITE_INVALID_TARGET"}
+        ctx_pre = db.get(ConversationContext, conv.id, populate_existing=True)
+        if ctx_pre is not None and (
+            ctx_pre.provider != "ctdozlite"
+            or ctx_pre.peer_kind not in ("PERSON", "GROUP")
+            or not _is_valid_native_thread_id(ctx_pre.native_thread_id, is_group=ctx_pre.peer_kind == "GROUP")
+            or conv.external_thread_id != f"zalo:{conn.id}:{ctx_pre.native_thread_id}"
         ):
             return {"ok": False, "error": "CTDOZLITE_INVALID_TARGET"}
         acc_pre = db.get(Account, conv.account_id, populate_existing=True)
@@ -1381,32 +1718,112 @@ def mark_read(
             or is_stop_all_enabled(db)
             or not conn.enabled
             or conn.connector_type != "zalo_ctdozlite"
+            or conn.status != "CONNECTED"
+            or conn.perm_level not in ("safe", "full")
         ):
             return {"ok": False, "error": "CTDOZLITE_READ_BLOCKED"}
         port = _port(conn)
         uid = str(conn.external_id)
+        account_id = str(conv.account_id)
+        conn_id = str(conn.id)
+        conv_id = str(conv.id)
+    except (NativeError, httpx.HTTPError, OSError, ValueError):
+        return {"ok": False, "error": "CTDOZLITE_NOT_READY"}
+
+    lock_owner = f"ctdo_read_{uuid.uuid4().hex}"
+    try:
+        # fence_callback=None fails closed for both busy active locks and unfenced expired locks.
+        lock = acquire_account_lock(db, account_id, lock_owner, ttl_seconds=30)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return {"ok": False, "error": "CTDOZLITE_READ_BLOCKED"}
+    if lock is None:
+        return {"ok": False, "error": "CTDOZLITE_READ_BLOCKED"}
+
+    try:
+        conn_locked = db.get(ExternalConnection, conn_id, populate_existing=True)
+        conv_locked = db.get(Conversation, conv_id, populate_existing=True)
+        if (
+            conn_locked is None
+            or conv_locked is None
+            or conv_locked.channel_type != ChannelType.ZALO.value
+            or conv_locked.account_id != account_id
+            or conn_locked.account_id != account_id
+            or not (conv_locked.external_thread_id or "").startswith(f"zalo:{conn_id}:")
+        ):
+            return {"ok": False, "error": "CTDOZLITE_INVALID_TARGET"}
+        ctx = _ensure_live_ctdozlite_context(db, conn_locked, conv_locked)
+        if (
+            not ctx
+            or ctx.provider != "ctdozlite"
+            or ctx.peer_kind not in ("PERSON", "GROUP")
+            or not _is_valid_native_thread_id(ctx.native_thread_id, is_group=ctx.peer_kind == "GROUP")
+            or conv_locked.account_id != conn_locked.account_id
+            or conv_locked.external_thread_id != f"zalo:{conn_locked.id}:{ctx.native_thread_id}"
+        ):
+            return {"ok": False, "error": "CTDOZLITE_INVALID_TARGET"}
+        tid = ctx.native_thread_id
+        peer_kind = ctx.peer_kind
+        if db.new or db.dirty:
+            db.commit()
+        elif db.in_transaction():
+            db.rollback()
+
         with _client(port) as client:
             status = _identity(client, uid)
             live_ver = parse_version_tuple(status.get("version"))
             if live_ver is None or live_ver < (0, 2, 0):
                 return {"ok": False, "error": "CTDOZLITE_V2_REQUIRED"}
-            db.refresh(conn)
-            acc = db.get(Account, conv.account_id, populate_existing=True)
+
+            fresh_conn = db.get(ExternalConnection, conn_id, populate_existing=True)
+            fresh_conv = db.get(Conversation, conv_id, populate_existing=True)
+            fresh_ctx = db.get(ConversationContext, conv_id, populate_existing=True)
+            fresh_acc = db.get(Account, account_id, populate_existing=True)
+            fresh_lock = db.get(AccountLock, account_id, populate_existing=True)
+            lock_until = fresh_lock.lock_until if fresh_lock is not None else None
+            if lock_until is not None:
+                lock_until = lock_until.replace(tzinfo=UTC) if lock_until.tzinfo is None else lock_until.astimezone(UTC)
+            lock_still_valid = bool(
+                fresh_lock is not None
+                and fresh_lock.lock_owner == lock_owner
+                and fresh_lock.lock_generation == lock.lock_generation
+                and lock_until is not None
+                and lock_until > utcnow()
+            )
             if (
-                port != _port(conn)
-                or uid != conn.external_id
-                or not acc
-                or acc.stop_flag
-                or acc.status != AccountStatus.ACTIVE.value
+                not lock_still_valid
+                or fresh_conn is None
+                or fresh_conv is None
+                or fresh_ctx is None
+                or port != _port(fresh_conn)
+                or uid != fresh_conn.external_id
+                or not _is_valid_uin(fresh_conn.external_id)
+                or fresh_conn.account_id != account_id
+                or fresh_conv.channel_type != ChannelType.ZALO.value
+                or fresh_conv.account_id != account_id
+                or fresh_conv.external_thread_id != f"zalo:{fresh_conn.id}:{tid}"
+                or fresh_ctx.provider != "ctdozlite"
+                or fresh_ctx.peer_kind != peer_kind
+                or fresh_ctx.native_thread_id != tid
+                or not fresh_acc
+                or fresh_acc.stop_flag
+                or fresh_acc.status != AccountStatus.ACTIVE.value
                 or is_stop_all_enabled(db)
-                or not conn.enabled
-                or conn.connector_type != "zalo_ctdozlite"
-                or not supports_v2_api(conn)
+                or not fresh_conn.enabled
+                or fresh_conn.connector_type != "zalo_ctdozlite"
+                or fresh_conn.status != "CONNECTED"
+                or fresh_conn.perm_level not in ("safe", "full")
+                or not supports_v2_api(fresh_conn)
             ):
                 return {"ok": False, "error": "CTDOZLITE_READ_BLOCKED"}
-            tid = ctx.native_thread_id
+            if db.in_transaction():
+                db.rollback()
+
             clean_mid = (msg_id or "").strip()
-            body: dict[str, Any] = {"is_group": ctx.peer_kind == "GROUP"}
+            body: dict[str, Any] = {"is_group": peer_kind == "GROUP"}
             if _MSG_ID_RE.fullmatch(clean_mid):
                 body["msg_id"] = clean_mid
             try:
@@ -1425,15 +1842,31 @@ def mark_read(
                 return {"ok": False, "error": "CTDOZLITE_MARK_READ_FAILED"}
             if not isinstance(data, dict) or data.get("error") or data.get("ok") is not True:
                 return {"ok": False, "error": "CTDOZLITE_MARK_READ_FAILED"}
+            resp_tid = data.get("thread_id")
+            if not isinstance(resp_tid, str) or resp_tid.strip() != tid:
+                return {"ok": False, "error": "CTDOZLITE_MARK_READ_FAILED"}
             return {
                 "ok": True,
-                "thread_id": str(data.get("thread_id") or tid),
+                "thread_id": resp_tid.strip(),
                 "msg_id": str(data.get("msg_id") or clean_mid),
-                "is_group": bool(data.get("is_group", ctx.peer_kind == "GROUP")),
+                "is_group": bool(data.get("is_group", peer_kind == "GROUP")),
                 "seen_receipt_sent": bool(data.get("seen_receipt_sent", True)),
             }
     except (NativeError, httpx.HTTPError, OSError, ValueError):
         return {"ok": False, "error": "CTDOZLITE_NOT_READY"}
+    finally:
+        try:
+            if db.in_transaction():
+                db.rollback()
+            release_account_lock(
+                db,
+                account_id,
+                lock_owner,
+                lock.lock_generation,
+                fence_callback=lambda a, w, g: (a, w, g) == (account_id, lock_owner, lock.lock_generation),
+            )
+        except Exception:
+            pass
 
 
 def list_unread(conn: ExternalConnection, *, limit: int = 50) -> dict[str, Any]:

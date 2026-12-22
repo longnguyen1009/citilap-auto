@@ -258,6 +258,9 @@ def toggle_stop_all_endpoint(
         if enabled
         else "Đã tắt chế độ Tạm dừng — hệ thống được phép chạy theo cấu hình từng tài khoản."
     )
+    from app.core.realtime_bus import publish_inbox_event
+
+    publish_inbox_event(source="stop_all", imported=0)
     return _redirect_with_flash(redirect_to, msg, kind="warn" if enabled else "ok")
 
 
@@ -276,6 +279,9 @@ def toggle_account_stop_endpoint(
         set_account_stop_flag(db, account_id=account_id, stop_flag=stop_flag, actor="admin_ui")
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    from app.core.realtime_bus import publish_inbox_event
+
+    publish_inbox_event(source="account_stop", imported=0)
     msg = f"Đã {'tạm dừng' if stop_flag else 'cho chạy lại'} tài khoản {account_id}."
     return _redirect_with_flash(redirect_to, msg, kind="warn" if stop_flag else "ok")
 
@@ -660,6 +666,9 @@ def run_quarantine_endpoint(
 ):
     verify_admin_form_csrf(request, csrf_token)
     count = post_restore_quarantine(db, enforce_stop_all=True)
+    from app.core.realtime_bus import publish_inbox_event
+
+    publish_inbox_event(source="post_restore_quarantine", imported=0)
     return _redirect_with_flash(
         redirect_to,
         f"Đã bật Tạm dừng khẩn cấp và cách ly {count} tác vụ cũ.",
@@ -901,6 +910,12 @@ def resolve_uncertain_task_endpoint(
             raise HTTPException(422, "Cần mã tin nhắn đã đối chiếu trên kênh gốc.")
         dispatches[0].external_msg_id = receipt
     for dispatch in dispatches:
+        if delivery in ("failed", "cancelled") and (dispatch.external_msg_id or "").strip():
+            db.rollback()
+            raise HTTPException(
+                409,
+                "Tác vụ đã có biên nhận tin nhắn trên kênh gốc — chỉ có thể đối soát là Đã gửi thành công.",
+            )
         if dispatch.delivery_status not in ("queued", "sending", "uncertain", delivery):
             db.rollback()
             raise HTTPException(409, "Kết quả khác với xác nhận đã lưu. Kiểm tra lại trên kênh gốc.")
@@ -916,6 +931,10 @@ def resolve_uncertain_task_endpoint(
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(409, "Không thể lưu biên nhận. Kiểm tra mã trùng trên tài khoản.") from exc
+    if task.type == TaskType.MESSENGER_SEND.value:
+        from app.core.realtime_bus import publish_inbox_event
+
+        publish_inbox_event(conv_id=task.conversation_id or "", source="resolve_uncertain", imported=0)
     return _redirect_with_flash(redirect_to, f"Đã đối soát tác vụ {task.id} → {resolution}.", kind="ok")
 
 
@@ -2117,6 +2136,9 @@ def set_conversation_handoff_state_endpoint(
     db.refresh(conv)
     if conv.handoff_version != expected_handoff_version + 1:
         raise HTTPException(409, "Quyền trả lời đã thay đổi.")
+    from app.core.realtime_bus import publish_inbox_event
+
+    publish_inbox_event(conv_id=conv.id, source="web_handoff", imported=0)
     if "application/json" in (request.headers.get("Accept") or "").lower():
         ai_error = str(ai_res.get("error") or "")
         if not ai_error and ai_res.get("ok") is False and ai_res.get("action"):
@@ -2158,6 +2180,10 @@ def mark_conversation_read_endpoint(
         expected_unread_version=expected_unread_version,
         commit=True,
     )
+    if st.get("marked_read"):
+        from app.core.realtime_bus import publish_inbox_event
+
+        publish_inbox_event(conv_id=conv.id, source="web_read", imported=0)
     return {"ok": True, "conversation_id": conv.id, **st}
 
 
@@ -2176,6 +2202,9 @@ def mark_conversation_unread_endpoint(
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
     st = mark_conversation_unread(db, conv.id, increment=False, manual=True, commit=True)
+    from app.core.realtime_bus import publish_inbox_event
+
+    publish_inbox_event(conv_id=conv.id, source="web_unread", imported=0)
     return {"ok": True, "conversation_id": conv.id, **st}
 
 
@@ -2197,6 +2226,9 @@ def set_conversation_outcome_form_endpoint(
         outcome=outcome,
         order_code=order_code,
     )
+    from app.core.realtime_bus import publish_inbox_event
+
+    publish_inbox_event(conv_id=conv.id, source="web_outcome", imported=0)
     if "application/json" in (request.headers.get("Accept") or "").lower():
         return {
             "ok": True,
@@ -2333,38 +2365,154 @@ def _map_task_status_to_delivery(
     return "queued", dispatch_detail
 
 
+_UNRESOLVED_TRANSPORT_STATUSES: tuple[str, ...] = (
+    TaskStatus.SENDING.value,
+    TaskStatus.UNCERTAIN.value,
+    TaskStatus.QUARANTINED_RESTORE.value,
+)
+
+
+def _sanitize_task_error_text(raw_error: str | None) -> str:
+    if not raw_error:
+        return ""
+    from app.connectors.meta_graph import sanitize_graph_output
+
+    cleaned = str(sanitize_graph_output(str(raw_error))).strip()
+    cleaned = re.sub(r"[\r\n\t]+", " ", cleaned)
+    return cleaned[:180]
+
+
+def ensure_no_unresolved_transport_send(db: Session, conv: Conversation) -> None:
+    """Fail closed with HTTP 409 if an outbound MESSENGER_SEND attempt is unresolved on this thread/account."""
+    rows = list(
+        db.scalars(
+            select(Task)
+            .where(
+                Task.conversation_id == conv.id,
+                Task.account_id == conv.account_id,
+                Task.type == TaskType.MESSENGER_SEND.value,
+                Task.status.in_(_UNRESOLVED_TRANSPORT_STATUSES),
+            )
+            .order_by(Task.created_at.asc(), Task.id.asc())
+            .execution_options(populate_existing=True)
+        ).all()
+    )
+    if not rows:
+        return
+    priority = {
+        TaskStatus.UNCERTAIN.value: 0,
+        TaskStatus.QUARANTINED_RESTORE.value: 1,
+        TaskStatus.SENDING.value: 2,
+    }
+    rows.sort(key=lambda t: (priority.get(t.status, 9), str(t.created_at or ""), t.id))
+    primary = rows[0]
+    err = _sanitize_task_error_text(primary.error_message)
+    err_suffix = f": {err}" if err else ""
+    if primary.status == TaskStatus.UNCERTAIN.value:
+        raise HTTPException(
+            409,
+            f"Tin chưa có xác nhận (tác vụ {primary.id}{err_suffix}). Kiểm tra lịch sử và đối soát trong Hệ thống của Bridge.",
+        )
+    raise HTTPException(
+        409,
+        f"Có tin đang gửi hoặc bị cách ly (tác vụ {primary.id}{err_suffix}). Kiểm tra trong Hệ thống của Bridge.",
+    )
+
+
+def private_reply_request_keys(db: Session, conv: Conversation, request_id: str) -> list[str]:
+    """Use the same exact ID for collision checks and receipts, regardless of JSON spacing or LIKE case."""
+    if not request_id or conv.channel_type != ChannelType.FANPAGE.value:
+        return []
+    keys: list[str] = []
+    for key, raw in db.execute(
+        select(Task.idempotency_key, Task.payload_json).where(
+            Task.account_id == conv.account_id, Task.conversation_id == conv.id,
+            Task.idempotency_key.startswith("meta_private:", autoescape=True),
+            Task.payload_json.contains(json.dumps(request_id), autoescape=True),
+        )
+    ):
+        try:
+            body = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(body, dict) and body.get("desk_request_id") == request_id:
+            keys.append(key)
+    return keys
+
+
+def check_private_reply_request_id_conflict(
+    db: Session, conv: Conversation, private_key: str, client_request_id: str,
+) -> None:
+    """Reject reuse across plain sends or other comments, including FAILED attempts."""
+    if not client_request_id:
+        return
+    if db.scalar(select(Task.id).where(Task.idempotency_key == f"desk:{conv.id}:{client_request_id}")) is not None:
+        raise HTTPException(409, "Mã yêu cầu đã dùng cho nội dung khác.")
+    if any(key != private_key for key in private_reply_request_keys(db, conv, client_request_id)):
+        raise HTTPException(409, "Mã yêu cầu đã dùng cho nội dung khác.")
+
+
 def _send_private_comment_reply(
-    db: Session, conv: Conversation, target_id: str, page_id: str, text: str, *, request_digest: str = "",
+    db: Session,
+    conv: Conversation,
+    target_id: str,
+    page_id: str,
+    text: str,
+    *,
+    request_digest: str = "",
+    desk_request_id: str = "",
 ) -> dict[str, Any]:
-    from app.connectors.meta_graph import fb_page_private_reply_comment
+    from app.connectors.meta_graph import (
+        fb_page_private_reply_comment,
+        reconcile_fanpage_uncertain_tasks_with_recorded_receipts,
+    )
     from app.core.engine import acquire_account_lock, complete_task_dispatch, release_account_lock
 
     owner = f"private_{uuid.uuid4().hex}"
+    conv_id = conv.id
     account_id = conv.account_id
+    # Release any prior read/row locks so lock order stays strictly L1 -> L2 -> L5 -> L4 -> L6.
+    db.rollback()
     lock = acquire_account_lock(db, account_id, owner, ttl_seconds=120)
     if not lock:
         raise HTTPException(409, "Tài khoản đang bận hoặc đã dừng. Chưa gửi tin riêng.")
     try:
-        db.refresh(conv)
+        locked_conv = db.get(Conversation, conv_id, with_for_update=True, populate_existing=True)
+        if locked_conv is None:
+            raise HTTPException(404, "Conversation not found")
+        if locked_conv.channel_type == ChannelType.FANPAGE.value:
+            reconciled_ids = reconcile_fanpage_uncertain_tasks_with_recorded_receipts(db, locked_conv)
+            if reconciled_ids:
+                db.commit()
+                locked_conv = db.get(Conversation, conv_id, with_for_update=True, populate_existing=True)
+                if locked_conv is None:
+                    raise HTTPException(404, "Conversation not found")
         latest = (
             db.query(Message.id, Message.external_msg_id)
-            .filter_by(account_id=account_id, conversation_id=conv.id, sender_origin=SenderOrigin.CUSTOMER.value)
+            .filter_by(account_id=account_id, conversation_id=locked_conv.id, sender_origin=SenderOrigin.CUSTOMER.value)
             .order_by(Message.created_at.desc(), Message.id.desc()).first()
         )
-        if (conv.account_id != account_id or conv.channel_type != ChannelType.FANPAGE.value
-                or not (conv.external_thread_id or "").startswith(f"meta_cmt:{page_id}:")
+        if (locked_conv.account_id != account_id or locked_conv.channel_type != ChannelType.FANPAGE.value
+                or not (locked_conv.external_thread_id or "").startswith(f"meta_cmt:{page_id}:")
                 or not latest or latest.id != target_id or not latest.external_msg_id):
             raise HTTPException(409, "Bình luận đã thay đổi. Kiểm tra người nhận rồi chọn lại Nhắn riêng.")
 
         key = f"meta_private:{account_id}:{latest.external_msg_id}"
-        task = db.query(Task).filter_by(idempotency_key=key).first()
+        task = db.query(Task).filter_by(idempotency_key=key).populate_existing().first()
         if task and task.status != TaskStatus.FAILED.value:
             raise HTTPException(409, "Bình luận này đã có lần gửi. Kiểm tra Messenger trước khi tiếp tục.")
+        check_private_reply_request_id_conflict(db, locked_conv, key, desk_request_id)
+        ensure_no_unresolved_transport_send(db, locked_conv)
         if not task:
-            task = Task(id=owner, account_id=account_id, conversation_id=conv.id,
+            task = Task(id=owner, account_id=account_id, conversation_id=locked_conv.id,
                         origin=TaskOrigin.HUMAN.value, type=TaskType.MESSENGER_SEND.value, idempotency_key=key)
             db.add(task)
-        task.payload_json = json.dumps({"desk_digest": request_digest}) if request_digest else "{}"
+        payload_data: dict[str, Any] = {"dispatch_id": owner}
+        if request_digest:
+            payload_data["desk_digest"] = request_digest
+        if desk_request_id:
+            payload_data["desk_request_id"] = desk_request_id
+        task.payload_json = json.dumps(payload_data)
         task.status = TaskStatus.SENDING.value
         task.sending_started_at = utcnow()
         task.completed_at = task.error_message = None
@@ -2375,8 +2523,11 @@ def _send_private_comment_reply(
         dispatch = db.scalar(select(OutboundDispatch).where(OutboundDispatch.task_id == task.id))
         if not dispatch:
             dispatch = OutboundDispatch(dispatch_id=owner, source_id=f"br:{owner}", task_id=task.id,
-                                        account_id=account_id, channel_type=conv.channel_type)
+                                        account_id=account_id, channel_type=locked_conv.channel_type)
             db.add(dispatch)
+        else:
+            payload_data["dispatch_id"] = dispatch.dispatch_id
+            task.payload_json = json.dumps(payload_data)
         dispatch.delivery_status = "sending"
         db.commit()
         try:
@@ -2430,7 +2581,13 @@ def send_human_reply_from_chat_ui_endpoint(
     )
 
     verify_admin_form_csrf(request, csrf_token)
-    conv = db.get(Conversation, conversation_id)
+    mode = reply_mode.strip().lower()
+    private_reply = mode == "private_reply"
+    conv = (
+        db.get(Conversation, conversation_id, populate_existing=True)
+        if private_reply
+        else db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
+    )
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
@@ -2516,14 +2673,13 @@ def send_human_reply_from_chat_ui_endpoint(
 
     # Javis OS `private_reply` mode: send 1-on-1 Messenger DM to the author of a Fanpage comment (`meta_cmt:`)
     ext_tid = conv.external_thread_id or ""
-    mode = reply_mode.strip().lower()
-    private_reply = mode == "private_reply"
     if mode not in {"default", "comment", "private_reply"} or (private_target_id and not private_reply):
         raise HTTPException(400, "Chế độ trả lời không hợp lệ.")
     if private_reply and (conv.channel_type != ChannelType.FANPAGE.value
                           or not re.fullmatch(r"meta_cmt:[^:\s]+:.+", ext_tid)):
         raise HTTPException(400, "Chỉ nhắn riêng từ bình luận Fanpage.")
     last_cust = None
+    last_cust_id: str | None = None
     if learn_reply:
         last_cust = (
             db.query(Message.id, Message.external_msg_id)
@@ -2531,6 +2687,7 @@ def send_human_reply_from_chat_ui_endpoint(
             .order_by(Message.created_at.desc(), Message.id.desc())
             .first()
         )
+        last_cust_id = last_cust.id if last_cust else None
     if private_reply:
         if media_ids:
             raise HTTPException(
@@ -2539,19 +2696,41 @@ def send_human_reply_from_chat_ui_endpoint(
             )
         if len(effective_text) > 1900:
             raise HTTPException(400, "Tin nhắn riêng tối đa 1.900 ký tự.")
-        priv_res = _send_private_comment_reply(db, conv, private_target_id, ext_tid.split(":", 2)[1], effective_text)
+    if conv.channel_type == ChannelType.FANPAGE.value:
+        from app.connectors.meta_graph import reconcile_fanpage_uncertain_tasks_with_recorded_receipts
+
+        reconciled_ids = reconcile_fanpage_uncertain_tasks_with_recorded_receipts(db, conv)
+        if reconciled_ids:
+            db.commit()
+            conv = (
+                db.get(Conversation, conversation_id, populate_existing=True)
+                if private_reply
+                else db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
+            )
+            if not conv:
+                raise HTTPException(status_code=404, detail="Conversation not found")
+    ensure_no_unresolved_transport_send(db, conv)
+    if private_reply:
+        expected_context_version = conv.context_version
+        expected_handoff_version = conv.handoff_version
+        page_ref_priv = ext_tid.split(":", 2)[1]
+        priv_res = _send_private_comment_reply(db, conv, private_target_id, page_ref_priv, effective_text)
         if not priv_res.get("ok"):
             priv_status = (
                 "blocked"
                 if priv_res.get("blocked_by_stop_all")
                 else ("uncertain" if priv_res.get("uncertain") else "failed")
             )
+            if priv_status == "uncertain":
+                from app.core.realtime_bus import publish_inbox_event
+
+                publish_inbox_event(conv_id=conversation_id, source="human_private_reply", imported=0)
             return {
                 "ok": True,
                 "action": "PRIVATE_REPLY",
-                "conversation_id": conv.id,
+                "conversation_id": conversation_id,
                 "delivery_status": priv_status,
-                "dispatch_detail": str(priv_res.get("error") or ""),
+                "dispatch_detail": _sanitize_task_error_text(priv_res.get("error")),
             }
         from app.autosale.inbox_pro import (
             clear_conversation_ai_draft,
@@ -2559,6 +2738,10 @@ def send_human_reply_from_chat_ui_endpoint(
             record_human_yield_window,
         )
 
+        conv = db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
+        if not conv:
+            db.rollback()
+            raise HTTPException(status_code=404, detail="Conversation not found")
         note_msg = Message(
             id=f"msg_privnote_{uuid.uuid4().hex[:10]}",
             conversation_id=conv.id,
@@ -2571,26 +2754,40 @@ def send_human_reply_from_chat_ui_endpoint(
             created_at=utcnow(),
         )
         db.add(note_msg)
+        priv_task_id = priv_res.get("task_id")
+        if priv_task_id:
+            priv_task = db.get(Task, priv_task_id, with_for_update=True, populate_existing=True)
+            if priv_task and priv_task.conversation_id == conv.id and priv_task.account_id == conv.account_id:
+                try:
+                    priv_payload = json.loads(priv_task.payload_json or "{}")
+                except (TypeError, ValueError):
+                    priv_payload = {}
+                if not isinstance(priv_payload, dict):
+                    priv_payload = {}
+                priv_task.payload_json = json.dumps({**priv_payload, "local_message_id": note_msg.id})
+        pre_bump_context_version = conv.context_version
         conv.context_version = (conv.context_version or 1) + 1
-        yield_min_priv = get_account_yield_minutes(db, conv.account_id)
-        if yield_min_priv < 0:
-            conv.handoff_state = HandoffState.HUMAN_ACTIVE.value
-            conv.handoff_version = (conv.handoff_version or 1) + 1
-        elif yield_min_priv > 0:
-            if conv.handoff_state == HandoffState.WAITING_HUMAN.value:
-                conv.handoff_state = HandoffState.AI_DRAFT.value
-            record_human_yield_window(db, conv.id, minutes=yield_min_priv, commit=False)
-        clear_conversation_ai_draft(db, conv.id, commit=False)
+        if conv.handoff_version == expected_handoff_version:
+            yield_min_priv = get_account_yield_minutes(db, conv.account_id)
+            if yield_min_priv < 0:
+                conv.handoff_state = HandoffState.HUMAN_ACTIVE.value
+                conv.handoff_version = (conv.handoff_version or 1) + 1
+            elif yield_min_priv > 0:
+                if conv.handoff_state == HandoffState.WAITING_HUMAN.value:
+                    conv.handoff_state = HandoffState.AI_DRAFT.value
+                record_human_yield_window(db, conv.id, minutes=yield_min_priv, commit=False)
+        if pre_bump_context_version == expected_context_version:
+            clear_conversation_ai_draft(db, conv.id, commit=False)
         db.commit()
         from app.core.realtime_bus import publish_inbox_event
 
         publish_inbox_event(conv_id=conv.id, source="human_private_reply", imported=1)
         learned_priv: dict[str, Any] | None = None
-        if learn_reply and last_cust and priv_res.get("message_id"):
+        if learn_reply and last_cust_id and priv_res.get("message_id"):
             learned_priv = learn_confirmed_reply_from_inbox(
                 db,
                 conversation_id=conv.id,
-                customer_message_id=last_cust.id,
+                customer_message_id=last_cust_id,
                 sent_text=(reply_text or "").strip(),
                 instruction=draft_instruction,
                 original_draft=original_draft_text, edit_reason=edit_reason,
@@ -2820,8 +3017,9 @@ def suggest_ai_reply_for_conversation_endpoint(
             customer_memory=memory,
             sale_instruction=clean_inst,
         )
-        db.refresh(conv, with_for_update=True)
-        if (conv.context_version, conv.handoff_version) != original_versions:
+        conv = db.get(Conversation, cid, with_for_update=True, populate_existing=True)
+        if conv is None or (conv.context_version, conv.handoff_version) != original_versions:
+            db.rollback()
             return {"ok": False, "error": "Hội thoại vừa thay đổi. Hãy đọc tin mới trước khi soạn lại."}
         if not ok_auto or not auto_out:
             err_hint = f"AI chưa thể gợi ý câu trả lời ({auto_info})."
@@ -2922,10 +3120,13 @@ def suggest_ai_reply_for_conversation_endpoint(
             db, persona_id="sale_1", task_type="comment"
         )
 
+    original_versions = (conv.context_version, conv.handoff_version)
+    aid, cid = conv.account_id, conv.id
+    db.rollback()
     ok, ai_output, info = ai.execute_stateless_workflow(
         db,
-        account_id=conv.account_id,
-        entity_id=conv.id,
+        account_id=aid,
+        entity_id=cid,
         task_type=effective_task_type,
         persona_id=persona_id,
         customer_text=customer_text,
@@ -2940,16 +3141,20 @@ def suggest_ai_reply_for_conversation_endpoint(
             conversation_history=history_turns,
         )
         if persist_draft:
+            locked_conv = db.get(Conversation, cid, with_for_update=True, populate_existing=True)
+            if locked_conv is None or (locked_conv.context_version, locked_conv.handoff_version) != original_versions:
+                db.rollback()
+                return {"ok": False, "error": "Hội thoại vừa thay đổi. Hãy đọc tin mới trước khi soạn lại."}
             save_conversation_ai_draft(
                 db,
-                conv.id,
+                locked_conv.id,
                 draft_text=oos_draft,
-                context_version=conv.context_version,
+                context_version=locked_conv.context_version,
                 commit=True,
             )
         return {
             "ok": True,
-            "conversation_id": conv.id,
+            "conversation_id": cid,
             "draft_text": oos_draft,
             "instruction": clean_inst,
             "referenced_skus": [],
@@ -2968,17 +3173,21 @@ def suggest_ai_reply_for_conversation_endpoint(
         return {"ok": False, "error": f"Chốt kiểm giá chặn gợi ý ({render_res.failure_reason})."}
 
     if persist_draft:
+        locked_conv = db.get(Conversation, cid, with_for_update=True, populate_existing=True)
+        if locked_conv is None or (locked_conv.context_version, locked_conv.handoff_version) != original_versions:
+            db.rollback()
+            return {"ok": False, "error": "Hội thoại vừa thay đổi. Hãy đọc tin mới trước khi soạn lại."}
         save_conversation_ai_draft(
             db,
-            conv.id,
+            locked_conv.id,
             draft_text=render_res.rendered_text,
-            context_version=conv.context_version,
+            context_version=locked_conv.context_version,
             commit=True,
         )
 
     return {
         "ok": True,
-        "conversation_id": conv.id,
+        "conversation_id": cid,
         "draft_text": render_res.rendered_text,
         "instruction": clean_inst,
         "referenced_skus": render_res.referenced_skus,
@@ -4810,7 +5019,11 @@ def fetch_message_history(
     msg_delivery_map: dict[str, tuple[str, str | None]] = {}
     conv_tasks = (
         db.query(Task.payload_json, Task.status, Task.error_message)
-        .filter(Task.conversation_id == conv.id)
+        .filter(
+            Task.conversation_id == conv.id,
+            Task.account_id == conv.account_id,
+            Task.type == TaskType.MESSENGER_SEND.value,
+        )
         .order_by(Task.created_at.desc(), Task.id.desc())
         .limit(150)
         .all()
@@ -4824,7 +5037,7 @@ def fetch_message_history(
         if isinstance(local_mid, str) and local_mid and local_mid not in msg_delivery_map:
             msg_delivery_map[local_mid] = _map_task_status_to_delivery(
                 t.status,
-                dispatch_detail=t.error_message,
+                dispatch_detail=_sanitize_task_error_text(t.error_message) or None,
                 stop_all_enabled=stop_all,
                 account_inactive_reason=conv_acc_inactive_reason,
             )
@@ -4887,6 +5100,7 @@ def get_conversation_messages_endpoint(
         select(Task.id)
         .where(
             Task.conversation_id == conv.id,
+            Task.account_id == conv.account_id,
             Task.type == TaskType.MESSENGER_SEND.value,
             Task.status.in_([TaskStatus.SENDING.value, TaskStatus.UNCERTAIN.value, TaskStatus.QUARANTINED_RESTORE.value]),
         )
@@ -5871,6 +6085,9 @@ def dismiss_conversation_ai_draft_endpoint(
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
     clear_conversation_ai_draft(db, conv.id, commit=True)
+    from app.core.realtime_bus import publish_inbox_event
+
+    publish_inbox_event(conv_id=conv.id, source="web_draft_dismiss", imported=0)
     return {"ok": True, "conversation_id": conv.id}
 
 

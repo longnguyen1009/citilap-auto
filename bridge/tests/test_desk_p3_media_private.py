@@ -225,13 +225,12 @@ def test_p3_media_send_meta_and_zalo_e2e_missing_url_and_partial_uncertain(
         t_partial = db_session.get(Task, r_partial.json()["created_task_id"])
         assert t_partial is not None and t_partial.status == TaskStatus.UNCERTAIN.value
 
-        r_next = client.post(
+        r_blocked = client.post(
             "/api/desk/v1/threads/conv_p3_meta/send",
             headers=headers,
-            json={"text": "Tin nhắn mới sau lỗi ảnh", "client_request_id": "m_after_uncertain"},
+            json={"text": "Không được gửi đè", "client_request_id": "m_after_uncertain"},
         )
-        assert r_next.status_code == 200
-        assert r_next.json()["created_task_id"] != t_partial.id
+        assert r_blocked.status_code == 409
         db_session.expire_all()
         assert db_session.get(Task, t_partial.id).status == TaskStatus.UNCERTAIN.value
     finally:
