@@ -151,6 +151,8 @@ def _isolate_offline_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.setattr(settings, "profiles_base_dir", str(tmp_path / "profiles"))
     monkeypatch.setattr(_supervisor, "profiles_base_dir", tmp_path / "profiles")
     monkeypatch.setattr(settings, "media_cache_dir", str(tmp_path / "media_cache"))
+    monkeypatch.setattr(settings, "media_library_dir", "")
+    monkeypatch.setattr(settings, "desk_sync_event_retention", 5000)
     monkeypatch.setattr(settings, "spec_cards_dir", str(tmp_path / "spec_cards"))
     monkeypatch.setattr(settings, "brains_dir", str(tmp_path / "brains"))
     monkeypatch.setattr(settings, "connectors_state_dir", str(tmp_path / "connectors"))
@@ -215,6 +217,9 @@ def db_session(tmp_path) -> Session:
     db_file = tmp_path / "test_bridge.sqlite"
     eng = make_engine(f"sqlite:///{db_file}")
     Base.metadata.create_all(bind=eng)
+    from app.core.desk_sync import DeskSyncBase
+
+    DeskSyncBase.metadata.create_all(bind=eng)
     TestingSession = sessionmaker(bind=eng, autoflush=False, autocommit=False, expire_on_commit=False)
     session = TestingSession()
     seed_default_templates(session)

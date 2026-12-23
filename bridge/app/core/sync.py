@@ -261,13 +261,48 @@ def handle_chatwoot_message_webhook(
 
         cancel_inbound_message_batch(session, conversation_id=conv.id, commit=False)
         close_human_reply_sla(session, conversation_id=conv.id, now_utc=now, commit=False)
-        mark_conversation_read(session, conv.id, commit=False)
+        read_res = mark_conversation_read(session, conv.id, commit=False)
         clear_conversation_ai_draft(session, conv.id, commit=False)
+        from app.core.desk_sync import record_desk_sync_event
+
+        record_desk_sync_event(
+            session,
+            event_type="message.created",
+            conversation_id=conv.id,
+            account_id=account_id,
+            entity_id=msg.id,
+            source="chatwoot",
+            payload={
+                "message_id": msg.id,
+                "external_msg_id": msg.external_msg_id,
+                "sender_origin": msg.sender_origin,
+                "content_text": msg.content_text,
+                "handoff_state": conv.handoff_state,
+                "handoff_version": conv.handoff_version,
+                "context_version": conv.context_version,
+            },
+            commit=False,
+            defer_broadcast=True,
+        )
+        if read_res.get("marked_read"):
+            record_desk_sync_event(
+                session,
+                event_type="read_watermark.updated",
+                conversation_id=conv.id,
+                account_id=account_id,
+                entity_id=conv.id,
+                source="chatwoot",
+                payload={
+                    "conversation_id": conv.id,
+                    "is_unread": False,
+                    "unread_count": 0,
+                    "unread_version": read_res.get("unread_version"),
+                },
+                commit=False,
+                defer_broadcast=True,
+            )
 
         session.commit()
-        from app.core.realtime_bus import publish_inbox_event
-
-        publish_inbox_event(conv_id=conv.id, source="chatwoot", imported=1)
         return WebhookRouteOutcome(
             action="HUMAN_TAKEOVER",
             conversation_id=conv.id,
@@ -319,6 +354,9 @@ def handle_chatwoot_message_webhook(
         task_id = f"tsk_hum_{uuid.uuid4().hex[:10]}"
         disp_id = f"dsp_{uuid.uuid4().hex[:10]}"
         idem_key = idempotency_key or f"human_msg:{conv.id}:{external_msg_id}"
+        client_req_id = ""
+        if idempotency_key and idempotency_key.startswith(f"desk:{conv.id}:"):
+            client_req_id = idempotency_key.split(":", 2)[2]
         human_task = Task(
             id=task_id,
             account_id=account_id,
@@ -339,6 +377,7 @@ def handle_chatwoot_message_webhook(
                     "chatwoot_message_id": chatwoot_message_id,
                     "dispatch_id": disp_id,
                     "local_message_id": msg.id,
+                    **({"client_request_id": client_req_id} if client_req_id else {}),
                     **({"desk_digest": request_digest} if request_digest else {}),
                     **({"zalo_reply_to": zalo_reply_to} if zalo_reply_to else {}),
                     **({"learn_customer_id": learn_customer_id, "edit_reason": edit_reason} if learn_customer_id else {}),
@@ -349,11 +388,30 @@ def handle_chatwoot_message_webhook(
         session.add(human_task)
         session.flush()
         if desk_media_ids or desk_reply_id:
+            from app.core.desk_media import build_attachment_descriptor
             from app.core.message_semantics import upsert_message_content
+            from app.core.models import MediaAsset
 
+            att_descs: list[dict[str, object]] = []
+            att_kinds: set[str] = set()
+            for mid in desk_media_ids or []:
+                asset_row = session.get(MediaAsset, mid)
+                if asset_row is not None:
+                    desc = build_attachment_descriptor(asset_row)
+                    att_descs.append(desc)
+                    att_kinds.add(str(desc["kind"]))
+            if not att_kinds:
+                c_kind = "IMAGE" if desk_media_ids else "TEXT"
+            elif len(att_kinds) > 1:
+                c_kind = "MIXED"
+            elif att_kinds == {"IMAGE"}:
+                c_kind = "IMAGE_LIST" if len(att_descs) > 1 else "IMAGE"
+            else:
+                c_kind = next(iter(att_kinds))
             upsert_message_content(session, message_id=msg.id, classification={
-                "content_kind": "IMAGE" if desk_media_ids else "TEXT",
+                "content_kind": c_kind,
                 "media_urls": [f"/api/media/files/{mid}" for mid in desk_media_ids or []],
+                "attachments": att_descs,
                 "caption_text": desk_caption, "reply_to_id": desk_reply_id, "source_provider": "desk",
             })
         dispatch = OutboundDispatch(
@@ -370,15 +428,69 @@ def handle_chatwoot_message_webhook(
         from app.autosale.inbox_pro import clear_conversation_ai_draft, mark_conversation_read
         from app.autosale.response_sla import close_human_reply_sla
         from app.autosale.smart_delay import cancel_inbound_message_batch
+        from app.core.desk_sync import record_desk_sync_event
 
         cancel_inbound_message_batch(session, conversation_id=conv.id, commit=False)
         close_human_reply_sla(session, conversation_id=conv.id, now_utc=now, commit=False)
-        mark_conversation_read(session, conv.id, commit=False)
+        read_res = mark_conversation_read(session, conv.id, commit=False)
         clear_conversation_ai_draft(session, conv.id, commit=False)
+        record_desk_sync_event(
+            session,
+            event_type="message.created",
+            conversation_id=conv.id,
+            account_id=account_id,
+            entity_id=msg.id,
+            source="chatwoot",
+            payload={
+                "message_id": msg.id,
+                "external_msg_id": msg.external_msg_id,
+                "sender_origin": msg.sender_origin,
+                "content_text": msg.content_text,
+                "delivery_status": "queued",
+                "task_id": task_id,
+                "client_request_id": client_req_id or None,
+                "handoff_state": conv.handoff_state,
+                "handoff_version": conv.handoff_version,
+                "context_version": conv.context_version,
+            },
+            commit=False,
+            defer_broadcast=True,
+        )
+        record_desk_sync_event(
+            session,
+            event_type="delivery.updated",
+            conversation_id=conv.id,
+            account_id=account_id,
+            entity_id=task_id,
+            source="chatwoot",
+            payload={
+                "task_id": task_id,
+                "dispatch_id": disp_id,
+                "message_id": msg.id,
+                "client_request_id": client_req_id or None,
+                "delivery_status": "queued",
+            },
+            commit=False,
+            defer_broadcast=True,
+        )
+        if read_res.get("marked_read"):
+            record_desk_sync_event(
+                session,
+                event_type="read_watermark.updated",
+                conversation_id=conv.id,
+                account_id=account_id,
+                entity_id=conv.id,
+                source="chatwoot",
+                payload={
+                    "conversation_id": conv.id,
+                    "is_unread": False,
+                    "unread_count": 0,
+                    "unread_version": read_res.get("unread_version"),
+                },
+                commit=False,
+                defer_broadcast=True,
+            )
         session.commit()
-        from app.core.realtime_bus import publish_inbox_event
-
-        publish_inbox_event(conv_id=conv.id, source="chatwoot", imported=1)
         return WebhookRouteOutcome(
             action="HUMAN_DISPATCH_QUEUED",
             conversation_id=conv.id,
@@ -418,8 +530,10 @@ def handle_chatwoot_message_webhook(
         try_acquire_contact_circuit,
     )
 
+    from app.core.desk_sync import record_desk_sync_event
+
     session.flush()
-    mark_conversation_unread(session, conv.id, increment=True, commit=False)
+    unread_res = mark_conversation_unread(session, conv.id, increment=True, commit=False)
     capture_customer_phones_from_text(
         session,
         text=content_text,
@@ -515,10 +629,40 @@ def handle_chatwoot_message_webhook(
                 session.add(ai_task)
                 created_task_id = task_id
 
+    record_desk_sync_event(
+        session,
+        event_type="message.created",
+        conversation_id=conv.id,
+        account_id=account_id,
+        entity_id=msg.id,
+        source="chatwoot_inbound",
+        payload={
+            "message_id": msg.id,
+            "external_msg_id": msg.external_msg_id,
+            "sender_origin": msg.sender_origin,
+            "content_text": msg.content_text,
+            "context_version": conv.context_version,
+        },
+        commit=False,
+        defer_broadcast=True,
+    )
+    record_desk_sync_event(
+        session,
+        event_type="read_watermark.updated",
+        conversation_id=conv.id,
+        account_id=account_id,
+        entity_id=conv.id,
+        source="chatwoot_inbound",
+        payload={
+            "conversation_id": conv.id,
+            "is_unread": bool(unread_res.get("is_unread", True)),
+            "unread_count": int(unread_res.get("unread_count") or 1),
+            "unread_version": unread_res.get("unread_version"),
+        },
+        commit=False,
+        defer_broadcast=True,
+    )
     session.commit()
-    from app.core.realtime_bus import publish_inbox_event
-
-    publish_inbox_event(conv_id=conv.id, source="chatwoot_inbound", imported=1)
     return WebhookRouteOutcome(
         action="INGESTED_INBOUND",
         conversation_id=conv.id,
@@ -658,6 +802,27 @@ def observe_personal_messenger_event(
         ):
             t.status = TaskStatus.CANCELLED_STALE.value
 
+        from app.core.desk_sync import record_desk_sync_event
+
+        record_desk_sync_event(
+            session,
+            event_type="message.created",
+            conversation_id=conv.id,
+            account_id=account_id,
+            entity_id=msg.id,
+            source="personal_messenger_unknown_outgoing",
+            payload={
+                "message_id": msg.id,
+                "external_msg_id": msg.external_msg_id,
+                "sender_origin": msg.sender_origin,
+                "content_text": msg.content_text,
+                "handoff_state": conv.handoff_state,
+                "handoff_version": conv.handoff_version,
+                "context_version": conv.context_version,
+            },
+            commit=False,
+            defer_broadcast=True,
+        )
         session.commit()
         return WebhookRouteOutcome(
             action="UNKNOWN_OUTGOING_FAILSAFE_HUMAN_ACTIVE",
@@ -685,9 +850,10 @@ def observe_personal_messenger_event(
     from app.autosale.attribution import record_customer_attribution_mentions
     from app.autosale.followups import cancel_followups_for_conversation
     from app.autosale.inbox_pro import mark_conversation_unread
+    from app.core.desk_sync import record_desk_sync_event
 
     session.flush()
-    mark_conversation_unread(session, conv.id, increment=True, commit=False)
+    pers_unread_res = mark_conversation_unread(session, conv.id, increment=True, commit=False)
     record_customer_attribution_mentions(
         session,
         conversation=conv,
@@ -736,10 +902,40 @@ def observe_personal_messenger_event(
             session.add(ai_task)
             created_task_id = task_id
 
+    record_desk_sync_event(
+        session,
+        event_type="message.created",
+        conversation_id=conv.id,
+        account_id=account_id,
+        entity_id=msg.id,
+        source="personal_messenger_inbound",
+        payload={
+            "message_id": msg.id,
+            "external_msg_id": msg.external_msg_id,
+            "sender_origin": msg.sender_origin,
+            "content_text": msg.content_text,
+            "context_version": conv.context_version,
+        },
+        commit=False,
+        defer_broadcast=True,
+    )
+    record_desk_sync_event(
+        session,
+        event_type="read_watermark.updated",
+        conversation_id=conv.id,
+        account_id=account_id,
+        entity_id=conv.id,
+        source="personal_messenger_inbound",
+        payload={
+            "conversation_id": conv.id,
+            "is_unread": bool(pers_unread_res.get("is_unread", True)),
+            "unread_count": int(pers_unread_res.get("unread_count") or 1),
+            "unread_version": pers_unread_res.get("unread_version"),
+        },
+        commit=False,
+        defer_broadcast=True,
+    )
     session.commit()
-    from app.core.realtime_bus import publish_inbox_event
-
-    publish_inbox_event(conv_id=conv.id, source="chatwoot_inbound", imported=1)
     return WebhookRouteOutcome(
         action="INGESTED_INBOUND",
         conversation_id=conv.id,

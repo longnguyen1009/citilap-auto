@@ -2767,6 +2767,88 @@
     const pkOutcomeForm = $("#pk-outcome-form");
     const pkOutcomeSelect = $("#pk-outcome-select");
     const pkOrderInput = $("#pk-order-code");
+    const pkAssignSaleForm = $("#pk-assign-sale-form");
+    const pkAssignSaleSelect = $("#pk-assign-sale-select");
+    const pkAssignSaleBtn = $("#pk-assign-sale-btn");
+    const pkSaleAssignBadge = $("#pk-sale-assign-badge");
+    const pkSalePresenceHint = $("#pk-sale-presence-hint");
+
+    const syncAssignSaleUiFromRow = (row, convId) => {
+      const enabled = Boolean(convId);
+      if (pkAssignSaleForm) {
+        pkAssignSaleForm.setAttribute("action", enabled ? `/api/chat/${encodeURIComponent(convId)}/assign-sale` : "");
+      }
+      if (pkAssignSaleSelect) pkAssignSaleSelect.disabled = !enabled;
+      if (pkAssignSaleBtn) pkAssignSaleBtn.disabled = !enabled;
+      if (!row) {
+        if (pkSaleAssignBadge) pkSaleAssignBadge.textContent = "Chưa gán Sale riêng";
+        if (pkSalePresenceHint) pkSalePresenceHint.hidden = true;
+        return;
+      }
+      const asgnUid = row.getAttribute("data-conv-assigned-uid") || "";
+      const asgnName = row.getAttribute("data-conv-assigned-name") || "";
+      const isNight = row.getAttribute("data-conv-night-queued") === "1";
+      const typingNames = row.getAttribute("data-conv-typing-names") || "";
+      if (pkSaleAssignBadge) {
+        pkSaleAssignBadge.textContent = asgnName
+          ? `Phụ trách: ${asgnName}`
+          : (isNight ? "Hàng đợi ca đêm" : "Chưa gán Sale riêng");
+      }
+      if (pkAssignSaleSelect && asgnUid && pkAssignSaleSelect.querySelector(`option[value="${CSS.escape(asgnUid)}"]`)) {
+        pkAssignSaleSelect.value = asgnUid;
+      }
+      if (pkSalePresenceHint) {
+        if (typingNames) {
+          pkSalePresenceHint.textContent = `Đồng nghiệp ${typingNames} đang gõ trên CitiLap Desk...`;
+          pkSalePresenceHint.hidden = false;
+        } else {
+          pkSalePresenceHint.hidden = true;
+        }
+      }
+    };
+
+    pkAssignSaleForm?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!selectedConvId) return;
+      const targetConvId = selectedConvId;
+      const fd = new FormData(pkAssignSaleForm);
+      try {
+        if (pkAssignSaleBtn) pkAssignSaleBtn.disabled = true;
+        const res = await fetch(`/api/chat/${encodeURIComponent(targetConvId)}/assign-sale`, {
+          method: "POST",
+          body: fd,
+          headers: { Accept: "application/json" },
+        });
+        const data = await res.json();
+        if (!res.ok || !data?.ok) {
+          showToast(data?.detail || "Không thể giao lại hội thoại.");
+          return;
+        }
+        const row = pkConvList?.querySelector(`[data-pk-conv-item="${CSS.escape(targetConvId)}"]`);
+        if (row && data.assignment) {
+          row.setAttribute("data-conv-handoff", data.handoff_state || "");
+          row.setAttribute("data-conv-assigned-uid", data.assignment.assigned_user_id || "");
+          row.setAttribute("data-conv-assigned-name", data.assignment.assigned_display_name || "");
+          row.setAttribute("data-conv-night-queued", data.assignment.is_night_shift_queued ? "1" : "0");
+          const asgnPill = row.querySelector("[data-conv-assignee-pill]");
+          if (asgnPill) {
+            asgnPill.hidden = !data.assignment.assigned_display_name;
+            asgnPill.textContent = data.assignment.assigned_display_name ? `Sale: ${data.assignment.assigned_display_name}` : "";
+          }
+          const nightPill = row.querySelector("[data-conv-night-pill]");
+          if (nightPill) nightPill.hidden = !data.assignment.is_night_shift_queued;
+          if (targetConvId === selectedConvId) {
+            syncHandoffButtonsUi(data.handoff_state || "");
+            syncAssignSaleUiFromRow(row, targetConvId);
+          }
+        }
+        showToast(data.assignment?.assigned_display_name ? `Đã giao cho ${data.assignment.assigned_display_name}.` : "Đã cập nhật người phụ trách.");
+      } catch (_) {
+        showToast("Lỗi kết nối khi giao hội thoại.");
+      } finally {
+        if (pkAssignSaleBtn) pkAssignSaleBtn.disabled = !selectedConvId;
+      }
+    });
     const pkMarkUnreadBtn = $("#pk-mark-unread-btn");
     const pkOperatorNameInp = $("#pk-operator-name");
     const pkSyncNowBtn = $("#pk-sync-now-btn");
@@ -4451,6 +4533,7 @@
             pkCwLink.hidden = !cwId;
           }
           syncHandoffButtonsUi(el.getAttribute("data-conv-handoff") || "");
+          syncAssignSaleUiFromRow(el, convId);
           syncWhoStatusUi({
             who: el.getAttribute("data-conv-who") || "log",
             who_label: el.getAttribute("data-conv-who-label") || "",
@@ -6045,7 +6128,22 @@
       aiWorkTxt.setAttribute("data-conv-ai-working-text", "");
       aiWorkTxt.textContent = (it.ai_activity && it.ai_activity.phase === "sending") ? "AI đang gửi..." : "AI đang xử lý...";
       aiWorkPill.append(aiSpin, aiWorkTxt);
-      tagsWrap.append(chTag, accPill, hoTag, whoPill, aiWorkPill);
+      const asgnNameInit = it.assignment?.assigned_display_name || "";
+      const asgnPillInit = document.createElement("span");
+      asgnPillInit.className = "badge badge-info";
+      asgnPillInit.setAttribute("data-conv-assignee-pill", "");
+      asgnPillInit.style.fontSize = "10px";
+      asgnPillInit.style.padding = "1px 6px";
+      asgnPillInit.hidden = !asgnNameInit;
+      asgnPillInit.textContent = asgnNameInit ? `Sale: ${asgnNameInit}` : "";
+      const nightPillInit = document.createElement("span");
+      nightPillInit.className = "badge badge-warn";
+      nightPillInit.setAttribute("data-conv-night-pill", "");
+      nightPillInit.style.fontSize = "10px";
+      nightPillInit.style.padding = "1px 6px";
+      nightPillInit.hidden = !Boolean(it.assignment?.is_night_shift_queued);
+      nightPillInit.textContent = "Ca đêm";
+      tagsWrap.append(chTag, accPill, hoTag, whoPill, aiWorkPill, asgnPillInit, nightPillInit);
 
       body.append(top, snip, tagsWrap);
       selBtn.append(avatar, body);
@@ -6240,6 +6338,24 @@
                     row.setAttribute("data-conv-who-label", it.who_label || "");
                     row.setAttribute("data-conv-who-sentence", it.who_sentence || "");
                     row.setAttribute("data-conv-unread", it.is_unread ? "1" : "0");
+                    const itAsgnUid = it.assignment?.assigned_user_id || "";
+                    const itAsgnName = it.assignment?.assigned_display_name || "";
+                    const itNight = Boolean(it.assignment?.is_night_shift_queued);
+                    const itTyping = Array.isArray(it.presence)
+                      ? it.presence.filter((p) => p && p.state === "typing" && p.display_name).map((p) => p.display_name).join(", ")
+                      : "";
+                    row.setAttribute("data-conv-assigned-uid", itAsgnUid);
+                    row.setAttribute("data-conv-assigned-name", itAsgnName);
+                    row.setAttribute("data-conv-night-queued", itNight ? "1" : "0");
+                    row.setAttribute("data-conv-typing-names", itTyping);
+                    const asgnPillUpd = row.querySelector("[data-conv-assignee-pill]");
+                    if (asgnPillUpd) {
+                      asgnPillUpd.hidden = !itAsgnName;
+                      asgnPillUpd.textContent = itAsgnName ? `Sale: ${itAsgnName}` : "";
+                    }
+                    const nightPillUpd = row.querySelector("[data-conv-night-pill]");
+                    if (nightPillUpd) nightPillUpd.hidden = !itNight;
+                    if (it.id === selectedConvId) syncAssignSaleUiFromRow(row, it.id);
                     row.classList.toggle("is-active", it.id === selectedConvId);
                     row.classList.toggle("is-waiting", it.handoff_state === "WAITING_HUMAN");
                     row.classList.toggle("is-unread", Boolean(it.is_unread));

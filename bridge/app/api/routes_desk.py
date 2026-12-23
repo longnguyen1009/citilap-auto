@@ -16,13 +16,12 @@ import uuid
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.auth import require_admin_json_mutation, require_admin_read
 from app.api.routes_ops import (
     _map_task_status_to_delivery,
     _sanitize_task_error_text as _safe_desk_task_error,
@@ -68,7 +67,53 @@ from app.connectors import ctdozlite
 from app.connectors.meta_graph import (
     reconcile_fanpage_uncertain_tasks_with_recorded_receipts,
 )
-from app.core.engine import is_stop_all_enabled
+from app.core.desk_collab import (
+    ConversationAssignment,
+    DeskPrincipal,
+    DeskSession,
+    DeskUser,
+    authenticate_desk_principal,
+    bump_ai_cancel_token,
+    capture_ai_draft_feedback_on_send,
+    claim_conversation_for_principal,
+    compute_team_kpi_report,
+    create_desk_user,
+    ensure_principal_account_access,
+    escalate_overdue_waiting_conversations,
+    get_conversation_presence,
+    issue_desk_session_token,
+    record_human_send_attribution,
+    record_outcome_attribution,
+    require_desk_owner_or_admin,
+    resolve_effective_sender_name,
+    revoke_all_user_sessions,
+    revoke_desk_session,
+    serialize_assignment,
+    serialize_desk_user,
+    set_conversation_presence,
+    set_user_availability,
+)
+from app.core.desk_media import (
+    MAX_DESK_FILE_UPLOAD_BYTES,
+    build_attachment_descriptor,
+    media_kind_for_mime,
+    resolve_desk_media_asset,
+    save_durable_media_blob,
+)
+from app.core.desk_sync import (
+    fetch_desk_sync_events,
+    get_latest_sync_cursor,
+    get_sync_cursor_state,
+    record_desk_sync_event,
+)
+from app.core.engine import (
+    acquire_account_lock,
+    authorize_dispatch,
+    complete_task_dispatch,
+    is_stop_all_enabled,
+    lease_next_task,
+    release_account_lock,
+)
 from app.core.kpi import tag_conversation_sales_outcome
 from app.core.message_semantics import message_content_map, sanitize_message_media_url
 from app.core.models import (
@@ -110,8 +155,42 @@ from app.core.worker import worker_manager
 from app.db import get_db
 
 router = APIRouter(prefix="/api/desk/v1", tags=["citilap-desk"])
+alias_router = APIRouter(prefix="/api/desk", tags=["citilap-desk"])
 
 _TAG_KEY_RE = re.compile(r"^[a-z0-9_-]{2,48}$")
+
+
+def require_desk_read(request: Request, db: Session = Depends(get_db)) -> DeskPrincipal:
+    return authenticate_desk_principal(request, db, is_mutation=False)
+
+
+def require_desk_mutation(request: Request, db: Session = Depends(get_db)) -> DeskPrincipal:
+    return authenticate_desk_principal(request, db, is_mutation=True)
+
+
+class DeskAvailabilityRequest(BaseModel):
+    status: Literal["ONLINE", "BUSY_AT_COUNTER", "OFFLINE"]
+
+
+class DeskPresenceRequest(BaseModel):
+    state: Literal["viewing", "typing", "idle"] = "viewing"
+
+
+class DeskAdminCreateUserRequest(BaseModel):
+    username: str = Field(..., min_length=2, max_length=48)
+    display_name: str = Field(..., min_length=1, max_length=80)
+    role: Literal["OWNER", "ADMIN", "SALE"] = "SALE"
+    persona_id: str = Field(default="sale_1", max_length=32)
+    allowed_account_ids: list[str] = Field(default_factory=list, max_length=50)
+    device_label: str = Field(default="Desk", max_length=80)
+
+
+class DeskAdminIssueTokenRequest(BaseModel):
+    device_label: str = Field(default="Desk", max_length=80)
+
+
+class DeskAdminRevokeAllRequest(BaseModel):
+    deactivate_user: bool = False
 
 
 class DeskReadRequest(BaseModel):
@@ -181,6 +260,9 @@ class DeskZaloPushMessage(BaseModel):
     msgType: str | None = "webchat"
     replyToId: str | None = Field(default=None, max_length=128)
     imageUrl: str | None = Field(default=None, max_length=2048)
+    attachments: list[dict[str, Any]] | None = Field(default=None, max_length=20)
+    mediaAssetIds: list[str] | None = Field(default=None, max_length=8)
+    callMetadata: dict[str, Any] | None = None
     text: str = ""
 
 
@@ -250,6 +332,22 @@ class DeskZaloAutoBindRequest(BaseModel):
     display_name: str = Field(default="", max_length=120)
     api_port: int = Field(default=17890, ge=17890, le=17909)
     version: str = Field(default="", max_length=64)
+    relay_mode: bool = False
+
+
+class DeskZaloRelayLeaseRequest(BaseModel):
+    uin: str = Field(..., min_length=1, max_length=32)
+    lease_seconds: int = Field(default=45, ge=15, le=180)
+
+
+class DeskZaloRelayCompleteRequest(BaseModel):
+    uin: str = Field(..., min_length=1, max_length=32)
+    task_id: str = Field(..., min_length=1, max_length=80)
+    task_lease_generation: int = Field(ge=1)
+    account_lock_generation: int = Field(ge=1)
+    outcome: Literal["SUCCEEDED", "FAILED", "UNCERTAIN"]
+    external_msg_id: str = Field(default="", max_length=128)
+    error_message: str = Field(default="", max_length=240)
 
 
 class DeskResolveUncertainRequest(BaseModel):
@@ -374,6 +472,8 @@ def _public_unresolved_task(unresolved_task: dict[str, Any] | None) -> dict[str,
 _UNRESOLVED_BLOCKED_SEND_CAPABILITIES = (
     "send_text",
     "send_media",
+    "send_image",
+    "send_file",
     "spec_card",
     "private_reply",
     "approve_draft",
@@ -457,9 +557,13 @@ def _desk_delivery(db: Session, conv: Conversation, task: Task, action: str) -> 
     safe_err = _safe_desk_task_error(task.error_message) or None
     delivery, error = _map_task_status_to_delivery(task.status, dispatch_detail=safe_err)
     receipt = db.scalar(select(OutboundDispatch.external_msg_id).where(OutboundDispatch.task_id == task.id))
+    client_req_id = str(body.get("client_request_id") or "").strip()
+    if not client_req_id and task.idempotency_key.startswith(f"desk:{conv.id}:"):
+        client_req_id = task.idempotency_key.split(":", 2)[2]
     return {
         "ok": True, "action": action, "conversation_id": conv.id, "handoff_state": conv.handoff_state,
         "message_id": body.get("local_message_id"), "created_task_id": task.id,
+        "client_request_id": client_req_id or None,
         "delivery_status": delivery, "dispatch_detail": error, "external_message_id": receipt,
     }
 
@@ -514,7 +618,7 @@ def _desk_receipt(db: Session, conv: Conversation, request_id: str) -> dict[str,
 
 @router.get("/health")
 def desk_health_endpoint(
-    _auth: str = Depends(require_admin_read), db: Session = Depends(get_db),
+    _principal: DeskPrincipal = Depends(require_desk_read), db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     from app.core.desk_health import desk_health
 
@@ -523,7 +627,7 @@ def desk_health_endpoint(
 
 @router.get("/bootstrap")
 def desk_bootstrap_endpoint(
-    _auth: str = Depends(require_admin_read),
+    principal: DeskPrincipal = Depends(require_desk_read),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Return initial configuration, channels, accounts, quick-replies, and tags for CitiLap Desk (read-only)."""
@@ -549,12 +653,25 @@ def desk_bootstrap_endpoint(
         if qrs
         else default_quick_replies_readonly()
     )
+    cursor_state = get_sync_cursor_state(db)
     return {
         "ok": True,
         "app": "citilap-bridge",
         "protocol_version": "desk-v1",
+        "current_user": principal.to_public_dict(),
         "stop_all": is_stop_all_enabled(db),
         "latest_seq": get_latest_inbox_seq(),
+        "latest_cursor": cursor_state.latest_cursor,
+        "min_available_cursor": cursor_state.min_available_cursor,
+        "pruned_through_cursor": cursor_state.pruned_through_cursor,
+        "sync_retention_limit": cursor_state.retention_limit,
+        "media_endpoints": {
+            "upload_image": "/api/desk/v1/media/upload",
+            "upload_file": "/api/desk/v1/media/upload-file",
+            "asset_bytes": "/api/desk/v1/media/{asset_id}/bytes",
+            "inbound_bytes": "/api/desk/v1/media/inbound/{file_name}",
+            "legacy_file": "/api/media/files/{asset_id}",
+        },
         "channel_health": worker_manager.inbox_channel_health(),
         "accounts": [
             {
@@ -598,13 +715,27 @@ def desk_list_threads_endpoint(
     limit: int = Query(default=60, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=5000),
     cursor: str = Query(default="", max_length=128),
-    _auth: str = Depends(require_admin_read),
+    principal: DeskPrincipal = Depends(require_desk_read),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """List unified omnichannel conversations for CitiLap Desk with filtering and pagination."""
     from app.api.templating import HANDOFF_STATE_LABELS
 
     accounts = db.query(Account).all()
+    if principal.role == "SALE" and principal.allowed_account_ids:
+        accounts = [a for a in accounts if a.id in principal.allowed_account_ids]
+        if account_id.strip() and account_id.strip() not in principal.allowed_account_ids:
+            return {
+                "ok": True,
+                "total": 0,
+                "offset": offset,
+                "limit": limit,
+                "has_more": False,
+                "next_cursor": None,
+                "stop_all": is_stop_all_enabled(db),
+                "who_counts": {"you": 0, "ai": 0, "owner": 0, "log": 0, "all": 0, "unread": 0},
+                "threads": [],
+            }
     accounts_map = {a.id: (a.name or a.id) for a in accounts}
     accounts_obj_map = {a.id: a for a in accounts}
     connections = db.query(ExternalConnection).all()
@@ -617,7 +748,19 @@ def desk_list_threads_endpoint(
         )
     except (ValueError, OverflowError) as exc:
         raise HTTPException(400, "Con trỏ danh sách hội thoại không hợp lệ.") from exc
+    if principal.role == "SALE" and principal.allowed_account_ids:
+        raw_convs = [c for c in raw_convs if c.account_id in principal.allowed_account_ids]
     conv_ids = [c.id for c in raw_convs]
+    assignments_map: dict[str, ConversationAssignment] = {}
+    if conv_ids:
+        for arow in (
+            db.execute(
+                select(ConversationAssignment).where(ConversationAssignment.conversation_id.in_(conv_ids))
+            )
+            .scalars()
+            .all()
+        ):
+            assignments_map[arow.conversation_id] = arow
     (
         contexts,
         inbox_states_map,
@@ -688,6 +831,8 @@ def desk_list_threads_endpoint(
                 "ai_activity": ai_activity_map.get(c.id),
                 "sla": sla_map.get(c.id),
                 "tags": conv_tags,
+                "presence": get_conversation_presence(c.id),
+                "assignment": serialize_assignment(assignments_map.get(c.id)),
                 **who_info,
             }
         )
@@ -705,7 +850,9 @@ def desk_list_threads_endpoint(
     }
 
 
-_SAFE_MEDIA_FILE_PATH_RE = re.compile(r"\A/api/media/files/[A-Za-z0-9_-]{1,64}\Z")
+_SAFE_MEDIA_FILE_PATH_RE = re.compile(
+    r"\A(?:/api/media/files/[A-Za-z0-9_-]{1,64}|/api/desk/v1/media/[A-Za-z0-9_-]{1,64}/bytes(?:\?variant=(?:thumb|original))?|/api/desk/v1/media/inbound/inb_[0-9a-f]{16}\.(?:jpg|png|gif|webp))\Z"
+)
 
 
 def _sanitize_desk_media_url(raw_url: Any) -> str | None:
@@ -715,6 +862,44 @@ def _sanitize_desk_media_url(raw_url: Any) -> str | None:
     if _SAFE_MEDIA_FILE_PATH_RE.fullmatch(raw_url):
         return raw_url
     return sanitize_message_media_url(raw_url)
+
+
+def _format_desk_attachments(
+    meta: MessageContent | None,
+    urls: list[str],
+    info: dict[str, Any],
+) -> list[dict[str, Any]]:
+    stored_atts = info.get("attachments")
+    if isinstance(stored_atts, list) and stored_atts:
+        out: list[dict[str, Any]] = []
+        for raw_att in stored_atts:
+            if not isinstance(raw_att, dict):
+                continue
+            item: dict[str, Any] = {}
+            safe_u = _sanitize_desk_media_url(raw_att.get("url"))
+            safe_du = _sanitize_desk_media_url(raw_att.get("desk_url"))
+            safe_tu = _sanitize_desk_media_url(raw_att.get("thumb_url"))
+            if safe_u:
+                item["url"] = safe_u
+            if safe_du:
+                item["desk_url"] = safe_du
+            if safe_tu:
+                item["thumb_url"] = safe_tu
+            if not item and (raw_att.get("url") or raw_att.get("desk_url")):
+                continue
+            for k in ("asset_id", "id", "remote_id", "kind", "mime_type", "file_name", "title", "sha256"):
+                val = raw_att.get(k)
+                if isinstance(val, str) and val.strip():
+                    item[k] = val.strip()[:256]
+            for k in ("size_bytes", "width", "height"):
+                val = raw_att.get(k)
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                    item[k] = val
+            if item:
+                out.append(item)
+        if out:
+            return out
+    return [{"url": u, "kind": meta.content_kind if meta else "IMAGE"} for u in urls]
 
 
 def _format_desk_messages(
@@ -739,6 +924,7 @@ def _format_desk_messages(
         ]
         stamp = format_utc_iso_timestamp(msg.created_at)
         stamp_dt = normalize_utc_datetime(msg.created_at)
+        call_meta = info.get("call") if isinstance(info.get("call"), dict) else None
         return {
             "created_at": stamp,
             "created_at_iso": stamp,
@@ -746,7 +932,8 @@ def _format_desk_messages(
             "sender_id": meta.sender_id if meta else None,
             "caption_text": meta.caption_text if meta else "",
             "media_urls": urls,
-            "attachments": [{"url": u, "kind": meta.content_kind if meta else "IMAGE"} for u in urls],
+            "attachments": _format_desk_attachments(meta, urls, info),
+            "call_metadata": call_meta,
             "reply_to": info.get("reply_to") or info.get("reply_to_id"),
             "is_historical": bool(info.get("is_historical")),
             "source_provider": info.get("source_provider") or contract["source_refs"]["provider"],
@@ -789,13 +976,14 @@ def desk_thread_messages_endpoint(
     after: str | None = Query(default=None),
     overlap: int = Query(default=0, ge=0, le=100),
     client_request_id: str = Query(default="", pattern=r"^[A-Za-z0-9_-]{0,64}$"),
-    _auth: str = Depends(require_admin_read),
+    principal: DeskPrincipal = Depends(require_desk_read),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Fetch a page of messages, AI draft, CRM tags, internal notes, and customer profile."""
     conv = db.get(Conversation, conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    ensure_principal_account_access(principal, conv.account_id)
 
     acc = db.get(Account, conv.account_id)
     msgs, msg_delivery_map, page = fetch_message_history(
@@ -805,11 +993,31 @@ def desk_thread_messages_endpoint(
     if mark_read and before is None and after is None and msgs:
         # Legacy clients may only acknowledge the last message returned on the initial page.
         read = mark_conversation_read(db, conv.id, expected_context_version=conv.context_version,
-                                      last_seen_message_id=msgs[-1].id, commit=True)
+                                      last_seen_message_id=msgs[-1].id, commit=False)
         if read.get("stale"):
+            db.rollback()
             raise HTTPException(409, "Có tin mới. Giữ trạng thái chưa đọc.")
         if read.get("marked_read"):
-            publish_inbox_event(conv_id=conv.id, source="desk_read", imported=0)
+            record_desk_sync_event(
+                db,
+                event_type="read_watermark.updated",
+                conversation_id=conv.id,
+                account_id=conv.account_id,
+                entity_id=conv.id,
+                source="desk_read",
+                payload={
+                    "conversation_id": conv.id,
+                    "is_unread": False,
+                    "unread_count": 0,
+                    "marked_unread_manually": False,
+                    "last_seen_message_id": msgs[-1].id,
+                    "unread_version": read.get("unread_version"),
+                },
+                commit=True,
+                defer_broadcast=True,
+            )
+        else:
+            db.commit()
 
     meta_by_msg = message_content_map(db, [m.id for m in msgs])
     inbox_states_map, sla_map, tags_by_conv = inbox_window_metadata(db, [conv.id])
@@ -852,6 +1060,7 @@ def desk_thread_messages_endpoint(
 
     return {
         "ok": True,
+        "sync_cursor": get_latest_sync_cursor(db),
         **page,
         "request_receipt": _desk_receipt(db, conv, client_request_id) if client_request_id else None,
         "conversation": {
@@ -878,6 +1087,8 @@ def desk_thread_messages_endpoint(
             "is_unread": bool(ist.get("is_unread")),
             "unread_count": int(ist.get("unread_count") or 0),
             "sla": sla_map.get(conv.id),
+            "presence": get_conversation_presence(conv.id),
+            "assignment": serialize_assignment(db.get(ConversationAssignment, conv.id)),
         },
         "tags": tags_by_conv.get(conv.id, []),
         "notes": [
@@ -908,31 +1119,43 @@ def desk_thread_messages_endpoint(
 def desk_send_message_endpoint(
     conversation_id: str,
     payload: DeskSendRequest,
-    _auth: str = Depends(require_admin_json_mutation),
+    principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Send an outbound human message (or approved AI draft) across any connected channel."""
-    return _dispatch_desk_send(db, conversation_id, payload, _request_digest(payload))
+    effective_payload = payload.model_copy(
+        update={"sender_name": resolve_effective_sender_name(principal, payload.sender_name)}
+    )
+    return _dispatch_desk_send(
+        db,
+        conversation_id,
+        effective_payload,
+        _request_digest(effective_payload),
+        principal=principal,
+    )
 
 
 def _dispatch_desk_send(
     db: Session, conversation_id: str, payload: DeskSendRequest, digest: str,
     catalog_snapshot: dict | None = None, policy_version: str | None = None,
     expected_target: tuple[str, str, str, int, int] | None = None,
+    principal: DeskPrincipal | None = None,
 ) -> dict[str, Any]:
     from sqlalchemy.exc import IntegrityError
 
     conv = db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
     if conv is None:
         raise HTTPException(404, "Conversation not found")
+    if principal is not None:
+        ensure_principal_account_access(principal, conv.account_id)
     request_key = f"desk:{conv.id}:{payload.client_request_id}" if payload.client_request_id else None
     replay = _replay_desk_task(db, conv, request_key, digest)
     if replay:
         return replay
     raw_text = payload.text.strip()
     media_ids = list(dict.fromkeys([m.strip() for m in payload.media_asset_ids if m.strip()]))
-    if "[Ảnh đính kèm:" in raw_text:
-        raise HTTPException(422, "Chọn ảnh từ thư viện để gửi.")
+    if "[Ảnh đính kèm:" in raw_text or "[Tệp đính kèm:" in raw_text:
+        raise HTTPException(422, "Chọn ảnh hoặc tệp từ thư viện để gửi.")
     if conv.external_thread_id.startswith("zalo:") and (media_ids or payload.reply_to_id):
         parts = conv.external_thread_id.split(":", 2)
         conn_id = parts[1] if len(parts) > 1 else ""
@@ -955,18 +1178,33 @@ def _dispatch_desk_send(
         reply = parent.external_msg_id
 
     attached_lines: list[str] = []
+    has_image_attachment = False
+    has_file_attachment = False
     for mid in media_ids:
         try:
             asset, _fp = resolve_media_asset_path(db, mid)
         except FileNotFoundError as exc:
-            raise HTTPException(status_code=422, detail=f"Ảnh đính kèm không tồn tại: {mid}") from exc
-        attached_lines.append(f"[Ảnh đính kèm: Ảnh](/api/media/files/{asset.id})")
+            raise HTTPException(status_code=422, detail=f"Tệp đính kèm không tồn tại: {mid}") from exc
+        if media_kind_for_mime(asset.mime_type) == "IMAGE":
+            has_image_attachment = True
+            attached_lines.append(f"[Ảnh đính kèm: Ảnh](/api/media/files/{asset.id})")
+        else:
+            has_file_attachment = True
+            safe_lbl = re.sub(r"[\]\[\r\n()]+", " ", (asset.title or "Tệp").strip())[:80] or "Tệp"
+            attached_lines.append(f"[Tệp đính kèm: {safe_lbl}](/api/media/files/{asset.id})")
 
     text = "\n".join(part for part in (raw_text, "\n".join(attached_lines)) if part).strip()
     if not text:
-        raise HTTPException(status_code=400, detail="Nội dung tin nhắn hoặc ảnh đính kèm không được trống.")
+        raise HTTPException(status_code=400, detail="Nội dung tin nhắn hoặc tệp đính kèm không được trống.")
 
-    capability = "spec_card" if expected_target else ("send_media" if media_ids else "send_text")
+    if expected_target:
+        capability = "spec_card"
+    elif has_file_attachment:
+        capability = "send_file"
+    elif has_image_attachment:
+        capability = "send_image"
+    else:
+        capability = "send_text"
     _check_outbound_guard(db, conv, capability, expected_target)
     if conv.channel_type == ChannelType.FANPAGE.value:
         reconciled_ids = reconcile_fanpage_uncertain_tasks_with_recorded_receipts(db, conv)
@@ -980,8 +1218,10 @@ def _dispatch_desk_send(
                 return replay
             _check_outbound_guard(db, conv, capability, expected_target)
     ensure_no_unresolved_transport_send(db, conv)
+    prior_state = db.get(ConversationInboxState, conv.id, populate_existing=True)
+    prior_ai_draft_text = (prior_state.ai_draft_text or "").strip() if prior_state else ""
     if payload.approve_draft:
-        state = db.get(ConversationInboxState, conv.id, populate_existing=True)
+        state = prior_state
         if (conv.handoff_state != HandoffState.AI_DRAFT.value
                 or payload.expected_handoff_version != conv.handoff_version
                 or payload.expected_context_version != conv.context_version
@@ -1012,10 +1252,27 @@ def _dispatch_desk_send(
         raise
     if not outcome.created_task_id:
         raise HTTPException(409, "Chưa tạo được lệnh gửi.")
+    if principal is not None:
+        record_human_send_attribution(
+            db,
+            conv,
+            principal,
+            approved_ai_draft=bool(payload.approve_draft),
+        )
+        capture_ai_draft_feedback_on_send(
+            db,
+            conv,
+            principal,
+            sent_text=raw_text,
+            approved_verbatim=bool(payload.approve_draft),
+            prior_ai_draft_text=prior_ai_draft_text,
+        )
+        db.commit()
+    relay_zalo = ctdozlite.is_zalo_relay_mode_account(db, conv.account_id)
     if conv.channel_type == ChannelType.PERSONAL.value:
         if not settings.offline_test_mode:
             worker_manager.dispatch_personal_human_task(conv.account_id, outcome.created_task_id)
-    else:
+    elif not relay_zalo:
         if not settings.offline_test_mode:
             worker_manager.dispatch_connector_human_task(conv.account_id, outcome.created_task_id)
         else:
@@ -1029,8 +1286,11 @@ def _dispatch_desk_send(
 @router.post("/threads/{conversation_id}/read")
 def desk_mark_read_endpoint(
     conversation_id: str, payload: DeskReadRequest,
-    _auth: str = Depends(require_admin_json_mutation), db: Session = Depends(get_db),
+    principal: DeskPrincipal = Depends(require_desk_mutation), db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    existing_conv = db.get(Conversation, conversation_id)
+    if existing_conv is not None:
+        ensure_principal_account_access(principal, existing_conv.account_id)
     conv = db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
     if conv is None:
         raise HTTPException(404, "Conversation not found")
@@ -1045,10 +1305,36 @@ def desk_mark_read_endpoint(
     conv_account_id = conv.account_id
     conv_channel_type = conv.channel_type
     conv_ext_thread_id = conv.external_thread_id
-    result = mark_conversation_read(db, conv_id, **payload.model_dump(), commit=True)
+    result = mark_conversation_read(db, conv_id, **payload.model_dump(), commit=False)
     if result.get("stale"):
+        db.rollback()
         raise HTTPException(409, "Có tin mới. Giữ trạng thái chưa đọc.")
-    publish_inbox_event(conv_id=conv_id, source="desk_read", imported=0)
+    ev_read = record_desk_sync_event(
+        db,
+        event_type="read_watermark.updated",
+        conversation_id=conv_id,
+        account_id=conv_account_id,
+        entity_id=conv_id,
+        source="desk_read",
+        payload={
+            "conversation_id": conv_id,
+            "is_unread": False,
+            "unread_count": 0,
+            "marked_unread_manually": False,
+            "last_seen_message_id": payload.last_seen_message_id or None,
+            "unread_version": result.get("unread_version"),
+        },
+        commit=True,
+        defer_broadcast=False,
+    )
+    publish_inbox_event(
+        conv_id=conv_id,
+        source="desk_read",
+        imported=0,
+        event_type=ev_read["event_type"],
+        cursor=ev_read["cursor"],
+        sync_event=ev_read,
+    )
     provider_read_synced = False
     if conv_channel_type == ChannelType.ZALO.value and conv_ext_thread_id.startswith("zalo:"):
         parts = conv_ext_thread_id.split(":", 2)
@@ -1092,30 +1378,91 @@ def desk_mark_read_endpoint(
         "ok": True,
         "conversation_id": conv_id,
         **result,
+        "sync_cursor": ev_read["cursor"],
         "provider_read_synced": provider_read_synced,
+    }
+
+
+@router.post("/threads/{conversation_id}/unread")
+def desk_mark_unread_endpoint(
+    conversation_id: str,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    existing_conv = db.get(Conversation, conversation_id)
+    if existing_conv is not None:
+        ensure_principal_account_access(principal, existing_conv.account_id)
+    """Manually mark a conversation unread and emit an authoritative durable watermark event."""
+    from app.autosale.inbox_pro import mark_conversation_unread
+
+    conv = db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    st = mark_conversation_unread(db, conv.id, increment=False, manual=True, commit=False)
+    ev = record_desk_sync_event(
+        db,
+        event_type="read_watermark.updated",
+        conversation_id=conv.id,
+        account_id=conv.account_id,
+        entity_id=conv.id,
+        source="desk_unread",
+        payload={
+            "conversation_id": conv.id,
+            "is_unread": bool(st.get("is_unread", True)),
+            "unread_count": int(st.get("unread_count") or 1),
+            "marked_unread_manually": True,
+            "unread_version": st.get("unread_version"),
+        },
+        commit=True,
+        defer_broadcast=True,
+    )
+    return {
+        "ok": True,
+        "conversation_id": conv.id,
+        **st,
+        "sync_cursor": ev["cursor"],
     }
 
 
 @router.post("/threads/{conversation_id}/handoff")
 def desk_set_handoff_endpoint(
     conversation_id: str, payload: DeskHandoffRequest,
-    _auth: str = Depends(require_admin_json_mutation), db: Session = Depends(get_db),
+    principal: DeskPrincipal = Depends(require_desk_mutation), db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    existing_conv = db.get(Conversation, conversation_id)
+    if existing_conv is not None:
+        ensure_principal_account_access(principal, existing_conv.account_id)
     conv = change_inbox_handoff(db, conversation_id, payload.state, payload.expected_handoff_version)
-    publish_inbox_event(conv_id=conv.id, source="desk_handoff", imported=0)
+    ev = record_desk_sync_event(
+        db,
+        event_type="thread.updated",
+        conversation_id=conv.id,
+        account_id=conv.account_id,
+        entity_id=conv.id,
+        source="desk_handoff",
+        payload={
+            "conversation_id": conv.id,
+            "handoff_state": conv.handoff_state,
+            "handoff_version": conv.handoff_version,
+        },
+        commit=True,
+        defer_broadcast=True,
+    )
     return {"ok": True, "conversation_id": conv.id, "handoff_state": conv.handoff_state,
-            "handoff_version": conv.handoff_version}
+            "handoff_version": conv.handoff_version, "sync_cursor": ev["cursor"]}
 
 
 @router.get("/threads/{conversation_id}/identity-links")
 def desk_list_identity_links_endpoint(
     conversation_id: str,
-    _auth: str = Depends(require_admin_read),
+    principal: DeskPrincipal = Depends(require_desk_read),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Strictly read-only listing of evidence-backed CustomerIdentityLink rows."""
-    if db.get(Conversation, conversation_id) is None:
+    conv = db.get(Conversation, conversation_id)
+    if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    ensure_principal_account_access(principal, conv.account_id)
     return {
         "ok": True,
         "conversation_id": conversation_id,
@@ -1127,17 +1474,20 @@ def desk_list_identity_links_endpoint(
 def desk_propose_identity_links_endpoint(
     conversation_id: str,
     payload: DeskIdentityLinkProposeRequest,
-    _auth: str = Depends(require_admin_json_mutation),
+    principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Auto-scan hard evidence or create an audited manual identity link proposal."""
-    if db.get(Conversation, conversation_id) is None:
+    conv = db.get(Conversation, conversation_id)
+    if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    ensure_principal_account_access(principal, conv.account_id)
+    eff_actor = resolve_effective_sender_name(principal, payload.actor)
     try:
         target_id = payload.target_conversation_id.strip()
         if not target_id:
             res = propose_evidence_links_for_conversation(
-                db, conversation_id, actor=payload.actor
+                db, conversation_id, actor=eff_actor
             )
         else:
             res = create_manual_identity_link(
@@ -1145,14 +1495,23 @@ def desk_propose_identity_links_endpoint(
                 conversation_id,
                 target_id,
                 evidence_note=payload.evidence_note,
-                actor=payload.actor,
+                actor=eff_actor,
                 verified=payload.verified,
             )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    publish_inbox_event(conv_id=conversation_id, source="desk_identity_link", imported=0)
+    record_desk_sync_event(
+        db,
+        event_type="thread.updated",
+        conversation_id=conversation_id,
+        entity_id=conversation_id,
+        source="desk_identity_link",
+        payload={"conversation_id": conversation_id, "kind": "identity_link_proposed"},
+        commit=True,
+        defer_broadcast=True,
+    )
     return res
 
 
@@ -1160,26 +1519,32 @@ def desk_propose_identity_links_endpoint(
 def desk_update_identity_link_status_endpoint(
     link_id: str,
     payload: DeskIdentityLinkStatusRequest,
-    _auth: str = Depends(require_admin_json_mutation),
+    principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Transition an identity link to VERIFIED, REJECTED, or PROPOSED with audit log."""
+    eff_actor = resolve_effective_sender_name(principal, payload.actor)
     try:
         res = update_identity_link_status(
             db,
             link_id,
             status=payload.status,
-            actor=payload.actor,
+            actor=eff_actor,
             note=payload.note,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    publish_inbox_event(
-        conv_id=res["link"]["source_conversation_id"],
+    record_desk_sync_event(
+        db,
+        event_type="thread.updated",
+        conversation_id=res["link"]["source_conversation_id"],
+        entity_id=link_id,
         source="desk_identity_link",
-        imported=0,
+        payload={"link_id": link_id, "status": payload.status},
+        commit=True,
+        defer_broadcast=True,
     )
     return res
 
@@ -1188,9 +1553,12 @@ def desk_update_identity_link_status_endpoint(
 def desk_mutate_tag_endpoint(
     conversation_id: str,
     payload: DeskTagRequest,
-    _auth: str = Depends(require_admin_json_mutation),
+    principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    existing_conv = db.get(Conversation, conversation_id)
+    if existing_conv is not None:
+        ensure_principal_account_access(principal, existing_conv.account_id)
     """Add or remove a Pancake-style colored CRM tag on a conversation."""
     conv = db.get(Conversation, conversation_id)
     if conv is None:
@@ -1231,17 +1599,29 @@ def desk_mutate_tag_endpoint(
             existing.tag_color = color
         db.commit()
 
-    publish_inbox_event(conv_id=conv.id, source="desk_tag", imported=0)
     tags = (
         db.query(ConversationTagAssignment)
         .filter(ConversationTagAssignment.conversation_id == conv.id)
         .order_by(ConversationTagAssignment.created_at.asc())
         .all()
     )
+    tags_out = [{"key": t.tag_key, "label": t.tag_label, "color": t.tag_color} for t in tags]
+    ev_tag = record_desk_sync_event(
+        db,
+        event_type="thread.updated",
+        conversation_id=conv.id,
+        account_id=conv.account_id,
+        entity_id=conv.id,
+        source="desk_tag",
+        payload={"conversation_id": conv.id, "tags": tags_out},
+        commit=True,
+        defer_broadcast=True,
+    )
     return {
         "ok": True,
         "conversation_id": conv.id,
-        "tags": [{"key": t.tag_key, "label": t.tag_label, "color": t.tag_color} for t in tags],
+        "tags": tags_out,
+        "sync_cursor": ev_tag["cursor"],
     }
 
 
@@ -1249,13 +1629,14 @@ def desk_mutate_tag_endpoint(
 def desk_add_note_endpoint(
     conversation_id: str,
     payload: DeskNoteRequest,
-    _auth: str = Depends(require_admin_json_mutation),
+    principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Attach a sticky internal Sale note (never sent to the customer)."""
     conv = db.get(Conversation, conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    ensure_principal_account_access(principal, conv.account_id)
     clean_text = payload.note_text.strip()
     if not clean_text:
         raise HTTPException(status_code=400, detail="Nội dung ghi chú không được trống.")
@@ -1263,15 +1644,26 @@ def desk_add_note_endpoint(
     note = ConversationInternalNote(
         id=f"note_{uuid.uuid4().hex[:12]}",
         conversation_id=conv.id,
-        author=(payload.author or "Sale").strip()[:64] or "Sale",
+        author=resolve_effective_sender_name(principal, payload.author),
         note_text=clean_text,
         created_at=utcnow(),
     )
     db.add(note)
-    db.commit()
-    publish_inbox_event(conv_id=conv.id, source="desk_note", imported=0)
+    db.flush()
+    ev_note = record_desk_sync_event(
+        db,
+        event_type="thread.updated",
+        conversation_id=conv.id,
+        account_id=conv.account_id,
+        entity_id=note.id,
+        source="desk_note",
+        payload={"conversation_id": conv.id, "note_id": note.id, "author": note.author},
+        commit=True,
+        defer_broadcast=True,
+    )
     return {
         "ok": True,
+        "sync_cursor": ev_note["cursor"],
         "note": {
             "id": note.id,
             "author": note.author,
@@ -1286,13 +1678,14 @@ def desk_add_note_endpoint(
 def desk_set_outcome_endpoint(
     conversation_id: str,
     payload: DeskOutcomeRequest,
-    _auth: str = Depends(require_admin_json_mutation),
+    principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Tag conversation sales outcome (QUALIFIED / WON / LOST) & order code from CitiLap Desk."""
     conv = db.get(Conversation, conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    ensure_principal_account_access(principal, conv.account_id)
     updated = tag_conversation_sales_outcome(
         db,
         conversation_id=conv.id,
@@ -1301,13 +1694,28 @@ def desk_set_outcome_endpoint(
     )
     if payload.source_tag.strip():
         updated.source_tag = payload.source_tag.strip()[:64]
-        db.commit()
-    publish_inbox_event(conv_id=conv.id, source="desk_outcome", imported=0)
+    record_outcome_attribution(db, updated, principal, outcome=payload.outcome)
+    ev_out = record_desk_sync_event(
+        db,
+        event_type="thread.updated",
+        conversation_id=updated.id,
+        account_id=updated.account_id,
+        entity_id=updated.id,
+        source="desk_outcome",
+        payload={
+            "conversation_id": updated.id,
+            "lead_outcome": updated.lead_outcome or "",
+            "order_code": updated.order_code or "",
+        },
+        commit=True,
+        defer_broadcast=True,
+    )
     return {
         "ok": True,
         "conversation_id": updated.id,
         "lead_outcome": updated.lead_outcome or "",
         "order_code": updated.order_code or "",
+        "sync_cursor": ev_out["cursor"],
     }
 
 
@@ -1315,13 +1723,15 @@ def desk_set_outcome_endpoint(
 def desk_private_reply_endpoint(
     conversation_id: str,
     payload: DeskPrivateReplyRequest,
-    _auth: str = Depends(require_admin_json_mutation),
+    principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Send a 1-on-1 Messenger DM to the author of a Fanpage comment (`meta_cmt:...`) — replaces Pancake inbox-from-comment."""
     conv = db.get(Conversation, conversation_id, populate_existing=True)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    ensure_principal_account_access(principal, conv.account_id)
+    effective_sender = resolve_effective_sender_name(principal, payload.sender_name)
     ext_tid = conv.external_thread_id or ""
     if conv.channel_type != ChannelType.FANPAGE.value or not re.fullmatch(r"meta_cmt:[^:\s]+:.+", ext_tid):
         raise HTTPException(status_code=400, detail="Chỉ hỗ trợ nhắn riêng từ hội thoại bình luận Fanpage (meta_cmt:).")
@@ -1373,7 +1783,21 @@ def desk_private_reply_endpoint(
         db, conv, payload.comment_id.strip(), conn_id, payload.text.strip(), **extra_kwargs
     )
     if res.get("uncertain"):
-        publish_inbox_event(conv_id=conversation_id, source="desk_private_reply", imported=0)
+        record_desk_sync_event(
+            db,
+            event_type="delivery.updated",
+            conversation_id=conversation_id,
+            account_id=conv.account_id,
+            entity_id=str(res.get("task_id") or conversation_id),
+            source="desk_private_reply",
+            payload={
+                "task_id": res.get("task_id"),
+                "delivery_status": "uncertain",
+                "delivery_error": _safe_desk_task_error(res.get("error")) or "Chưa xác nhận được kết quả từ Meta.",
+            },
+            commit=True,
+            defer_broadcast=True,
+        )
         return {
             "ok": True,
             "conversation_id": conversation_id,
@@ -1399,7 +1823,7 @@ def desk_private_reply_endpoint(
         account_id=locked_conv.account_id,
         external_msg_id=f"priv_note_{res.get('message_id') or uuid.uuid4().hex[:8]}"[:128],
         sender_origin=SenderOrigin.HUMAN_CHATWOOT.value,
-        source_id=f"cw:desk_priv:{(payload.sender_name or 'Sale').strip()[:24]}:{uuid.uuid4().hex[:6]}",
+        source_id=f"cw:desk_priv:{effective_sender[:24]}:{uuid.uuid4().hex[:6]}",
         content_text=f"[Đã nhắn riêng Messenger] {payload.text.strip()}",
         created_at=utcnow(),
     )
@@ -1414,8 +1838,41 @@ def desk_private_reply_endpoint(
         locked_conv.handoff_version = (locked_conv.handoff_version or 1) + 1
     if pre_bump_context_version == expected_context_version:
         clear_conversation_ai_draft(db, locked_conv.id, commit=False)
+    record_desk_sync_event(
+        db,
+        event_type="message.created",
+        conversation_id=locked_conv.id,
+        account_id=locked_conv.account_id,
+        entity_id=note_msg.id,
+        source="desk_private_reply",
+        payload={
+            "message_id": note_msg.id,
+            "external_msg_id": note_msg.external_msg_id,
+            "sender_origin": note_msg.sender_origin,
+            "content_text": note_msg.content_text,
+            "delivery_status": "sent",
+            "task_id": res.get("task_id"),
+        },
+        commit=False,
+        defer_broadcast=True,
+    )
+    record_desk_sync_event(
+        db,
+        event_type="delivery.updated",
+        conversation_id=locked_conv.id,
+        account_id=locked_conv.account_id,
+        entity_id=str(res.get("task_id") or note_msg.id),
+        source="desk_private_reply",
+        payload={
+            "task_id": res.get("task_id"),
+            "message_id": note_msg.id,
+            "delivery_status": "sent",
+            "external_msg_id": res.get("message_id"),
+        },
+        commit=False,
+        defer_broadcast=True,
+    )
     db.commit()
-    publish_inbox_event(conv_id=locked_conv.id, source="desk_private_reply", imported=1)
     return {
         "ok": True,
         "conversation_id": locked_conv.id,
@@ -1428,7 +1885,7 @@ def desk_private_reply_endpoint(
 
 @router.post("/media/upload")
 async def desk_upload_image(
-    request: Request, _auth: str = Depends(require_admin_json_mutation), db: Session = Depends(get_db),
+    request: Request, _principal: DeskPrincipal = Depends(require_desk_mutation), db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     from starlette.concurrency import run_in_threadpool
 
@@ -1442,12 +1899,150 @@ async def desk_upload_image(
                                         title="Ảnh đính kèm")
     except ValueError as exc:
         raise HTTPException(422, "Ảnh không hợp lệ. Chọn ảnh PNG, JPEG hoặc WebP.") from exc
-    return {"id": asset.id, "title": asset.title, "url": f"/api/media/files/{asset.id}"}
+    return {
+        "id": asset.id,
+        "title": asset.title,
+        "url": f"/api/media/files/{asset.id}",
+        "desk_url": f"/api/desk/v1/media/{asset.id}/bytes",
+        "thumb_url": (
+            f"/api/desk/v1/media/{asset.id}/bytes?variant=thumb"
+            if media_kind_for_mime(asset.mime_type) == "IMAGE"
+            else None
+        ),
+        "mime_type": asset.mime_type,
+        "size_bytes": int(asset.size_bytes or 0),
+        "sha256": asset.sha256_hex,
+        "kind": media_kind_for_mime(asset.mime_type),
+        "width": int(asset.width or 0),
+        "height": int(asset.height or 0),
+    }
+
+
+@router.post("/media/upload-file")
+async def desk_upload_file_endpoint(
+    request: Request,
+    filename: str = Query(default="", max_length=200),
+    title: str = Query(default="", max_length=200),
+    folder_id: str = Query(default="", max_length=64),
+    sku: str = Query(default="", max_length=64),
+    _principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Upload validated image/document/audio/video bytes into durable content-addressed mini PC storage."""
+    from starlette.concurrency import run_in_threadpool
+
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > MAX_DESK_FILE_UPLOAD_BYTES:
+            raise HTTPException(413, "Tệp vượt quá giới hạn 25 MB.")
+        data.extend(chunk)
+    raw_filename = (filename or request.headers.get("X-File-Name") or "").strip()
+    raw_title = (title or request.headers.get("X-File-Title") or "").strip()
+    raw_ctype = (request.headers.get("Content-Type") or "").strip()
+    try:
+        asset, kind, deduplicated = await run_in_threadpool(
+            save_durable_media_blob,
+            db,
+            raw_bytes=bytes(data),
+            original_filename=raw_filename,
+            content_type=raw_ctype,
+            title=raw_title,
+            folder_id=folder_id.strip(),
+            sku=sku.strip() or None,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return {
+        "ok": True,
+        "id": asset.id,
+        "deduplicated": deduplicated,
+        **build_attachment_descriptor(asset),
+        "kind": kind,
+    }
+
+
+@router.get("/media/inbound/{file_name}")
+def desk_serve_inbound_media_bytes_endpoint(
+    file_name: str,
+    _principal: DeskPrincipal = Depends(require_desk_read),
+) -> FileResponse:
+    """Serve cached inbound chat media bytes strictly behind Desk fail-closed authentication."""
+    from app.autosale.inbox_pro import resolve_cached_inbound_image_path
+
+    try:
+        full_path, mime_type = resolve_cached_inbound_image_path(file_name)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Cached inbound media not found") from exc
+    return FileResponse(
+        path=str(full_path),
+        media_type=mime_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=3600",
+        },
+    )
+
+
+@router.get("/media/{asset_id}/bytes")
+def desk_serve_media_bytes_endpoint(
+    asset_id: str,
+    variant: Literal["original", "thumb"] = Query(default="original"),
+    _principal: DeskPrincipal = Depends(require_desk_read),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    """Serve durable stored media/file bytes (or WebP 360px thumbnail) behind Desk fail-closed auth."""
+    from app.autosale.inbox_pro import get_media_library_dir
+    from app.core.desk_media import ensure_image_thumbnail
+
+    try:
+        asset, full_path = resolve_desk_media_asset(db, asset_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Mã tệp không hợp lệ.") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Media asset not found") from exc
+
+    kind = media_kind_for_mime(asset.mime_type)
+    clean_variant = variant if isinstance(variant, str) else "original"
+    if clean_variant == "thumb" and kind == "IMAGE" and asset.sha256_hex:
+        thumb_path = ensure_image_thumbnail(
+            get_media_library_dir(),
+            asset.sha256_hex,
+            source_path=full_path,
+        )
+        if thumb_path is not None:
+            return FileResponse(
+                path=str(thumb_path),
+                media_type="image/webp",
+                headers={
+                    "X-Content-Type-Options": "nosniff",
+                    "Cache-Control": "private, max-age=31536000, immutable",
+                    "ETag": f'"{asset.sha256_hex}:thumb360"',
+                    "Content-Disposition": f'inline; filename="thumb360_{asset.id}.webp"',
+                },
+            )
+
+    disposition = "inline" if kind == "IMAGE" else "attachment"
+    safe_dl_name = re.sub(r'[^A-Za-z0-9._-]+', "_", asset.file_name or "attachment")[:120] or "attachment"
+    cache_hdr = (
+        "private, max-age=31536000, immutable"
+        if asset.sha256_hex
+        else "private, max-age=3600"
+    )
+    return FileResponse(
+        path=str(full_path),
+        media_type=asset.mime_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": cache_hdr,
+            "ETag": f'"{asset.sha256_hex}"',
+            "Content-Disposition": f'{disposition}; filename="{safe_dl_name}"',
+        },
+    )
 
 
 @router.get("/media/folders")
 def desk_media_folders_endpoint(
-    _auth: str = Depends(require_admin_read),
+    _principal: DeskPrincipal = Depends(require_desk_read),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """List Pancake-style product photo folders for CitiLap Desk (read-only)."""
@@ -1467,7 +2062,7 @@ def desk_media_assets_endpoint(
     folder_id: str = "",
     q: str = "",
     limit: int = Query(default=40, ge=1, le=120),
-    _auth: str = Depends(require_admin_read),
+    _principal: DeskPrincipal = Depends(require_desk_read),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """List stored product/showroom images for quick attachment from CitiLap Desk."""
@@ -1480,6 +2075,7 @@ def desk_media_assets_endpoint(
     for a in rows:
         if needle and needle not in f"{a.title} {a.sku or ''} {a.file_name}".lower():
             continue
+        kind_val = media_kind_for_mime(a.mime_type)
         items.append(
             {
                 "id": a.id,
@@ -1488,6 +2084,16 @@ def desk_media_assets_endpoint(
                 "title": a.title,
                 "file_name": a.file_name,
                 "url": f"/api/media/files/{a.id}",
+                "desk_url": f"/api/desk/v1/media/{a.id}/bytes",
+                "thumb_url": (
+                    f"/api/desk/v1/media/{a.id}/bytes?variant=thumb"
+                    if kind_val == "IMAGE"
+                    else None
+                ),
+                "mime_type": a.mime_type,
+                "size_bytes": int(a.size_bytes or 0),
+                "sha256": a.sha256_hex,
+                "kind": kind_val,
                 "width": a.width,
                 "height": a.height,
             }
@@ -1502,7 +2108,7 @@ def desk_catalog_search_endpoint(
     q: str = "",
     only_in_stock: bool = True,
     limit: int = Query(default=12, ge=1, le=50),
-    _auth: str = Depends(require_admin_read),
+    _principal: DeskPrincipal = Depends(require_desk_read),
 ) -> dict[str, Any]:
     """Search verified laptop inventory strictly from CatalogAdapter (Truth Guardrail)."""
     snap = catalog_adapter.get_snapshot()
@@ -1543,13 +2149,15 @@ def desk_catalog_search_endpoint(
 def desk_send_spec_card_endpoint(
     conversation_id: str,
     payload: DeskSpecCardRequest,
-    _auth: str = Depends(require_admin_json_mutation),
+    principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Generate a verified Spec-Card PNG from CatalogAdapter and queue outbound send."""
     conv = db.get(Conversation, conversation_id, populate_existing=True)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    ensure_principal_account_access(principal, conv.account_id)
+    effective_sender = resolve_effective_sender_name(principal, payload.sender_name)
     target = _spec_card_target(conv)
 
     digest = _request_digest(payload)
@@ -1602,9 +2210,10 @@ def desk_send_spec_card_endpoint(
     )
 
     send_res = _dispatch_desk_send(
-        db, conversation_id, DeskSendRequest(text=base_caption, sender_name=payload.sender_name,
+        db, conversation_id, DeskSendRequest(text=base_caption, sender_name=effective_sender,
                                     media_asset_ids=[asset.id], client_request_id=payload.client_request_id or uuid.uuid4().hex),
         digest, {item.sku: item.commercial_fingerprint()}, snap.policy_version, expected_target=target,
+        principal=principal,
     )
     return {
         **send_res,
@@ -1616,7 +2225,7 @@ def desk_send_spec_card_endpoint(
 
 @router.post("/sync-now")
 def desk_sync_now_endpoint(
-    _auth: str = Depends(require_admin_json_mutation),
+    _principal: DeskPrincipal = Depends(require_desk_mutation),
 ) -> dict[str, Any]:
     """Trigger immediate background omnichannel connector poll & outbound dispatch sweep."""
     wake_omnichannel_sync()
@@ -1627,7 +2236,7 @@ def desk_sync_now_endpoint(
 @router.post("/zalo/auto-bind")
 def desk_zalo_auto_bind_endpoint(
     payload: DeskZaloAutoBindRequest,
-    _auth: str = Depends(require_admin_json_mutation),
+    principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Auto-register or refresh the active CitiLap Desk Zalo connection without manual /connections clicks."""
@@ -1636,6 +2245,8 @@ def desk_zalo_auto_bind_endpoint(
     uin = payload.uin.strip()
     if not re.fullmatch(r"[1-9][0-9]{0,23}", uin):
         raise HTTPException(status_code=422, detail="Zalo UIN không hợp lệ.")
+    if isinstance(principal, DeskPrincipal):
+        ensure_principal_account_access(principal, f"acc_zalo_{uin}")
     label = (payload.display_name or uin).strip()[:100] or uin
     ver_meta = ctdozlite._status_version_meta({"version": payload.version.strip() or "0.2.0-beta"})
 
@@ -1706,16 +2317,30 @@ def desk_zalo_auto_bind_endpoint(
         row.home_dir = None
 
     meta = ctdozlite._safe_meta_dict(row.meta_json)
-    row.meta_json = json.dumps({**meta, "api_port": payload.api_port, **ver_meta}, ensure_ascii=False)
+    next_meta = {**meta, "api_port": payload.api_port, **ver_meta}
+    if payload.relay_mode:
+        next_meta["relay_mode"] = True
+    elif "relay_mode" in meta:
+        next_meta["relay_mode"] = bool(meta.get("relay_mode"))
+    row.meta_json = json.dumps(next_meta, ensure_ascii=False)
     row.updated_at = utcnow()
     consolidated = ctdozlite.consolidate_orphan_zalo_threads(db, row)
-    db.commit()
-    publish_inbox_event(source="desk_zalo_autobind", imported=consolidated)
+    record_desk_sync_event(
+        db,
+        event_type="system.updated",
+        account_id=row.account_id,
+        entity_id=row.id,
+        source="desk_zalo_autobind",
+        payload={"connection_id": row.id, "account_id": row.account_id, "consolidated_threads": consolidated},
+        commit=True,
+        defer_broadcast=True,
+    )
     return {
         "ok": True,
         "connection_id": row.id,
         "account_id": row.account_id,
         "perm_level": row.perm_level,
+        "relay_mode": bool(next_meta.get("relay_mode")),
         "consolidated_threads": consolidated,
     }
 
@@ -1724,10 +2349,11 @@ def desk_zalo_auto_bind_endpoint(
 def desk_resolve_uncertain_task_endpoint(
     conversation_id: str,
     payload: DeskResolveUncertainRequest,
-    _auth: str = Depends(require_admin_json_mutation),
+    principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Audited in-Desk resolution of a stuck UNCERTAIN / QUARANTINED_RESTORE / stale task on a conversation."""
+    require_desk_owner_or_admin(principal)
     conv = db.get(Conversation, conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
@@ -1818,19 +2444,34 @@ def desk_resolve_uncertain_task_endpoint(
             ),
         )
     )
+    ev_res = record_desk_sync_event(
+        db,
+        event_type="delivery.updated",
+        conversation_id=conv.id,
+        account_id=conv.account_id,
+        entity_id=task_id,
+        source="desk_resolve_uncertain",
+        payload={
+            "task_id": task_id,
+            "delivery_status": delivery,
+            "resolution": payload.resolution,
+        },
+        commit=False,
+        defer_broadcast=True,
+    )
     try:
         db.commit()
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail="Không thể lưu biên nhận đối soát.") from exc
 
-    publish_inbox_event(conv_id=conv.id, source="desk_resolve_uncertain", imported=0)
     unresolved, previous, reason, unresolved_task, unresolved_count = _desk_send_state(db, conv)
     return {
         "ok": True,
         "conversation_id": conv.id,
         "resolved_task_id": task_id,
         "resolution": payload.resolution,
+        "sync_cursor": ev_res["cursor"],
         "has_unresolved_send": unresolved,
         "previous_send_uncertain": previous,
         "send_block_reason": reason,
@@ -1842,13 +2483,15 @@ def desk_resolve_uncertain_task_endpoint(
 @router.post("/zalo/events")
 def desk_zalo_push_events_endpoint(
     payload: DeskZaloPushRequest,
-    _auth: str = Depends(require_admin_json_mutation),
+    principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Receive realtime Zalo messages pushed directly from the CitiLap Desk (ctdozlite fork)."""
     uin = payload.uin.strip()
     if not re.fullmatch(r"[1-9][0-9]{0,23}", uin):
         raise HTTPException(status_code=422, detail="Zalo UIN không hợp lệ.")
+    if isinstance(principal, DeskPrincipal):
+        ensure_principal_account_access(principal, f"acc_zalo_{uin}")
 
     matches = db.query(ExternalConnection).filter_by(
         connector_type="zalo_ctdozlite", external_id=uin, enabled=True,
@@ -1858,6 +2501,8 @@ def desk_zalo_push_events_endpoint(
     if len(matches) != 1 or not matches[0].account_id:
         raise HTTPException(409, "Chưa xác định duy nhất tài khoản nhận tin Zalo.")
     conn = matches[0]
+    if isinstance(principal, DeskPrincipal):
+        ensure_principal_account_access(principal, conn.account_id)
 
     if not payload.messages:
         return {"ok": True, "connection_id": conn.id, "imported_messages": 0}
@@ -1880,7 +2525,7 @@ def desk_zalo_push_events_endpoint(
 @router.post("/zalo/ensure-thread")
 def desk_zalo_ensure_thread_endpoint(
     payload: DeskZaloEnsureThreadRequest,
-    _auth: str = Depends(require_admin_json_mutation),
+    principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Ensure a canonical Zalo ctdozlite Conversation exists, import history, and return full DeskThread."""
@@ -1889,6 +2534,8 @@ def desk_zalo_ensure_thread_endpoint(
     uin = payload.uin.strip()
     if not re.fullmatch(r"[1-9][0-9]{0,23}", uin):
         raise HTTPException(status_code=422, detail="Zalo UIN không hợp lệ.")
+    if isinstance(principal, DeskPrincipal):
+        ensure_principal_account_access(principal, f"acc_zalo_{uin}")
     tid = payload.thread_id.strip()
     if not ctdozlite._is_valid_native_thread_id(tid, is_group=payload.is_group):
         raise HTTPException(status_code=422, detail="Mã hội thoại Zalo không hợp lệ.")
@@ -1901,6 +2548,8 @@ def desk_zalo_ensure_thread_endpoint(
     if len(matches) != 1 or not matches[0].account_id:
         raise HTTPException(409, "Chưa xác định duy nhất tài khoản nhận tin Zalo.")
     conn = matches[0]
+    if isinstance(principal, DeskPrincipal):
+        ensure_principal_account_access(principal, conn.account_id)
 
     raw_messages = [m.model_dump(exclude_none=True) for m in payload.messages] if payload.messages else None
     try:
@@ -2027,30 +2676,176 @@ def desk_zalo_ensure_thread_endpoint(
     }
 
 
+@router.get("/sync")
+@router.get("/events")
+@alias_router.get("/sync")
+@alias_router.get("/events")
+def desk_sync_events_endpoint(
+    after_cursor: int = Query(default=0, ge=0),
+    limit: int = Query(default=200, ge=1, le=500),
+    conversation_id: str = Query(default="", max_length=64),
+    account_id: str = Query(default="", max_length=64),
+    event_types: str = Query(default="", max_length=256),
+    principal: DeskPrincipal = Depends(require_desk_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return ordered durable sync delta events after `after_cursor` (fail-closed auth, read-only)."""
+    if principal.role == "SALE" and principal.allowed_account_ids and account_id.strip():
+        ensure_principal_account_access(principal, account_id.strip())
+    types_list = [tok.strip() for tok in (event_types or "").split(",") if tok.strip()] or None
+    try:
+        res = fetch_desk_sync_events(
+            db,
+            after_cursor=after_cursor,
+            limit=limit,
+            conversation_id=conversation_id,
+            account_id=account_id,
+            event_types=types_list,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if principal.role == "SALE" and principal.allowed_account_ids:
+        res["events"] = [
+            ev
+            for ev in res.get("events", [])
+            if not ev.get("account_id") or ev.get("account_id") in principal.allowed_account_ids
+        ]
+    return res
+
+
 @router.get("/stream")
+@alias_router.get("/stream")
 def desk_sse_stream_endpoint(
     once: bool = Query(False),
+    after_cursor: int | None = Query(default=None, ge=0),
+    limit: int = Query(default=200, ge=1, le=500),
     last_event_id: int | None = Header(default=None, ge=0),
-    _auth: str = Depends(require_admin_read),
+    principal: DeskPrincipal = Depends(require_desk_read),
+    db: Session = Depends(get_db),
 ) -> StreamingResponse:
-    """Realtime SSE stream for CitiLap Desk (<300ms push on any channel message/tag/handoff)."""
+    """Realtime SSE stream with durable cursor replay, `Last-Event-ID` catch-up, and `resync_required` signaling."""
+    clean_once = once if isinstance(once, bool) else False
+    clean_after = after_cursor if isinstance(after_cursor, int) and not isinstance(after_cursor, bool) else None
+    clean_limit = limit if isinstance(limit, int) and not isinstance(limit, bool) else 200
+    clean_last_id = last_event_id if isinstance(last_event_id, int) and not isinstance(last_event_id, bool) else None
+    effective_db = db if isinstance(db, Session) else None
+    effective_principal = principal if isinstance(principal, DeskPrincipal) else None
+
+    # Subscribe BEFORE reading DB replay so events committed between replay and wait are never lost.
+    sub_id, q = subscribe_inbox_events()
+    try:
+        cursor_state = get_sync_cursor_state(effective_db) if effective_db is not None else None
+        use_durable = bool(
+            effective_db is not None
+            and cursor_state is not None
+            and (
+                clean_after is not None
+                or cursor_state.latest_cursor > 0
+                or cursor_state.pruned_through_cursor > 0
+            )
+        )
+        client_cursor = clean_after if clean_after is not None else clean_last_id
+        replayed_events: list[dict[str, Any]] = []
+        replay_meta: dict[str, Any] = {}
+        fallback_seq = 0
+        if use_durable and effective_db is not None and cursor_state is not None:
+            if client_cursor is not None:
+                replay_meta = fetch_desk_sync_events(
+                    effective_db,
+                    after_cursor=client_cursor,
+                    limit=clean_limit,
+                )
+                replayed_events = list(replay_meta.get("events") or [])
+                if (
+                    effective_principal is not None
+                    and effective_principal.role == "SALE"
+                    and effective_principal.allowed_account_ids
+                ):
+                    replayed_events = [
+                        rev
+                        for rev in replayed_events
+                        if not rev.get("account_id") or rev.get("account_id") in effective_principal.allowed_account_ids
+                    ]
+                record_sse_reconnect(resynced=bool(replay_meta.get("resync_required")))
+            else:
+                replay_meta = {
+                    "latest_cursor": cursor_state.latest_cursor,
+                    "min_available_cursor": cursor_state.min_available_cursor,
+                    "pruned_through_cursor": cursor_state.pruned_through_cursor,
+                    "has_more": False,
+                    "resync_required": False,
+                    "resync_reason": None,
+                }
+        else:
+            fallback_seq = get_latest_inbox_seq()
+            if clean_last_id is not None:
+                record_sse_reconnect(resynced=clean_last_id != fallback_seq)
+    except Exception:
+        unsubscribe_inbox_events(sub_id)
+        raise
 
     async def _event_gen():
-        sub_id, q = subscribe_inbox_events()
         try:
-            seq = get_latest_inbox_seq()
-            if last_event_id is not None:
-                record_sse_reconnect(resynced=last_event_id != seq)
-            init_evt = {
-                "type": "resync" if last_event_id is not None and last_event_id != seq else "connected",
-                "app": "citilap-bridge",
-                "seq": seq,
-                "conv_id": "",
-                "source": "desk_sse_init",
-                "imported": 0,
-            }
-            yield f"id: {seq}\ndata: {json.dumps(init_evt, ensure_ascii=False)}\n\n"
-            if once:
+            if use_durable:
+                latest_cur = int(replay_meta.get("latest_cursor") or 0)
+                resync_req = bool(replay_meta.get("resync_required"))
+                init_evt = {
+                    "type": "resync" if resync_req else "connected",
+                    "app": "citilap-bridge",
+                    "cursor": latest_cur,
+                    "latest_cursor": latest_cur,
+                    "seq": latest_cur,
+                    "resync_required": resync_req,
+                    "resync_reason": replay_meta.get("resync_reason"),
+                    "min_available_cursor": replay_meta.get("min_available_cursor"),
+                    "pruned_through_cursor": int(replay_meta.get("pruned_through_cursor") or 0),
+                    "replay_count": len(replayed_events),
+                    "has_more": bool(replay_meta.get("has_more")),
+                    "conv_id": "",
+                    "source": "desk_sse_init",
+                    "imported": 0,
+                }
+                yield f"id: {latest_cur}\ndata: {json.dumps(init_evt, ensure_ascii=False)}\n\n"
+                max_seen_cursor = int(client_cursor or 0)
+                if resync_req:
+                    max_seen_cursor = latest_cur
+                else:
+                    for rev in replayed_events:
+                        rcur = int(rev["cursor"])
+                        if rcur > max_seen_cursor:
+                            max_seen_cursor = rcur
+                        sse_payload = {
+                            "type": "sync_event",
+                            "event_type": rev["event_type"],
+                            "cursor": rcur,
+                            "seq": rcur,
+                            "conv_id": rev["conversation_id"],
+                            "conversation_id": rev["conversation_id"],
+                            "account_id": rev["account_id"],
+                            "entity_id": rev["entity_id"],
+                            "source": rev["source"],
+                            "created_at": rev["created_at"],
+                            "created_at_ms": rev["created_at_ms"],
+                            "data": rev["data"],
+                        }
+                        yield f"id: {rcur}\ndata: {json.dumps(sse_payload, ensure_ascii=False)}\n\n"
+            else:
+                max_seen_cursor = 0
+                is_fallback_resync = clean_last_id is not None and clean_last_id != fallback_seq
+                init_evt = {
+                    "type": "resync" if is_fallback_resync else "connected",
+                    "app": "citilap-bridge",
+                    "seq": fallback_seq,
+                    "cursor": 0,
+                    "latest_cursor": 0,
+                    "resync_required": is_fallback_resync,
+                    "conv_id": "",
+                    "source": "desk_sse_init",
+                    "imported": 0,
+                }
+                yield f"id: {fallback_seq}\ndata: {json.dumps(init_evt, ensure_ascii=False)}\n\n"
+
+            if clean_once:
                 return
             while True:
                 try:
@@ -2059,6 +2854,21 @@ def desk_sse_stream_endpoint(
                 except TimeoutError:
                     yield ": keepalive\n\n"
                 else:
+                    if (
+                        effective_principal is not None
+                        and effective_principal.role == "SALE"
+                        and effective_principal.allowed_account_ids
+                        and evt.get("account_id")
+                        and evt.get("account_id") not in effective_principal.allowed_account_ids
+                    ):
+                        continue
+                    evt_cursor = evt.get("cursor")
+                    if isinstance(evt_cursor, int) and not isinstance(evt_cursor, bool) and evt_cursor >= 0:
+                        if evt_cursor <= max_seen_cursor:
+                            continue
+                        max_seen_cursor = evt_cursor
+                        yield f"id: {evt_cursor}\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n"
+                        continue
                     evt_seq = evt.get("seq")
                     if isinstance(evt_seq, int) and not isinstance(evt_seq, bool) and evt_seq >= 0:
                         yield f"id: {evt_seq}\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n"
@@ -2076,3 +2886,424 @@ def desk_sse_stream_endpoint(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+# --- Phase 2 & Phase 3: Per-Sale RBAC, Live Presence, Typing Yield, Smart Routing & Team KPI ---
+
+
+@router.get("/me")
+def desk_me_endpoint(
+    principal: DeskPrincipal = Depends(require_desk_read),
+) -> dict[str, Any]:
+    return {"ok": True, "user": principal.to_public_dict()}
+
+
+@router.post("/me/availability")
+def desk_set_my_availability_endpoint(
+    payload: DeskAvailabilityRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    if principal.is_master_token:
+        return {"ok": True, "user": principal.to_public_dict()}
+    updated = set_user_availability(db, principal.user_id, payload.status)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="USER_NOT_FOUND")
+    if updated.availability_status == "ONLINE":
+        escalate_overdue_waiting_conversations(db)
+    return {"ok": True, "user": serialize_desk_user(updated)}
+
+
+@router.get("/admin/users")
+def desk_admin_list_users_endpoint(
+    principal: DeskPrincipal = Depends(require_desk_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    require_desk_owner_or_admin(principal)
+    from app.core.desk_sync import ensure_desk_sync_tables
+
+    ensure_desk_sync_tables(db)
+    users = db.execute(select(DeskUser).order_by(DeskUser.username.asc())).scalars().all()
+    all_sessions = (
+        db.execute(select(DeskSession).order_by(DeskSession.created_at.desc())).scalars().all()
+    )
+    sess_by_user: dict[str, list[DeskSession]] = {}
+    for s in all_sessions:
+        sess_by_user.setdefault(s.user_id, []).append(s)
+    return {
+        "ok": True,
+        "users": [serialize_desk_user(u, sessions=sess_by_user.get(u.id, [])) for u in users],
+    }
+
+
+@router.post("/admin/users")
+def desk_admin_create_user_endpoint(
+    payload: DeskAdminCreateUserRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    require_desk_owner_or_admin(principal)
+    try:
+        user, sess, raw_token = create_desk_user(
+            db,
+            username=payload.username,
+            display_name=payload.display_name,
+            role=payload.role,
+            persona_id=payload.persona_id,
+            allowed_account_ids=payload.allowed_account_ids,
+            issue_initial_token=True,
+            device_label=payload.device_label,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "user": serialize_desk_user(user, sessions=[sess] if sess else []),
+        "session_id": sess.id if sess else None,
+        "token": raw_token,
+    }
+
+
+@router.post("/admin/users/{user_id}/tokens")
+def desk_admin_issue_token_endpoint(
+    user_id: str,
+    payload: DeskAdminIssueTokenRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    require_desk_owner_or_admin(principal)
+    try:
+        sess, raw_token = issue_desk_session_token(
+            db, user_id=user_id, device_label=payload.device_label
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "session_id": sess.id, "token": raw_token}
+
+
+@router.post("/admin/sessions/{session_id}/revoke")
+def desk_admin_revoke_session_endpoint(
+    session_id: str,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    require_desk_owner_or_admin(principal)
+    sess = revoke_desk_session(db, session_id)
+    if sess is None:
+        raise HTTPException(status_code=404, detail="SESSION_NOT_FOUND")
+    return {"ok": True, "session_id": sess.id, "revoked": True}
+
+
+@router.post("/admin/users/{user_id}/revoke-all")
+def desk_admin_revoke_all_endpoint(
+    user_id: str,
+    payload: DeskAdminRevokeAllRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    require_desk_owner_or_admin(principal)
+    try:
+        count = revoke_all_user_sessions(
+            db, user_id, deactivate_user=payload.deactivate_user
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "user_id": user_id,
+        "revoked_count": count,
+        "deactivated": bool(payload.deactivate_user),
+    }
+
+
+@router.post("/threads/{conversation_id}/presence")
+def desk_thread_presence_endpoint(
+    conversation_id: str,
+    payload: DeskPresenceRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.inbox_pro import record_human_yield_window
+
+    conv = db.get(Conversation, conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    ensure_principal_account_access(principal, conv.account_id)
+
+    active = set_conversation_presence(
+        conv.id,
+        user_id=principal.user_id,
+        display_name=principal.display_name,
+        state=payload.state,
+    )
+    ai_yield_triggered = False
+    if payload.state == "typing":
+        record_human_yield_window(db, conv.id, minutes=2, commit=True)
+        bump_ai_cancel_token(conv.id)
+        ai_yield_triggered = True
+
+    publish_inbox_event(
+        conv_id=conv.id,
+        source="desk_presence",
+        event_type="presence.updated",
+        imported=0,
+        sync_event={
+            "event_type": "presence.updated",
+            "conversation_id": conv.id,
+            "data": {"conversation_id": conv.id, "active_presence": active},
+        },
+    )
+    return {
+        "ok": True,
+        "conversation_id": conv.id,
+        "active_presence": active,
+        "ai_yield_triggered": ai_yield_triggered,
+    }
+
+
+@router.post("/threads/{conversation_id}/claim")
+def desk_claim_thread_endpoint(
+    conversation_id: str,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    conv = db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    ensure_principal_account_access(principal, conv.account_id)
+    bump_ai_cancel_token(conv.id)
+    assignment = claim_conversation_for_principal(db, conv, principal)
+    return {
+        "ok": True,
+        "conversation_id": conv.id,
+        "handoff_state": conv.handoff_state,
+        "handoff_version": conv.handoff_version,
+        "assignment": serialize_assignment(assignment),
+    }
+
+
+@router.post("/routing/escalate-now")
+def desk_routing_escalate_now_endpoint(
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    require_desk_owner_or_admin(principal)
+    rotated = escalate_overdue_waiting_conversations(db)
+    return {"ok": True, "rotated_count": len(rotated), "conversation_ids": rotated}
+
+
+@router.get("/kpi/team")
+def desk_team_kpi_endpoint(
+    principal: DeskPrincipal = Depends(require_desk_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    require_desk_owner_or_admin(principal)
+    return compute_team_kpi_report(db)
+
+
+def _resolve_unique_zalo_conn_for_relay(
+    db: Session,
+    uin_raw: str,
+    principal: DeskPrincipal,
+) -> tuple[str, ExternalConnection, Account]:
+    uin = uin_raw.strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,23}", uin):
+        raise HTTPException(status_code=422, detail="Zalo UIN không hợp lệ.")
+    ensure_principal_account_access(principal, f"acc_zalo_{uin}")
+    matches = (
+        db.query(ExternalConnection)
+        .filter_by(connector_type="zalo_ctdozlite", external_id=uin, enabled=True)
+        .limit(2)
+        .all()
+    )
+    if not matches:
+        raise HTTPException(404, "Không tìm thấy kết nối ctdozlite đang bật cho tài khoản này.")
+    if len(matches) != 1 or not matches[0].account_id:
+        raise HTTPException(409, "Chưa xác định duy nhất tài khoản nhận tin Zalo.")
+    conn = matches[0]
+    ensure_principal_account_access(principal, conn.account_id)
+    acc = db.get(Account, conn.account_id, populate_existing=True)
+    if acc is None:
+        raise HTTPException(404, "Không tìm thấy tài khoản Zalo liên kết.")
+    return uin, conn, acc
+
+
+def _relay_task_has_payload(task: Task) -> bool:
+    try:
+        parsed = json.loads(task.payload_json or "{}")
+    except Exception:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    if str(parsed.get("text") or "").strip():
+        return True
+    media_ids = parsed.get("desk_media_ids")
+    return isinstance(media_ids, list) and any(str(x).strip() for x in media_ids)
+
+
+@router.post("/zalo/outbound-lease")
+def desk_zalo_outbound_lease_endpoint(
+    payload: DeskZaloRelayLeaseRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Lease a pending outbound Zalo message for remote CitiLap Desk relay under AccountLock fencing."""
+    uin, _conn, acc = _resolve_unique_zalo_conn_for_relay(db, payload.uin, principal)
+    if is_stop_all_enabled(db):
+        return {"ok": True, "leased": None, "reason": "STOP_ALL"}
+    if acc.status != AccountStatus.ACTIVE.value or acc.stop_flag:
+        return {"ok": True, "leased": None, "reason": "ACCOUNT_PAUSED"}
+
+    acc_id = acc.id
+    worker_id = f"desk_relay:{principal.user_id}:{uin}"
+    acc_lock = acquire_account_lock(
+        db,
+        acc_id,
+        worker_id,
+        ttl_seconds=payload.lease_seconds,
+        fence_callback=lambda *_: True,
+    )
+    if acc_lock is None:
+        return {"ok": True, "leased": None, "reason": "ACCOUNT_BUSY_OR_STOPPED"}
+
+    leased = lease_next_task(
+        db,
+        acc_id,
+        worker_id,
+        lease_seconds=payload.lease_seconds,
+        allowed_types=[TaskType.MESSENGER_SEND.value],
+        can_lease=_relay_task_has_payload,
+    )
+    if leased is None:
+        release_account_lock(
+            db, acc_id, worker_id, acc_lock.lock_generation, fence_callback=lambda *_: True
+        )
+        return {"ok": True, "leased": None}
+
+    auth_ok, auth_reason = authorize_dispatch(
+        db,
+        leased.task_id,
+        worker_id,
+        leased.lease_generation,
+        acc_lock.lock_generation,
+    )
+    if not auth_ok:
+        release_account_lock(
+            db, acc_id, worker_id, acc_lock.lock_generation, fence_callback=lambda *_: True
+        )
+        return {"ok": True, "leased": None, "reason": auth_reason}
+
+    task = db.get(Task, leased.task_id, populate_existing=True)
+    if task is None:
+        release_account_lock(
+            db, acc_id, worker_id, acc_lock.lock_generation, fence_callback=lambda *_: True
+        )
+        return {"ok": True, "leased": None, "reason": "TASK_NOT_FOUND"}
+
+    try:
+        t_payload = json.loads(task.payload_json or "{}")
+    except Exception:
+        t_payload = {}
+    if not isinstance(t_payload, dict):
+        t_payload = {}
+
+    conv = db.get(Conversation, task.conversation_id) if task.conversation_id else None
+    ext_tid = str(t_payload.get("external_thread_id") or (conv.external_thread_id if conv else "") or "")
+    parts = ext_tid.split(":", 2)
+    raw_tid = parts[2] if len(parts) == 3 and parts[0] == "zalo" else ext_tid
+    is_group = False
+    if conv is not None:
+        sem = db.get(ConversationContext, conv.id)
+        is_group = bool(sem is not None and sem.peer_kind == "GROUP")
+
+    raw_text = str(t_payload.get("text") or "")
+    clean_text = re.sub(r"\n?\[Ảnh đính kèm:[^\]]*\]", "", raw_text).strip()
+    attachments: list[dict[str, Any]] = []
+    media_ids = t_payload.get("desk_media_ids")
+    if isinstance(media_ids, list):
+        for raw_mid in media_ids:
+            mid = str(raw_mid or "").strip()
+            if not mid:
+                continue
+            try:
+                asset, _full_path = resolve_desk_media_asset(db, mid)
+                attachments.append(build_attachment_descriptor(asset))
+            except (ValueError, FileNotFoundError):
+                continue
+
+    return {
+        "ok": True,
+        "leased": {
+            "task_id": task.id,
+            "conversation_id": task.conversation_id or "",
+            "account_id": acc_id,
+            "uin": uin,
+            "raw_thread_id": raw_tid,
+            "is_group": is_group,
+            "text": clean_text,
+            "attachments": attachments,
+            "worker_id": worker_id,
+            "task_lease_generation": leased.lease_generation,
+            "account_lock_generation": acc_lock.lock_generation,
+        },
+    }
+
+
+@router.post("/zalo/outbound-complete")
+def desk_zalo_outbound_complete_endpoint(
+    payload: DeskZaloRelayCompleteRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Commit receipt or UNCERTAIN/FAILED outcome for a relayed Zalo task and release AccountLock."""
+    uin, _conn, acc = _resolve_unique_zalo_conn_for_relay(db, payload.uin, principal)
+    receipt = payload.external_msg_id.strip()
+    if payload.outcome == "SUCCEEDED" and not receipt:
+        raise HTTPException(
+            status_code=422,
+            detail="Cần mã tin nhắn Zalo gốc khi xác nhận gửi thành công.",
+        )
+
+    worker_id = f"desk_relay:{principal.user_id}:{uin}"
+    try:
+        done_task = complete_task_dispatch(
+            db,
+            task_id=payload.task_id.strip(),
+            outcome=TaskStatus(payload.outcome),
+            external_msg_id=receipt or None,
+            error_message=payload.error_message.strip()[:240] or None,
+            worker_id=worker_id,
+            task_lease_generation=payload.task_lease_generation,
+            account_lock_generation=payload.account_lock_generation,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    finally:
+        release_account_lock(
+            db,
+            acc.id,
+            worker_id,
+            payload.account_lock_generation,
+            fence_callback=lambda *_: True,
+        )
+
+    record_desk_sync_event(
+        db,
+        event_type="delivery.updated",
+        conversation_id=done_task.conversation_id or "",
+        account_id=acc.id,
+        entity_id=done_task.id,
+        source="desk_zalo_relay",
+        payload={
+            "task_id": done_task.id,
+            "status": done_task.status,
+            "external_msg_id": receipt or None,
+        },
+        commit=True,
+        defer_broadcast=True,
+    )
+    return {
+        "ok": True,
+        "task_id": done_task.id,
+        "status": done_task.status,
+    }

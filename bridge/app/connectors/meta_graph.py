@@ -2241,6 +2241,25 @@ def _atomic_resolve_fanpage_uncertain_task(
             created_at=now,
         )
     )
+    from app.core.desk_sync import record_desk_sync_event
+
+    record_desk_sync_event(
+        db,
+        event_type="delivery.updated",
+        conversation_id=conv.id,
+        account_id=conv.account_id,
+        entity_id=task.id,
+        source=source,
+        payload={
+            "task_id": task.id,
+            "dispatch_id": dispatch.dispatch_id if dispatch is not None else None,
+            "message_id": local_mid or None,
+            "delivery_status": "sent",
+            "external_msg_id": canonical_receipt,
+        },
+        commit=False,
+        defer_broadcast=True,
+    )
     db.flush()
     return True
 
@@ -2958,10 +2977,45 @@ def sync_meta_page_conversations_to_inbox(
                 )
                 conv.context_version = (conv.context_version or 1) + 1
                 db.flush()
+                from app.core.desk_sync import record_desk_sync_event
+
+                record_desk_sync_event(
+                    db,
+                    event_type="message.created",
+                    conversation_id=conv.id,
+                    account_id=conv.account_id,
+                    entity_id=stored_message.id,
+                    source="meta_poll",
+                    payload={
+                        "message_id": stored_message.id,
+                        "external_msg_id": stored_message.external_msg_id,
+                        "sender_origin": stored_message.sender_origin,
+                        "content_text": stored_message.content_text,
+                        "context_version": conv.context_version,
+                    },
+                    commit=False,
+                    defer_broadcast=True,
+                )
                 imported += 1
                 touched_convs.add(conv.id)
                 if not is_self:
-                    mark_conversation_unread(db, conv.id, increment=True, commit=False)
+                    unread_mp = mark_conversation_unread(db, conv.id, increment=True, commit=False)
+                    record_desk_sync_event(
+                        db,
+                        event_type="read_watermark.updated",
+                        conversation_id=conv.id,
+                        account_id=conv.account_id,
+                        entity_id=conv.id,
+                        source="meta_poll",
+                        payload={
+                            "conversation_id": conv.id,
+                            "is_unread": bool(unread_mp.get("is_unread", True)),
+                            "unread_count": int(unread_mp.get("unread_count") or 1),
+                            "unread_version": unread_mp.get("unread_version"),
+                        },
+                        commit=False,
+                        defer_broadcast=True,
+                    )
                     if not has_text_caption or not ts_ok or is_meta_event_late(msg_ts.timestamp() * 1000):
                         # Older messages and files without captions supersede preceding text.
                         latest_customer_text_by_conv.pop(conv.id, None)
@@ -3024,10 +3078,10 @@ def sync_meta_page_conversations_to_inbox(
                 except Exception:
                     pass
 
-    if imported > 0 or reconciled_uncertain > 0:
+    if reconciled_uncertain > 0 and imported == 0:
         from app.core.realtime_bus import publish_inbox_event
 
-        publish_inbox_event(source="meta_poll", imported=imported)
+        publish_inbox_event(source="meta_poll", imported=0)
 
     return {
         "ok": True,
@@ -3618,10 +3672,45 @@ def ingest_meta_webhook_payload(
                 )
                 conv.context_version = (conv.context_version or 1) + 1
                 db.flush()
+                from app.core.desk_sync import record_desk_sync_event
+
+                record_desk_sync_event(
+                    db,
+                    event_type="message.created",
+                    conversation_id=conv.id,
+                    account_id=conv.account_id,
+                    entity_id=stored_message.id,
+                    source="meta_webhook",
+                    payload={
+                        "message_id": stored_message.id,
+                        "external_msg_id": stored_message.external_msg_id,
+                        "sender_origin": stored_message.sender_origin,
+                        "content_text": stored_message.content_text,
+                        "context_version": conv.context_version,
+                    },
+                    commit=False,
+                    defer_broadcast=True,
+                )
                 ingested_messages += 1
                 touched_conv_ids.add(conv.id)
                 if not is_echo:
-                    mark_conversation_unread(db, conv.id, increment=True, commit=False)
+                    unread_wh = mark_conversation_unread(db, conv.id, increment=True, commit=False)
+                    record_desk_sync_event(
+                        db,
+                        event_type="read_watermark.updated",
+                        conversation_id=conv.id,
+                        account_id=conv.account_id,
+                        entity_id=conv.id,
+                        source="meta_webhook",
+                        payload={
+                            "conversation_id": conv.id,
+                            "is_unread": bool(unread_wh.get("is_unread", True)),
+                            "unread_count": int(unread_wh.get("unread_count") or 1),
+                            "unread_version": unread_wh.get("unread_version"),
+                        },
+                        commit=False,
+                        defer_broadcast=True,
+                    )
                     # Require a dated event before considering new captions on media.
                     is_late_delivery = is_meta_event_late(event.get("timestamp"))
                     stamp = event.get("timestamp")
@@ -3732,6 +3821,25 @@ def ingest_meta_webhook_payload(
                     )
                     conv.context_version = (conv.context_version or 1) + 1
                     db.flush()
+                    from app.core.desk_sync import record_desk_sync_event
+
+                    record_desk_sync_event(
+                        db,
+                        event_type="message.created",
+                        conversation_id=conv.id,
+                        account_id=acc_id,
+                        entity_id=stored_message.id,
+                        source="meta_webhook_comment",
+                        payload={
+                            "message_id": stored_message.id,
+                            "external_msg_id": stored_message.external_msg_id,
+                            "sender_origin": stored_message.sender_origin,
+                            "content_text": stored_message.content_text,
+                            "context_version": conv.context_version,
+                        },
+                        commit=False,
+                        defer_broadcast=True,
+                    )
                     ingested_comments += 1
                     touched_conv_ids.add(conv.id)
                     if not is_page_self:
@@ -3795,12 +3903,12 @@ def ingest_meta_webhook_payload(
                     sync_single_conversation_to_chatwoot(db, c_obj)
                 except Exception:
                     pass
-    if ingested_messages > 0 or ingested_comments > 0 or reconciled_uncertain > 0:
+    if reconciled_uncertain > 0 and ingested_messages == 0 and ingested_comments == 0:
         from app.core.realtime_bus import publish_inbox_event
 
         publish_inbox_event(
             source="meta_webhook",
-            imported=ingested_messages + ingested_comments,
+            imported=0,
         )
     return {
         "ok": True,

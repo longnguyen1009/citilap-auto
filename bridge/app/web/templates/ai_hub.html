@@ -336,6 +336,61 @@
     </div>
   </div>
 
+  {% if team_kpi %}
+  <section class="card" aria-labelledby="aihub-team-kpi-heading" style="margin-top: 14px;">
+    <div class="card-header">
+      <div>
+        <h2 id="aihub-team-kpi-heading" class="card-title">Phối hợp AI × Đội ngũ Sale CitiLap Desk (P50 / P95 / SLA)</h2>
+        <p class="card-desc">Hiệu suất phản hồi đội Sale, mức độ duyệt nguyên bản nháp AI và các bài học sửa nháp từ đơn WON chờ duyệt.</p>
+      </div>
+      <div class="inline-row" style="gap: 8px; flex-wrap: wrap;">
+        <span class="badge badge-ok">Sale online: {{ team_kpi.online_sales_count }}</span>
+        <span class="badge badge-info">AI đón đầu: {{ team_kpi.ai_first_responder_count }}</span>
+        <span class="badge badge-neutral">Ca đêm chờ: {{ team_kpi.night_shift_queued_count }}</span>
+        {% if team_kpi.pending_won_exemplar_candidates_count %}
+          <a href="/ai-hub?tab=memory" class="badge badge-warn">{{ team_kpi.pending_won_exemplar_candidates_count }} bài học sửa nháp WON →</a>
+        {% endif %}
+      </div>
+    </div>
+    {% if team_kpi.sales %}
+    <div tabindex="0" role="region" aria-labelledby="aihub-team-kpi-heading" class="table-wrapper">
+      <table>
+        <thead>
+          <tr>
+            <th>Sale</th>
+            <th>Trạng thái</th>
+            <th>Được giao</th>
+            <th>P50 phản hồi</th>
+            <th>P95 phản hồi</th>
+            <th>AI Draft 1-click</th>
+            <th>Sửa nháp</th>
+            <th>SLA xoay vòng</th>
+            <th>WON / LOST</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for s in team_kpi.sales %}
+          <tr>
+            <td data-label="Sale"><strong>{{ s.display_name }}</strong></td>
+            <td data-label="Trạng thái"><span class="badge {{ 'badge-ok' if s.availability_status == 'ONLINE' else ('badge-warn' if s.availability_status == 'BUSY_AT_COUNTER' else 'badge-neutral') }}">{{ s.availability_status }}</span></td>
+            <td data-label="Được giao">{{ s.assigned_count }}</td>
+            <td data-label="P50">{{ (s.median_response_seconds ~ 's') if s.median_response_seconds is not none else '—' }}</td>
+            <td data-label="P95">{{ (s.p95_response_seconds ~ 's') if s.p95_response_seconds is not none else '—' }}</td>
+            <td data-label="1-click">{{ s.ai_drafts_approved }}{% if s.ai_draft_verbatim_rate is not none %} ({{ (s.ai_draft_verbatim_rate * 100)|round|int }}%){% endif %}</td>
+            <td data-label="Sửa nháp">{{ s.ai_drafts_edited }}</td>
+            <td data-label="SLA xoay">{{ s.sla_reassigned_out_count }}</td>
+            <td data-label="WON / LOST"><span class="badge badge-ok">{{ s.won_count }} WON</span> / <span class="badge badge-neutral">{{ s.lost_count }} LOST</span></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="card-desc">Chưa có dữ liệu phân công Sale nào.</p>
+    {% endif %}
+  </section>
+  {% endif %}
+
   {% elif active_tab == 'reverse' %}
   <!-- ==================== TAB 2: REVERSE DEMAND MATCHING ==================== -->
   <section class="card" aria-labelledby="reverse-match-heading">

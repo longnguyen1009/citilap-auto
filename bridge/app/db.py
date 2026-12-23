@@ -128,6 +128,10 @@ def init_db(target_engine: Engine | None = None) -> None:
         with eng.begin() as conn:
             conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {quoted_schema}"))
     Base.metadata.create_all(bind=eng)
+    from app.core.desk_sync import DeskSyncBase
+    import app.core.desk_collab  # noqa: F401
+
+    DeskSyncBase.metadata.create_all(bind=eng)
     with eng.begin() as conn:
         ensure_stop_all_flag_bootstrapped(conn, default_value="TRUE")
 

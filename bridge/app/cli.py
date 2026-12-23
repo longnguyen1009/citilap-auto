@@ -209,6 +209,11 @@ def main(argv: list[str] | None = None) -> int:
                 "attribution_mentions",
                 "attribution_won_orders",
                 "automation_job_states",
+                "desk_sync_events",
+                "desk_users",
+                "desk_sessions",
+                "desk_conversation_assignments",
+                "desk_draft_learning_candidates",
             )
             missing_aux = [t for t in required_aux if not insp.has_table(t)]
             active_accounts = (
@@ -234,6 +239,8 @@ def main(argv: list[str] | None = None) -> int:
                 "ok": not missing_aux,
                 "stop_all": is_stop_all_enabled(session),
                 "admin_token_configured": bool(settings.admin_api_token.strip()),
+                "bridge_process_role": settings.bridge_process_role,
+                "redis_configured": bool((settings.redis_url or "").strip()),
                 "ai_provider_mode": settings.ai_provider_mode,
                 "ai_autonomy_level": settings.ai_autonomy_level,
                 "missing_auxiliary_tables": missing_aux,
@@ -298,14 +305,27 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         print(f"[bridge-cli] Worker loop started (interval={args.interval}s). Ctrl+C to stop.")
+        from app.core.desk_collab import escalate_overdue_waiting_conversations
+        from app.core.desk_media import mirror_inbound_cdn_images
+
+        worker_manager.start_omnichannel_sync_daemon()
         try:
             while True:
                 res = worker_manager.run_single_cycle()
+                try:
+                    with SessionLocal() as aux_session:
+                        escalated = escalate_overdue_waiting_conversations(aux_session)
+                        mirrored = mirror_inbound_cdn_images(aux_session, limit=15)
+                        res = {**res, "sla_rotated": len(escalated), "media_mirrored": mirrored["mirrored"]}
+                except Exception as aux_exc:
+                    res = {**res, "aux_error": type(aux_exc).__name__}
                 print(json.dumps(res, ensure_ascii=False))
                 time.sleep(max(3.0, float(args.interval)))
         except KeyboardInterrupt:
             print("[bridge-cli] Worker stopped cleanly.")
             return 0
+        finally:
+            worker_manager.stop_omnichannel_sync_daemon()
 
     return 1
 

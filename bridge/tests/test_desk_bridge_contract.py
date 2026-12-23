@@ -1157,7 +1157,20 @@ def test_sse_propagation_and_stream_malformed_seq(
 
     # Stream emits valid SSE even when an event lacks a numeric seq.
     async def _read_malformed() -> list[str]:
-        resp = routes_desk.desk_sse_stream_endpoint(once=False, last_event_id=None, _auth="bearer_token")
+        from app.core.desk_collab import DeskPrincipal
+
+        resp = routes_desk.desk_sse_stream_endpoint(
+            once=False,
+            last_event_id=None,
+            principal=DeskPrincipal(
+                user_id="usr_test",
+                username="admin",
+                display_name="Admin",
+                role="OWNER",
+                auth_kind="bearer_token",
+                is_master_token=True,
+            ),
+        )
         gen = resp.body_iterator
         init_chunk = await anext(gen)
         from app.core.realtime_bus import _SUBSCRIBERS

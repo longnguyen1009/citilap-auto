@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -102,6 +103,8 @@ class Settings(BaseSettings):
     # Playwright Supervisor
     profiles_base_dir: str = str(Path(__file__).resolve().parents[2] / "data" / "profiles")
     media_cache_dir: str = str(Path(__file__).resolve().parents[2] / "data" / "media_cache")
+    media_library_dir: str = ""
+    desk_sync_event_retention: int = Field(default=5000, ge=10, le=100000)
     playwright_headless: bool = False
     playwright_channel: str = "chrome"
     slice_max_seconds: int = 15
@@ -159,6 +162,13 @@ class Settings(BaseSettings):
     auto_sync_on_startup: bool = True
     offline_test_mode: bool = False
 
+    # Multi-Sale Desk Collaboration, SLA Rotation, Night-Shift & Split Process Role
+    sale_handoff_sla_seconds: int = Field(default=180, ge=30, le=3600)
+    shop_work_start_hour_vn: int = Field(default=8, ge=0, le=23)
+    shop_work_end_hour_vn: int = Field(default=22, ge=1, le=24)
+    night_shift_autopilot_enabled: bool = False
+    bridge_process_role: Literal["all", "api_only", "worker_only"] = "all"
+
     # Cloudflare R2 Object Storage (Optional S3-compatible CDN for Media Library & VietQR images)
     r2_account_id: str = ""
     r2_access_key_id: str = ""
@@ -173,6 +183,7 @@ class Settings(BaseSettings):
             "google_service_account_json_path",
             "profiles_base_dir",
             "media_cache_dir",
+            "media_library_dir",
             "brains_dir",
             "connectors_state_dir",
         ):

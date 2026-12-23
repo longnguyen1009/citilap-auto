@@ -51,6 +51,7 @@ from app.autosale.smart_delay import (
 from app.autosale.spec_card import generate_spec_card_png
 from app.catalog.adapter import CatalogStatus
 from app.config import settings
+from app.core.desk_collab import compute_team_kpi_report
 from app.core.models import (
     AIAgentDecision,
     Account,
@@ -340,9 +341,12 @@ def ai_hub_page(
             "conv_map": conv_map,
             "kb_examples": kb_examples,
             "kb_page": kb_page,
-            "pending_lessons": db.query(KBExample).filter_by(
-                category="CHAT_LESSON", is_approved=False, approved_by=None,
+            "pending_lessons": db.query(KBExample).filter(
+                KBExample.category.in_(("CHAT_LESSON", "DRAFT_EDIT_WON")),
+                KBExample.is_approved.is_(False),
+                KBExample.approved_by.is_(None),
             ).order_by(KBExample.created_at).limit(40).all() if active_tab == "memory" else [],
+            "team_kpi": compute_team_kpi_report(db) if active_tab == "director" else None,
             "kb_examples_total_count": kb_examples_total_count,
             "kb_query": kb_q.strip(),
             "kb_search_hits": kb_search_hits,
@@ -960,9 +964,12 @@ def approve_chat_lesson(
     _auth: str = Depends(require_admin_read), db: Session = Depends(get_db),
 ):
     verify_admin_form_csrf(request, csrf_token)
-    changed = db.query(KBExample).filter_by(
-        id=kb_id, category="CHAT_LESSON", is_approved=False, approved_by=None,
-    ).update({"is_approved": True, "approved_by": "sale_review"})
+    changed = db.query(KBExample).filter(
+        KBExample.id == kb_id,
+        KBExample.category.in_(("CHAT_LESSON", "DRAFT_EDIT_WON")),
+        KBExample.is_approved.is_(False),
+        KBExample.approved_by.is_(None),
+    ).update({"is_approved": True, "approved_by": "sale_review"}, synchronize_session=False)
     if not changed:
         raise HTTPException(status_code=409, detail="Bài học không còn chờ duyệt.")
     db.commit()
@@ -982,7 +989,7 @@ def delete_kb_example_endpoint(
     row = db.get(KBExample, kb_id, with_for_update=True)
     if row is None:
         raise HTTPException(status_code=404, detail="KBExample not found")
-    if row.category == "CHAT_LESSON":
+    if row.category in ("CHAT_LESSON", "DRAFT_EDIT_WON"):
         row.is_approved, row.approved_by = False, "revoked"
         row.customer_question = row.sale_answer = ""
         row.embedding_json, row.keywords_json = "{}", "[]"

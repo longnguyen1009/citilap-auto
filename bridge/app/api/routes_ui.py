@@ -27,6 +27,11 @@ from app.api.routes_ops import build_system_diagnostics, infer_catalog_brand
 from app.api.state import catalog_adapter, seed_initial_demo_data
 from app.api.templating import POST_STATUS_LABELS, humanize_task_error, render_html
 from app.config import settings
+from app.core.desk_collab import (
+    compute_team_kpi_report,
+    list_assignable_desk_users,
+    load_assignments_and_presence_map,
+)
 from app.core.engine import QuotaUsage, is_stop_all_enabled, quota_by_account
 from app.core.kpi import compute_business_kpi_report, system_token_usage
 from app.core.models import (
@@ -737,6 +742,26 @@ def settings_page(
     cloud_providers = load_cloud_providers(include_secrets=False)
     cloud_order = ",".join(get_provider_order())
     cloud_breakers = get_breaker_state()
+    from app.core.desk_collab import (
+        DeskSession,
+        DeskUser,
+        compute_team_kpi_report,
+        pop_one_time_minted_token,
+        serialize_desk_user,
+    )
+    from app.core.desk_sync import ensure_desk_sync_tables
+
+    ensure_desk_sync_tables(db)
+    raw_desk_users = db.query(DeskUser).order_by(DeskUser.username.asc()).all()
+    raw_desk_sessions = db.query(DeskSession).order_by(DeskSession.created_at.desc()).all()
+    sessions_by_uid: dict[str, list[DeskSession]] = {}
+    for ds in raw_desk_sessions:
+        sessions_by_uid.setdefault(ds.user_id, []).append(ds)
+    desk_users_list = [serialize_desk_user(u, sessions=sessions_by_uid.get(u.id, [])) for u in raw_desk_users]
+    desk_team_kpi = compute_team_kpi_report(db)
+    minted_token_info = pop_one_time_minted_token(request.query_params.get("minted_ref"))
+    accounts_list = db.query(Account).order_by(Account.id.asc()).all()
+
     return render_html(
         request,
         "settings.html",
@@ -756,6 +781,10 @@ def settings_page(
             "cloud_ai_presets": list(PROVIDER_PRESETS),
             "cloud_ai_order": cloud_order,
             "cloud_ai_breakers": cloud_breakers,
+            "desk_users_list": desk_users_list,
+            "desk_team_kpi": desk_team_kpi,
+            "minted_token_info": minted_token_info,
+            "accounts_list": accounts_list,
         },
         db=db,
         active_nav="settings",
@@ -856,6 +885,8 @@ def inbox_chatwoot_hub_page(
     sla_breaching_count = sum(1 for v in sla_map.values() if v["status"] == "BREACHING")
 
     yield_map = get_conversation_yield_map(db, conv_ids)
+    assignments_map, presence_map = load_assignments_and_presence_map(db, conv_ids)
+    desk_sales = list_assignable_desk_users(db)
     media_lib = list_media_library(db)
     quick_replies = db.query(QuickReplyShortcut).order_by(QuickReplyShortcut.shortcut.asc()).all()
     last_msg_by_conv, msg_count_by_conv = fetch_latest_messages_and_counts(db, conv_ids)
@@ -915,6 +946,8 @@ def inbox_chatwoot_hub_page(
                 "unread_count": int(ist.get("unread_count") or 0),
                 "marked_unread_manually": bool(ist.get("marked_unread_manually")),
                 "ai_draft_text": str(ist.get("ai_draft_text") or ""),
+                "assignment": assignments_map.get(c.id),
+                "presence": presence_map.get(c.id, []),
                 **who_info,
                 "_sort_ts": sort_ts,
                 "_conv_created_ts": conv_created_ts,
@@ -981,6 +1014,7 @@ def inbox_chatwoot_hub_page(
             "has_more_convs": has_more_convs,
             "waiting_human_count": waiting_human_count,
             "who_counts": who_counts,
+            "desk_sales": desk_sales,
             "chatwoot_api_configured": bool(settings.chatwoot_api_access_token.strip()),
             "chatwoot_account_id": settings.chatwoot_account_id,
             "chatwoot_webhook_auth_mode": settings.chatwoot_webhook_auth_mode,
@@ -1268,6 +1302,7 @@ def system_page(
             "groups": groups,
             "personal_accounts": personal_accounts,
             "diagnostics": build_system_diagnostics(db),
+            "team_kpi": compute_team_kpi_report(db),
         },
         db=db,
         active_nav="system",

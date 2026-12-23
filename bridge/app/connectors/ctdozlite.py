@@ -165,7 +165,7 @@ def allowed_file_roots() -> list[Path]:
     candidates = (
         settings.media_cache_dir,
         settings.spec_cards_dir,
-        inbox_pro.MEDIA_LIBRARY_DIR,
+        inbox_pro.get_media_library_dir(),
     )
     repo_root = REPO_ROOT.resolve(strict=False)
     repo_data = (REPO_ROOT / "data").resolve(strict=False)
@@ -231,11 +231,38 @@ def _home(port: int) -> Path:
     return Path(settings.connectors_state_dir) / "ctdozlite" / str(port)
 
 
+def is_zalo_relay_mode_account(db: Session, account_id: str) -> bool:
+    """Return True when the account's enabled `zalo_ctdozlite` connection relays outbound sends to a remote Desk."""
+    if not account_id:
+        return False
+    conns = (
+        db.query(ExternalConnection)
+        .filter(
+            ExternalConnection.account_id == account_id,
+            ExternalConnection.connector_type == "zalo_ctdozlite",
+            ExternalConnection.enabled.is_(True),
+        )
+        .all()
+    )
+    for conn in conns:
+        if bool(_safe_meta_dict(conn.meta_json).get("relay_mode")):
+            return True
+    return False
+
+
 def resolve_desk_binary(home: Path) -> tuple[Path, bool]:
-    """Prefer locally built CitiLap Desk fork binary when present; otherwise use pinned upstream v0.1.8."""
+    """Prefer newest locally built CitiLap Desk fork binary when present; otherwise use pinned upstream v0.1.8."""
+    existing: list[tuple[int, Path]] = []
     for candidate in DESK_LOCAL_BINARIES:
         if candidate.is_file():
-            return candidate, True
+            try:
+                mtime_ns = candidate.stat().st_mtime_ns
+            except OSError:
+                mtime_ns = 0
+            existing.append((mtime_ns, candidate))
+    if existing:
+        existing.sort(key=lambda pair: pair[0], reverse=True)
+        return existing[0][1], True
     return home.parent / "ctdozlite-0.1.8.exe", False
 
 

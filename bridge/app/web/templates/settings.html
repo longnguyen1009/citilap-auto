@@ -486,7 +486,200 @@ toàn tại một nơi duy nhất{% endblock %}
   </form>
 </section>
 
-<!-- 6. Lộ trình tích hợp mở rộng -->
+<!-- 6. Đội ngũ Sale CitiLap Desk (Mini PC Server), Cấp/Khóa Token & KPI Phối hợp AI -->
+<section class="card" aria-labelledby="set-multisale-heading">
+  <div class="card-header">
+    <div>
+      <h2 id="set-multisale-heading" class="card-title">6. Đội ngũ Sale CitiLap Desk (Mini PC Server), Cấp/Khóa Token &amp; KPI Đội Sale</h2>
+      <p class="card-desc">Cấp tài khoản và Token máy trạm riêng cho từng nhân viên Sale (chỉ lưu SHA-256 trong DB), cấu hình Trực đêm tự động, thời gian SLA xoay ca, và theo dõi hiệu suất AI mở phễu + Sale chốt đơn.</p>
+    </div>
+    <span class="badge badge-ok">{{ desk_team_kpi.online_sales_count }} Sale Online</span>
+  </div>
+
+  {% if minted_token_info %}
+  <div class="card" style="border-color: var(--accent-warn, #f59e0b); background: rgba(245, 158, 11, 0.08); margin-bottom: 14px; padding: 12px 14px;">
+    <p style="margin: 0 0 6px 0; font-weight: 600;">Token mới cấp cho {{ minted_token_info.display_name }} ({{ minted_token_info.username }}) — máy "{{ minted_token_info.device_label }}" (chỉ hiển thị duy nhất 1 lần):</p>
+    <input type="text" readonly value="{{ minted_token_info.token }}" onclick="this.select();"
+      style="width: 100%; font-family: monospace; font-size: 13px; padding: 8px 10px;" aria-label="Token máy trạm CitiLap Desk mới cấp">
+    <p class="card-desc" style="margin: 6px 0 0 0;">Dán Token này vào mục Cấu hình trên CitiLap Desk của nhân viên. Khi tải lại trang, Token sẽ tự ẩn hoàn toàn.</p>
+  </div>
+  {% endif %}
+
+  <form method="post" action="/api/settings/multisale-policy/save" style="margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--border);">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="redirect_to" value="/settings">
+    <div class="form-grid">
+      <div class="field">
+        <label for="cfg-night-shift">Chế độ Trực đêm / Ngoài giờ tự động</label>
+        <select id="cfg-night-shift" name="night_shift_autopilot_enabled">
+          <option value="false" {% if not cfg.night_shift_autopilot_enabled %}selected{% endif %}>Tắt (Mặc định)</option>
+          <option value="true" {% if cfg.night_shift_autopilot_enabled %}selected{% endif %}>Bật — AI giữ khách ngoài giờ &amp; gom hàng đợi ca sáng</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="cfg-work-start">Giờ bắt đầu ca trực (UTC+7)</label>
+        <input type="number" id="cfg-work-start" name="shop_work_start_hour_vn" value="{{ cfg.shop_work_start_hour_vn }}" min="0" max="23">
+      </div>
+      <div class="field">
+        <label for="cfg-work-end">Giờ kết thúc ca trực (UTC+7)</label>
+        <input type="number" id="cfg-work-end" name="shop_work_end_hour_vn" value="{{ cfg.shop_work_end_hour_vn }}" min="1" max="24">
+      </div>
+      <div class="field">
+        <label for="cfg-sla-sec">SLA tự xoay sang Sale khác (giây)</label>
+        <input type="number" id="cfg-sla-sec" name="sale_handoff_sla_seconds" value="{{ cfg.sale_handoff_sla_seconds }}" min="30" max="3600">
+      </div>
+    </div>
+    <div class="inline-row" style="justify-content: flex-end; margin-top: 10px;">
+      <button type="submit" class="btn btn-sm btn-primary">Lưu chính sách điều phối Đa Sale</button>
+    </div>
+  </form>
+
+  <form method="post" action="/api/settings/desk-users/create" style="margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--border);">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="redirect_to" value="/settings">
+    <h3 style="margin: 0 0 10px 0; font-size: 14px;">Thêm nhân viên Sale mới &amp; cấp Token CitiLap Desk</h3>
+    <div class="form-grid">
+      <div class="field">
+        <label for="du-username">Tên đăng nhập (không dấu)</label>
+        <input type="text" id="du-username" name="username" required placeholder="vd: sale_minh">
+      </div>
+      <div class="field">
+        <label for="du-display">Tên hiển thị trên chat &amp; KPI</label>
+        <input type="text" id="du-display" name="display_name" required placeholder="vd: Sale Minh">
+      </div>
+      <div class="field">
+        <label for="du-role">Vai trò</label>
+        <select id="du-role" name="role">
+          <option value="SALE" selected>SALE (Trực chat &amp; chốt đơn)</option>
+          <option value="ADMIN">ADMIN (Quản lý ca &amp; đối soát)</option>
+          <option value="OWNER">OWNER (Chủ shop toàn quyền)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="du-device">Tên máy trạm đầu tiên</label>
+        <input type="text" id="du-device" name="device_label" value="PC-Quay-01">
+      </div>
+      <div class="field" style="grid-column: 1 / -1;">
+        <label for="du-accounts">Giới hạn kênh/tài khoản (mã ID cách nhau dấu phẩy — bỏ trống = xem tất cả)</label>
+        <input type="text" id="du-accounts" name="allowed_accounts_csv" placeholder="{% for a in accounts_list[:3] %}{{ a.id }}{% if not loop.last %},{% endif %}{% endfor %}">
+      </div>
+    </div>
+    <div class="inline-row" style="justify-content: flex-end; margin-top: 10px;">
+      <button type="submit" class="btn btn-sm btn-primary">+ Tạo Sale &amp; Cấp Token 1 lần</button>
+    </div>
+  </form>
+
+  <h3 style="margin: 0 0 8px 0; font-size: 14px;">Danh sách tài khoản Sale &amp; Phiên máy trạm</h3>
+  {% if desk_users_list %}
+  <div style="overflow-x: auto; margin-bottom: 18px;">
+    <table class="data-table" style="width: 100%; border-collapse: collapse;">
+      <thead>
+        <tr>
+          <th style="text-align: left; padding: 8px;">Nhân viên</th>
+          <th style="text-align: left; padding: 8px;">Vai trò</th>
+          <th style="text-align: left; padding: 8px;">Trạng thái</th>
+          <th style="text-align: left; padding: 8px;">Các máy trạm đang có</th>
+          <th style="text-align: right; padding: 8px;">Thao tác</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for u in desk_users_list %}
+        <tr style="border-top: 1px solid var(--border);">
+          <td style="padding: 8px;">
+            <strong>{{ u.display_name }}</strong><br>
+            <small style="opacity: 0.75;">{{ u.username }}</small>
+          </td>
+          <td style="padding: 8px;"><span class="badge badge-neutral">{{ u.role }}</span></td>
+          <td style="padding: 8px;">
+            {% if not u.is_active %}
+              <span class="badge badge-err">Đã khóa</span>
+            {% elif u.availability_status == 'ONLINE' %}
+              <span class="badge badge-ok">Đang trực</span>
+            {% elif u.availability_status == 'BUSY_AT_COUNTER' %}
+              <span class="badge badge-warn">Bận tại quầy</span>
+            {% else %}
+              <span class="badge badge-neutral">Offline</span>
+            {% endif %}
+          </td>
+          <td style="padding: 8px;">
+            {% for s in u.sessions %}
+              <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 4px;">
+                <span>{{ s.device_label }}</span>
+                {% if s.is_active %}
+                  <form method="post" action="/api/settings/desk-sessions/{{ s.id }}/revoke" style="display: inline;">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="redirect_to" value="/settings">
+                    <button type="submit" class="btn btn-xs">Thu hồi</button>
+                  </form>
+                {% else %}
+                  <small style="opacity: 0.6;">(đã thu hồi)</small>
+                {% endif %}
+              </div>
+            {% else %}
+              <small style="opacity: 0.6;">Chưa có phiên nào</small>
+            {% endfor %}
+          </td>
+          <td style="padding: 8px; text-align: right;">
+            {% if u.is_active %}
+            <form method="post" action="/api/settings/desk-users/{{ u.id }}/issue-token" style="display: inline-flex; gap: 4px; margin-right: 6px;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/settings">
+              <input type="text" name="device_label" value="PC-Moi" style="width: 90px; font-size: 12px;">
+              <button type="submit" class="btn btn-xs">Cấp thêm máy</button>
+            </form>
+            <form method="post" action="/api/settings/desk-users/{{ u.id }}/revoke-all" style="display: inline;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="redirect_to" value="/settings">
+              <input type="hidden" name="deactivate_user" value="true">
+              <button type="submit" class="btn btn-xs" style="color: #f87171;">Khóa nhân sự</button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="card-desc" style="margin-bottom: 16px;">Chưa có tài khoản Sale riêng nào. Tạo nhân viên ở biểu mẫu phía trên để bắt đầu phân quyền nhiều máy trạm CitiLap Desk.</p>
+  {% endif %}
+
+  <h3 style="margin: 0 0 8px 0; font-size: 14px;">KPI Đội Sale &amp; AI Mở phễu</h3>
+  <div class="inline-row" style="gap: 14px; margin-bottom: 10px;">
+    <span class="badge badge-ok">AI đón phễu đầu: {{ desk_team_kpi.ai_first_responder_count }}</span>
+    <span class="badge badge-warn">Đang chờ ca sáng: {{ desk_team_kpi.night_shift_queued_count }}</span>
+  </div>
+  <div style="overflow-x: auto;">
+    <table class="data-table" style="width: 100%; border-collapse: collapse;">
+      <thead>
+        <tr>
+          <th style="text-align: left; padding: 8px;">Sale</th>
+          <th style="text-align: right; padding: 8px;">Khách nhận</th>
+          <th style="text-align: right; padding: 8px;">Phản hồi P50 (s)</th>
+          <th style="text-align: right; padding: 8px;">Nháp AI duyệt</th>
+          <th style="text-align: right; padding: 8px;">WON</th>
+          <th style="text-align: right; padding: 8px;">LOST</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in desk_team_kpi.sales %}
+        <tr style="border-top: 1px solid var(--border);">
+          <td style="padding: 8px;">{{ row.display_name }}</td>
+          <td style="padding: 8px; text-align: right;">{{ row.assigned_count }}</td>
+          <td style="padding: 8px; text-align: right;">{{ row.median_response_seconds if row.median_response_seconds is not none else '—' }}</td>
+          <td style="padding: 8px; text-align: right;">{{ row.ai_drafts_approved }}</td>
+          <td style="padding: 8px; text-align: right;"><strong>{{ row.won_count }}</strong></td>
+          <td style="padding: 8px; text-align: right;">{{ row.lost_count }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" style="padding: 8px; opacity: 0.7;">Chưa có dữ liệu phân công hoặc chốt đơn.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- 7. Lộ trình tích hợp mở rộng -->
 <section class="card" style="border-style: dashed;" aria-labelledby="set-mockup-heading">
   <div class="card-header">
     <div>

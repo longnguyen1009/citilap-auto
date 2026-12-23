@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
 import threading
 import unicodedata
@@ -55,6 +56,22 @@ from app.core.models import (
 )
 
 MEDIA_LIBRARY_DIR = (REPO_ROOT / "data" / "media_library").resolve()
+
+
+def get_media_library_dir() -> Path:
+    """Resolve the active durable media directory (configurable via `MEDIA_LIBRARY_DIR`)."""
+    raw = str(settings.media_library_dir or "").strip()
+    if raw:
+        return Path(raw).resolve()
+    return Path(MEDIA_LIBRARY_DIR).resolve()
+
+
+def get_inbound_media_cache_dir() -> Path:
+    """Resolve the active inbound media cache directory."""
+    raw = str(settings.media_library_dir or "").strip()
+    if raw:
+        return (Path(raw).resolve() / "inbound_cache").resolve()
+    return Path(INBOUND_MEDIA_CACHE_DIR).resolve()
 VN_DISPLAY_TZ = timezone(timedelta(hours=7))
 
 
@@ -540,11 +557,19 @@ def save_uploaded_media_asset(
     asset_id = f"med_{uuid.uuid4().hex[:10]}"
     safe_fname = f"{asset_id}{ext}"
 
-    MEDIA_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
-    dest_path = (MEDIA_LIBRARY_DIR / safe_fname).resolve()
-    if dest_path.parent != MEDIA_LIBRARY_DIR:
+    media_dir = get_media_library_dir()
+    media_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = (media_dir / safe_fname).resolve()
+    if dest_path.parent != media_dir:
         raise ValueError("Invalid media storage path.")
-    dest_path.write_bytes(raw_bytes)
+    tmp_path = (media_dir / f".{safe_fname}.{uuid.uuid4().hex[:8]}.tmp").resolve()
+    if tmp_path.parent != media_dir:
+        raise ValueError("Invalid temporary media path.")
+    try:
+        tmp_path.write_bytes(raw_bytes)
+        os.replace(tmp_path, dest_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
     # Optional Cloudflare R2 mirror for fast public CDN delivery to Facebook/Zalo (best-effort)
     if settings.ai_provider_mode != "heuristic_fallback":
@@ -587,8 +612,9 @@ def resolve_media_asset_path(db: Session, asset_id: str) -> tuple[MediaAsset, Pa
     asset = db.get(MediaAsset, asset_id)
     if asset is None or not _SAFE_ASSET_FILENAME_RE.fullmatch(asset.file_name or ""):
         raise FileNotFoundError("Media asset not found")
-    full_path = (MEDIA_LIBRARY_DIR / asset.file_name).resolve()
-    if full_path.parent != MEDIA_LIBRARY_DIR or not full_path.is_file():
+    media_dir = get_media_library_dir()
+    full_path = (media_dir / asset.file_name).resolve()
+    if full_path.parent != media_dir or not full_path.is_file():
         raise FileNotFoundError("Media file missing on disk")
     return asset, full_path
 
@@ -3161,15 +3187,22 @@ def cache_inbound_remote_image(
     - Returns `("/api/media/inbound/<file_name>", "")` on success, or `(None, reason)` on failure.
     - Automatically skipped in offline `heuristic_fallback` mode unless an explicit mock `client` is passed.
     """
+    from urllib.parse import urlsplit as _urlsplit
+
+    from app.catalog.media import is_safe_external_https_url, resolve_and_validate_host_ips
     from app.connectors.meta_graph import sanitize_safe_https_attachment_url
 
     safe_url = sanitize_safe_https_attachment_url(raw_url)
     if not safe_url:
         return None, "URL ảnh không phải HTTPS công khai an toàn."
+    ok_https, _https_reason = is_safe_external_https_url(safe_url)
+    if not ok_https:
+        return None, "URL ảnh không phải HTTPS công khai an toàn."
 
+    cache_dir = get_inbound_media_cache_dir()
     stem = f"inb_{hashlib.sha256(safe_url.encode('utf-8')).hexdigest()[:16]}"
-    if INBOUND_MEDIA_CACHE_DIR.is_dir():
-        for existing in INBOUND_MEDIA_CACHE_DIR.glob(f"{stem}.*"):
+    if cache_dir.is_dir():
+        for existing in cache_dir.glob(f"{stem}.*"):
             if _SAFE_INBOUND_CACHE_FILENAME_RE.fullmatch(existing.name) and existing.is_file() and existing.stat().st_size > 0:
                 return f"/api/media/inbound/{existing.name}", ""
 
@@ -3179,18 +3212,31 @@ def cache_inbound_remote_image(
     import httpx
 
     own_client = client is None
-    cli = client or httpx.Client(timeout=httpx.Timeout(20.0, connect=8.0), follow_redirects=False)
+    cli = client or httpx.Client(
+        timeout=httpx.Timeout(20.0, connect=8.0),
+        follow_redirects=False,
+        trust_env=False,
+    )
     buf = bytearray()
     ctype = ""
     cur_url = safe_url
     try:
         for _hop in range(MAX_INBOUND_IMAGE_REDIRECTS + 1):
+            if client is None:
+                parsed_cur = _urlsplit(cur_url)
+                host_cur = (parsed_cur.hostname or "").strip()
+                dns_ok, _ips, _dns_reason = resolve_and_validate_host_ips(host_cur, 443)
+                if not dns_ok:
+                    return None, "Máy chủ ảnh phân giải về địa chỉ không an toàn — đã chặn."
             with cli.stream("GET", cur_url) as resp:
                 if resp.status_code in (301, 302, 303, 307, 308):
                     loc = resp.headers.get("location") or ""
                     nxt_raw = str(resp.url.join(loc)) if loc else ""
                     nxt_safe = sanitize_safe_https_attachment_url(nxt_raw)
                     if not nxt_safe:
+                        return None, "Chuyển hướng ảnh tới địa chỉ không an toàn — đã chặn."
+                    ok_nxt, _ = is_safe_external_https_url(nxt_safe)
+                    if not ok_nxt:
                         return None, "Chuyển hướng ảnh tới địa chỉ không an toàn — đã chặn."
                     cur_url = nxt_safe
                     continue
@@ -3231,11 +3277,18 @@ def cache_inbound_remote_image(
     }
     ext = ext_map.get(sniffed, ".jpg")
     fname = f"{stem}{ext}"
-    INBOUND_MEDIA_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    dest = (INBOUND_MEDIA_CACHE_DIR / fname).resolve()
-    if dest.parent != INBOUND_MEDIA_CACHE_DIR:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dest = (cache_dir / fname).resolve()
+    if dest.parent != cache_dir:
         return None, "Đường dẫn lưu cache không hợp lệ."
-    dest.write_bytes(bytes(buf))
+    tmp_dest = (cache_dir / f".{fname}.{uuid.uuid4().hex[:8]}.tmp").resolve()
+    if tmp_dest.parent != cache_dir:
+        return None, "Đường dẫn tạm cache không hợp lệ."
+    try:
+        tmp_dest.write_bytes(bytes(buf))
+        os.replace(tmp_dest, dest)
+    finally:
+        tmp_dest.unlink(missing_ok=True)
     return f"/api/media/inbound/{fname}", ""
 
 
@@ -3243,8 +3296,9 @@ def resolve_cached_inbound_image_path(file_name: str) -> tuple[Path, str]:
     clean = (file_name or "").strip()
     if not _SAFE_INBOUND_CACHE_FILENAME_RE.fullmatch(clean):
         raise FileNotFoundError("Invalid cached image filename")
-    full = (INBOUND_MEDIA_CACHE_DIR / clean).resolve()
-    if full.parent != INBOUND_MEDIA_CACHE_DIR or not full.is_file():
+    cache_dir = get_inbound_media_cache_dir()
+    full = (cache_dir / clean).resolve()
+    if full.parent != cache_dir or not full.is_file():
         raise FileNotFoundError("Cached inbound image not found")
     mime_map = {
         ".jpg": "image/jpeg",

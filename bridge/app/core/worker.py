@@ -814,7 +814,10 @@ class AccountWorkerOrchestrator:
                         if prepare_limit is not None and len(pending) >= prepare_limit:
                             break
                 elif prepare_limit is None:
-                    ready.append((aid, task.id))
+                    from app.connectors import ctdozlite
+
+                    if not ctdozlite.is_zalo_relay_mode_account(db, aid):
+                        ready.append((aid, task.id))
             return ready, pending, int(batches["tasks_created"])
 
     def _prepare_connector_reply(self, session_factory: Any, aid: str, tid: str, cid: str) -> bool:
@@ -1447,11 +1450,22 @@ class AccountWorkerOrchestrator:
             import re as _re_zl
 
             from app.autosale.inbox_pro import resolve_media_asset_path
+            from app.connectors import ctdozlite
             from app.connectors.zalo_mcp import zalo_send_image, zalo_send_message
 
-            img_pat_zl = _re_zl.compile(r"\[Ảnh đính kèm:[^\]]*\]\(/api/media/files/([A-Za-z0-9_-]+)\)")
+            img_pat_zl = _re_zl.compile(r"\[(?:Ảnh|Tệp) đính kèm:[^\]]*\]\(/api/media/files/([A-Za-z0-9_-]+)\)")
             zl_media_ids = img_pat_zl.findall(msg_text)[:4]
             clean_zl_text = img_pat_zl.sub("", msg_text).strip()
+
+            # external_thread_id format: "zalo:<conn_id>:<raw_tid>" or "<raw_tid>"
+            _pre_parts = ext_thread.split(":", 2)
+            _pre_conn_id = _pre_parts[1] if len(_pre_parts) == 3 and _pre_parts[0] == "zalo" else None
+            _pre_linked = session.get(ExternalConnection, _pre_conn_id) if _pre_conn_id else None
+            _pre_native_v2 = bool(
+                _pre_linked
+                and _pre_linked.connector_type == "zalo_ctdozlite"
+                and ctdozlite.supports_v2_api(_pre_linked)
+            )
 
             # Pre-validate all local media files BEFORE sending anything so missing assets have 0 side effects
             zl_image_paths: list[tuple[str, Any]] = []
@@ -1460,6 +1474,18 @@ class AccountWorkerOrchestrator:
                     _a_obj, z_fpath = resolve_media_asset_path(session, z_mid)
                 except FileNotFoundError:
                     err_zm = f"MISSING_MEDIA_ASSET:{z_mid}"
+                    complete_task_dispatch(
+                        session,
+                        task_id=task.id,
+                        outcome=TaskStatus.FAILED,
+                        worker_id=worker_id,
+                        task_lease_generation=task_lease_generation,
+                        account_lock_generation=account_lock_generation,
+                        error_message=err_zm,
+                    )
+                    return False, err_zm
+                if not str(_a_obj.mime_type or "").lower().startswith("image/") and not _pre_native_v2:
+                    err_zm = f"UNSUPPORTED_FILE_ATTACHMENT:{z_mid}"
                     complete_task_dispatch(
                         session,
                         task_id=task.id,
@@ -1529,8 +1555,6 @@ class AccountWorkerOrchestrator:
                     external_msg_id=ext_mid,
                     error_message=err[:240] if err else None,
                 )
-
-            from app.connectors import ctdozlite
 
             linked = session.get(ExternalConnection, conn_id) if conn_id else None
             native = linked is not None and linked.connector_type == "zalo_ctdozlite"

@@ -10,7 +10,7 @@ from app.api.auth import CSRF_COOKIE_NAME, SESSION_COOKIE_NAME
 from app.api.routes_autosale import router as autosale_router
 from app.api.routes_brain import router as brain_router
 from app.api.routes_connections import router as connections_router
-from app.api.routes_desk import router as desk_router
+from app.api.routes_desk import alias_router as desk_alias_router, router as desk_router
 from app.api.routes_integrations import router as integrations_router
 from app.api.routes_ops import router as ops_router
 from app.api.routes_ui import router as ui_router
@@ -25,6 +25,8 @@ from app.db import SessionLocal, get_db, init_db
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from app.config import settings
+    from app.core.desk_sync import DeskSyncDbTailer
     from app.core.realtime_bus import stop_realtime_bridge
     from app.core.startup_sync import sync_coordinator
     from app.core.worker import worker_manager
@@ -39,14 +41,27 @@ async def lifespan(app: FastAPI):
         from app.autosale.inbox_pro import ensure_inbox_pro_defaults
 
         ensure_inbox_pro_defaults(session)
+        from app.core.desk_collab import load_multisale_runtime_policy
+
+        load_multisale_runtime_policy(session)
         worker_manager.restore_persisted_state(session)
-    worker_manager.start_omnichannel_sync_daemon()
-    sync_coordinator.start_background_7d_sync()
+
+    role = settings.bridge_process_role
+    db_tailer: DeskSyncDbTailer | None = None
+    if role == "api_only":
+        db_tailer = DeskSyncDbTailer(session_factory=SessionLocal, poll_interval_seconds=0.5)
+        db_tailer.start()
+    else:
+        worker_manager.start_omnichannel_sync_daemon()
+        sync_coordinator.start_background_7d_sync()
     try:
         yield
     finally:
-        sync_coordinator.stop()
-        worker_manager.stop_omnichannel_sync_daemon()
+        if db_tailer is not None:
+            db_tailer.stop()
+        if role != "api_only":
+            sync_coordinator.stop()
+            worker_manager.stop_omnichannel_sync_daemon()
         stop_realtime_bridge()
 
 
@@ -63,6 +78,7 @@ app.include_router(autosale_router)
 app.include_router(brain_router)
 app.include_router(connections_router)
 app.include_router(desk_router)
+app.include_router(desk_alias_router)
 app.include_router(integrations_router)
 
 __all__ = [

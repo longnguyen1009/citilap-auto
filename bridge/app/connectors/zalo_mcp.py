@@ -2075,6 +2075,90 @@ def _format_zalo_item_content(item: dict[str, Any]) -> tuple[str, str, bool]:
     return "\n".join(parts).strip(), raw_caption, bool(att_lines)
 
 
+def _item_has_late_enrichment_payload(item: dict[str, Any]) -> bool:
+    """Return True only when an inbound Zalo message item carries attachment/media/call fields worth merging."""
+    for key in (
+        "attachments",
+        "imageUrl",
+        "image_url",
+        "mediaAssetIds",
+        "media_asset_ids",
+        "callMetadata",
+        "call_metadata",
+        "call",
+    ):
+        val = item.get(key)
+        if val not in (None, "", [], {}):
+            return True
+    raw_json = item.get("raw_json")
+    if isinstance(raw_json, str) and raw_json.strip() and raw_json.strip() != "{}":
+        low = raw_json.lower()
+        if any(
+            tok in low
+            for tok in ("photo", "image", "file", "attachment", "link_url", "call", "duration", "reply_to")
+        ):
+            return True
+    return False
+
+
+def _extract_zalo_enrichment_args(db: Session, item: dict[str, Any]) -> dict[str, Any]:
+    """Build keyword arguments for `merge_late_message_metadata` from a Zalo message item."""
+    from app.core.desk_media import build_attachment_descriptor
+    from app.core.models import MediaAsset
+
+    raw_atts = item.get("attachments")
+    att_list: list[dict[str, Any]] = [
+        dict(a) for a in (raw_atts if isinstance(raw_atts, list) else []) if isinstance(a, dict)
+    ]
+    media_urls: list[str] = []
+    for k in ("imageUrl", "image_url"):
+        val = item.get(k)
+        if isinstance(val, str) and val.strip():
+            media_urls.append(val.strip())
+
+    raw_asset_ids = item.get("mediaAssetIds") or item.get("media_asset_ids")
+    if isinstance(raw_asset_ids, list):
+        for aid in raw_asset_ids[:8]:
+            if isinstance(aid, str) and aid.strip():
+                asset_row = db.get(MediaAsset, aid.strip())
+                if asset_row is not None:
+                    desc = build_attachment_descriptor(asset_row)
+                    att_list.append(desc)
+                    media_urls.append(desc["url"])
+
+    call_meta = _first_present(item, "callMetadata", "call_metadata", "call")
+    call_dict = dict(call_meta) if isinstance(call_meta, dict) else None
+    reply_id = _extract_reply_to_id(item)
+
+    classification = classify_message_content(item, str(item.get("text") or ""))
+    for u in classification.get("media_urls") or []:
+        if isinstance(u, str) and u not in media_urls:
+            media_urls.append(u)
+
+    c_kind = str(classification.get("content_kind") or "")
+    if call_dict:
+        c_kind = "CALL"
+    elif att_list and c_kind in ("", "UNKNOWN", "TEXT"):
+        kinds = {str(a.get("kind") or "").upper() for a in att_list if a.get("kind")}
+        if len(kinds) > 1:
+            c_kind = "MIXED"
+        elif kinds == {"IMAGE"}:
+            c_kind = "IMAGE_LIST" if len(att_list) > 1 else "IMAGE"
+        elif kinds:
+            c_kind = next(iter(kinds))
+
+    return {
+        "content_kind": c_kind or None,
+        "media_urls": media_urls or None,
+        "attachments": att_list or None,
+        "call_metadata": call_dict,
+        "caption_text": None,
+        "sender_id": str(item.get("senderId") or item.get("sender_id") or "").strip() or None,
+        "sender_name": str(item.get("senderName") or item.get("sender_name") or "").strip() or None,
+        "reply_to_id": reply_id or None,
+    }
+
+
 def sync_zalo_messages_to_inbox(
     db: Session,
     *,
@@ -2268,8 +2352,8 @@ def sync_zalo_messages_to_inbox(
             )
         )
         for entry in valid_items:
-            _, tid_s, mid_s = entry
-            if mid_s in known_ids and tid_s in confirmed_tids:
+            raw_item, tid_s, mid_s = entry
+            if mid_s in known_ids and tid_s in confirmed_tids and not _item_has_late_enrichment_payload(raw_item):
                 deduped += 1
             else:
                 work_items.append(entry)
@@ -2337,6 +2421,7 @@ def sync_zalo_messages_to_inbox(
     rest_unread_candidate_by_conv: dict[str, str] = {}
 
     imported = 0
+    enriched_messages = 0
     touched_convs: set[str] = set()
     from datetime import datetime
 
@@ -2347,7 +2432,7 @@ def sync_zalo_messages_to_inbox(
 
     for item, tid, mid in work_items:
         is_self = bool(_first_present(item, "isSelf", "is_self", "is_outgoing"))
-        if native and mid in known_ids and tid in confirmed_tids:
+        if native and mid in known_ids and tid in confirmed_tids and not _item_has_late_enrichment_payload(item):
             deduped += 1
             continue
         text, raw_caption, has_attachments = _format_zalo_item_content(item)
@@ -2447,6 +2532,30 @@ def sync_zalo_messages_to_inbox(
         already_known = mid in known_ids
         if already_known:
             deduped += 1
+            if _item_has_late_enrichment_payload(item):
+                existing_msg_row = (
+                    db.query(Message)
+                    .filter(
+                        Message.channel_type == ChannelType.ZALO.value,
+                        Message.account_id == acc_id,
+                        Message.external_msg_id == mid,
+                    )
+                    .first()
+                )
+                if existing_msg_row is not None:
+                    from app.core.desk_sync import merge_late_message_metadata
+
+                    enrich_args = _extract_zalo_enrichment_args(db, item)
+                    enrich_res = merge_late_message_metadata(
+                        db,
+                        message=existing_msg_row,
+                        source="zalo_late_enrichment",
+                        commit=False,
+                        **enrich_args,
+                    )
+                    if enrich_res.get("updated"):
+                        enriched_messages += 1
+                        touched_convs.add(existing_msg_row.conversation_id)
             if is_self:
                 latest_customer_text_by_conv.pop(conv.id, None)
             continue
@@ -2462,6 +2571,22 @@ def sync_zalo_messages_to_inbox(
             if matched_own_echo is not None:
                 if str(matched_own_echo.external_msg_id or "").startswith(("m_hum_ui_", "m_desk_", "m_ai_", "zalo_sent_")):
                     matched_own_echo.external_msg_id = mid[:128]
+                    from app.core.desk_sync import record_desk_sync_event
+
+                    record_desk_sync_event(
+                        db,
+                        event_type="message.updated",
+                        conversation_id=conv.id,
+                        account_id=acc_id,
+                        entity_id=matched_own_echo.id,
+                        source="zalo_echo_reconcile",
+                        payload={
+                            "message_id": matched_own_echo.id,
+                            "external_msg_id": matched_own_echo.external_msg_id,
+                        },
+                        commit=False,
+                        defer_broadcast=True,
+                    )
                 known_ids.add(mid)
                 deduped += 1
                 latest_customer_text_by_conv.pop(conv.id, None)
@@ -2548,12 +2673,59 @@ def sync_zalo_messages_to_inbox(
         )
         conv.context_version = (conv.context_version or 1) + 1
         db.flush()
+        from app.core.desk_sync import merge_late_message_metadata, record_desk_sync_event
+
+        enrich_extra_ids = item.get("mediaAssetIds") or item.get("media_asset_ids")
+        enrich_call = _first_present(item, "callMetadata", "call_metadata", "call")
+        if (isinstance(enrich_extra_ids, list) and enrich_extra_ids) or isinstance(enrich_call, dict):
+            merge_late_message_metadata(
+                db,
+                message=stored_message,
+                source="zalo_personal",
+                commit=False,
+                **_extract_zalo_enrichment_args(db, item),
+            )
+        record_desk_sync_event(
+            db,
+            event_type="message.created",
+            conversation_id=conv.id,
+            account_id=acc_id,
+            entity_id=stored_message.id,
+            source="zalo_personal",
+            payload={
+                "message_id": stored_message.id,
+                "external_msg_id": stored_message.external_msg_id,
+                "sender_origin": stored_message.sender_origin,
+                "content_kind": classification.get("content_kind") or "TEXT",
+                "content_text": stored_message.content_text,
+                "is_historical": bool(history),
+                "context_version": conv.context_version,
+            },
+            commit=False,
+            defer_broadcast=True,
+        )
         imported += 1
         touched_convs.add(conv.id)
         if not is_self and not history:
             from app.autosale.closing_suite import capture_customer_phones_from_text
 
-            mark_conversation_unread(db, conv.id, increment=True, commit=False)
+            unread_res_z = mark_conversation_unread(db, conv.id, increment=True, commit=False)
+            record_desk_sync_event(
+                db,
+                event_type="read_watermark.updated",
+                conversation_id=conv.id,
+                account_id=acc_id,
+                entity_id=conv.id,
+                source="zalo_personal",
+                payload={
+                    "conversation_id": conv.id,
+                    "is_unread": bool(unread_res_z.get("is_unread", True)),
+                    "unread_count": int(unread_res_z.get("unread_count") or 1),
+                    "unread_version": unread_res_z.get("unread_version"),
+                },
+                commit=False,
+                defer_broadcast=True,
+            )
             if has_attachments:
                 latest_customer_text_by_conv.pop(conv.id, None)
             elif raw_caption:
@@ -2598,7 +2770,25 @@ def sync_zalo_messages_to_inbox(
                     rest_unread_candidate_by_conv[conv.id] = best_cand
 
     for unread_conv_id in rest_unread_candidate_by_conv:
-        mark_conversation_unread(db, unread_conv_id, increment=True, commit=False)
+        wm_res = mark_conversation_unread(db, unread_conv_id, increment=True, commit=False)
+        from app.core.desk_sync import record_desk_sync_event
+
+        record_desk_sync_event(
+            db,
+            event_type="read_watermark.updated",
+            conversation_id=unread_conv_id,
+            account_id=acc_id,
+            entity_id=unread_conv_id,
+            source="zalo_rest_unread",
+            payload={
+                "conversation_id": unread_conv_id,
+                "is_unread": bool(wm_res.get("is_unread", True)),
+                "unread_count": int(wm_res.get("unread_count") or 1),
+                "unread_version": wm_res.get("unread_version"),
+            },
+            commit=False,
+            defer_broadcast=True,
+        )
 
     for conv_id in touched_convs:
         refresh_customer_profile(db, conversation_id=conv_id, on_sync=True)
@@ -2631,15 +2821,11 @@ def sync_zalo_messages_to_inbox(
                 except Exception:
                     pass
 
-    if imported > 0:
-        from app.core.realtime_bus import publish_inbox_event
-
-        publish_inbox_event(source="zalo_personal", imported=imported)
-
     return {
         "ok": True,
         "connection_id": conn.id,
         "imported_messages": imported,
+        "enriched_messages": enriched_messages,
         "deduped_messages": deduped,
         "partial_read": bool(poll_res.get("partial_read")),
         "conversations_updated": len(touched_convs),

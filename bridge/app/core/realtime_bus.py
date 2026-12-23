@@ -198,7 +198,14 @@ class _RedisRespPubSubBridge:
                                     continue
                                 inner = envelope.get("payload")
                                 if isinstance(inner, dict):
-                                    _fanout_local(inner)
+                                    if inner.get("kind") == "control_wake":
+                                        target = str(inner.get("target") or "")
+                                        if target == "outbound":
+                                            _OUTBOUND_WAKE_EVENT.set()
+                                        elif target == "omnichannel":
+                                            _WAKE_EVENT.set()
+                                    else:
+                                        _fanout_local(inner)
                     except Exception:
                         if self._stop_event.wait(2.0):
                             break
@@ -303,12 +310,19 @@ def publish_inbox_event(
     source: str = "",
     event_type: str = "inbox_update",
     imported: int = 1,
+    cursor: int | None = None,
+    sync_event: dict[str, Any] | None = None,
 ) -> int:
     """Publish a lightweight inbox change notification to all active SSE subscribers."""
     global _EVENT_SEQ
     with _BUS_LOCK:
         _EVENT_SEQ += 1
         seq = _EVENT_SEQ
+        data_dict: dict[str, Any] = {
+            "conv_id": str(conv_id or ""),
+            "source": str(source or ""),
+            "imported": int(imported or 0),
+        }
         payload: dict[str, Any] = {
             "topic": "inbox",
             "type": str(event_type or "inbox_update"),
@@ -316,13 +330,14 @@ def publish_inbox_event(
             "conv_id": str(conv_id or ""),
             "source": str(source or ""),
             "imported": int(imported or 0),
-            "data": {
-                "conv_id": str(conv_id or ""),
-                "source": str(source or ""),
-                "imported": int(imported or 0),
-            },
+            "data": data_dict,
             "ts": int(time.time() * 1000),
         }
+        if cursor is not None:
+            payload["cursor"] = int(cursor)
+            data_dict["cursor"] = int(cursor)
+        if sync_event is not None:
+            payload["event"] = sync_event
 
     _fanout_local(payload)
     _redis_bridge.publish(payload)
@@ -420,9 +435,51 @@ def reset_sse_metrics() -> None:
         _SSE_OVERFLOW_COUNT = 0
 
 
+def reset_in_memory_bus_for_test() -> None:
+    """Reset in-memory sequence, subscribers, and SSE metrics to simulate a Bridge restart in offline tests."""
+    global _EVENT_SEQ, _SSE_RECONNECT_COUNT, _SSE_RESYNC_COUNT, _SSE_OVERFLOW_COUNT
+    with _BUS_LOCK:
+        _EVENT_SEQ = 0
+        _SSE_RECONNECT_COUNT = 0
+        _SSE_RESYNC_COUNT = 0
+        _SSE_OVERFLOW_COUNT = 0
+        _SUBSCRIBERS.clear()
+        _REALTIME_SUBSCRIBERS.clear()
+
+
+def publish_control_wake(target: str) -> bool:
+    """Publish a cross-process wake envelope (`outbound` | `omnichannel`) over Redis Pub/Sub."""
+    if target not in ("outbound", "omnichannel"):
+        return False
+    return _redis_bridge.publish({"kind": "control_wake", "target": target})
+
+
+def handle_redis_envelope_for_test(envelope: dict[str, Any]) -> bool:
+    """Apply an incoming Redis pub/sub envelope deterministically in offline tests."""
+    if not isinstance(envelope, dict):
+        return False
+    if envelope.get("origin") == _INSTANCE_ID:
+        return False
+    inner = envelope.get("payload")
+    if not isinstance(inner, dict):
+        return False
+    if inner.get("kind") == "control_wake":
+        target = str(inner.get("target") or "")
+        if target == "outbound":
+            _OUTBOUND_WAKE_EVENT.set()
+            return True
+        if target == "omnichannel":
+            _WAKE_EVENT.set()
+            return True
+        return False
+    _fanout_local(inner)
+    return True
+
+
 def wake_omnichannel_sync() -> None:
-    """Wake the background omnichannel connector sync loop immediately."""
+    """Wake the background omnichannel sync loop immediately."""
     _WAKE_EVENT.set()
+    publish_control_wake("omnichannel")
 
 
 def wait_omnichannel_sync(timeout_seconds: float) -> bool:
@@ -436,6 +493,7 @@ def wait_omnichannel_sync(timeout_seconds: float) -> bool:
 def wake_connector_outbound() -> None:
     """Wake the dedicated outbound connector dispatch loop immediately (<50ms)."""
     _OUTBOUND_WAKE_EVENT.set()
+    publish_control_wake("outbound")
 
 
 def wait_connector_outbound(timeout_seconds: float) -> bool:

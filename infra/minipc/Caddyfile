@@ -1,0 +1,29 @@
+# Caddy Reverse Proxy for CitiLap Mini PC LAN Server (HTTPS + HTTP/2 + Unbuffered SSE)
+# Replace `desk-lan.citilap.vn` with your Tailscale Serve domain or internal LAN DNS name.
+# For Cloudflare DNS-01 TLS on private LAN IP, configure Caddy with the cloudflare DNS module.
+
+desk-lan.citilap.vn {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	@sse path /api/desk/v1/stream* /api/desk/stream* /api/realtime/stream*
+	reverse_proxy @sse 127.0.0.1:8080 {
+		flush_interval -1
+		transport http {
+			read_timeout 180s
+			write_timeout 180s
+		}
+	}
+
+	reverse_proxy 127.0.0.1:8080 {
+		transport http {
+			read_timeout 120s
+		}
+	}
+}

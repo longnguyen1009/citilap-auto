@@ -183,6 +183,8 @@ def build_thread_contract(
         "capabilities": {
             "send_text": text,
             "send_media": media,
+            "send_image": media,
+            "send_file": bool(text and native_v2 and prefix == "zalo"),
             "spec_card": media,
             "private_reply": text and prefix == "meta_cmt",
             "approve_draft": text and not native and conv.handoff_state == HandoffState.AI_DRAFT.value,

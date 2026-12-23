@@ -12,7 +12,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select, update
@@ -279,9 +279,18 @@ def toggle_account_stop_endpoint(
         set_account_stop_flag(db, account_id=account_id, stop_flag=stop_flag, actor="admin_ui")
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    from app.core.realtime_bus import publish_inbox_event
+    from app.core.desk_sync import record_desk_sync_event
 
-    publish_inbox_event(source="account_stop", imported=0)
+    record_desk_sync_event(
+        db,
+        event_type="system.updated",
+        account_id=account_id,
+        entity_id=account_id,
+        source="account_stop",
+        payload={"account_id": account_id, "stop_flag": bool(stop_flag)},
+        commit=True,
+        defer_broadcast=True,
+    )
     msg = f"Đã {'tạm dừng' if stop_flag else 'cho chạy lại'} tài khoản {account_id}."
     return _redirect_with_flash(redirect_to, msg, kind="warn" if stop_flag else "ok")
 
@@ -927,14 +936,36 @@ def resolve_uncertain_task_endpoint(
     from sqlalchemy.exc import IntegrityError
 
     try:
+        if task.type == TaskType.MESSENGER_SEND.value:
+            from app.core.desk_sync import record_desk_sync_event
+
+            local_mid = None
+            try:
+                tp = json.loads(task.payload_json or "{}")
+                if isinstance(tp, dict):
+                    local_mid = tp.get("local_message_id")
+            except Exception:
+                local_mid = None
+            record_desk_sync_event(
+                db,
+                event_type="delivery.updated",
+                conversation_id=task.conversation_id,
+                account_id=task.account_id,
+                entity_id=task.id,
+                source="resolve_uncertain",
+                payload={
+                    "task_id": task.id,
+                    "message_id": local_mid,
+                    "delivery_status": delivery,
+                    "resolution": resolution,
+                },
+                commit=False,
+                defer_broadcast=True,
+            )
         db.commit()
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(409, "Không thể lưu biên nhận. Kiểm tra mã trùng trên tài khoản.") from exc
-    if task.type == TaskType.MESSENGER_SEND.value:
-        from app.core.realtime_bus import publish_inbox_event
-
-        publish_inbox_event(conv_id=task.conversation_id or "", source="resolve_uncertain", imported=0)
     return _redirect_with_flash(redirect_to, f"Đã đối soát tác vụ {task.id} → {resolution}.", kind="ok")
 
 
@@ -2094,6 +2125,44 @@ def change_inbox_handoff(
     return conv
 
 
+@router.post("/api/chat/{conversation_id}/assign-sale")
+def assign_conversation_sale_endpoint(
+    request: Request,
+    conversation_id: str,
+    target_user_id: str = Form(""),
+    redirect_to: str = Form("/inbox"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> Response:
+    from fastapi.responses import JSONResponse
+    from app.core.desk_collab import assign_conversation_from_admin_web, serialize_assignment
+
+    verify_admin_form_csrf(request, csrf_token)
+    conv = db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    try:
+        assignment = assign_conversation_from_admin_web(
+            db,
+            conv,
+            target_user_id=target_user_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản Sale.") from exc
+    if "application/json" in (request.headers.get("Accept") or ""):
+        return JSONResponse(
+            {
+                "ok": True,
+                "conversation_id": conv.id,
+                "handoff_state": conv.handoff_state,
+                "handoff_version": conv.handoff_version,
+                "assignment": serialize_assignment(assignment),
+            }
+        )
+    return RedirectResponse(url=safe_redirect_path(redirect_to, fallback="/inbox"), status_code=303)
+
+
 @router.post("/api/chat/{conversation_id}/set-handoff")
 def set_conversation_handoff_state_endpoint(
     request: Request,
@@ -2136,9 +2205,23 @@ def set_conversation_handoff_state_endpoint(
     db.refresh(conv)
     if conv.handoff_version != expected_handoff_version + 1:
         raise HTTPException(409, "Quyền trả lời đã thay đổi.")
-    from app.core.realtime_bus import publish_inbox_event
+    from app.core.desk_sync import record_desk_sync_event
 
-    publish_inbox_event(conv_id=conv.id, source="web_handoff", imported=0)
+    record_desk_sync_event(
+        db,
+        event_type="thread.updated",
+        conversation_id=conv.id,
+        account_id=conv.account_id,
+        entity_id=conv.id,
+        source="web_handoff",
+        payload={
+            "conversation_id": conv.id,
+            "handoff_state": conv.handoff_state,
+            "handoff_version": conv.handoff_version,
+        },
+        commit=True,
+        defer_broadcast=True,
+    )
     if "application/json" in (request.headers.get("Accept") or "").lower():
         ai_error = str(ai_res.get("error") or "")
         if not ai_error and ai_res.get("ok") is False and ai_res.get("action"):
@@ -2178,12 +2261,31 @@ def mark_conversation_read_endpoint(
         expected_context_version=expected_context_version,
         last_seen_message_id=last_seen_message_id,
         expected_unread_version=expected_unread_version,
-        commit=True,
+        commit=False,
     )
     if st.get("marked_read"):
-        from app.core.realtime_bus import publish_inbox_event
+        from app.core.desk_sync import record_desk_sync_event
 
-        publish_inbox_event(conv_id=conv.id, source="web_read", imported=0)
+        ev_r = record_desk_sync_event(
+            db,
+            event_type="read_watermark.updated",
+            conversation_id=conv.id,
+            account_id=conv.account_id,
+            entity_id=conv.id,
+            source="web_read",
+            payload={
+                "conversation_id": conv.id,
+                "is_unread": False,
+                "unread_count": 0,
+                "marked_unread_manually": False,
+                "last_seen_message_id": last_seen_message_id or None,
+                "unread_version": st.get("unread_version"),
+            },
+            commit=True,
+            defer_broadcast=True,
+        )
+        return {"ok": True, "conversation_id": conv.id, **st, "sync_cursor": ev_r["cursor"]}
+    db.commit()
     return {"ok": True, "conversation_id": conv.id, **st}
 
 
@@ -2196,16 +2298,31 @@ def mark_conversation_unread_endpoint(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     from app.autosale.inbox_pro import mark_conversation_unread
+    from app.core.desk_sync import record_desk_sync_event
 
     verify_admin_form_csrf(request, csrf_token)
     conv = db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    st = mark_conversation_unread(db, conv.id, increment=False, manual=True, commit=True)
-    from app.core.realtime_bus import publish_inbox_event
-
-    publish_inbox_event(conv_id=conv.id, source="web_unread", imported=0)
-    return {"ok": True, "conversation_id": conv.id, **st}
+    st = mark_conversation_unread(db, conv.id, increment=False, manual=True, commit=False)
+    ev_u = record_desk_sync_event(
+        db,
+        event_type="read_watermark.updated",
+        conversation_id=conv.id,
+        account_id=conv.account_id,
+        entity_id=conv.id,
+        source="web_unread",
+        payload={
+            "conversation_id": conv.id,
+            "is_unread": bool(st.get("is_unread", True)),
+            "unread_count": int(st.get("unread_count") or 1),
+            "marked_unread_manually": True,
+            "unread_version": st.get("unread_version"),
+        },
+        commit=True,
+        defer_broadcast=True,
+    )
+    return {"ok": True, "conversation_id": conv.id, **st, "sync_cursor": ev_u["cursor"]}
 
 
 @router.post("/api/chat/{conversation_id}/outcome-form")
@@ -2219,6 +2336,8 @@ def set_conversation_outcome_form_endpoint(
     _auth: str = Depends(require_admin_read),
     db: Session = Depends(get_db),
 ):
+    from app.core.desk_sync import record_desk_sync_event
+
     verify_admin_form_csrf(request, csrf_token)
     conv = tag_conversation_sales_outcome(
         db,
@@ -2226,9 +2345,21 @@ def set_conversation_outcome_form_endpoint(
         outcome=outcome,
         order_code=order_code,
     )
-    from app.core.realtime_bus import publish_inbox_event
-
-    publish_inbox_event(conv_id=conv.id, source="web_outcome", imported=0)
+    record_desk_sync_event(
+        db,
+        event_type="thread.updated",
+        conversation_id=conv.id,
+        account_id=conv.account_id,
+        entity_id=conv.id,
+        source="web_outcome",
+        payload={
+            "conversation_id": conv.id,
+            "lead_outcome": conv.lead_outcome or "",
+            "order_code": conv.order_code or "",
+        },
+        commit=True,
+        defer_broadcast=True,
+    )
     if "application/json" in (request.headers.get("Accept") or "").lower():
         return {
             "ok": True,
@@ -3270,6 +3401,7 @@ def list_inbox_conversations_live_endpoint(
         channel_short_label,
         load_thread_window_context,
     )
+    from app.core.desk_collab import load_assignments_and_presence_map
     from app.core.models import ExternalConnection
 
     accounts = db.query(Account).all()
@@ -3310,6 +3442,7 @@ def list_inbox_conversations_live_endpoint(
         ai_activity_map,
         matched_snippets,
     ) = load_thread_window_context(db, conv_ids, q)
+    assignments_map, presence_map = load_assignments_and_presence_map(db, conv_ids)
 
     cw_base = settings.chatwoot_base_url.rstrip("/")
     items: list[dict[str, Any]] = []
@@ -3372,6 +3505,8 @@ def list_inbox_conversations_live_endpoint(
                 "marked_unread_manually": bool(ist.get("marked_unread_manually")),
                 "ai_draft_text": str(ist.get("ai_draft_text") or ""),
                 "ai_activity": ai_activity_map.get(c.id),
+                "assignment": assignments_map.get(c.id),
+                "presence": presence_map.get(c.id, []),
                 **who_info,
             }
         )
@@ -6031,11 +6166,13 @@ def delete_media_asset_endpoint(
     asset = db.get(MediaAsset, asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="Media asset not found")
-    try:
-        _a, fp = resolve_media_asset_path(db, asset.id)
-        fp.unlink(missing_ok=True)
-    except Exception:
-        pass
+    shared_count = db.query(MediaAsset).filter(MediaAsset.file_name == asset.file_name, MediaAsset.id != asset.id).count()
+    if shared_count == 0:
+        try:
+            _a, fp = resolve_media_asset_path(db, asset.id)
+            fp.unlink(missing_ok=True)
+        except Exception:
+            pass
     db.delete(asset)
     db.commit()
     return {"ok": True, "deleted_asset_id": asset_id}
@@ -6601,3 +6738,188 @@ def add_conversation_note_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True, "conversation_id": conversation_id, **extras}
+
+
+# ==================== Multi-Sale CitiLap Desk Admin & Policy Forms ====================
+
+
+def _redirect_settings_with_minted_ref(
+    redirect_to: str,
+    message: str,
+    *,
+    minted_ref: str = "",
+    kind: str = "ok",
+) -> RedirectResponse:
+    from urllib.parse import urlencode
+
+    safe_base = safe_redirect_path(redirect_to, fallback="/settings").split("?", 1)[0]
+    params: dict[str, str] = {"flash": message, "kind": kind}
+    if minted_ref:
+        params["minted_ref"] = minted_ref
+    return RedirectResponse(url=f"{safe_base}?{urlencode(params)}", status_code=303)
+
+
+@router.post("/api/settings/desk-users/create")
+def settings_create_desk_user_endpoint(
+    request: Request,
+    username: str = Form(...),
+    display_name: str = Form(...),
+    role: str = Form("SALE"),
+    persona_id: str = Form("sale_1"),
+    device_label: str = Form("Desk"),
+    allowed_accounts_csv: str = Form(""),
+    redirect_to: str = Form("/settings"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> RedirectResponse:
+    from app.core.desk_collab import create_desk_user, stash_one_time_minted_token
+
+    verify_admin_form_csrf(request, csrf_token)
+    allowed = [a.strip() for a in (allowed_accounts_csv or "").split(",") if a.strip()]
+    try:
+        user, _sess, raw_token = create_desk_user(
+            db,
+            username=username,
+            display_name=display_name,
+            role=role,
+            persona_id=persona_id,
+            allowed_account_ids=allowed,
+            issue_initial_token=True,
+            device_label=device_label,
+        )
+    except ValueError as exc:
+        return _redirect_settings_with_minted_ref(redirect_to, str(exc), kind="err")
+
+    minted_ref = ""
+    if raw_token:
+        minted_ref = stash_one_time_minted_token(
+            username=user.username,
+            display_name=user.display_name,
+            device_label=(device_label or "Desk").strip()[:80] or "Desk",
+            raw_token=raw_token,
+        )
+    return _redirect_settings_with_minted_ref(
+        redirect_to,
+        f"Đã tạo tài khoản Sale '{user.display_name}' ({user.username}) và cấp Token máy trạm (hiển thị 1 lần).",
+        minted_ref=minted_ref,
+        kind="ok",
+    )
+
+
+@router.post("/api/settings/desk-users/{user_id}/issue-token")
+def settings_issue_desk_user_token_endpoint(
+    request: Request,
+    user_id: str,
+    device_label: str = Form("Desk"),
+    redirect_to: str = Form("/settings"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> RedirectResponse:
+    from app.core.desk_collab import DeskUser, issue_desk_session_token, stash_one_time_minted_token
+
+    verify_admin_form_csrf(request, csrf_token)
+    user = db.get(DeskUser, user_id)
+    if user is None:
+        return _redirect_settings_with_minted_ref(redirect_to, "Không tìm thấy tài khoản Sale.", kind="err")
+    try:
+        _sess, raw_token = issue_desk_session_token(
+            db,
+            user_id=user_id,
+            device_label=(device_label or "Desk").strip()[:80] or "Desk",
+        )
+    except ValueError as exc:
+        return _redirect_settings_with_minted_ref(redirect_to, str(exc), kind="err")
+    minted_ref = stash_one_time_minted_token(
+        username=user.username,
+        display_name=user.display_name,
+        device_label=(device_label or "Desk").strip()[:80] or "Desk",
+        raw_token=raw_token,
+    )
+    return _redirect_settings_with_minted_ref(
+        redirect_to,
+        f"Đã cấp thêm Token máy trạm mới cho '{user.display_name}' (hiển thị 1 lần).",
+        minted_ref=minted_ref,
+        kind="ok",
+    )
+
+
+@router.post("/api/settings/desk-sessions/{session_id}/revoke")
+def settings_revoke_desk_session_endpoint(
+    request: Request,
+    session_id: str,
+    redirect_to: str = Form("/settings"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> RedirectResponse:
+    from app.core.desk_collab import revoke_desk_session
+
+    verify_admin_form_csrf(request, csrf_token)
+    sess = revoke_desk_session(db, session_id)
+    if sess is None:
+        return _redirect_settings_with_minted_ref(redirect_to, "Không tìm thấy phiên Token.", kind="err")
+    return _redirect_settings_with_minted_ref(
+        redirect_to,
+        f"Đã thu hồi Token phiên '{sess.device_label}'. Máy trạm đó đã mất quyền truy cập.",
+        kind="ok",
+    )
+
+
+@router.post("/api/settings/desk-users/{user_id}/revoke-all")
+def settings_revoke_all_desk_user_endpoint(
+    request: Request,
+    user_id: str,
+    deactivate_user: bool = Form(True),
+    redirect_to: str = Form("/settings"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> RedirectResponse:
+    from app.core.desk_collab import revoke_all_user_sessions
+
+    verify_admin_form_csrf(request, csrf_token)
+    try:
+        cnt = revoke_all_user_sessions(db, user_id, deactivate_user=bool(deactivate_user))
+    except ValueError as exc:
+        return _redirect_settings_with_minted_ref(redirect_to, str(exc), kind="err")
+    msg = (
+        f"Đã thu hồi {cnt} Token và khóa tài khoản Sale."
+        if deactivate_user
+        else f"Đã thu hồi {cnt} Token của tài khoản Sale."
+    )
+    return _redirect_settings_with_minted_ref(redirect_to, msg, kind="ok")
+
+
+@router.post("/api/settings/multisale-policy/save")
+def settings_save_multisale_policy_endpoint(
+    request: Request,
+    night_shift_autopilot_enabled: bool = Form(False),
+    shop_work_start_hour_vn: int = Form(8),
+    shop_work_end_hour_vn: int = Form(22),
+    sale_handoff_sla_seconds: int = Form(180),
+    redirect_to: str = Form("/settings"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> RedirectResponse:
+    from app.core.desk_collab import save_multisale_runtime_policy
+
+    verify_admin_form_csrf(request, csrf_token)
+    policy = save_multisale_runtime_policy(
+        db,
+        night_shift_enabled=bool(night_shift_autopilot_enabled),
+        start_hour_vn=shop_work_start_hour_vn,
+        end_hour_vn=shop_work_end_hour_vn,
+        sla_seconds=sale_handoff_sla_seconds,
+    )
+    return _redirect_settings_with_minted_ref(
+        redirect_to,
+        (
+            f"Đã lưu chính sách điều phối Đa Sale: trực đêm={'BẬT' if policy['night_shift_autopilot_enabled'] else 'TẮT'}, "
+            f"giờ trực VN {policy['shop_work_start_hour_vn']:02d}h–{policy['shop_work_end_hour_vn']:02d}h, "
+            f"SLA xoay ca {policy['sale_handoff_sla_seconds']}s."
+        ),
+        kind="ok",
+    )

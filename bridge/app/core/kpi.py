@@ -501,12 +501,26 @@ class MessengerAIConsultant:
         if conv.handoff_state in (HandoffState.HUMAN_ACTIVE.value, HandoffState.WAITING_HUMAN.value):
             return {"action": f"SKIPPED_HANDOFF_{conv.handoff_state}", "task_id": None}
 
-        # 2. Gather multi-turn conversation history + CustomerProfile living memory (Second Brain)
         from app.autosale.inbox_pro import (
             build_conversation_history_with_profile,
             build_living_customer_memory,
+            is_conversation_human_yielding,
+            save_conversation_ai_draft,
         )
         from app.brain.customer_profiles import record_ai_consultation_thought
+        from app.core.desk_collab import (
+            assign_waiting_human_conversation,
+            get_ai_cancel_token,
+            record_ai_first_responder,
+        )
+
+        if (
+            conv.handoff_state == HandoffState.AI_AUTO.value
+            and is_conversation_human_yielding(session, conv.id)
+        ):
+            return {"action": "SKIPPED_HUMAN_TYPING_YIELD", "task_id": None}
+
+        start_cancel_tok = get_ai_cancel_token(conv.id)
 
         from app.config import settings
 
@@ -577,13 +591,20 @@ class MessengerAIConsultant:
 
             terminal = apply_chat_decision(session, conv, auto_out)
             if terminal:
-                session.commit()
                 if terminal.startswith("AI_EXPLICIT_HANDOFF:"):
+                    assign_waiting_human_conversation(
+                        session,
+                        conv,
+                        handoff_reason=str(auto_out.get("reason") or "ai_handoff"),
+                        commit=False,
+                    )
+                    session.commit()
                     notifier.send_alert(
                         title=f"Cần Sale tiếp quản hội thoại ({acc.id})",
                         body=f"Hội thoại `{conv.id}` đang chờ Sale. Xem lý do trong Hộp chat.",
                     )
                     return {"action": "HANDOFF_TO_WAITING_HUMAN", "reason": auto_out.get("reason"), "task_id": None}
+                session.commit()
                 return {"action": terminal, "task_id": None}
 
             pending_memory = chat_task_context(auto_out)
@@ -614,12 +635,24 @@ class MessengerAIConsultant:
             if not ok or not ai_output:
                 conv.handoff_state = HandoffState.WAITING_HUMAN.value
                 conv.handoff_version = (conv.handoff_version or 0) + 1
+                assign_waiting_human_conversation(
+                    session,
+                    conv,
+                    handoff_reason=f"fail_closed:{info}"[:160],
+                    commit=False,
+                )
                 session.commit()
                 return {"action": f"FAIL_CLOSED_TO_WAITING_HUMAN:{info}", "task_id": None}
 
             if ai_output.get("need_handoff") is True:
                 conv.handoff_state = HandoffState.WAITING_HUMAN.value
                 conv.handoff_version = (conv.handoff_version or 0) + 1
+                assign_waiting_human_conversation(
+                    session,
+                    conv,
+                    handoff_reason=str(ai_output.get("handoff_reason") or "ai_handoff"),
+                    commit=False,
+                )
                 session.commit()
                 notifier.send_alert(
                     title=f"Cần Sale Tiếp Quản Hội Thoại ({acc.id})",
@@ -649,6 +682,12 @@ class MessengerAIConsultant:
             if not render_res.passed or not render_res.rendered_text:
                 conv.handoff_state = HandoffState.WAITING_HUMAN.value
                 conv.handoff_version = (conv.handoff_version or 0) + 1
+                assign_waiting_human_conversation(
+                    session,
+                    conv,
+                    handoff_reason=f"guardrail:{render_res.failure_reason}"[:160],
+                    commit=False,
+                )
                 session.commit()
                 return {
                     "action": f"GUARDRAIL_BLOCKED_TO_WAITING_HUMAN:{render_res.failure_reason}",
@@ -657,6 +696,27 @@ class MessengerAIConsultant:
             rendered_text = render_res.rendered_text
             ref_skus = list(render_res.referenced_skus)
             snap_map = dict(render_res.catalog_snapshot_map)
+
+        # Real-time typing yield check: if any Sale started typing while AI was generating, save draft instead of sending.
+        if (
+            conv.handoff_state == HandoffState.AI_AUTO.value
+            and (
+                get_ai_cancel_token(conv.id) != start_cancel_tok
+                or is_conversation_human_yielding(session, conv.id)
+            )
+        ):
+            save_conversation_ai_draft(
+                session,
+                conv.id,
+                draft_text=rendered_text,
+                context_version=conv.context_version,
+                commit=True,
+            )
+            return {
+                "action": "YIELDED_TO_HUMAN_TYPING_SAVED_DRAFT",
+                "draft_text": rendered_text,
+                "task_id": None,
+            }
 
         # 3. Branch A: AI_DRAFT mode -> Write Private Note into Chatwoot, NEVER send to Facebook (02-workflows.md §2)
         if (
@@ -737,6 +797,7 @@ class MessengerAIConsultant:
             created_at=utcnow(),
         )
         session.add(dispatch)
+        record_ai_first_responder(session, conv.id)
         session.commit()
 
         return {

@@ -511,6 +511,17 @@ def set_stop_all(session: Session, enabled: bool, actor: str = "admin", *, expec
             created_at=now,
         )
     )
+    from app.core.desk_sync import record_desk_sync_event
+
+    record_desk_sync_event(
+        session,
+        event_type="system.updated",
+        entity_id="STOP_ALL",
+        source="stop_all",
+        payload={"stop_all": bool(enabled), "actor": actor},
+        commit=False,
+        defer_broadcast=True,
+    )
     session.commit()
 
 
@@ -908,6 +919,13 @@ def mark_crashed_sending_tasks_uncertain(session: Session) -> int:
     When Bridge restarts or recovers after a crash, any task stuck in SENDING must transition
     to UNCERTAIN and never auto-retry.
     """
+    crashed_rows = list(
+        session.execute(
+            select(Task.id, Task.conversation_id, Task.account_id, Task.type, Task.payload_json).where(
+                Task.status == TaskStatus.SENDING.value
+            )
+        ).all()
+    )
     res = session.execute(
         update(Task)
         .where(Task.status == TaskStatus.SENDING.value)
@@ -925,6 +943,35 @@ def mark_crashed_sending_tasks_uncertain(session: Session) -> int:
         )
         .values(delivery_status="uncertain")
     )
+    if crashed_rows:
+        from app.core.desk_sync import record_desk_sync_event
+
+        for cid_t, conv_id_t, acc_id_t, t_type_t, payload_raw in crashed_rows:
+            if t_type_t != TaskType.MESSENGER_SEND.value:
+                continue
+            local_mid = None
+            try:
+                tp = json.loads(payload_raw or "{}")
+                if isinstance(tp, dict):
+                    local_mid = tp.get("local_message_id")
+            except Exception:
+                local_mid = None
+            record_desk_sync_event(
+                session,
+                event_type="delivery.updated",
+                conversation_id=conv_id_t,
+                account_id=acc_id_t,
+                entity_id=cid_t,
+                source="crash_recovery",
+                payload={
+                    "task_id": cid_t,
+                    "message_id": local_mid,
+                    "delivery_status": "uncertain",
+                    "delivery_error": "Worker crashed or restarted while task was in SENDING state",
+                },
+                commit=False,
+                defer_broadcast=True,
+            )
     session.commit()
     return _cursor_rowcount(res)
 
@@ -947,6 +994,20 @@ def post_restore_quarantine(
     if enforce_stop_all:
         set_stop_all(session, True, actor="post-restore-quarantine")
 
+    quarantine_rows = list(
+        session.execute(
+            select(Task.id, Task.conversation_id, Task.account_id, Task.type, Task.payload_json).where(
+                Task.status.in_(
+                    [
+                        TaskStatus.PENDING.value,
+                        TaskStatus.LEASED.value,
+                        TaskStatus.SENDING.value,
+                    ]
+                ),
+                Task.created_at <= cutoff,
+            )
+        ).all()
+    )
     res = session.execute(
         update(Task)
         .where(
@@ -975,6 +1036,43 @@ def post_restore_quarantine(
             result=f"quarantined={quarantined_count}",
             created_at=now,
         )
+    )
+    from app.core.desk_sync import record_desk_sync_event
+
+    for tid_q, conv_id_q, acc_id_q, t_type_q, payload_raw in quarantine_rows:
+        if t_type_q != TaskType.MESSENGER_SEND.value:
+            continue
+        local_mid = None
+        try:
+            tp = json.loads(payload_raw or "{}")
+            if isinstance(tp, dict):
+                local_mid = tp.get("local_message_id")
+        except Exception:
+            local_mid = None
+        record_desk_sync_event(
+            session,
+            event_type="delivery.updated",
+            conversation_id=conv_id_q,
+            account_id=acc_id_q,
+            entity_id=tid_q,
+            source="post_restore_quarantine",
+            payload={
+                "task_id": tid_q,
+                "message_id": local_mid,
+                "delivery_status": "blocked",
+                "delivery_error": "QUARANTINED_RESTORE",
+            },
+            commit=False,
+            defer_broadcast=True,
+        )
+    record_desk_sync_event(
+        session,
+        event_type="system.updated",
+        entity_id="POST_RESTORE_QUARANTINE",
+        source="post_restore_quarantine",
+        payload={"quarantined": quarantined_count},
+        commit=False,
+        defer_broadcast=True,
     )
     session.commit()
     return quarantined_count
@@ -1690,6 +1788,31 @@ def authorize_dispatch(
         .where(OutboundDispatch.task_id == task_id)
         .values(delivery_status="sending")
     )
+    if task.type == TaskType.MESSENGER_SEND.value:
+        from app.core.desk_sync import record_desk_sync_event
+
+        local_mid = None
+        try:
+            tp = json.loads(task.payload_json or "{}")
+            if isinstance(tp, dict):
+                local_mid = tp.get("local_message_id")
+        except Exception:
+            local_mid = None
+        record_desk_sync_event(
+            session,
+            event_type="delivery.updated",
+            conversation_id=task.conversation_id,
+            account_id=task.account_id,
+            entity_id=task.id,
+            source="authorize_dispatch",
+            payload={
+                "task_id": task.id,
+                "message_id": local_mid,
+                "delivery_status": "sending",
+            },
+            commit=False,
+            defer_broadcast=True,
+        )
     session.commit()
     return True, "AUTHORIZED_SENDING"
 
@@ -1853,6 +1976,38 @@ def complete_task_dispatch(
         acc.posts_sent_today = daily_p
         if outcome == TaskStatus.SUCCEEDED:
             acc.last_action_at = now
+
+    if task.type == TaskType.MESSENGER_SEND.value:
+        from app.core.desk_sync import record_desk_sync_event
+
+        local_mid = None
+        try:
+            tp = json.loads(task.payload_json or "{}")
+            if isinstance(tp, dict):
+                local_mid = tp.get("local_message_id")
+        except Exception:
+            local_mid = None
+        safe_err = None
+        if error_message and outcome != TaskStatus.SUCCEEDED:
+            safe_err = str(error_message).strip()[:180]
+        record_desk_sync_event(
+            session,
+            event_type="delivery.updated",
+            conversation_id=task.conversation_id,
+            account_id=task.account_id,
+            entity_id=task.id,
+            source="complete_task_dispatch",
+            payload={
+                "task_id": task.id,
+                "dispatch_id": disp.dispatch_id if disp is not None else None,
+                "message_id": local_mid,
+                "delivery_status": delivery_map[outcome],
+                "external_msg_id": external_msg_id,
+                "delivery_error": safe_err,
+            },
+            commit=False,
+            defer_broadcast=True,
+        )
 
     session.commit()
     if outcome == TaskStatus.SUCCEEDED and external_msg_id and disp and task.origin == TaskOrigin.HUMAN.value:
