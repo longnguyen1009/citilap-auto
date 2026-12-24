@@ -13,6 +13,7 @@ import hashlib
 import json
 import re
 import uuid
+from datetime import UTC, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -33,6 +34,8 @@ from app.api.routes_ops import (
 )
 from app.api.state import catalog_adapter
 from app.autosale.identity_links import (
+    StaleIdentityLinkError,
+    build_authorized_customer_360,
     create_manual_identity_link,
     list_identity_links,
     propose_evidence_links_for_conversation,
@@ -43,6 +46,7 @@ from app.autosale.inbox_pro import (
     PRESET_CONVERSATION_TAGS,
     clear_conversation_ai_draft,
     compute_conversation_who_state,
+    compute_inbox_filter_and_channel_counts,
     conversation_unread_version,
     default_media_folders_readonly,
     default_quick_replies_readonly,
@@ -72,31 +76,51 @@ from app.core.desk_collab import (
     DeskPrincipal,
     DeskSession,
     DeskUser,
+    DeskUserPolicy,
+    TakeoverConflictError,
     authenticate_desk_principal,
+    bulk_assign_conversations,
     bump_ai_cancel_token,
     capture_ai_draft_feedback_on_send,
     claim_conversation_for_principal,
+    clear_saved_views_for_user,
     compute_team_kpi_report,
     create_desk_user,
+    create_saved_view,
+    delete_saved_view,
+    ensure_can_manage_desk_target,
     ensure_principal_account_access,
+    ensure_principal_permission,
     escalate_overdue_waiting_conversations,
+    filter_and_sanitize_sync_event_for_principal,
     get_conversation_presence,
+    is_phone_like_query,
+    is_unrestricted_owner,
     issue_desk_session_token,
+    list_assignable_desk_users,
+    list_saved_views,
+    mask_phone_numbers,
+    normalize_server_origin,
     record_human_send_attribution,
     record_outcome_attribution,
     require_desk_owner_or_admin,
     resolve_effective_sender_name,
+    resolve_user_effective_grants,
+    revalidate_desk_principal,
     revoke_all_user_sessions,
     revoke_desk_session,
     serialize_assignment,
     serialize_desk_user,
     set_conversation_presence,
     set_user_availability,
+    update_desk_user_policy,
 )
 from app.core.desk_media import (
     MAX_DESK_FILE_UPLOAD_BYTES,
     build_attachment_descriptor,
     media_kind_for_mime,
+    principal_can_access_inbound_media,
+    principal_can_access_media_asset,
     resolve_desk_media_asset,
     save_durable_media_blob,
 )
@@ -182,7 +206,21 @@ class DeskAdminCreateUserRequest(BaseModel):
     role: Literal["OWNER", "ADMIN", "SALE"] = "SALE"
     persona_id: str = Field(default="sale_1", max_length=32)
     allowed_account_ids: list[str] = Field(default_factory=list, max_length=50)
+    permissions: dict[str, bool] | None = None
+    explicit_account_scope: bool | None = None
     device_label: str = Field(default="Desk", max_length=80)
+
+
+class DeskAdminUpdatePolicyRequest(BaseModel):
+    allowed_account_ids: list[str] | None = Field(default=None, max_length=50)
+    explicit_account_scope: bool | None = None
+    permissions: dict[str, bool] | None = None
+    role: Literal["OWNER", "ADMIN", "SALE"] | None = None
+    is_active: bool | None = None
+
+
+class DeskClaimRequest(BaseModel):
+    expected_handoff_version: int | None = Field(default=None, ge=0)
 
 
 class DeskAdminIssueTokenRequest(BaseModel):
@@ -240,12 +278,118 @@ class DeskNoteRequest(BaseModel):
     author: str = Field(default="Sale", max_length=64)
 
 
+class DeskBulkAssignItem(BaseModel):
+    conversation_id: str = Field(..., min_length=1, max_length=64)
+    expected_handoff_version: int = Field(ge=0)
+
+
+class DeskBulkAssignRequest(BaseModel):
+    items: list[DeskBulkAssignItem] = Field(..., min_length=1, max_length=50)
+    target_user_id: str = Field(default="", max_length=64)
+    confirmed: bool = False
+
+
+class DeskSavedViewCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    filters: dict[str, Any] = Field(default_factory=dict)
+    server_origin: str = Field(default="", max_length=255)
+
+
 class DeskSpecCardRequest(BaseModel):
     sku: str = Field(..., min_length=1, max_length=80)
     persona_id: str = Field(default="sale_1", max_length=32)
     caption: str = Field(default="", max_length=1000)
     sender_name: str = Field(default="Sale", max_length=64)
     client_request_id: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    expected_price_vnd: int | None = Field(default=None, ge=1)
+    expected_item_version: str | None = Field(default=None, max_length=64)
+
+
+class DeskSalesCompareRequest(BaseModel):
+    sku_a: str = Field(..., min_length=1, max_length=80)
+    sku_b: str = Field(..., min_length=1, max_length=80)
+    expected_price_a_vnd: int | None = Field(default=None, ge=1)
+    expected_price_b_vnd: int | None = Field(default=None, ge=1)
+
+
+class DeskSalesInstallmentRequest(BaseModel):
+    sku: str = Field(..., min_length=1, max_length=80)
+    down_payment_pct: int = Field(default=20)
+    terms: list[int] = Field(default_factory=lambda: [3, 6, 9, 12])
+    expected_price_vnd: int | None = Field(default=None, ge=1)
+    expected_item_version: str | None = Field(default=None, max_length=64)
+
+
+class DeskOrderDraftCreateRequest(BaseModel):
+    sku: str = Field(..., min_length=1, max_length=80)
+    quantity: int = Field(default=1)
+    deposit_vnd: int = Field(default=0)
+    payment_method: str = Field(default="COD", max_length=32)
+    installment_down_payment_pct: int | None = Field(default=None)
+    installment_months: int | None = Field(default=None)
+    delivery_mode: str = Field(default="SHOWROOM", max_length=32)
+    delivery_address: str = Field(default="", max_length=400)
+    customer_name: str = Field(default="", max_length=200)
+    customer_phone: str = Field(default="", max_length=32)
+    note: str = Field(default="", max_length=1000)
+    expected_price_vnd: int | None = Field(default=None, ge=1)
+    expected_item_version: str | None = Field(default=None, max_length=64)
+    expected_account_id: str | None = Field(default=None, max_length=64)
+    expected_assignment_version: int | None = Field(default=None, ge=0)
+
+
+class DeskOrderDraftUpdateRequest(BaseModel):
+    expected_version: int = Field(..., ge=1)
+    sku: str | None = Field(default=None, max_length=80)
+    quantity: int | None = Field(default=None)
+    deposit_vnd: int | None = Field(default=None)
+    payment_method: str | None = Field(default=None, max_length=32)
+    installment_down_payment_pct: int | None = Field(default=None)
+    installment_months: int | None = Field(default=None)
+    delivery_mode: str | None = Field(default=None, max_length=32)
+    delivery_address: str | None = Field(default=None, max_length=400)
+    customer_name: str | None = Field(default=None, max_length=200)
+    customer_phone: str | None = Field(default=None, max_length=32)
+    note: str | None = Field(default=None, max_length=1000)
+    accept_updated_quote: bool = False
+    expected_price_vnd: int | None = Field(default=None, ge=1)
+    expected_account_id: str | None = Field(default=None, max_length=64)
+    expected_assignment_version: int | None = Field(default=None, ge=0)
+
+
+class DeskOrderDraftConfirmRequest(BaseModel):
+    confirm_explicit: bool = False
+    idempotency_key: str = Field(..., min_length=1, max_length=128)
+    expected_version: int = Field(..., ge=1)
+    expected_price_vnd: int = Field(..., ge=1)
+    expected_item_version: str | None = Field(default=None, max_length=64)
+    expected_account_id: str | None = Field(default=None, max_length=64)
+    expected_assignment_version: int | None = Field(default=None, ge=0)
+
+
+class DeskOrderDraftCancelRequest(BaseModel):
+    expected_version: int = Field(..., ge=1)
+    reason: str = Field(default="", max_length=240)
+    expected_account_id: str | None = Field(default=None, max_length=64)
+
+
+class DeskAppointmentCreateRequest(BaseModel):
+    scheduled_at: str = Field(..., min_length=1, max_length=64)
+    location: str = Field(..., min_length=1, max_length=160)
+    purpose: str = Field(default="TEST_MACHINE", max_length=32)
+    sku: str | None = Field(default=None, max_length=64)
+    note: str = Field(default="", max_length=1000)
+    expected_account_id: str | None = Field(default=None, max_length=64)
+    expected_assignment_version: int | None = Field(default=None, ge=0)
+
+
+class DeskAppointmentUpdateRequest(BaseModel):
+    expected_version: int = Field(..., ge=1)
+    status: str | None = Field(default=None, max_length=24)
+    scheduled_at: str | None = Field(default=None, max_length=64)
+    location: str | None = Field(default=None, max_length=160)
+    note: str | None = Field(default=None, max_length=1000)
+    expected_account_id: str | None = Field(default=None, max_length=64)
 
 
 class DeskZaloPushMessage(BaseModel):
@@ -317,14 +461,16 @@ class DeskZaloEnsureThreadRequest(BaseModel):
 class DeskIdentityLinkProposeRequest(BaseModel):
     target_conversation_id: str = Field(default="", max_length=64)
     evidence_note: str = Field(default="", max_length=1000)
-    actor: str = Field(default="Sale", max_length=64)
+    actor: str = Field(default="", max_length=64)
     verified: bool = False
 
 
 class DeskIdentityLinkStatusRequest(BaseModel):
     status: Literal["PROPOSED", "VERIFIED", "REJECTED"]
-    actor: str = Field(..., min_length=1, max_length=64)
+    actor: str = Field(default="", max_length=64)
     note: str = Field(default="", max_length=1000)
+    expected_status: Literal["PROPOSED", "VERIFIED", "REJECTED"] | None = None
+    expected_updated_at: str | None = Field(default=None, max_length=64)
 
 
 class DeskZaloAutoBindRequest(BaseModel):
@@ -616,23 +762,103 @@ def _desk_receipt(db: Session, conv: Conversation, request_id: str) -> dict[str,
             "delivery_error": _safe_desk_task_error(error) if error else ""}
 
 
+def _get_authorized_conversation(
+    db: Session,
+    principal: DeskPrincipal,
+    conversation_id: str,
+    *,
+    with_for_update: bool = False,
+    populate_existing: bool = False,
+) -> Conversation:
+    """Load a conversation and enforce account scope without leaking existence (403 vs 404)."""
+    conv = db.get(
+        Conversation,
+        conversation_id,
+        with_for_update=with_for_update,
+        populate_existing=populate_existing,
+    )
+    if conv is None:
+        if principal.account_scope_restricted:
+            raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    ensure_principal_account_access(principal, conv.account_id)
+    return conv
+
+
+def _apply_principal_capabilities(
+    contract: dict[str, Any],
+    principal: DeskPrincipal,
+) -> dict[str, Any]:
+    """Gate displayed capabilities strictly by principal's explicit permissions."""
+    caps = dict(contract.get("capabilities") or {})
+    updated = dict(contract)
+    if not principal.has_permission("send"):
+        for key in _UNRESOLVED_BLOCKED_SEND_CAPABILITIES:
+            caps[key] = False
+        if not str(updated.get("send_block_reason") or "").strip():
+            updated["send_block_reason"] = "Tài khoản không có quyền gửi tin."
+    if not principal.has_permission("ai"):
+        caps["approve_draft"] = False
+    if not principal.has_permission("read_attachments"):
+        for key in ("send_media", "send_image", "send_file"):
+            caps[key] = False
+    updated["capabilities"] = caps
+    return updated
+
+
 @router.get("/health")
 def desk_health_endpoint(
-    _principal: DeskPrincipal = Depends(require_desk_read), db: Session = Depends(get_db),
+    principal: DeskPrincipal = Depends(require_desk_read), db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     from app.core.desk_health import desk_health
 
-    return desk_health(db)
+    ensure_principal_permission(principal, "view")
+    allowed = principal.allowed_account_ids if principal.account_scope_restricted else None
+    return desk_health(db, allowed_account_ids=allowed)
+
+
+@router.get("/observability/summary")
+def desk_observability_summary_endpoint(
+    principal: DeskPrincipal = Depends(require_desk_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Read-only Phase 16 observability summary strictly scoped to the Desk user's allowed accounts."""
+    from app.core.observability_rollout import build_observability_snapshot
+
+    ensure_principal_permission(principal, "view")
+    allowed = principal.allowed_account_ids if principal.account_scope_restricted else None
+    snap = build_observability_snapshot(
+        db,
+        allowed_account_ids=allowed,
+        include_host_resources=False,
+    )
+    snap.pop("rollout", None)
+    snap.pop("host_resources", None)
+    return snap
 
 
 @router.get("/bootstrap")
 def desk_bootstrap_endpoint(
+    request: Request,
+    server_origin: str = Query(default="", max_length=255),
     principal: DeskPrincipal = Depends(require_desk_read),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Return initial configuration, channels, accounts, quick-replies, and tags for CitiLap Desk (read-only)."""
+    ensure_principal_permission(principal, "view")
     accounts = db.query(Account).order_by(Account.name.asc(), Account.id.asc()).all()
     conns = db.query(ExternalConnection).order_by(ExternalConnection.updated_at.desc()).all()
+    if principal.account_scope_restricted:
+        accounts = [a for a in accounts if principal.can_access_account(a.id)]
+        conns = [c for c in conns if principal.can_access_account(c.account_id)]
+    allowed_conn_ids = {c.id for c in conns}
+    raw_channel_health = worker_manager.inbox_channel_health()
+    if principal.account_scope_restricted and isinstance(raw_channel_health, dict):
+        scoped_channel_health: Any = {
+            k: v for k, v in raw_channel_health.items() if k in allowed_conn_ids
+        }
+    else:
+        scoped_channel_health = raw_channel_health
     qrs = (
         db.query(QuickReplyShortcut)
         .order_by(QuickReplyShortcut.usage_count.desc(), QuickReplyShortcut.shortcut.asc())
@@ -665,6 +891,7 @@ def desk_bootstrap_endpoint(
         "min_available_cursor": cursor_state.min_available_cursor,
         "pruned_through_cursor": cursor_state.pruned_through_cursor,
         "sync_retention_limit": cursor_state.retention_limit,
+        "sync_retention_coverage": cursor_state.retention_coverage_dict(),
         "media_endpoints": {
             "upload_image": "/api/desk/v1/media/upload",
             "upload_file": "/api/desk/v1/media/upload-file",
@@ -672,7 +899,7 @@ def desk_bootstrap_endpoint(
             "inbound_bytes": "/api/desk/v1/media/inbound/{file_name}",
             "legacy_file": "/api/media/files/{asset_id}",
         },
-        "channel_health": worker_manager.inbox_channel_health(),
+        "channel_health": scoped_channel_health,
         "accounts": [
             {
                 "id": a.id,
@@ -698,6 +925,12 @@ def desk_bootstrap_endpoint(
         ],
         "preset_tags": list(PRESET_CONVERSATION_TAGS),
         "quick_replies": quick_replies,
+        "assignable_users": list_assignable_desk_users(db) if principal.has_permission("assign") else [],
+        "saved_views": list_saved_views(
+            db,
+            user_id=principal.user_id,
+            server_origin=normalize_server_origin(server_origin or str(request.base_url)),
+        ),
     }
 
 
@@ -707,6 +940,7 @@ def desk_list_threads_endpoint(
     peer: str = "",
     account_id: str = "",
     who: str = "",
+    bucket: str = "",
     q: str = "",
     tag: str = "",
     handoff: str = "",
@@ -721,10 +955,35 @@ def desk_list_threads_endpoint(
     """List unified omnichannel conversations for CitiLap Desk with filtering and pagination."""
     from app.api.templating import HANDOFF_STATE_LABELS
 
+    ensure_principal_permission(principal, "view")
+    can_view_phone = principal.has_permission("view_phone")
+    can_use_ai = principal.has_permission("ai")
+    scoped_allowed = principal.allowed_account_ids if principal.account_scope_restricted else None
+    empty_filter_counts = {
+        "all": 0,
+        "mine": 0,
+        "unassigned": 0,
+        "unread": 0,
+        "waiting_sale": 0,
+        "overdue": 0,
+        "ai": 0,
+        "failed": 0,
+        "needs_reconciliation": 0,
+    }
+    empty_channel_counts = {
+        "ALL": 0,
+        "ZALO": 0,
+        "FANPAGE": 0,
+        "PANCAKE": 0,
+        "PERSONAL": 0,
+        "TIKTOK": 0,
+        "WEBSITE": 0,
+    }
+
     accounts = db.query(Account).all()
-    if principal.role == "SALE" and principal.allowed_account_ids:
-        accounts = [a for a in accounts if a.id in principal.allowed_account_ids]
-        if account_id.strip() and account_id.strip() not in principal.allowed_account_ids:
+    if principal.account_scope_restricted:
+        accounts = [a for a in accounts if principal.can_access_account(a.id)]
+        if account_id.strip() and not principal.can_access_account(account_id.strip()):
             return {
                 "ok": True,
                 "total": 0,
@@ -732,24 +991,59 @@ def desk_list_threads_endpoint(
                 "limit": limit,
                 "has_more": False,
                 "next_cursor": None,
+                "sync_cursor": get_latest_sync_cursor(db),
                 "stop_all": is_stop_all_enabled(db),
                 "who_counts": {"you": 0, "ai": 0, "owner": 0, "log": 0, "all": 0, "unread": 0},
+                "filter_counts": empty_filter_counts,
+                "channel_counts": empty_channel_counts,
+                "account_counts": {},
                 "threads": [],
             }
+    if not can_view_phone and q.strip() and is_phone_like_query(q):
+        return {
+            "ok": True,
+            "total": 0,
+            "offset": offset,
+            "limit": limit,
+            "has_more": False,
+            "next_cursor": None,
+            "sync_cursor": get_latest_sync_cursor(db),
+            "stop_all": is_stop_all_enabled(db),
+            "who_counts": {"you": 0, "ai": 0, "owner": 0, "log": 0, "all": 0, "unread": 0},
+            "filter_counts": empty_filter_counts,
+            "channel_counts": empty_channel_counts,
+            "account_counts": {},
+            "threads": [],
+        }
     accounts_map = {a.id: (a.name or a.id) for a in accounts}
     accounts_obj_map = {a.id: a for a in accounts}
     connections = db.query(ExternalConnection).all()
     stop_all_now = is_stop_all_enabled(db)
+    snapshot_sync_cursor = get_latest_sync_cursor(db)
 
     try:
         raw_convs, who_counts, total, next_cursor = inbox_conversation_page(
             db, channel=channel, peer=peer, account_id=account_id, q=q, handoff=handoff, outcome=outcome,
-            limit=limit, offset=offset, cursor=cursor, stop_all=stop_all_now, who=who, tag=tag, unread_only=unread_only,
+            limit=limit, offset=offset, cursor=cursor, stop_all=stop_all_now, who=who, tag=tag,
+            unread_only=unread_only, bucket=bucket, viewer_user_id=principal.user_id,
+            allowed_account_ids=scoped_allowed,
         )
     except (ValueError, OverflowError) as exc:
-        raise HTTPException(400, "Con trỏ danh sách hội thoại không hợp lệ.") from exc
-    if principal.role == "SALE" and principal.allowed_account_ids:
-        raw_convs = [c for c in raw_convs if c.account_id in principal.allowed_account_ids]
+        raise HTTPException(400, "Con trỏ hoặc bộ lọc danh sách hội thoại không hợp lệ.") from exc
+    filter_counts, channel_counts, account_counts = compute_inbox_filter_and_channel_counts(
+        db,
+        allowed_account_ids=scoped_allowed,
+        viewer_user_id=principal.user_id,
+        channel=channel,
+        account_id=account_id,
+        peer=peer,
+        q=q,
+        handoff=handoff,
+        outcome=outcome,
+        tag=tag,
+    )
+    if principal.account_scope_restricted:
+        raw_convs = [c for c in raw_convs if principal.can_access_account(c.account_id)]
     conv_ids = [c.id for c in raw_convs]
     assignments_map: dict[str, ConversationAssignment] = {}
     if conv_ids:
@@ -793,15 +1087,25 @@ def desk_list_threads_endpoint(
         unresolved, previous, unresolved_reason, unresolved_task, unresolved_count = send_states.get(
             c.id, (False, False, "", None, 0)
         )
-        contract = _apply_unresolved_send_capabilities(
-            _thread_contract(c, accounts_obj_map.get(c.account_id), contexts.get(c.id), connections, stop_all_now),
-            has_unresolved_send=unresolved,
-            unresolved_reason=unresolved_reason,
+        contract = _apply_principal_capabilities(
+            _apply_unresolved_send_capabilities(
+                _thread_contract(c, accounts_obj_map.get(c.account_id), contexts.get(c.id), connections, stop_all_now),
+                has_unresolved_send=unresolved,
+                unresolved_reason=unresolved_reason,
+            ),
+            principal,
         )
+        raw_cust_name = c.customer_name or c.external_thread_id
+        raw_last_text = matched_snippets.get(c.id) or ((last_m.content_text or "").strip() if last_m else "")
+        raw_ai_draft = str(ist.get("ai_draft_text") or "") if can_use_ai else ""
+        if not can_view_phone:
+            raw_cust_name = mask_phone_numbers(raw_cust_name)
+            raw_last_text = mask_phone_numbers(raw_last_text)
+            raw_ai_draft = mask_phone_numbers(raw_ai_draft)
         rows.append(
             {
                 "id": c.id,
-                "customer_name": c.customer_name or c.external_thread_id,
+                "customer_name": raw_cust_name,
                 "external_thread_id": c.external_thread_id,
                 "channel_type": c.channel_type,
                 "channel_short": ch_short,
@@ -818,8 +1122,10 @@ def desk_list_threads_endpoint(
                 "handoff_state": c.handoff_state,
                 "handoff_label": hmeta["label"],
                 "lead_outcome": c.lead_outcome or "",
-                "order_code": c.order_code or "",
-                "last_message_text": matched_snippets.get(c.id) or ((last_m.content_text or "").strip() if last_m else ""),
+                "order_code": (
+                    mask_phone_numbers(c.order_code or "") if not can_view_phone else (c.order_code or "")
+                ),
+                "last_message_text": raw_last_text,
                 "last_sender_origin": last_m.sender_origin if last_m else "",
                 "last_message_at": format_inbox_vn_timestamp(last_m.created_at) if last_m else "",
                 "last_message_iso": format_utc_iso_timestamp(last_m.created_at) if last_m else None,
@@ -827,8 +1133,8 @@ def desk_list_threads_endpoint(
                 "messages_count": msg_count_by_conv.get(c.id, 0),
                 "is_unread": bool(ist.get("is_unread")),
                 "unread_count": int(ist.get("unread_count") or 0),
-                "ai_draft_text": str(ist.get("ai_draft_text") or ""),
-                "ai_activity": ai_activity_map.get(c.id),
+                "ai_draft_text": raw_ai_draft,
+                "ai_activity": ai_activity_map.get(c.id) if can_use_ai else None,
                 "sla": sla_map.get(c.id),
                 "tags": conv_tags,
                 "presence": get_conversation_presence(c.id),
@@ -844,8 +1150,12 @@ def desk_list_threads_endpoint(
         "limit": limit,
         "has_more": next_cursor is not None,
         "next_cursor": next_cursor,
+        "sync_cursor": snapshot_sync_cursor,
         "stop_all": stop_all_now,
         "who_counts": who_counts,
+        "filter_counts": filter_counts,
+        "channel_counts": channel_counts,
+        "account_counts": account_counts,
         "threads": rows,
     }
 
@@ -907,6 +1217,9 @@ def _format_desk_messages(
     meta_by_msg: dict[str, MessageContent],
     msg_delivery_map: dict[str, tuple[str, str | None]],
     contract: dict[str, Any],
+    *,
+    can_view_phone: bool = True,
+    can_read_attachments: bool = True,
 ) -> list[dict[str, Any]]:
     def message_fields(msg: Message) -> dict[str, Any]:
         meta = meta_by_msg.get(msg.id)
@@ -922,17 +1235,34 @@ def _format_desk_messages(
             for u in (urls if isinstance(urls, list) else [])
             if (safe_u := _sanitize_desk_media_url(u)) is not None
         ]
+        if can_read_attachments:
+            attachments_out = _format_desk_attachments(meta, urls, info)
+            urls_out = urls
+        else:
+            raw_atts = _format_desk_attachments(meta, urls, info)
+            urls_out = []
+            attachments_out = [
+                {
+                    "kind": att.get("kind", "FILE"),
+                    "access_denied": True,
+                    "title": "Tệp đính kèm bị giới hạn quyền",
+                }
+                for att in raw_atts
+            ]
         stamp = format_utc_iso_timestamp(msg.created_at)
         stamp_dt = normalize_utc_datetime(msg.created_at)
         call_meta = info.get("call") if isinstance(info.get("call"), dict) else None
+        raw_caption = meta.caption_text if meta else ""
+        if not can_view_phone:
+            raw_caption = mask_phone_numbers(raw_caption)
         return {
             "created_at": stamp,
             "created_at_iso": stamp,
             "created_at_ms": int(stamp_dt.timestamp() * 1000) if stamp_dt else 0,
             "sender_id": meta.sender_id if meta else None,
-            "caption_text": meta.caption_text if meta else "",
-            "media_urls": urls,
-            "attachments": _format_desk_attachments(meta, urls, info),
+            "caption_text": raw_caption,
+            "media_urls": urls_out,
+            "attachments": attachments_out,
             "call_metadata": call_meta,
             "reply_to": info.get("reply_to") or info.get("reply_to_id"),
             "is_historical": bool(info.get("is_historical")),
@@ -953,12 +1283,18 @@ def _format_desk_messages(
             ),
             "sender_origin": m.sender_origin,
             "sender_name": (
-                meta_by_msg[m.id].sender_name
-                if m.id in meta_by_msg and meta_by_msg[m.id].sender_name
-                else ("Khách" if m.sender_origin == "CUSTOMER" else "CitiLap")
+                mask_phone_numbers(meta_by_msg[m.id].sender_name or "")
+                if (m.id in meta_by_msg and meta_by_msg[m.id].sender_name and not can_view_phone)
+                else (
+                    meta_by_msg[m.id].sender_name
+                    if m.id in meta_by_msg and meta_by_msg[m.id].sender_name
+                    else ("Khách" if m.sender_origin == "CUSTOMER" else "CitiLap")
+                )
             ),
             "content_kind": meta_by_msg[m.id].content_kind if m.id in meta_by_msg else "TEXT",
-            "content_text": m.content_text or "",
+            "content_text": (
+                mask_phone_numbers(m.content_text or "") if not can_view_phone else (m.content_text or "")
+            ),
             "created_at_vn": format_inbox_vn_timestamp(m.created_at),
             "delivery_status": msg_delivery_map[m.id][0] if m.id in msg_delivery_map else None,
             "delivery_error": msg_delivery_map[m.id][1] if m.id in msg_delivery_map else None,
@@ -980,10 +1316,13 @@ def desk_thread_messages_endpoint(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Fetch a page of messages, AI draft, CRM tags, internal notes, and customer profile."""
-    conv = db.get(Conversation, conversation_id)
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    ensure_principal_account_access(principal, conv.account_id)
+    ensure_principal_permission(principal, "view")
+    if mark_read:
+        ensure_principal_permission(principal, "send")
+    conv = _get_authorized_conversation(db, principal, conversation_id)
+    can_view_phone = principal.has_permission("view_phone")
+    can_read_attachments = principal.has_permission("read_attachments")
+    can_use_ai = principal.has_permission("ai")
 
     acc = db.get(Account, conv.account_id)
     msgs, msg_delivery_map, page = fetch_message_history(
@@ -1052,12 +1391,27 @@ def desk_thread_messages_endpoint(
             Message.external_msg_id.is_not(None), Message.external_msg_id != "",
         ).order_by(Message.created_at.desc(), Message.id.desc()).limit(1))
         contract["capabilities"]["private_reply"] = bool(latest_comment)
-    contract = _apply_unresolved_send_capabilities(
-        contract,
-        has_unresolved_send=unresolved,
-        unresolved_reason=unresolved_reason,
+    contract = _apply_principal_capabilities(
+        _apply_unresolved_send_capabilities(
+            contract,
+            has_unresolved_send=unresolved,
+            unresolved_reason=unresolved_reason,
+        ),
+        principal,
     )
 
+    conv_cust_name = conv.customer_name or conv.external_thread_id
+    conv_ai_draft = str(ist.get("ai_draft_text") or "") if can_use_ai else ""
+    if not can_view_phone:
+        conv_cust_name = mask_phone_numbers(conv_cust_name)
+        conv_ai_draft = mask_phone_numbers(conv_ai_draft)
+    scoped_allowed = set(principal.allowed_account_ids) if principal.account_scope_restricted else None
+    customer_360 = build_authorized_customer_360(
+        db,
+        conv.id,
+        allowed_account_ids=scoped_allowed,
+        can_view_phone=can_view_phone,
+    )
     return {
         "ok": True,
         "sync_cursor": get_latest_sync_cursor(db),
@@ -1073,7 +1427,7 @@ def desk_thread_messages_endpoint(
             "last_message_id": msgs[-1].id if msgs and before is None and not (after and page["has_more"]) else None,
             "latest_comment_id": latest_comment,
             "unread_version": ist.get("unread_version"),
-            "customer_name": conv.customer_name or conv.external_thread_id,
+            "customer_name": conv_cust_name,
             "external_thread_id": conv.external_thread_id,
             "channel_type": conv.channel_type,
             "channel_short": ch_short,
@@ -1082,8 +1436,10 @@ def desk_thread_messages_endpoint(
             "account_name": (acc.name if acc else conv.account_id),
             "handoff_state": conv.handoff_state,
             "lead_outcome": conv.lead_outcome or "",
-            "order_code": conv.order_code or "",
-            "ai_draft_text": str(ist.get("ai_draft_text") or ""),
+            "order_code": (
+                mask_phone_numbers(conv.order_code or "") if not can_view_phone else (conv.order_code or "")
+            ),
+            "ai_draft_text": conv_ai_draft,
             "is_unread": bool(ist.get("is_unread")),
             "unread_count": int(ist.get("unread_count") or 0),
             "sla": sla_map.get(conv.id),
@@ -1095,7 +1451,7 @@ def desk_thread_messages_endpoint(
             {
                 "id": n.id,
                 "author": n.author,
-                "note_text": n.note_text,
+                "note_text": mask_phone_numbers(n.note_text) if not can_view_phone else n.note_text,
                 "created_at_vn": format_inbox_vn_timestamp(n.created_at),
                 "created_at_iso": format_utc_iso_timestamp(n.created_at),
             }
@@ -1103,15 +1459,27 @@ def desk_thread_messages_endpoint(
         ],
         "customer_profile": (
             {
-                "customer_name": profile.customer_name,
-                "profile_text": profile.profile_text,
+                "customer_name": (
+                    mask_phone_numbers(profile.customer_name or "") if not can_view_phone else profile.customer_name
+                ),
+                "profile_text": (
+                    mask_phone_numbers(profile.profile_text or "") if not can_view_phone else profile.profile_text
+                ),
                 "version": profile.version,
                 "updated_by": profile.updated_by,
             }
             if profile is not None
             else None
         ),
-        "messages": _format_desk_messages(msgs, meta_by_msg, msg_delivery_map, contract),
+        "customer_360": customer_360,
+        "messages": _format_desk_messages(
+            msgs,
+            meta_by_msg,
+            msg_delivery_map,
+            contract,
+            can_view_phone=can_view_phone,
+            can_read_attachments=can_read_attachments,
+        ),
     }
 
 
@@ -1143,17 +1511,43 @@ def _dispatch_desk_send(
 ) -> dict[str, Any]:
     from sqlalchemy.exc import IntegrityError
 
-    conv = db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
-    if conv is None:
-        raise HTTPException(404, "Conversation not found")
     if principal is not None:
-        ensure_principal_account_access(principal, conv.account_id)
+        ensure_principal_permission(principal, "send")
+        if payload.approve_draft:
+            ensure_principal_permission(principal, "ai")
+        conv = _get_authorized_conversation(
+            db, principal, conversation_id, with_for_update=True, populate_existing=True
+        )
+    else:
+        raw_conv = db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
+        if raw_conv is None:
+            raise HTTPException(404, "Conversation not found")
+        conv = raw_conv
     request_key = f"desk:{conv.id}:{payload.client_request_id}" if payload.client_request_id else None
     replay = _replay_desk_task(db, conv, request_key, digest)
     if replay:
         return replay
+    if payload.expected_handoff_version is not None and payload.expected_handoff_version != conv.handoff_version:
+        raise HTTPException(409, "Hội thoại đã đổi người phụ trách hoặc trạng thái. Hãy tải lại trước khi gửi.")
+    if (
+        principal is not None
+        and not principal.is_master_token
+        and principal.role == "SALE"
+        and conv.handoff_state == HandoffState.HUMAN_ACTIVE.value
+    ):
+        asgn = db.get(ConversationAssignment, conv.id, populate_existing=True)
+        if asgn is not None and asgn.assigned_user_id and asgn.assigned_user_id != principal.user_id:
+            raise HTTPException(
+                409,
+                "Hội thoại đang do đồng nghiệp khác phụ trách — hãy Tiếp quản trước khi gửi.",
+            )
     raw_text = payload.text.strip()
     media_ids = list(dict.fromkeys([m.strip() for m in payload.media_asset_ids if m.strip()]))
+    if media_ids and principal is not None:
+        ensure_principal_permission(principal, "read_attachments")
+        for mid in media_ids:
+            if not principal_can_access_media_asset(db, principal, mid):
+                raise HTTPException(403, "ACCOUNT_FORBIDDEN")
     if "[Ảnh đính kèm:" in raw_text or "[Tệp đính kèm:" in raw_text:
         raise HTTPException(422, "Chọn ảnh hoặc tệp từ thư viện để gửi.")
     if conv.external_thread_id.startswith("zalo:") and (media_ids or payload.reply_to_id):
@@ -1210,9 +1604,10 @@ def _dispatch_desk_send(
         reconciled_ids = reconcile_fanpage_uncertain_tasks_with_recorded_receipts(db, conv)
         if reconciled_ids:
             db.commit()
-            conv = db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
-            if conv is None:
+            reloaded_conv = db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
+            if reloaded_conv is None:
                 raise HTTPException(404, "Conversation not found")
+            conv = reloaded_conv
             replay = _replay_desk_task(db, conv, request_key, digest)
             if replay:
                 return replay
@@ -1253,6 +1648,21 @@ def _dispatch_desk_send(
     if not outcome.created_task_id:
         raise HTTPException(409, "Chưa tạo được lệnh gửi.")
     if principal is not None:
+        if not principal.is_master_token:
+            queued_task = db.get(Task, outcome.created_task_id, populate_existing=True)
+            if queued_task is not None:
+                queued_payload = _parse_task_payload(queued_task.payload_json)
+                queued_payload.update(
+                    {
+                        "submitted_by_user_id": principal.user_id,
+                        "submitted_by_session_id": principal.session_id or "",
+                        "submitted_policy_version": int(principal.policy_version),
+                        "submitted_handoff_version": int(conv.handoff_version or 0),
+                        "submitted_handoff_state": str(conv.handoff_state or ""),
+                    }
+                )
+                queued_task.payload_json = json.dumps(queued_payload, ensure_ascii=False)
+                db.flush()
         record_human_send_attribution(
             db,
             conv,
@@ -1288,12 +1698,10 @@ def desk_mark_read_endpoint(
     conversation_id: str, payload: DeskReadRequest,
     principal: DeskPrincipal = Depends(require_desk_mutation), db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    existing_conv = db.get(Conversation, conversation_id)
-    if existing_conv is not None:
-        ensure_principal_account_access(principal, existing_conv.account_id)
-    conv = db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
-    if conv is None:
-        raise HTTPException(404, "Conversation not found")
+    ensure_principal_permission(principal, "send")
+    conv = _get_authorized_conversation(
+        db, principal, conversation_id, with_for_update=True, populate_existing=True
+    )
     row = db.get(ConversationInboxState, conv.id, with_for_update=True, populate_existing=True)
     version = conversation_unread_version(row)
     latest = db.scalar(select(Message.id).where(Message.conversation_id == conv.id)
@@ -1389,15 +1797,13 @@ def desk_mark_unread_endpoint(
     principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    existing_conv = db.get(Conversation, conversation_id)
-    if existing_conv is not None:
-        ensure_principal_account_access(principal, existing_conv.account_id)
+    ensure_principal_permission(principal, "send")
     """Manually mark a conversation unread and emit an authoritative durable watermark event."""
     from app.autosale.inbox_pro import mark_conversation_unread
 
-    conv = db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    conv = _get_authorized_conversation(
+        db, principal, conversation_id, with_for_update=True, populate_existing=True
+    )
     st = mark_conversation_unread(db, conv.id, increment=False, manual=True, commit=False)
     ev = record_desk_sync_event(
         db,
@@ -1429,9 +1835,10 @@ def desk_set_handoff_endpoint(
     conversation_id: str, payload: DeskHandoffRequest,
     principal: DeskPrincipal = Depends(require_desk_mutation), db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    existing_conv = db.get(Conversation, conversation_id)
-    if existing_conv is not None:
-        ensure_principal_account_access(principal, existing_conv.account_id)
+    ensure_principal_permission(principal, "assign")
+    if payload.state in (HandoffState.AI_AUTO.value, HandoffState.AI_DRAFT.value):
+        ensure_principal_permission(principal, "ai")
+    _get_authorized_conversation(db, principal, conversation_id)
     conv = change_inbox_handoff(db, conversation_id, payload.state, payload.expected_handoff_version)
     ev = record_desk_sync_event(
         db,
@@ -1452,22 +1859,91 @@ def desk_set_handoff_endpoint(
             "handoff_version": conv.handoff_version, "sync_cursor": ev["cursor"]}
 
 
+def _emit_identity_link_invalidation_events(
+    db: Session,
+    conversation_ids: list[str],
+    *,
+    kind: str,
+    entity_id: str,
+) -> None:
+    """Emit per-account thread.updated invalidation events without exposing peer details."""
+    clean_ids = sorted({str(cid).strip() for cid in conversation_ids if str(cid).strip()})
+    if not clean_ids:
+        return
+    convs = {
+        c.id: c
+        for c in db.query(Conversation).filter(Conversation.id.in_(clean_ids)).all()
+    }
+    for cid in clean_ids:
+        c_obj = convs.get(cid)
+        if c_obj is None:
+            continue
+        record_desk_sync_event(
+            db,
+            event_type="thread.updated",
+            conversation_id=c_obj.id,
+            account_id=c_obj.account_id,
+            entity_id=entity_id,
+            source="desk_identity_link",
+            payload={"conversation_id": c_obj.id, "kind": kind},
+            commit=True,
+            defer_broadcast=True,
+        )
+
+
+@router.get("/threads/{conversation_id}/customer-360")
+def desk_customer_360_endpoint(
+    conversation_id: str,
+    principal: DeskPrincipal = Depends(require_desk_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Strictly read-only, permission-scoped Customer 360 projection (VERIFIED links only)."""
+    ensure_principal_permission(principal, "view")
+    _get_authorized_conversation(db, principal, conversation_id)
+    scoped_allowed = set(principal.allowed_account_ids) if principal.account_scope_restricted else None
+    can_view_phone = principal.has_permission("view_phone")
+    return {
+        "ok": True,
+        **build_authorized_customer_360(
+            db,
+            conversation_id,
+            allowed_account_ids=scoped_allowed,
+            can_view_phone=can_view_phone,
+        ),
+    }
+
+
 @router.get("/threads/{conversation_id}/identity-links")
 def desk_list_identity_links_endpoint(
     conversation_id: str,
     principal: DeskPrincipal = Depends(require_desk_read),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Strictly read-only listing of evidence-backed CustomerIdentityLink rows."""
-    conv = db.get(Conversation, conversation_id)
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    ensure_principal_account_access(principal, conv.account_id)
+    """Strictly read-only listing of authorized, non-stale CustomerIdentityLink rows."""
+    ensure_principal_permission(principal, "view")
+    _get_authorized_conversation(db, principal, conversation_id)
+    scoped_allowed = set(principal.allowed_account_ids) if principal.account_scope_restricted else None
+    can_view_phone = principal.has_permission("view_phone")
+    filtered_links = list_identity_links(
+        db,
+        conversation_id,
+        allowed_account_ids=scoped_allowed,
+        can_view_phone=can_view_phone,
+    )
     return {
         "ok": True,
         "conversation_id": conversation_id,
-        "links": list_identity_links(db, conversation_id),
+        "links": filtered_links,
     }
+
+
+def _resolve_server_identity_link_actor(principal: DeskPrincipal) -> str:
+    """Strictly server-authoritative actor identity; never trust client-supplied actor fields."""
+    if principal.is_master_token:
+        raw = (settings.admin_username or "owner").strip()
+        return re.sub(r"[:|\r\n]+", " ", raw)[:64] or "owner"
+    raw = (principal.display_name or principal.username or "").strip()
+    return re.sub(r"[:|\r\n]+", " ", raw)[:64] or "Sale"
 
 
 @router.post("/threads/{conversation_id}/identity-links/propose")
@@ -1478,17 +1954,25 @@ def desk_propose_identity_links_endpoint(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Auto-scan hard evidence or create an audited manual identity link proposal."""
-    conv = db.get(Conversation, conversation_id)
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    ensure_principal_account_access(principal, conv.account_id)
-    eff_actor = resolve_effective_sender_name(principal, payload.actor)
+    ensure_principal_permission(principal, "assign")
+    _get_authorized_conversation(db, principal, conversation_id)
+    target_id = payload.target_conversation_id.strip()
+    if target_id:
+        _get_authorized_conversation(db, principal, target_id)
+    scoped_allowed = set(principal.allowed_account_ids) if principal.account_scope_restricted else None
+    can_view_phone = principal.has_permission("view_phone")
+    eff_actor = _resolve_server_identity_link_actor(principal)
     try:
-        target_id = payload.target_conversation_id.strip()
         if not target_id:
             res = propose_evidence_links_for_conversation(
-                db, conversation_id, actor=eff_actor
+                db,
+                conversation_id,
+                actor=eff_actor,
+                actor_user_id=principal.user_id,
+                allowed_account_ids=scoped_allowed,
+                can_view_phone=can_view_phone,
             )
+            affected_ids = list(res.get("affected_conversation_ids") or [conversation_id])
         else:
             res = create_manual_identity_link(
                 db,
@@ -1496,21 +1980,27 @@ def desk_propose_identity_links_endpoint(
                 target_id,
                 evidence_note=payload.evidence_note,
                 actor=eff_actor,
+                actor_user_id=principal.user_id,
                 verified=payload.verified,
+                allowed_account_ids=scoped_allowed,
+                can_view_phone=can_view_phone,
             )
+            affected_ids = list(res.get("affected_conversation_ids") or [conversation_id, target_id])
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except LookupError as exc:
+        if principal.account_scope_restricted:
+            raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN") from exc
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except StaleIdentityLinkError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    record_desk_sync_event(
+    _emit_identity_link_invalidation_events(
         db,
-        event_type="thread.updated",
-        conversation_id=conversation_id,
-        entity_id=conversation_id,
-        source="desk_identity_link",
-        payload={"conversation_id": conversation_id, "kind": "identity_link_proposed"},
-        commit=True,
-        defer_broadcast=True,
+        affected_ids,
+        kind="identity_link_updated" if payload.verified else "identity_link_proposed",
+        entity_id=str((res.get("link") or {}).get("id") or conversation_id),
     )
     return res
 
@@ -1522,29 +2012,58 @@ def desk_update_identity_link_status_endpoint(
     principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Transition an identity link to VERIFIED, REJECTED, or PROPOSED with audit log."""
-    eff_actor = resolve_effective_sender_name(principal, payload.actor)
+    """Transition an identity link to VERIFIED, REJECTED, or PROPOSED with audit log and stale guard."""
+    from app.core.models import CustomerIdentityLink
+
+    ensure_principal_permission(principal, "assign")
+    link_row = db.get(CustomerIdentityLink, link_id)
+    if link_row is None:
+        if principal.account_scope_restricted:
+            raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
+        raise HTTPException(status_code=404, detail="Identity link not found")
+    src_conv = db.get(Conversation, link_row.source_conversation_id)
+    tgt_conv = db.get(Conversation, link_row.target_conversation_id)
+    if src_conv is None or tgt_conv is None:
+        if principal.account_scope_restricted:
+            raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
+        raise HTTPException(status_code=409, detail="STALE_DANGLING_IDENTITY_LINK")
+    ensure_principal_account_access(principal, src_conv.account_id)
+    ensure_principal_account_access(principal, tgt_conv.account_id)
+    scoped_allowed = set(principal.allowed_account_ids) if principal.account_scope_restricted else None
+    can_view_phone = principal.has_permission("view_phone")
+    eff_actor = _resolve_server_identity_link_actor(principal)
     try:
         res = update_identity_link_status(
             db,
             link_id,
             status=payload.status,
             actor=eff_actor,
+            actor_user_id=principal.user_id,
             note=payload.note,
+            expected_status=payload.expected_status,
+            expected_updated_at=payload.expected_updated_at,
+            allowed_account_ids=scoped_allowed,
+            can_view_phone=can_view_phone,
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except LookupError as exc:
+        if principal.account_scope_restricted:
+            raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN") from exc
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except StaleIdentityLinkError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    record_desk_sync_event(
+    affected_ids = list(
+        res.get("affected_conversation_ids")
+        or [link_row.source_conversation_id, link_row.target_conversation_id]
+    )
+    _emit_identity_link_invalidation_events(
         db,
-        event_type="thread.updated",
-        conversation_id=res["link"]["source_conversation_id"],
+        affected_ids,
+        kind="identity_link_updated",
         entity_id=link_id,
-        source="desk_identity_link",
-        payload={"link_id": link_id, "status": payload.status},
-        commit=True,
-        defer_broadcast=True,
     )
     return res
 
@@ -1556,13 +2075,9 @@ def desk_mutate_tag_endpoint(
     principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    existing_conv = db.get(Conversation, conversation_id)
-    if existing_conv is not None:
-        ensure_principal_account_access(principal, existing_conv.account_id)
+    ensure_principal_permission(principal, "send")
     """Add or remove a Pancake-style colored CRM tag on a conversation."""
-    conv = db.get(Conversation, conversation_id)
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    conv = _get_authorized_conversation(db, principal, conversation_id)
     tag_key = payload.tag_key.strip().lower()
     if not _TAG_KEY_RE.fullmatch(tag_key):
         raise HTTPException(status_code=422, detail="Mã tag không hợp lệ (chỉ dùng a-z, 0-9, -, _).")
@@ -1633,10 +2148,8 @@ def desk_add_note_endpoint(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Attach a sticky internal Sale note (never sent to the customer)."""
-    conv = db.get(Conversation, conversation_id)
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    ensure_principal_account_access(principal, conv.account_id)
+    ensure_principal_permission(principal, "send")
+    conv = _get_authorized_conversation(db, principal, conversation_id)
     clean_text = payload.note_text.strip()
     if not clean_text:
         raise HTTPException(status_code=400, detail="Nội dung ghi chú không được trống.")
@@ -1661,13 +2174,14 @@ def desk_add_note_endpoint(
         commit=True,
         defer_broadcast=True,
     )
+    can_view_phone = principal.has_permission("view_phone")
     return {
         "ok": True,
         "sync_cursor": ev_note["cursor"],
         "note": {
             "id": note.id,
             "author": note.author,
-            "note_text": note.note_text,
+            "note_text": note.note_text if can_view_phone else mask_phone_numbers(note.note_text),
             "created_at_vn": format_inbox_vn_timestamp(note.created_at),
             "created_at_iso": format_utc_iso_timestamp(note.created_at),
         },
@@ -1682,10 +2196,8 @@ def desk_set_outcome_endpoint(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Tag conversation sales outcome (QUALIFIED / WON / LOST) & order code from CitiLap Desk."""
-    conv = db.get(Conversation, conversation_id)
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    ensure_principal_account_access(principal, conv.account_id)
+    ensure_principal_permission(principal, "send")
+    conv = _get_authorized_conversation(db, principal, conversation_id)
     updated = tag_conversation_sales_outcome(
         db,
         conversation_id=conv.id,
@@ -1727,10 +2239,8 @@ def desk_private_reply_endpoint(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Send a 1-on-1 Messenger DM to the author of a Fanpage comment (`meta_cmt:...`) — replaces Pancake inbox-from-comment."""
-    conv = db.get(Conversation, conversation_id, populate_existing=True)
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    ensure_principal_account_access(principal, conv.account_id)
+    ensure_principal_permission(principal, "send")
+    conv = _get_authorized_conversation(db, principal, conversation_id, populate_existing=True)
     effective_sender = resolve_effective_sender_name(principal, payload.sender_name)
     ext_tid = conv.external_thread_id or ""
     if conv.channel_type != ChannelType.FANPAGE.value or not re.fullmatch(r"meta_cmt:[^:\s]+:.+", ext_tid):
@@ -1756,9 +2266,7 @@ def desk_private_reply_endpoint(
         reconciled_ids = reconcile_fanpage_uncertain_tasks_with_recorded_receipts(db, conv)
         if reconciled_ids:
             db.commit()
-            conv = db.get(Conversation, conversation_id, populate_existing=True)
-            if conv is None:
-                raise HTTPException(status_code=404, detail="Conversation not found")
+            conv = _get_authorized_conversation(db, principal, conversation_id, populate_existing=True)
             if payload.client_request_id:
                 prior = db.query(Task).filter_by(idempotency_key=private_key).populate_existing().first()
                 if prior and prior.status != TaskStatus.FAILED.value:
@@ -1885,10 +2393,12 @@ def desk_private_reply_endpoint(
 
 @router.post("/media/upload")
 async def desk_upload_image(
-    request: Request, _principal: DeskPrincipal = Depends(require_desk_mutation), db: Session = Depends(get_db),
+    request: Request, principal: DeskPrincipal = Depends(require_desk_mutation), db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     from starlette.concurrency import run_in_threadpool
 
+    ensure_principal_permission(principal, "send")
+    ensure_principal_permission(principal, "read_attachments")
     data = bytearray()
     async for chunk in request.stream():
         if len(data) + len(chunk) > MAX_MEDIA_UPLOAD_BYTES:
@@ -1925,12 +2435,14 @@ async def desk_upload_file_endpoint(
     title: str = Query(default="", max_length=200),
     folder_id: str = Query(default="", max_length=64),
     sku: str = Query(default="", max_length=64),
-    _principal: DeskPrincipal = Depends(require_desk_mutation),
+    principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Upload validated image/document/audio/video bytes into durable content-addressed mini PC storage."""
     from starlette.concurrency import run_in_threadpool
 
+    ensure_principal_permission(principal, "send")
+    ensure_principal_permission(principal, "read_attachments")
     data = bytearray()
     async for chunk in request.stream():
         if len(data) + len(chunk) > MAX_DESK_FILE_UPLOAD_BYTES:
@@ -1964,11 +2476,16 @@ async def desk_upload_file_endpoint(
 @router.get("/media/inbound/{file_name}")
 def desk_serve_inbound_media_bytes_endpoint(
     file_name: str,
-    _principal: DeskPrincipal = Depends(require_desk_read),
+    principal: DeskPrincipal = Depends(require_desk_read),
+    db: Session = Depends(get_db),
 ) -> FileResponse:
     """Serve cached inbound chat media bytes strictly behind Desk fail-closed authentication."""
     from app.autosale.inbox_pro import resolve_cached_inbound_image_path
 
+    ensure_principal_permission(principal, "view")
+    ensure_principal_permission(principal, "read_attachments")
+    if not principal_can_access_inbound_media(db, principal, file_name):
+        raise HTTPException(status_code=403, detail="MEDIA_FORBIDDEN")
     try:
         full_path, mime_type = resolve_cached_inbound_image_path(file_name)
     except FileNotFoundError as exc:
@@ -1987,13 +2504,17 @@ def desk_serve_inbound_media_bytes_endpoint(
 def desk_serve_media_bytes_endpoint(
     asset_id: str,
     variant: Literal["original", "thumb"] = Query(default="original"),
-    _principal: DeskPrincipal = Depends(require_desk_read),
+    principal: DeskPrincipal = Depends(require_desk_read),
     db: Session = Depends(get_db),
 ) -> FileResponse:
     """Serve durable stored media/file bytes (or WebP 360px thumbnail) behind Desk fail-closed auth."""
     from app.autosale.inbox_pro import get_media_library_dir
     from app.core.desk_media import ensure_image_thumbnail
 
+    ensure_principal_permission(principal, "view")
+    ensure_principal_permission(principal, "read_attachments")
+    if not principal_can_access_media_asset(db, principal, asset_id):
+        raise HTTPException(status_code=403, detail="MEDIA_FORBIDDEN")
     try:
         asset, full_path = resolve_desk_media_asset(db, asset_id)
     except ValueError as exc:
@@ -2042,10 +2563,12 @@ def desk_serve_media_bytes_endpoint(
 
 @router.get("/media/folders")
 def desk_media_folders_endpoint(
-    _principal: DeskPrincipal = Depends(require_desk_read),
+    principal: DeskPrincipal = Depends(require_desk_read),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """List Pancake-style product photo folders for CitiLap Desk (read-only)."""
+    ensure_principal_permission(principal, "view")
+    ensure_principal_permission(principal, "read_attachments")
     folders = db.query(MediaFolder).order_by(MediaFolder.sort_order.asc(), MediaFolder.name.asc()).all()
     return {
         "ok": True,
@@ -2062,10 +2585,12 @@ def desk_media_assets_endpoint(
     folder_id: str = "",
     q: str = "",
     limit: int = Query(default=40, ge=1, le=120),
-    _principal: DeskPrincipal = Depends(require_desk_read),
+    principal: DeskPrincipal = Depends(require_desk_read),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """List stored product/showroom images for quick attachment from CitiLap Desk."""
+    ensure_principal_permission(principal, "view")
+    ensure_principal_permission(principal, "read_attachments")
     query = db.query(MediaAsset)
     if folder_id.strip():
         query = query.filter(MediaAsset.folder_id == folder_id.strip())
@@ -2074,6 +2599,8 @@ def desk_media_assets_endpoint(
     items: list[dict[str, Any]] = []
     for a in rows:
         if needle and needle not in f"{a.title} {a.sku or ''} {a.file_name}".lower():
+            continue
+        if principal.account_scope_restricted and not principal_can_access_media_asset(db, principal, a.id):
             continue
         kind_val = media_kind_for_mime(a.mime_type)
         items.append(
@@ -2108,11 +2635,21 @@ def desk_catalog_search_endpoint(
     q: str = "",
     only_in_stock: bool = True,
     limit: int = Query(default=12, ge=1, le=50),
-    _principal: DeskPrincipal = Depends(require_desk_read),
+    principal: DeskPrincipal = Depends(require_desk_read),
 ) -> dict[str, Any]:
-    """Search verified laptop inventory strictly from CatalogAdapter (Truth Guardrail)."""
-    snap = catalog_adapter.get_snapshot()
-    items = list(snap.items_by_sku.values())
+    """Search verified laptop inventory strictly from CatalogAdapter (Truth Guardrail + SSRF-safe media)."""
+    from app.autosale.sales_tools import sanitize_catalog_image_urls
+
+    ensure_principal_permission(principal, "view")
+    snap: Any = catalog_adapter.get_snapshot()
+    if snap is None:
+        snap = catalog_adapter.prepare_snapshot()
+    is_stale = snap is None or catalog_adapter.last_refresh_error is not None
+    if not is_stale and snap is not None:
+        fetched_at = snap.fetched_at.replace(tzinfo=UTC) if snap.fetched_at.tzinfo is None else snap.fetched_at
+        if (utcnow() - fetched_at) > timedelta(seconds=catalog_adapter.stale_seconds):
+            is_stale = True
+    items = list(snap.items_by_sku.values()) if snap is not None else []
     needle = q.strip().lower()
     matched: list[dict[str, Any]] = []
     for item in items:
@@ -2138,11 +2675,21 @@ def desk_catalog_search_endpoint(
                 "specs_summary": item.specs_summary,
                 "warranty_note": item.warranty_note,
                 "battery_test": item.battery_test or "",
+                "image_urls": sanitize_catalog_image_urls(item.image_urls),
+                "item_version": item.version,
+                "snapshot_version": snap.snapshot_version if snap else "",
+                "spec_card_url": f"/api/autosale/spec-card/{item.sku}?persona_id=sale_1",
             }
         )
         if len(matched) >= limit:
             break
-    return {"ok": True, "count": len(matched), "items": matched}
+    return {
+        "ok": True,
+        "catalog_stale": is_stale,
+        "snapshot_version": snap.snapshot_version if snap else "",
+        "count": len(matched),
+        "items": matched,
+    }
 
 
 @router.post("/threads/{conversation_id}/send-spec-card")
@@ -2153,10 +2700,8 @@ def desk_send_spec_card_endpoint(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Generate a verified Spec-Card PNG from CatalogAdapter and queue outbound send."""
-    conv = db.get(Conversation, conversation_id, populate_existing=True)
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    ensure_principal_account_access(principal, conv.account_id)
+    ensure_principal_permission(principal, "send")
+    conv = _get_authorized_conversation(db, principal, conversation_id, populate_existing=True)
     effective_sender = resolve_effective_sender_name(principal, payload.sender_name)
     target = _spec_card_target(conv)
 
@@ -2171,9 +2716,7 @@ def desk_send_spec_card_endpoint(
         reconciled_ids = reconcile_fanpage_uncertain_tasks_with_recorded_receipts(db, conv)
         if reconciled_ids:
             db.commit()
-            conv = db.get(Conversation, conversation_id, populate_existing=True)
-            if conv is None:
-                raise HTTPException(status_code=404, detail="Conversation not found")
+            conv = _get_authorized_conversation(db, principal, conversation_id, populate_existing=True)
             if request_key:
                 replay = _replay_desk_task(db, conv, request_key, digest)
                 if replay:
@@ -2183,12 +2726,52 @@ def desk_send_spec_card_endpoint(
 
     # End preflight before catalog, PNG and R2 I/O. Dispatch validates the target under lock.
     db.rollback()
-    snap = catalog_adapter.get_snapshot()
+    snap: Any = catalog_adapter.get_snapshot()
+    if snap is None:
+        snap = catalog_adapter.prepare_snapshot()
+    if snap is None or catalog_adapter.last_refresh_error is not None:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "CATALOG_STALE", "message": "Kho máy đang cũ (CATALOG_STALE). Không thể gửi Spec-Card."},
+        )
+    fetched_at = snap.fetched_at.replace(tzinfo=UTC) if snap.fetched_at.tzinfo is None else snap.fetched_at
+    if (utcnow() - fetched_at) > timedelta(seconds=catalog_adapter.stale_seconds):
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "CATALOG_STALE", "message": "Kho máy đang cũ (CATALOG_STALE). Không thể gửi Spec-Card."},
+        )
     item = snap.items_by_sku.get(payload.sku.strip())
     if item is None:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy mã máy {payload.sku} trong kho.")
     if item.status != CatalogStatus.CON_HANG.value:
         raise HTTPException(status_code=422, detail=f"Mã {item.sku} hiện không ở trạng thái CON_HANG ({item.status}).")
+    if payload.expected_price_vnd is not None and int(payload.expected_price_vnd) != int(item.price_vnd):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "QUOTE_CHANGED",
+                "message": (
+                    f"Giá kho của {item.sku} đã đổi từ {payload.expected_price_vnd:,}đ sang {item.price_vnd:,}đ. "
+                    "Vui lòng xác nhận lại trước khi gửi Spec-Card."
+                ).replace(",", "."),
+                "old_price_vnd": int(payload.expected_price_vnd),
+                "current_price_vnd": int(item.price_vnd),
+                "current_item_version": item.version,
+                "requires_reconfirmation": True,
+            },
+        )
+    if payload.expected_item_version and payload.expected_item_version.strip() != item.version:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "QUOTE_CHANGED",
+                "message": f"Thông tin kho của {item.sku} đã thay đổi. Vui lòng xác nhận lại trước khi gửi Spec-Card.",
+                "old_item_version": payload.expected_item_version.strip(),
+                "current_item_version": item.version,
+                "current_price_vnd": int(item.price_vnd),
+                "requires_reconfirmation": True,
+            },
+        )
 
     try:
         persona = validate_persona_id(payload.persona_id)
@@ -2225,9 +2808,10 @@ def desk_send_spec_card_endpoint(
 
 @router.post("/sync-now")
 def desk_sync_now_endpoint(
-    _principal: DeskPrincipal = Depends(require_desk_mutation),
+    principal: DeskPrincipal = Depends(require_desk_mutation),
 ) -> dict[str, Any]:
     """Trigger immediate background omnichannel connector poll & outbound dispatch sweep."""
+    ensure_principal_permission(principal, "view")
     wake_omnichannel_sync()
     wake_connector_outbound()
     return {"ok": True, "action": "SYNC_QUEUED"}
@@ -2242,6 +2826,8 @@ def desk_zalo_auto_bind_endpoint(
     """Auto-register or refresh the active CitiLap Desk Zalo connection without manual /connections clicks."""
     from app.connectors.zalo_mcp import _ensure_zalo_sale_account
 
+    ensure_principal_permission(principal, "send")
+
     uin = payload.uin.strip()
     if not re.fullmatch(r"[1-9][0-9]{0,23}", uin):
         raise HTTPException(status_code=422, detail="Zalo UIN không hợp lệ.")
@@ -2250,6 +2836,7 @@ def desk_zalo_auto_bind_endpoint(
     label = (payload.display_name or uin).strip()[:100] or uin
     ver_meta = ctdozlite._status_version_meta({"version": payload.version.strip() or "0.2.0-beta"})
 
+    ctdozlite.lock_zalo_registry(db)
     rows = (
         db.query(ExternalConnection)
         .filter(
@@ -2273,6 +2860,12 @@ def desk_zalo_auto_bind_endpoint(
             status_code=409,
             detail="Kết nối Zalo này đang bị tắt trên Bridge — hãy bật lại thủ công trong mục Kết nối.",
         )
+
+    if not payload.relay_mode and not (row and ctdozlite._safe_meta_dict(row.meta_json).get("relay_mode") is True):
+        try:
+            ctdozlite.ensure_local_port_available(db, payload.api_port, row)
+        except ctdozlite.PortConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     expected_acc_id = f"acc_zalo_{uin}"
     expected_conn_id = f"conn_ctdo_{uin}"
@@ -2322,6 +2915,22 @@ def desk_zalo_auto_bind_endpoint(
         next_meta["relay_mode"] = True
     elif "relay_mode" in meta:
         next_meta["relay_mode"] = bool(meta.get("relay_mode"))
+    managed = next_meta.get("managed_supervisor")
+    if (
+        next_meta.get("relay_mode") is True
+        or meta.get("api_port") != payload.api_port
+        or bool(meta.get("relay_mode")) != bool(next_meta.get("relay_mode"))
+        or (
+            isinstance(managed, dict)
+            and (
+                managed.get("connection_id") != row.id
+                or managed.get("account_id") != row.account_id
+                or managed.get("uin") != uin
+                or managed.get("port") != payload.api_port
+            )
+        )
+    ):
+        next_meta.pop("managed_supervisor", None)
     row.meta_json = json.dumps(next_meta, ensure_ascii=False)
     row.updated_at = utcnow()
     consolidated = ctdozlite.consolidate_orphan_zalo_threads(db, row)
@@ -2354,9 +2963,7 @@ def desk_resolve_uncertain_task_endpoint(
 ) -> dict[str, Any]:
     """Audited in-Desk resolution of a stuck UNCERTAIN / QUARANTINED_RESTORE / stale task on a conversation."""
     require_desk_owner_or_admin(principal)
-    conv = db.get(Conversation, conversation_id)
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    conv = _get_authorized_conversation(db, principal, conversation_id)
     if payload.expected_status in ("PENDING", "LEASED") and payload.resolution == "SUCCEEDED":
         raise HTTPException(
             status_code=422,
@@ -2487,6 +3094,7 @@ def desk_zalo_push_events_endpoint(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Receive realtime Zalo messages pushed directly from the CitiLap Desk (ctdozlite fork)."""
+    ensure_principal_permission(principal, "send")
     uin = payload.uin.strip()
     if not re.fullmatch(r"[1-9][0-9]{0,23}", uin):
         raise HTTPException(status_code=422, detail="Zalo UIN không hợp lệ.")
@@ -2531,6 +3139,7 @@ def desk_zalo_ensure_thread_endpoint(
     """Ensure a canonical Zalo ctdozlite Conversation exists, import history, and return full DeskThread."""
     from app.api.templating import HANDOFF_STATE_LABELS
 
+    ensure_principal_permission(principal, "send")
     uin = payload.uin.strip()
     if not re.fullmatch(r"[1-9][0-9]{0,23}", uin):
         raise HTTPException(status_code=422, detail="Zalo UIN không hợp lệ.")
@@ -2582,11 +3191,18 @@ def desk_zalo_ensure_thread_endpoint(
     ) = load_thread_window_context(db, [conv.id])
     context = contexts.get(conv.id) or db.get(ConversationContext, conv.id)
     unresolved, previous, unresolved_reason, unresolved_task, unresolved_count = _desk_send_state(db, conv)
-    contract = _apply_unresolved_send_capabilities(
-        _thread_contract(conv, acc, context, connections, stop_all_now),
-        has_unresolved_send=unresolved,
-        unresolved_reason=unresolved_reason,
+    contract = _apply_principal_capabilities(
+        _apply_unresolved_send_capabilities(
+            _thread_contract(conv, acc, context, connections, stop_all_now),
+            has_unresolved_send=unresolved,
+            unresolved_reason=unresolved_reason,
+        ),
+        principal,
     )
+
+    can_view_phone = principal.has_permission("view_phone")
+    can_read_attachments = principal.has_permission("read_attachments")
+    can_use_ai = principal.has_permission("ai")
 
     last_m = last_msg_by_conv.get(conv.id)
     last_m_dt = normalize_utc_datetime(last_m.created_at) if last_m else None
@@ -2597,14 +3213,21 @@ def desk_zalo_ensure_thread_endpoint(
         conv,
         account=acc,
         is_unread=bool(ist.get("is_unread")),
-        ai_draft_text=str(ist.get("ai_draft_text") or ""),
+        ai_draft_text=str(ist.get("ai_draft_text") or "") if can_use_ai else "",
         stop_all=stop_all_now,
         yield_until=yield_map.get(conv.id),
     )
     conv_tags = tags_by_conv.get(conv.id, [])
+    raw_cust_name = conv.customer_name or conv.external_thread_id
+    raw_last_text = (last_m.content_text or "").strip() if last_m else ""
+    raw_ai_draft = str(ist.get("ai_draft_text") or "") if can_use_ai else ""
+    if not can_view_phone:
+        raw_cust_name = mask_phone_numbers(raw_cust_name)
+        raw_last_text = mask_phone_numbers(raw_last_text)
+        raw_ai_draft = mask_phone_numbers(raw_ai_draft)
     thread_row: dict[str, Any] = {
         "id": conv.id,
-        "customer_name": conv.customer_name or conv.external_thread_id,
+        "customer_name": raw_cust_name,
         "external_thread_id": conv.external_thread_id,
         "channel_type": conv.channel_type,
         "channel_short": ch_short,
@@ -2622,7 +3245,7 @@ def desk_zalo_ensure_thread_endpoint(
         "handoff_label": hmeta["label"],
         "lead_outcome": conv.lead_outcome or "",
         "order_code": conv.order_code or "",
-        "last_message_text": (last_m.content_text or "").strip() if last_m else "",
+        "last_message_text": raw_last_text,
         "last_sender_origin": last_m.sender_origin if last_m else "",
         "last_message_at": format_inbox_vn_timestamp(last_m.created_at) if last_m else "",
         "last_message_iso": format_utc_iso_timestamp(last_m.created_at) if last_m else None,
@@ -2630,8 +3253,8 @@ def desk_zalo_ensure_thread_endpoint(
         "messages_count": msg_count_by_conv.get(conv.id, 0),
         "is_unread": bool(ist.get("is_unread")),
         "unread_count": int(ist.get("unread_count") or 0),
-        "ai_draft_text": str(ist.get("ai_draft_text") or ""),
-        "ai_activity": ai_activity_map.get(conv.id),
+        "ai_draft_text": raw_ai_draft,
+        "ai_activity": ai_activity_map.get(conv.id) if can_use_ai else None,
         "sla": sla_map.get(conv.id),
         "tags": conv_tags,
         **who_info,
@@ -2661,13 +3284,20 @@ def desk_zalo_ensure_thread_endpoint(
         "latest_cursor": page["latest_cursor"],
         "delivery_updates": page["delivery_updates"],
         "thread": thread_row,
-        "messages": _format_desk_messages(msgs, meta_by_msg, msg_delivery_map, contract),
+        "messages": _format_desk_messages(
+            msgs,
+            meta_by_msg,
+            msg_delivery_map,
+            contract,
+            can_view_phone=can_view_phone,
+            can_read_attachments=can_read_attachments,
+        ),
         "tags": conv_tags,
         "notes": [
             {
                 "id": n.id,
                 "author": n.author,
-                "note_text": n.note_text,
+                "note_text": mask_phone_numbers(n.note_text) if not can_view_phone else n.note_text,
                 "created_at_vn": format_inbox_vn_timestamp(n.created_at),
                 "created_at_iso": format_utc_iso_timestamp(n.created_at),
             }
@@ -2690,8 +3320,15 @@ def desk_sync_events_endpoint(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Return ordered durable sync delta events after `after_cursor` (fail-closed auth, read-only)."""
-    if principal.role == "SALE" and principal.allowed_account_ids and account_id.strip():
+    ensure_principal_permission(principal, "view")
+    if account_id.strip():
         ensure_principal_account_access(principal, account_id.strip())
+    if conversation_id.strip():
+        conv_acc = db.scalar(select(Conversation.account_id).where(Conversation.id == conversation_id.strip()))
+        if conv_acc is not None:
+            ensure_principal_account_access(principal, conv_acc)
+        elif principal.account_scope_restricted:
+            raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
     types_list = [tok.strip() for tok in (event_types or "").split(",") if tok.strip()] or None
     try:
         res = fetch_desk_sync_events(
@@ -2704,12 +3341,12 @@ def desk_sync_events_endpoint(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if principal.role == "SALE" and principal.allowed_account_ids:
-        res["events"] = [
-            ev
-            for ev in res.get("events", [])
-            if not ev.get("account_id") or ev.get("account_id") in principal.allowed_account_ids
-        ]
+    filtered_events: list[dict[str, Any]] = []
+    for ev in res.get("events", []):
+        safe_ev = filter_and_sanitize_sync_event_for_principal(db, ev, principal)
+        if safe_ev is not None:
+            filtered_events.append(safe_ev)
+    res["events"] = filtered_events
     return res
 
 
@@ -2723,13 +3360,16 @@ def desk_sse_stream_endpoint(
     principal: DeskPrincipal = Depends(require_desk_read),
     db: Session = Depends(get_db),
 ) -> StreamingResponse:
-    """Realtime SSE stream with durable cursor replay, `Last-Event-ID` catch-up, and `resync_required` signaling."""
+    """Realtime SSE stream with durable cursor replay, `Last-Event-ID` catch-up, live re-auth, and `resync_required`."""
     clean_once = once if isinstance(once, bool) else False
     clean_after = after_cursor if isinstance(after_cursor, int) and not isinstance(after_cursor, bool) else None
     clean_limit = limit if isinstance(limit, int) and not isinstance(limit, bool) else 200
     clean_last_id = last_event_id if isinstance(last_event_id, int) and not isinstance(last_event_id, bool) else None
     effective_db = db if isinstance(db, Session) else None
     effective_principal = principal if isinstance(principal, DeskPrincipal) else None
+    if effective_principal is not None:
+        ensure_principal_permission(effective_principal, "view")
+    stream_bind = effective_db.get_bind() if effective_db is not None else None
 
     # Subscribe BEFORE reading DB replay so events committed between replay and wait are never lost.
     sub_id, q = subscribe_inbox_events()
@@ -2755,17 +3395,16 @@ def desk_sse_stream_endpoint(
                     after_cursor=client_cursor,
                     limit=clean_limit,
                 )
-                replayed_events = list(replay_meta.get("events") or [])
-                if (
-                    effective_principal is not None
-                    and effective_principal.role == "SALE"
-                    and effective_principal.allowed_account_ids
-                ):
+                raw_replayed = list(replay_meta.get("events") or [])
+                if effective_principal is not None:
                     replayed_events = [
-                        rev
-                        for rev in replayed_events
-                        if not rev.get("account_id") or rev.get("account_id") in effective_principal.allowed_account_ids
+                        safe_rev
+                        for rev in raw_replayed
+                        if (safe_rev := filter_and_sanitize_sync_event_for_principal(effective_db, rev, effective_principal))
+                        is not None
                     ]
+                else:
+                    replayed_events = raw_replayed
                 record_sse_reconnect(resynced=bool(replay_meta.get("resync_required")))
             else:
                 replay_meta = {
@@ -2784,16 +3423,41 @@ def desk_sse_stream_endpoint(
         unsubscribe_inbox_events(sub_id)
         raise
 
+    def _recheck_stream_principal(
+        current: DeskPrincipal | None,
+    ) -> tuple[DeskPrincipal | None, bool, Session | None]:
+        """Re-authenticate principal on live DB before delivering any event."""
+        if current is None or stream_bind is None:
+            return current, False, None
+        check_db = Session(bind=stream_bind)
+        try:
+            fresh = revalidate_desk_principal(check_db, current)
+            if fresh is None or not fresh.has_permission("view"):
+                check_db.close()
+                return None, False, None
+            changed = fresh.grants_fingerprint != current.grants_fingerprint
+            return fresh, changed, check_db
+        except Exception:
+            check_db.close()
+            return None, False, None
+
     async def _event_gen():
+        live_principal = effective_principal
         try:
             if use_durable:
                 latest_cur = int(replay_meta.get("latest_cursor") or 0)
+                replay_next_cur = int(
+                    replay_meta.get("next_cursor")
+                    if replay_meta.get("next_cursor") is not None
+                    else latest_cur
+                )
                 resync_req = bool(replay_meta.get("resync_required"))
                 init_evt = {
                     "type": "resync" if resync_req else "connected",
                     "app": "citilap-bridge",
                     "cursor": latest_cur,
                     "latest_cursor": latest_cur,
+                    "next_cursor": replay_next_cur,
                     "seq": latest_cur,
                     "resync_required": resync_req,
                     "resync_reason": replay_meta.get("resync_reason"),
@@ -2805,7 +3469,13 @@ def desk_sse_stream_endpoint(
                     "source": "desk_sse_init",
                     "imported": 0,
                 }
-                yield f"id: {latest_cur}\ndata: {json.dumps(init_evt, ensure_ascii=False)}\n\n"
+                if resync_req or client_cursor is None:
+                    init_id = latest_cur
+                elif replayed_events:
+                    init_id = int(client_cursor)
+                else:
+                    init_id = replay_next_cur
+                yield f"id: {init_id}\ndata: {json.dumps(init_evt, ensure_ascii=False)}\n\n"
                 max_seen_cursor = int(client_cursor or 0)
                 if resync_req:
                     max_seen_cursor = latest_cur
@@ -2829,6 +3499,8 @@ def desk_sse_stream_endpoint(
                             "data": rev["data"],
                         }
                         yield f"id: {rcur}\ndata: {json.dumps(sse_payload, ensure_ascii=False)}\n\n"
+                    if replay_next_cur > max_seen_cursor:
+                        max_seen_cursor = replay_next_cur
             else:
                 max_seen_cursor = 0
                 is_fallback_resync = clean_last_id is not None and clean_last_id != fallback_seq
@@ -2852,16 +3524,55 @@ def desk_sse_stream_endpoint(
                     async with asyncio.timeout(15):
                         evt = await q.receive()
                 except TimeoutError:
+                    if live_principal is not None and not live_principal.is_master_token:
+                        fresh, changed, check_db = _recheck_stream_principal(live_principal)
+                        if check_db is not None:
+                            check_db.close()
+                        if fresh is None:
+                            revoked_evt = {"type": "auth_revoked", "reason": "SESSION_REVOKED"}
+                            yield f"event: auth_revoked\ndata: {json.dumps(revoked_evt, ensure_ascii=False)}\n\n"
+                            return
+                        if changed:
+                            live_principal = fresh
+                            resync_evt = {
+                                "type": "resync",
+                                "resync_required": True,
+                                "resync_reason": "PERMISSIONS_CHANGED",
+                                "cursor": max_seen_cursor,
+                                "latest_cursor": max_seen_cursor,
+                            }
+                            yield f"data: {json.dumps(resync_evt, ensure_ascii=False)}\n\n"
                     yield ": keepalive\n\n"
                 else:
-                    if (
-                        effective_principal is not None
-                        and effective_principal.role == "SALE"
-                        and effective_principal.allowed_account_ids
-                        and evt.get("account_id")
-                        and evt.get("account_id") not in effective_principal.allowed_account_ids
-                    ):
-                        continue
+                    check_db: Session | None = None
+                    try:
+                        if live_principal is not None and not live_principal.is_master_token:
+                            fresh, changed, check_db = _recheck_stream_principal(live_principal)
+                            if fresh is None:
+                                revoked_evt = {"type": "auth_revoked", "reason": "SESSION_REVOKED"}
+                                yield f"event: auth_revoked\ndata: {json.dumps(revoked_evt, ensure_ascii=False)}\n\n"
+                                return
+                            if changed:
+                                live_principal = fresh
+                                resync_evt = {
+                                    "type": "resync",
+                                    "resync_required": True,
+                                    "resync_reason": "PERMISSIONS_CHANGED",
+                                    "cursor": max_seen_cursor,
+                                    "latest_cursor": max_seen_cursor,
+                                }
+                                yield f"data: {json.dumps(resync_evt, ensure_ascii=False)}\n\n"
+                        if evt.get("event_type") == "auth.changed" or evt.get("source") == "desk_auth_change":
+                            continue
+                        if live_principal is not None:
+                            safe_evt = filter_and_sanitize_sync_event_for_principal(check_db, evt, live_principal)
+                            if safe_evt is None:
+                                continue
+                            evt = safe_evt
+                    finally:
+                        if check_db is not None:
+                            check_db.close()
+
                     evt_cursor = evt.get("cursor")
                     if isinstance(evt_cursor, int) and not isinstance(evt_cursor, bool) and evt_cursor >= 0:
                         if evt_cursor <= max_seen_cursor:
@@ -2927,12 +3638,31 @@ def desk_admin_list_users_endpoint(
     all_sessions = (
         db.execute(select(DeskSession).order_by(DeskSession.created_at.desc())).scalars().all()
     )
+    all_policies = db.execute(select(DeskUserPolicy)).scalars().all()
+    policy_by_user = {p.user_id: p for p in all_policies}
     sess_by_user: dict[str, list[DeskSession]] = {}
     for s in all_sessions:
         sess_by_user.setdefault(s.user_id, []).append(s)
+    unrestricted = is_unrestricted_owner(principal)
+    actor_allowed = set(principal.allowed_account_ids)
+    visible_users: list[DeskUser] = []
+    for u in users:
+        if unrestricted:
+            visible_users.append(u)
+            continue
+        if (u.role or "").strip().upper() == "OWNER":
+            continue
+        if principal.account_scope_restricted:
+            t_allowed, t_restricted, _, _ = resolve_user_effective_grants(u, policy_by_user.get(u.id))
+            if not t_restricted or not set(t_allowed).issubset(actor_allowed):
+                continue
+        visible_users.append(u)
     return {
         "ok": True,
-        "users": [serialize_desk_user(u, sessions=sess_by_user.get(u.id, [])) for u in users],
+        "users": [
+            serialize_desk_user(u, sessions=sess_by_user.get(u.id, []), policy=policy_by_user.get(u.id))
+            for u in visible_users
+        ],
     }
 
 
@@ -2942,7 +3672,13 @@ def desk_admin_create_user_endpoint(
     principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    require_desk_owner_or_admin(principal)
+    ensure_can_manage_desk_target(
+        principal,
+        target_role=payload.role,
+        requested_allowed_accounts=payload.allowed_account_ids,
+        requested_explicit_scope=payload.explicit_account_scope,
+        requested_permissions=payload.permissions,
+    )
     try:
         user, sess, raw_token = create_desk_user(
             db,
@@ -2951,16 +3687,68 @@ def desk_admin_create_user_endpoint(
             role=payload.role,
             persona_id=payload.persona_id,
             allowed_account_ids=payload.allowed_account_ids,
+            permissions=payload.permissions,
+            explicit_account_scope=payload.explicit_account_scope,
             issue_initial_token=True,
             device_label=payload.device_label,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    policy = db.get(DeskUserPolicy, user.id)
     return {
         "ok": True,
-        "user": serialize_desk_user(user, sessions=[sess] if sess else []),
+        "user": serialize_desk_user(user, sessions=[sess] if sess else [], policy=policy),
         "session_id": sess.id if sess else None,
         "token": raw_token,
+    }
+
+
+@router.patch("/admin/users/{user_id}/policy")
+def desk_admin_update_user_policy_endpoint(
+    user_id: str,
+    payload: DeskAdminUpdatePolicyRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    require_desk_owner_or_admin(principal)
+    target_user = db.get(DeskUser, user_id)
+    if target_user is None:
+        if not is_unrestricted_owner(principal):
+            raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
+        raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
+    target_policy = db.get(DeskUserPolicy, target_user.id)
+    ensure_can_manage_desk_target(
+        principal,
+        target_user=target_user,
+        target_policy=target_policy,
+        target_role=payload.role,
+        requested_allowed_accounts=payload.allowed_account_ids,
+        requested_explicit_scope=payload.explicit_account_scope,
+        requested_permissions=payload.permissions,
+        is_self_policy_mutation=(target_user.id == principal.user_id),
+    )
+    try:
+        user, policy = update_desk_user_policy(
+            db,
+            user_id,
+            allowed_account_ids=payload.allowed_account_ids,
+            explicit_account_scope=payload.explicit_account_scope,
+            permissions=payload.permissions,
+            role=payload.role,
+            is_active=payload.is_active,
+        )
+    except ValueError as exc:
+        detail = str(exc)
+        status = 404 if "Không tìm thấy" in detail else 422
+        raise HTTPException(status_code=status, detail=detail) from exc
+    sessions = (
+        db.execute(select(DeskSession).where(DeskSession.user_id == user.id).order_by(DeskSession.created_at.desc()))
+        .scalars()
+        .all()
+    )
+    return {
+        "ok": True,
+        "user": serialize_desk_user(user, sessions=list(sessions), policy=policy),
     }
 
 
@@ -2972,6 +3760,16 @@ def desk_admin_issue_token_endpoint(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     require_desk_owner_or_admin(principal)
+    target_user = db.get(DeskUser, user_id)
+    if target_user is None:
+        if not is_unrestricted_owner(principal):
+            raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
+        raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
+    ensure_can_manage_desk_target(
+        principal,
+        target_user=target_user,
+        target_policy=db.get(DeskUserPolicy, target_user.id),
+    )
     try:
         sess, raw_token = issue_desk_session_token(
             db, user_id=user_id, device_label=payload.device_label
@@ -2988,6 +3786,17 @@ def desk_admin_revoke_session_endpoint(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     require_desk_owner_or_admin(principal)
+    target_sess = db.get(DeskSession, session_id)
+    if target_sess is None:
+        if not is_unrestricted_owner(principal):
+            raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
+        raise HTTPException(status_code=404, detail="SESSION_NOT_FOUND")
+    target_user = db.get(DeskUser, target_sess.user_id)
+    ensure_can_manage_desk_target(
+        principal,
+        target_user=target_user,
+        target_policy=db.get(DeskUserPolicy, target_user.id) if target_user else None,
+    )
     sess = revoke_desk_session(db, session_id)
     if sess is None:
         raise HTTPException(status_code=404, detail="SESSION_NOT_FOUND")
@@ -3002,6 +3811,16 @@ def desk_admin_revoke_all_endpoint(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     require_desk_owner_or_admin(principal)
+    target_user = db.get(DeskUser, user_id)
+    if target_user is None:
+        if not is_unrestricted_owner(principal):
+            raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
+        raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
+    ensure_can_manage_desk_target(
+        principal,
+        target_user=target_user,
+        target_policy=db.get(DeskUserPolicy, target_user.id),
+    )
     try:
         count = revoke_all_user_sessions(
             db, user_id, deactivate_user=payload.deactivate_user
@@ -3025,10 +3844,10 @@ def desk_thread_presence_endpoint(
 ) -> dict[str, Any]:
     from app.autosale.inbox_pro import record_human_yield_window
 
-    conv = db.get(Conversation, conversation_id)
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    ensure_principal_account_access(principal, conv.account_id)
+    ensure_principal_permission(principal, "view")
+    if payload.state == "typing":
+        ensure_principal_permission(principal, "send")
+    conv = _get_authorized_conversation(db, principal, conversation_id)
 
     active = set_conversation_presence(
         conv.id,
@@ -3050,6 +3869,7 @@ def desk_thread_presence_endpoint(
         sync_event={
             "event_type": "presence.updated",
             "conversation_id": conv.id,
+            "account_id": conv.account_id,
             "data": {"conversation_id": conv.id, "active_presence": active},
         },
     )
@@ -3064,15 +3884,25 @@ def desk_thread_presence_endpoint(
 @router.post("/threads/{conversation_id}/claim")
 def desk_claim_thread_endpoint(
     conversation_id: str,
+    payload: DeskClaimRequest | None = None,
     principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    conv = db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    ensure_principal_account_access(principal, conv.account_id)
+    ensure_principal_permission(principal, "assign")
+    conv = _get_authorized_conversation(
+        db, principal, conversation_id, with_for_update=True, populate_existing=True
+    )
     bump_ai_cancel_token(conv.id)
-    assignment = claim_conversation_for_principal(db, conv, principal)
+    expected_v = payload.expected_handoff_version if payload is not None else None
+    try:
+        assignment = claim_conversation_for_principal(
+            db,
+            conv,
+            principal,
+            expected_handoff_version=expected_v,
+        )
+    except TakeoverConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {
         "ok": True,
         "conversation_id": conv.id,
@@ -3082,13 +3912,183 @@ def desk_claim_thread_endpoint(
     }
 
 
+@router.post("/threads/bulk-assign")
+def desk_bulk_assign_threads_endpoint(
+    payload: DeskBulkAssignRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Permission-checked multi-select assignment with per-row optimistic concurrency (never sends customer messages)."""
+    ensure_principal_permission(principal, "assign")
+    try:
+        result = bulk_assign_conversations(
+            db,
+            actor=principal,
+            items=[
+                {
+                    "conversation_id": item.conversation_id,
+                    "expected_handoff_version": item.expected_handoff_version,
+                }
+                for item in payload.items
+            ],
+            target_user_id=payload.target_user_id,
+            confirmed=payload.confirmed,
+        )
+    except ValueError as exc:
+        code = str(exc)
+        if code == "CONFIRMATION_REQUIRED":
+            raise HTTPException(
+                status_code=400,
+                detail="Cần xác nhận trước khi giao hàng loạt hội thoại.",
+            ) from exc
+        raise HTTPException(status_code=400, detail="Danh sách hội thoại giao hàng loạt không hợp lệ.") from exc
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="Không đủ quyền giao hội thoại cho người nhận này.",
+        ) from exc
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail="Không tìm thấy tài khoản Sale được chọn hoặc tài khoản đã bị vô hiệu hóa.",
+        ) from exc
+    return {
+        **result,
+        "sync_cursor": get_latest_sync_cursor(db),
+    }
+
+
+@router.get("/saved-views")
+def desk_list_saved_views_endpoint(
+    request: Request,
+    server_origin: str = Query(default="", max_length=255),
+    principal: DeskPrincipal = Depends(require_desk_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    ensure_principal_permission(principal, "view")
+    norm_origin = normalize_server_origin(server_origin or str(request.base_url))
+    return {
+        "ok": True,
+        "user_id": principal.user_id,
+        "server_origin": norm_origin,
+        "views": list_saved_views(db, user_id=principal.user_id, server_origin=norm_origin),
+    }
+
+
+@router.post("/saved-views")
+def desk_create_saved_view_endpoint(
+    request: Request,
+    payload: DeskSavedViewCreateRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    ensure_principal_permission(principal, "view")
+    norm_origin = normalize_server_origin(payload.server_origin or str(request.base_url))
+    try:
+        view = create_saved_view(
+            db,
+            user_id=principal.user_id,
+            server_origin=norm_origin,
+            name=payload.name,
+            filters=payload.filters,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "view": view,
+        "views": list_saved_views(db, user_id=principal.user_id, server_origin=norm_origin),
+    }
+
+
+@router.delete("/saved-views/{view_id}")
+def desk_delete_saved_view_endpoint(
+    request: Request,
+    view_id: str,
+    server_origin: str = Query(default="", max_length=255),
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    ensure_principal_permission(principal, "view")
+    norm_origin = normalize_server_origin(server_origin or str(request.base_url))
+    deleted = delete_saved_view(
+        db,
+        user_id=principal.user_id,
+        server_origin=norm_origin,
+        view_id=view_id,
+    )
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bộ lọc đã lưu.")
+    return {
+        "ok": True,
+        "deleted_id": view_id,
+        "views": list_saved_views(db, user_id=principal.user_id, server_origin=norm_origin),
+    }
+
+
+@router.delete("/saved-views")
+def desk_clear_saved_views_endpoint(
+    request: Request,
+    server_origin: str = Query(default="", max_length=255),
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    ensure_principal_permission(principal, "view")
+    norm_origin = normalize_server_origin(server_origin or str(request.base_url))
+    cleared = clear_saved_views_for_user(
+        db,
+        user_id=principal.user_id,
+        server_origin=norm_origin,
+    )
+    return {"ok": True, "cleared": cleared, "views": []}
+
+
+@router.get("/export/threads")
+def desk_export_threads_endpoint(
+    account_id: str = "",
+    limit: int = Query(default=200, ge=1, le=1000),
+    principal: DeskPrincipal = Depends(require_desk_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Export scoped conversation summaries; requires explicit `export` permission."""
+    ensure_principal_permission(principal, "view")
+    ensure_principal_permission(principal, "export")
+    if account_id.strip():
+        ensure_principal_account_access(principal, account_id.strip())
+    can_view_phone = principal.has_permission("view_phone")
+    stmt = select(Conversation).order_by(Conversation.created_at.desc(), Conversation.id.desc())
+    if principal.account_scope_restricted:
+        if not principal.allowed_account_ids:
+            return {"ok": True, "count": 0, "rows": []}
+        stmt = stmt.where(Conversation.account_id.in_(list(principal.allowed_account_ids)))
+    if account_id.strip():
+        stmt = stmt.where(Conversation.account_id == account_id.strip())
+    convs = db.scalars(stmt.limit(limit)).all()
+    rows = [
+        {
+            "id": c.id,
+            "account_id": c.account_id,
+            "channel_type": c.channel_type,
+            "customer_name": (
+                mask_phone_numbers(c.customer_name or "") if not can_view_phone else (c.customer_name or "")
+            ),
+            "handoff_state": c.handoff_state,
+            "lead_outcome": c.lead_outcome or "",
+            "order_code": c.order_code or "",
+        }
+        for c in convs
+    ]
+    return {"ok": True, "count": len(rows), "rows": rows}
+
+
 @router.post("/routing/escalate-now")
 def desk_routing_escalate_now_endpoint(
     principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     require_desk_owner_or_admin(principal)
-    rotated = escalate_overdue_waiting_conversations(db)
+    allowed = principal.allowed_account_ids if principal.account_scope_restricted else None
+    rotated = escalate_overdue_waiting_conversations(db, allowed_account_ids=allowed)
     return {"ok": True, "rotated_count": len(rotated), "conversation_ids": rotated}
 
 
@@ -3098,7 +4098,8 @@ def desk_team_kpi_endpoint(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     require_desk_owner_or_admin(principal)
-    return compute_team_kpi_report(db)
+    allowed = principal.allowed_account_ids if principal.account_scope_restricted else None
+    return compute_team_kpi_report(db, allowed_account_ids=allowed)
 
 
 def _resolve_unique_zalo_conn_for_relay(
@@ -3106,6 +4107,7 @@ def _resolve_unique_zalo_conn_for_relay(
     uin_raw: str,
     principal: DeskPrincipal,
 ) -> tuple[str, ExternalConnection, Account]:
+    ensure_principal_permission(principal, "send")
     uin = uin_raw.strip()
     if not re.fullmatch(r"[1-9][0-9]{0,23}", uin):
         raise HTTPException(status_code=422, detail="Zalo UIN không hợp lệ.")
@@ -3166,13 +4168,36 @@ def desk_zalo_outbound_lease_endpoint(
     if acc_lock is None:
         return {"ok": True, "leased": None, "reason": "ACCOUNT_BUSY_OR_STOPPED"}
 
+    def _relay_task_matches_conn(task: Task) -> bool:
+        if not _relay_task_has_payload(task):
+            return False
+        if task.account_id != acc_id:
+            return False
+        try:
+            parsed = json.loads(task.payload_json or "{}")
+        except Exception:
+            parsed = {}
+        conv_row = db.get(Conversation, task.conversation_id) if task.conversation_id else None
+        if conv_row is not None and conv_row.account_id != acc_id:
+            return False
+        ext_t = str(
+            (parsed.get("external_thread_id") if isinstance(parsed, dict) else "")
+            or (conv_row.external_thread_id if conv_row is not None else "")
+            or ""
+        ).strip()
+        if ext_t.startswith("zalo:"):
+            parts = ext_t.split(":", 2)
+            if len(parts) != 3 or parts[1].strip() != _conn.id or not parts[2].strip():
+                return False
+        return True
+
     leased = lease_next_task(
         db,
         acc_id,
         worker_id,
         lease_seconds=payload.lease_seconds,
         allowed_types=[TaskType.MESSENGER_SEND.value],
-        can_lease=_relay_task_has_payload,
+        can_lease=_relay_task_matches_conn,
     )
     if leased is None:
         release_account_lock(
@@ -3307,3 +4332,428 @@ def desk_zalo_outbound_complete_endpoint(
         "task_id": done_task.id,
         "status": done_task.status,
     }
+
+
+class DeskAIPolicyUpdateRequest(BaseModel):
+    account_id: str | None = Field(default=None, max_length=64)
+    connection_id: str | None = Field(default=None, max_length=64)
+    mode: str = Field(default="inherit", max_length=32)
+    profile: str | None = Field(default=None, max_length=32)
+    expected: str = Field(default="default", max_length=128)
+
+
+@router.get("/ai-policy")
+def desk_get_ai_policy_endpoint(
+    principal: DeskPrincipal = Depends(require_desk_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return per-account & per-connector AI policies for authorized admins."""
+    from app.autosale.inbox_control import panel
+
+    ensure_principal_permission(principal, "admin")
+    data = panel(db)
+    rows_out: list[dict[str, Any]] = []
+    for row in data["rows"]:
+        acc = row["account"]
+        if not principal.can_access_account(acc.id):
+            continue
+        eff = row["effective"]
+        rows_out.append(
+            {
+                "account_id": acc.id,
+                "account_name": acc.name,
+                "channel_type": acc.channel_type,
+                "messenger_mode": acc.messenger_mode,
+                "mode": row["mode"],
+                "profile": row["profile"],
+                "expected": row["expected"],
+                "effective": {
+                    "mode": eff.mode,
+                    "profile": eff.profile,
+                    "allow_auto_send": eff.allow_auto_send,
+                    "allow_draft": eff.allow_draft,
+                    "block_reason": eff.block_reason,
+                    "version": eff.version,
+                },
+                "connectors": row["connectors"],
+            }
+        )
+    return {
+        "ok": True,
+        "stopped": data["stopped"],
+        "modes": data["modes"],
+        "profiles": data["profiles"],
+        "rows": rows_out,
+    }
+
+
+@router.post("/ai-policy")
+def desk_update_ai_policy_endpoint(
+    payload: DeskAIPolicyUpdateRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Authenticated, version-checked, audited update of account or connector AI policy."""
+    from app.autosale.inbox_control import configure, configure_connector_policy, effective_ai_policy
+
+    ensure_principal_permission(principal, "admin")
+    conn_id = (payload.connection_id or "").strip()
+    acc_id = (payload.account_id or "").strip()
+    if bool(conn_id) == bool(acc_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Cần truyền đúng một trong hai trường account_id hoặc connection_id.",
+        )
+
+    if conn_id:
+        conn = db.get(ExternalConnection, conn_id)
+        if conn is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy kết nối kênh.")
+        if conn.account_id:
+            ensure_principal_account_access(principal, conn.account_id)
+        try:
+            out = configure_connector_policy(
+                db,
+                conn_id,
+                mode=payload.mode,
+                profile=payload.profile or "inherit",
+                expected=payload.expected,
+                actor=principal.user_id,
+            )
+            db.commit()
+        except LookupError as exc:
+            db.rollback()
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            db.rollback()
+            msg = str(exc)
+            code = 409 if "vừa thay đổi" in msg else 400
+            raise HTTPException(status_code=code, detail=msg) from exc
+        eff = effective_ai_policy(db, conn.account_id, connection_id=conn_id) if conn.account_id else None
+        return {
+            "ok": True,
+            **out,
+            "effective": (
+                {
+                    "mode": eff.mode,
+                    "profile": eff.profile,
+                    "allow_auto_send": eff.allow_auto_send,
+                    "allow_draft": eff.allow_draft,
+                    "block_reason": eff.block_reason,
+                    "version": eff.version,
+                }
+                if eff is not None
+                else None
+            ),
+        }
+
+    ensure_principal_account_access(principal, acc_id)
+    try:
+        changed = configure(
+            db,
+            acc_id,
+            payload.mode,
+            payload.expected,
+            profile=payload.profile,
+            actor=principal.user_id,
+        )
+        db.commit()
+    except ValueError as exc:
+        db.rollback()
+        msg = str(exc)
+        if "Không tìm thấy" in msg:
+            raise HTTPException(status_code=404, detail=msg) from exc
+        code = 409 if "vừa thay đổi" in msg else 400
+        raise HTTPException(status_code=code, detail=msg) from exc
+    eff = effective_ai_policy(db, acc_id)
+    return {
+        "ok": True,
+        "changed": changed,
+        "account_id": acc_id,
+        "mode": eff.mode,
+        "profile": eff.profile,
+        "version": eff.version,
+        "effective": {
+            "mode": eff.mode,
+            "profile": eff.profile,
+            "allow_auto_send": eff.allow_auto_send,
+            "allow_draft": eff.allow_draft,
+            "block_reason": eff.block_reason,
+            "version": eff.version,
+        },
+    }
+
+
+# ==================== Phase 15: In-Context Sales Tools (Catalog, Order Drafts, Warranty & Appointments) ====================
+
+
+@router.post("/sales/compare")
+def desk_sales_compare_endpoint(
+    payload: DeskSalesCompareRequest,
+    principal: DeskPrincipal = Depends(require_desk_read),
+) -> dict[str, Any]:
+    """Compare two CON_HANG SKUs strictly from CatalogAdapter with price revalidation."""
+    from app.autosale.sales_tools import SalesToolError, compute_verified_comparison
+
+    ensure_principal_permission(principal, "view")
+    try:
+        return compute_verified_comparison(
+            catalog_adapter,
+            sku_a=payload.sku_a,
+            sku_b=payload.sku_b,
+            expected_price_a_vnd=payload.expected_price_a_vnd,
+            expected_price_b_vnd=payload.expected_price_b_vnd,
+        )
+    except SalesToolError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+
+
+@router.post("/sales/installment")
+def desk_sales_installment_endpoint(
+    payload: DeskSalesInstallmentRequest,
+    principal: DeskPrincipal = Depends(require_desk_read),
+) -> dict[str, Any]:
+    """Deterministic Python installment calculation strictly from CatalogAdapter."""
+    from app.autosale.sales_tools import SalesToolError, compute_verified_installment
+
+    ensure_principal_permission(principal, "view")
+    try:
+        return compute_verified_installment(
+            catalog_adapter,
+            sku=payload.sku,
+            down_payment_pct=payload.down_payment_pct,
+            terms=tuple(payload.terms),
+            expected_price_vnd=payload.expected_price_vnd,
+            expected_item_version=payload.expected_item_version,
+        )
+    except SalesToolError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+
+
+@router.get("/threads/{conversation_id}/sales-context")
+def desk_thread_sales_context_endpoint(
+    conversation_id: str,
+    principal: DeskPrincipal = Depends(require_desk_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Authorized in-context order drafts, verified warranty info, and internal appointments."""
+    from app.autosale.sales_tools import get_authorized_sales_context
+
+    ensure_principal_permission(principal, "view")
+    conv = _get_authorized_conversation(db, principal, conversation_id, populate_existing=True)
+    ctx = get_authorized_sales_context(
+        db,
+        conv=conv,
+        principal=principal,
+        catalog_adapter=catalog_adapter,
+    )
+    return {"ok": True, **ctx}
+
+
+@router.post("/threads/{conversation_id}/order-drafts")
+def desk_create_order_draft_endpoint(
+    conversation_id: str,
+    payload: DeskOrderDraftCreateRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Create a local editable order draft tied to an authorized conversation and revalidated SKU."""
+    from app.autosale.sales_tools import SalesToolError, create_sales_order_draft
+
+    ensure_principal_permission(principal, "send")
+    conv = _get_authorized_conversation(db, principal, conversation_id, populate_existing=True)
+    try:
+        draft = create_sales_order_draft(
+            db,
+            conv=conv,
+            principal=principal,
+            catalog_adapter=catalog_adapter,
+            sku=payload.sku,
+            quantity=payload.quantity,
+            deposit_vnd=payload.deposit_vnd,
+            payment_method=payload.payment_method,
+            installment_down_payment_pct=payload.installment_down_payment_pct,
+            installment_months=payload.installment_months,
+            delivery_mode=payload.delivery_mode,
+            delivery_address=payload.delivery_address,
+            customer_name=payload.customer_name,
+            customer_phone=payload.customer_phone,
+            note=payload.note,
+            expected_price_vnd=payload.expected_price_vnd,
+            expected_item_version=payload.expected_item_version,
+            expected_account_id=payload.expected_account_id,
+            expected_assignment_version=payload.expected_assignment_version,
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "draft": draft}
+
+
+@router.patch("/threads/{conversation_id}/order-drafts/{draft_id}")
+def desk_update_order_draft_endpoint(
+    conversation_id: str,
+    draft_id: str,
+    payload: DeskOrderDraftUpdateRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Edit an unconfirmed local order draft with optimistic version lock & catalog revalidation."""
+    from app.autosale.sales_tools import SalesToolError, update_sales_order_draft
+
+    ensure_principal_permission(principal, "send")
+    conv = _get_authorized_conversation(db, principal, conversation_id, populate_existing=True)
+    try:
+        draft = update_sales_order_draft(
+            db,
+            conv=conv,
+            draft_id=draft_id,
+            principal=principal,
+            catalog_adapter=catalog_adapter,
+            expected_version=payload.expected_version,
+            sku=payload.sku,
+            quantity=payload.quantity,
+            deposit_vnd=payload.deposit_vnd,
+            payment_method=payload.payment_method,
+            installment_down_payment_pct=payload.installment_down_payment_pct,
+            installment_months=payload.installment_months,
+            delivery_mode=payload.delivery_mode,
+            delivery_address=payload.delivery_address,
+            customer_name=payload.customer_name,
+            customer_phone=payload.customer_phone,
+            note=payload.note,
+            accept_updated_quote=payload.accept_updated_quote,
+            expected_price_vnd=payload.expected_price_vnd,
+            expected_account_id=payload.expected_account_id,
+            expected_assignment_version=payload.expected_assignment_version,
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "draft": draft}
+
+
+@router.post("/threads/{conversation_id}/order-drafts/{draft_id}/confirm")
+def desk_confirm_order_draft_endpoint(
+    conversation_id: str,
+    draft_id: str,
+    payload: DeskOrderDraftConfirmRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Explicitly confirm a local order draft (idempotent, live catalog revalidated, local-only)."""
+    from app.autosale.sales_tools import SalesToolError, confirm_sales_order_draft
+
+    ensure_principal_permission(principal, "send")
+    conv = _get_authorized_conversation(db, principal, conversation_id, populate_existing=True)
+    try:
+        draft, replayed = confirm_sales_order_draft(
+            db,
+            conv=conv,
+            draft_id=draft_id,
+            principal=principal,
+            catalog_adapter=catalog_adapter,
+            confirm_explicit=payload.confirm_explicit,
+            idempotency_key=payload.idempotency_key,
+            expected_version=payload.expected_version,
+            expected_price_vnd=payload.expected_price_vnd,
+            expected_item_version=payload.expected_item_version,
+            expected_account_id=payload.expected_account_id,
+            expected_assignment_version=payload.expected_assignment_version,
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "idempotent_replay": replayed, "draft": draft}
+
+
+@router.post("/threads/{conversation_id}/order-drafts/{draft_id}/cancel")
+def desk_cancel_order_draft_endpoint(
+    conversation_id: str,
+    draft_id: str,
+    payload: DeskOrderDraftCancelRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Cancel a local order draft with optimistic version check."""
+    from app.autosale.sales_tools import SalesToolError, cancel_sales_order_draft
+
+    ensure_principal_permission(principal, "send")
+    conv = _get_authorized_conversation(db, principal, conversation_id, populate_existing=True)
+    try:
+        draft = cancel_sales_order_draft(
+            db,
+            conv=conv,
+            draft_id=draft_id,
+            principal=principal,
+            expected_version=payload.expected_version,
+            reason=payload.reason,
+            expected_account_id=payload.expected_account_id,
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "draft": draft}
+
+
+@router.post("/threads/{conversation_id}/appointments")
+def desk_create_appointment_endpoint(
+    conversation_id: str,
+    payload: DeskAppointmentCreateRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Schedule an internal showroom/warranty appointment tied to an authorized thread."""
+    from app.autosale.sales_tools import SalesToolError, create_internal_appointment
+
+    ensure_principal_permission(principal, "send")
+    conv = _get_authorized_conversation(db, principal, conversation_id, populate_existing=True)
+    try:
+        appt = create_internal_appointment(
+            db,
+            conv=conv,
+            principal=principal,
+            scheduled_at=payload.scheduled_at,
+            location=payload.location,
+            purpose=payload.purpose,
+            sku=payload.sku,
+            note=payload.note,
+            expected_account_id=payload.expected_account_id,
+            expected_assignment_version=payload.expected_assignment_version,
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "appointment": appt}
+
+
+@router.patch("/threads/{conversation_id}/appointments/{appointment_id}")
+def desk_update_appointment_endpoint(
+    conversation_id: str,
+    appointment_id: str,
+    payload: DeskAppointmentUpdateRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Update status/time/location of an internal appointment with optimistic concurrency."""
+    from app.autosale.sales_tools import SalesToolError, update_internal_appointment
+
+    ensure_principal_permission(principal, "send")
+    conv = _get_authorized_conversation(db, principal, conversation_id, populate_existing=True)
+    try:
+        appt = update_internal_appointment(
+            db,
+            conv=conv,
+            appointment_id=appointment_id,
+            principal=principal,
+            expected_version=payload.expected_version,
+            status=payload.status,
+            scheduled_at=payload.scheduled_at,
+            location=payload.location,
+            note=payload.note,
+            expected_account_id=payload.expected_account_id,
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "appointment": appt}

@@ -4,6 +4,351 @@
 {% block page_subtitle %}Quản lý nguồn kho máy, AI, hàng đợi tác vụ, an toàn vận hành và khu vực mô phỏng tách biệt{% endblock %}
 
 {% block content %}
+  <!-- Phase 16 · Giám sát Vận hành & Rollout (2 → 5 → 10 → 20 nick) -->
+  {% if observability %}
+  {% set obs = observability %}
+  {% set obs_rollout = obs.rollout %}
+  {% set obs_host = obs.host_resources or {} %}
+  {% set obs_lat = obs.latency or {} %}
+  {% set obs_sales = obs.sales or {} %}
+  <section id="obs-rollout-section" class="card obs-section" aria-labelledby="obs-rollout-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="obs-rollout-heading" class="card-title">Giám sát Vận hành &amp; Rollout (2 → 5 → 10 → 20 nick)</h2>
+        <p class="card-desc">
+          Theo dõi độ trễ, biên nhận gửi, cảnh báo QR, tải CPU/RAM, hiệu suất từng Sale và mở rộng từng mốc có rollback cô lập theo từng nick.
+        </p>
+      </div>
+      <div class="inline-row" style="gap: 8px; flex-wrap: wrap;">
+        <span id="obs-current-stage-badge" class="badge badge-info">
+          Mốc hiện tại: {{ obs_rollout.current_stage }} ({{ obs_rollout.active_enabled_zalo_nicks }}/{{ obs_rollout.current_cap }} nick Zalo)
+        </span>
+        {% if obs.stop_all %}
+          <span class="badge badge-danger">STOP_ALL ĐANG BẬT</span>
+        {% endif %}
+        <a href="/api/system/observability" target="_blank" class="btn btn-sm">JSON Observability ↗</a>
+      </div>
+    </div>
+
+    <div id="obs-action-feedback" class="obs-feedback" role="status" aria-live="polite" hidden></div>
+
+    <!-- KPI Summary Cards -->
+    <div class="stats-grid obs-kpi-grid">
+      <div class="stat-card">
+        <div class="stat-label">CPU / RAM Máy chủ</div>
+        <div class="stat-value" style="font-size: 17px;">
+          {{ (obs_host.cpu_pct ~ '%') if obs_host.cpu_pct is not none else '—' }} CPU ·
+          {{ (obs_host.process_rss_mb ~ ' MB') if obs_host.process_rss_mb is not none else '—' }}
+        </div>
+        <div class="stat-meta">
+          RAM máy: {{ (obs_host.host_ram_pct ~ '%') if obs_host.host_ram_pct is not none else '—' }}
+          {% if obs_host.host_ram_used_mb is not none and obs_host.host_ram_total_mb is not none %}
+            ({{ obs_host.host_ram_used_mb|int }} / {{ obs_host.host_ram_total_mb|int }} MB)
+          {% endif %}
+        </div>
+      </div>
+
+      <div class="stat-card">
+        <div class="stat-label">Độ trễ P50 / P95 (24h)</div>
+        <div class="stat-value" style="font-size: 17px;">
+          {{ (obs_lat.commit_to_display_p50_ms ~ 'ms') if obs_lat.commit_to_display_p50_ms is not none else '—' }} /
+          {{ (obs_lat.commit_to_display_p95_ms ~ 'ms') if obs_lat.commit_to_display_p95_ms is not none else '—' }}
+        </div>
+        <div class="stat-meta">
+          {{ obs_lat.sample_count or 0 }} mẫu commit→hiển thị · Poll P95:
+          {{ (obs_lat.poll_p95_ms ~ 'ms') if obs_lat.poll_p95_ms is not none else '—' }}
+        </div>
+      </div>
+
+      <div class="stat-card">
+        <div class="stat-label">Tỷ lệ biên nhận (24h)</div>
+        <div class="stat-value" style="font-size: 17px;">
+          {% if obs.delivery_receipts.receipt_rate is not none %}
+            {{ "%.1f%%"|format(obs.delivery_receipts.receipt_rate * 100.0) }}
+          {% else %}
+            —
+          {% endif %}
+        </div>
+        <div class="stat-meta">
+          Có biên nhận: <strong>{{ obs.delivery_receipts.sent_with_receipt }}</strong> ·
+          Lỗi: {{ obs.delivery_receipts.failed }} · UNCERTAIN: {{ obs.delivery_receipts.uncertain }}
+        </div>
+      </div>
+
+      <div class="stat-card">
+        <div class="stat-label">Hàng đợi &amp; UNCERTAIN</div>
+        <div class="stat-value" style="font-size: 17px;">
+          {{ obs.queue.depth }} chờ ·
+          <span class="{{ 'text-danger' if obs.queue.uncertain_count > 0 else '' }}">{{ obs.queue.uncertain_count }} UNCERTAIN</span>
+        </div>
+        <div class="stat-meta">
+          Pending {{ obs.queue.pending_count }} · Sending {{ obs.queue.sending_count }} · Quarantined {{ obs.queue.quarantined_count }}
+        </div>
+      </div>
+
+      <div class="stat-card">
+        <div class="stat-label">Duyệt nháp AI (7 ngày)</div>
+        <div class="stat-value" style="font-size: 17px;">
+          {% if obs_sales.ai_draft_approval_rate is not none %}
+            {{ "%.1f%%"|format(obs_sales.ai_draft_approval_rate * 100.0) }}
+          {% else %}
+            —
+          {% endif %}
+        </div>
+        <div class="stat-meta">
+          {{ obs_sales.ai_drafts_approved or 0 }} / {{ obs_sales.ai_drafts_total or 0 }} lượt duyệt nguyên văn
+        </div>
+      </div>
+
+      <div class="stat-card">
+        <div class="stat-label">SLA quá hạn &amp; WON / LOST</div>
+        <div class="stat-value" style="font-size: 17px;">
+          {{ obs_sales.sla_overdue_total or 0 }} quá SLA · {{ obs_sales.won_total or 0 }} WON / {{ obs_sales.lost_total or 0 }} LOST
+        </div>
+        <div class="stat-meta">
+          Tổng hợp {{ obs_sales.window_days or 7 }} ngày gần nhất · Đã rollback: {{ obs_rollout.rolled_back_count }} nick
+        </div>
+      </div>
+    </div>
+
+    <!-- Rollout Stepper (2 -> 5 -> 10 -> 20) -->
+    <div class="obs-rollout-box">
+      <div class="obs-stepper" aria-label="Tiến trình mở rộng mốc rollout">
+        {% for st in obs_rollout.stages %}
+        <div class="obs-step {{ 'is-current' if st.is_current else ('is-done' if st.is_completed else '') }}">
+          <span class="obs-step-cap">{{ st.cap }} nick</span>
+          <span class="obs-step-code">{{ st.stage }}</span>
+        </div>
+        {% endfor %}
+      </div>
+
+      <div class="obs-gate-panel">
+        <div id="obs-stage-gate-badges" class="obs-blocker-list">
+          {% if obs_rollout.next_stage_gate.next_stage is none %}
+            <span class="badge badge-ok">Đã đạt mốc tối đa STAGE_20 (20 nick)</span>
+          {% elif obs_rollout.next_stage_gate.can_advance %}
+            <span class="badge badge-ok">Đủ điều kiện nâng lên {{ obs_rollout.next_stage_gate.next_stage }} ({{ obs_rollout.next_stage_gate.next_cap }} nick)</span>
+          {% else %}
+            {% for b in obs_rollout.next_stage_gate.blockers %}
+              <span class="badge badge-warn" data-blocker-code="{{ b.code }}">{{ b.code }}: {{ b.label }}</span>
+            {% endfor %}
+          {% endif %}
+        </div>
+
+        <div class="inline-row" style="gap: 8px; flex-wrap: wrap;">
+          {% if obs_rollout.next_stage_gate.next_stage %}
+          <form method="post" action="/api/system/rollout/stage" class="inline-row" style="gap: 6px;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="redirect_to" value="/system">
+            <input type="hidden" name="target_stage" value="{{ obs_rollout.next_stage_gate.next_stage }}">
+            <input type="hidden" name="reason" value="Nâng mốc từ trang Hệ thống">
+            <button type="submit" class="btn btn-primary btn-sm" {% if not obs_rollout.next_stage_gate.can_advance %}disabled{% endif %}>
+              Nâng lên {{ obs_rollout.next_stage_gate.next_stage }} →
+            </button>
+          </form>
+          {% endif %}
+
+          {% if obs_rollout.prev_stage %}
+          <form method="post" action="/api/system/rollout/stage" class="inline-row" style="gap: 6px;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="redirect_to" value="/system">
+            <input type="hidden" name="target_stage" value="{{ obs_rollout.prev_stage }}">
+            <input type="hidden" name="reason" value="Hạ mốc rollout khẩn cấp từ trang Hệ thống">
+            <button type="submit" class="btn btn-danger btn-sm">
+              ← Hạ về {{ obs_rollout.prev_stage }}
+            </button>
+          </form>
+          {% endif %}
+        </div>
+      </div>
+
+      <!-- 72h Soak Checkpoint Form -->
+      <details class="obs-soak-details">
+        <summary>Ghi nhận nhật ký Soak 72 giờ &amp; đối soát tin thử ({{ obs_rollout.current_stage }})</summary>
+        <form method="post" action="/api/system/rollout/soak-log" class="form-grid obs-soak-form">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="redirect_to" value="/system">
+          <input type="hidden" name="stage" value="{{ obs_rollout.current_stage }}">
+
+          <div class="field">
+            <label for="soak-hours">Thời lượng (giờ)</label>
+            <input id="soak-hours" name="soak_hours" type="number" step="0.5" min="0" value="72" required>
+          </div>
+          <div class="field">
+            <label for="soak-nicks">Số nick hoạt động</label>
+            <input id="soak-nicks" name="active_nicks" type="number" min="0" value="{{ obs_rollout.active_enabled_zalo_nicks }}" required>
+          </div>
+          <div class="field">
+            <label for="soak-desks">Số Desk hoạt động</label>
+            <input id="soak-desks" name="active_desks" type="number" min="0" value="2" required>
+          </div>
+          <div class="field">
+            <label for="soak-expected">Tin thử kỳ vọng</label>
+            <input id="soak-expected" name="expected_msgs" type="number" min="0" value="20" required>
+          </div>
+          <div class="field">
+            <label for="soak-received">Tin nhận đủ</label>
+            <input id="soak-received" name="received_msgs" type="number" min="0" value="20" required>
+          </div>
+          <div class="field">
+            <label for="soak-dup">Tin trùng</label>
+            <input id="soak-dup" name="duplicate_msgs" type="number" min="0" value="0" required>
+          </div>
+          <div class="field">
+            <label for="soak-wrong">Tin sai nguồn</label>
+            <input id="soak-wrong" name="wrong_source_msgs" type="number" min="0" value="0" required>
+          </div>
+          <div class="field">
+            <label for="soak-p95">P95 đo được (ms)</label>
+            <input id="soak-p95" name="p95_ms" type="number" min="0" placeholder="vd: 450">
+          </div>
+          <div class="field">
+            <label for="soak-ram">RAM đỉnh (MB)</label>
+            <input id="soak-ram" name="peak_ram_mb" type="number" step="0.1" min="0" placeholder="vd: 1200">
+          </div>
+          <div class="field" style="grid-column: 1 / -1;">
+            <label for="soak-notes">Ghi chú đối soát (dùng mã thử, không ghi SĐT/PII)</label>
+            <input id="soak-notes" name="notes" type="text" placeholder="Đã chạy 72h, backup/restore drill đạt">
+          </div>
+          <div class="inline-row" style="grid-column: 1 / -1;">
+            <label class="inline-row" style="gap: 6px; font-size: 12.5px;">
+              <input type="checkbox" name="verified" value="true" checked style="inline-size: auto;">
+              Xác nhận đã đối soát thủ công
+            </label>
+            <button type="submit" class="btn btn-primary btn-sm">Lưu mốc Soak 72h</button>
+          </div>
+        </form>
+      </details>
+    </div>
+
+    <!-- Per-Nick / Connector Table -->
+    <h3 class="obs-subheading">Sức khỏe từng Nick / Connector &amp; Rollback cô lập ({{ obs.connections|length }})</h3>
+    {% if obs.connections %}
+    <div tabindex="0" role="region" aria-label="Bảng giám sát theo từng nick và connector" class="table-wrapper">
+      <table>
+        <thead>
+          <tr>
+            <th>Nick / Connector</th>
+            <th>Provider</th>
+            <th>Trạng thái &amp; QR</th>
+            <th>P50 / P95</th>
+            <th>Biên nhận (24h)</th>
+            <th>UNCERTAIN</th>
+            <th>Rollback / Mở lại</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for c in obs.connections %}
+          <tr data-obs-conn-row="{{ c.id }}">
+            <td data-label="Nick / Connector">
+              <strong>{{ c.label }}</strong>
+              <div class="obs-cell-sub"><code>{{ c.id }}</code>{% if c.account_id %} · {{ c.account_id }}{% endif %}{% if c.relay_mode %} · Relay{% endif %}</div>
+            </td>
+            <td data-label="Provider"><code>{{ c.provider }}</code></td>
+            <td data-label="Trạng thái &amp; QR">
+              <div class="obs-status-stack">
+                <span class="badge {{ 'badge-danger' if c.rolled_back else ('badge-ok' if c.enabled and c.state in ['OK', 'IDLE'] else ('badge-neutral' if not c.enabled else 'badge-warn')) }}" data-obs-conn-state-badge>
+                  {% if c.rolled_back %}
+                    Đã rollback (Cô lập)
+                  {% elif not c.enabled %}
+                    Đang tắt
+                  {% else %}
+                    {{ c.state }}
+                  {% endif %}
+                </span>
+                <span class="badge {{ 'badge-danger' if c.qr_state in ['NEEDS_QR', 'WRONG_UIN'] else ('badge-warn' if c.qr_state == 'STALE' or c.qr_expiry_warning else ('badge-ok' if c.qr_state == 'OK' else 'badge-neutral')) }}">
+                  QR: {{ c.qr_state }}{% if c.qr_expiry_warning %} ⚠{% endif %}
+                </span>
+              </div>
+            </td>
+            <td data-label="P50 / P95">
+              {{ (c.p50_ms ~ 'ms') if c.p50_ms is not none else '—' }} / {{ (c.p95_ms ~ 'ms') if c.p95_ms is not none else '—' }}
+            </td>
+            <td data-label="Biên nhận (24h)">
+              {% if c.receipt_rate is not none %}
+                {{ "%.1f%%"|format(c.receipt_rate * 100.0) }}
+              {% else %}
+                —
+              {% endif %}
+            </td>
+            <td data-label="UNCERTAIN">
+              <span class="badge {{ 'badge-danger' if c.uncertain_count > 0 else 'badge-neutral' }}">{{ c.uncertain_count }}</span>
+            </td>
+            <td data-label="Rollback / Mở lại">
+              {% if c.enabled %}
+              <form method="post" action="/api/system/rollout/connections/{{ c.id }}/rollback" data-obs-rollback-form="rollback" data-conn-id="{{ c.id }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="redirect_to" value="/system">
+                <input type="hidden" name="reason" value="Cô lập nhanh từng nick từ trang Hệ thống">
+                <button type="submit" class="btn btn-danger btn-sm">Rollback nick</button>
+              </form>
+              {% else %}
+              <form method="post" action="/api/system/rollout/connections/{{ c.id }}/restore" data-obs-rollback-form="restore" data-conn-id="{{ c.id }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="redirect_to" value="/system">
+                <input type="hidden" name="reason" value="Mở lại nick sau khi xác minh">
+                <button type="submit" class="btn btn-ok btn-sm">Mở lại</button>
+              </form>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+      <p class="card-desc">Chưa có kết nối kênh nào được đăng ký.</p>
+    {% endif %}
+
+    <!-- Per-Sale Telemetry Table -->
+    <h3 class="obs-subheading">Hiệu suất theo từng Sale ({{ obs_sales.window_days or 7 }} ngày gần nhất)</h3>
+    {% if obs_sales['items'] %}
+    <div tabindex="0" role="region" aria-label="Bảng giám sát theo từng Sale" class="table-wrapper">
+      <table>
+        <thead>
+          <tr>
+            <th>Sale</th>
+            <th>Trạng thái</th>
+            <th>Hội thoại đang chăm</th>
+            <th>Quá SLA</th>
+            <th>WON / LOST</th>
+            <th>Tỷ lệ duyệt nháp AI</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for s in obs_sales['items'] %}
+          <tr>
+            <td data-label="Sale"><strong>{{ s.display_name }}</strong></td>
+            <td data-label="Trạng thái">
+              <span class="badge {{ 'badge-ok' if s.availability_status == 'ONLINE' else ('badge-warn' if s.availability_status == 'BUSY_AT_COUNTER' else 'badge-neutral') }}">
+                {{ s.availability_status }}
+              </span>
+            </td>
+            <td data-label="Hội thoại đang chăm">{{ s.active_conversations }}</td>
+            <td data-label="Quá SLA">
+              <span class="badge {{ 'badge-danger' if s.sla_overdue_count > 0 else 'badge-neutral' }}">{{ s.sla_overdue_count }}</span>
+            </td>
+            <td data-label="WON / LOST">
+              <span class="badge badge-ok">{{ s.won_count }} WON</span> / <span class="badge badge-neutral">{{ s.lost_count }} LOST</span>
+            </td>
+            <td data-label="Tỷ lệ duyệt nháp AI">
+              {% if s.ai_draft_approval_rate is not none %}
+                {{ "%.1f%%"|format(s.ai_draft_approval_rate * 100.0) }} ({{ s.ai_drafts_approved }}/{{ s.ai_drafts_total }})
+              {% else %}
+                —
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+      <p class="card-desc">Chưa có dữ liệu phân công Sale trong {{ obs_sales.window_days or 7 }} ngày gần nhất.</p>
+    {% endif %}
+  </section>
+  {% endif %}
+
   <!-- 0. Worker Tự động & Chẩn đoán hệ thống -->
   <section class="card" aria-labelledby="worker-heading">
     <div class="card-header">

@@ -1153,6 +1153,12 @@ def test_local_desk_launcher_never_persists_admin_token_and_preserves_user_confi
     fake_fork.write_bytes(b"desk-fork")
     monkeypatch.setattr(ctdozlite, "DESK_LOCAL_BINARIES", (fake_fork,))
 
+    from app.connectors import ctdozlite_supervisor as _sup
+
+    def _refused(*_a, **_kw):
+        raise ConnectionRefusedError("offline test port free")
+
+    monkeypatch.setattr(_sup.socket, "create_connection", _refused)
     launches: list[tuple[list[str], dict]] = []
     monkeypatch.setattr(ctdozlite.subprocess, "Popen", lambda args, **kw: launches.append((args, kw)))
 

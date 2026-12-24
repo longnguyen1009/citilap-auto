@@ -4,7 +4,7 @@ import json
 from datetime import UTC
 
 from app.brain.sales_brain import memory
-from app.core.models import Conversation, ConversationInternalNote, CustomerPhoneIdentity, Message, Task, utcnow
+from app.core.models import Conversation, ConversationInternalNote, Message, Task, utcnow
 
 
 def note_id(cid, prefix="pref_"):
@@ -106,12 +106,16 @@ def recall(db, cid):
     return memory((row[0] or "" for row in ordered), seed)
 
 
-def peers(db, cid):
-    phones = db.query(CustomerPhoneIdentity.phone_norm).filter(
-        CustomerPhoneIdentity.conversation_id == cid, CustomerPhoneIdentity.phone_norm != "")
-    return (db.query(Conversation).join(CustomerPhoneIdentity, CustomerPhoneIdentity.conversation_id == Conversation.id)
-            .filter(CustomerPhoneIdentity.phone_norm.in_(phones), Conversation.id != cid)
-            .distinct().order_by(Conversation.created_at.desc()).limit(15).all())
+def peers(db, cid, *, allowed_account_ids=None):
+    from app.autosale.identity_links import collect_verified_linked_conversations
+
+    linked, _, _ = collect_verified_linked_conversations(
+        db,
+        cid,
+        allowed_account_ids=allowed_account_ids,
+        max_nodes=16,
+    )
+    return linked[:15]
 
 
 def invalidate_context(db, cid, version):

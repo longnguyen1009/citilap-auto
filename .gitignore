@@ -42,3 +42,4 @@ logs/
 
 # CitiLap Desk Rust build output
 desk/target/
+data/media_library/

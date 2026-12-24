@@ -315,142 +315,28 @@ def capture_customer_phones_from_text(
     return phones
 
 
-def get_customer_360_by_conversation(db: Session, conversation_id: str) -> dict[str, Any]:
+def get_customer_360_by_conversation(
+    db: Session,
+    conversation_id: str,
+    *,
+    allowed_account_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    can_view_phone: bool = True,
+) -> dict[str, Any]:
     """
-    Build Unified Customer 360 view for a conversation:
-    - All normalized phone numbers captured in this thread (or dynamically scanned from messages).
-    - Cross-channel linked conversations (Zalo, Pancake, Messenger, Fanpage) sharing the same phone.
-    - Past Facebook Group buyer posts (`DiscoveredPost`) sharing the same phone.
-    - Linked CRM Kanban Deals (`DealPipelineItem`).
+    Build strictly read-only, authorized Customer 360 view for a conversation.
+
+    Delegates to `build_authorized_customer_360`: ONLY `VERIFIED` links feed the
+    combined view; candidate phones, inferred matches, same name, or avatar alone
+    never merge.
     """
-    conv = db.get(Conversation, conversation_id)
-    if conv is None:
-        return {"phones": [], "linked_conversations": [], "linked_group_posts": [], "deals": []}
+    from app.autosale.identity_links import build_authorized_customer_360
 
-    phones: list[str] = []
-    has_identity_tbl = inspect(db.connection()).has_table(CustomerPhoneIdentity.__tablename__)
-    if has_identity_tbl:
-        rows = (
-            db.query(CustomerPhoneIdentity)
-            .filter(CustomerPhoneIdentity.conversation_id == conversation_id)
-            .all()
-        )
-        for r in rows:
-            if r.phone_norm not in phones:
-                phones.append(r.phone_norm)
-
-    if not phones:
-        cust_msgs = (
-            db.query(Message)
-            .filter(
-                Message.conversation_id == conversation_id,
-                Message.sender_origin == SenderOrigin.CUSTOMER.value,
-            )
-            .order_by(Message.created_at.desc())
-            .limit(30)
-            .all()
-        )
-        for m in cust_msgs:
-            for ph in extract_vietnam_phones(m.content_text):
-                if ph not in phones:
-                    phones.append(ph)
-        if phones and has_identity_tbl:
-            for ph in phones:
-                capture_customer_phones_from_text(
-                    db,
-                    text=ph,
-                    conversation_id=conv.id,
-                    channel_type=conv.channel_type,
-                    customer_name=conv.customer_name or "",
-                    account_id=conv.account_id,
-                    auto_create_deal=False,
-                    commit=True,
-                )
-
-    linked_conversations: list[dict[str, Any]] = []
-    linked_group_posts: list[dict[str, Any]] = []
-    seen_conv_ids: set[str] = {conversation_id}
-    seen_post_ids: set[str] = set()
-
-    if phones and has_identity_tbl:
-        peer_rows = (
-            db.query(CustomerPhoneIdentity)
-            .filter(CustomerPhoneIdentity.phone_norm.in_(phones))
-            .order_by(CustomerPhoneIdentity.created_at.desc())
-            .all()
-        )
-        for pr in peer_rows:
-            if pr.conversation_id and pr.conversation_id not in seen_conv_ids:
-                peer_conv = db.get(Conversation, pr.conversation_id)
-                if peer_conv is not None:
-                    seen_conv_ids.add(peer_conv.id)
-                    linked_conversations.append(
-                        {
-                            "conversation_id": peer_conv.id,
-                            "customer_name": peer_conv.customer_name or peer_conv.external_thread_id,
-                            "channel_type": peer_conv.channel_type,
-                            "lead_outcome": peer_conv.lead_outcome or "QUALIFIED",
-                            "phone": pr.phone_norm,
-                        }
-                    )
-            if pr.discovered_post_id and pr.discovered_post_id not in seen_post_ids:
-                p_obj = db.get(DiscoveredPost, pr.discovered_post_id)
-                if p_obj is not None:
-                    seen_post_ids.add(p_obj.id)
-                    linked_group_posts.append(
-                        {
-                            "post_id": p_obj.id,
-                            "group_id": p_obj.group_id,
-                            "snippet": (p_obj.content_text or "")[:110],
-                            "post_url": p_obj.post_url or "",
-                            "phone": pr.phone_norm,
-                        }
-                    )
-
-        # Also scan DiscoveredPosts containing the phone even if scanned before v2.2
-        for ph in phones:
-            for p_obj in (
-                db.query(DiscoveredPost)
-                .filter(DiscoveredPost.content_text.ilike(f"%{ph[-7:]}%"))
-                .limit(10)
-                .all()
-            ):
-                if p_obj.id not in seen_post_ids and ph in extract_vietnam_phones(p_obj.content_text):
-                    seen_post_ids.add(p_obj.id)
-                    linked_group_posts.append(
-                        {
-                            "post_id": p_obj.id,
-                            "group_id": p_obj.group_id,
-                            "snippet": (p_obj.content_text or "")[:110],
-                            "post_url": p_obj.post_url or "",
-                            "phone": ph,
-                        }
-                    )
-
-    deals_out: list[dict[str, Any]] = []
-    if inspect(db.connection()).has_table(DealPipelineItem.__tablename__):
-        deal_rows = (
-            db.query(DealPipelineItem)
-            .filter(DealPipelineItem.conversation_id == conversation_id)
-            .order_by(DealPipelineItem.updated_at.desc())
-            .all()
-        )
-        for d in deal_rows:
-            deals_out.append(
-                {
-                    "id": d.id,
-                    "stage_key": d.stage_key,
-                    "sku": d.sku or "",
-                    "deal_value_vnd": int(d.deal_value_vnd or 0),
-                }
-            )
-
-    return {
-        "phones": phones,
-        "linked_conversations": linked_conversations,
-        "linked_group_posts": linked_group_posts,
-        "deals": deals_out,
-    }
+    return build_authorized_customer_360(
+        db,
+        conversation_id,
+        allowed_account_ids=allowed_account_ids,
+        can_view_phone=can_view_phone,
+    )
 
 
 # ==================== B1: EMVCo VietQR + Pure-Python ISO-18004 QR + Deposit Voucher PNG ====================

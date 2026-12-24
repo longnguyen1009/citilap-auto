@@ -300,6 +300,83 @@ def resolve_desk_media_asset(db: Session, asset_id: str) -> tuple[MediaAsset, Pa
     return asset, full_path
 
 
+def principal_can_access_media_asset(db: Session, principal: Any, asset_id: str) -> bool:
+    """Enforce `read_attachments` permission and per-account scoping for conversation media assets."""
+    from app.core.models import Conversation, Task
+
+    if not principal.has_permission("read_attachments"):
+        return False
+    if principal.is_master_token or not principal.account_scope_restricted:
+        return True
+    clean_id = (asset_id or "").strip()
+    if not clean_id or not SAFE_ASSET_ID_RE.fullmatch(clean_id):
+        return False
+    allowed = set(principal.allowed_account_ids)
+    if not allowed:
+        return False
+
+    like_pat = f"%{clean_id}%"
+    msg_accounts = set(
+        db.scalars(
+            select(Conversation.account_id)
+            .join(Message, Message.conversation_id == Conversation.id)
+            .join(MessageContent, MessageContent.message_id == Message.id)
+            .where(
+                or_(
+                    MessageContent.media_urls_json.like(like_pat),
+                    MessageContent.metadata_json.like(like_pat),
+                )
+            )
+            .distinct()
+        ).all()
+    )
+    task_accounts = set(
+        db.scalars(
+            select(Task.account_id)
+            .where(Task.payload_json.like(like_pat))
+            .distinct()
+        ).all()
+    )
+    referenced_accounts = {str(a).strip() for a in (msg_accounts | task_accounts) if a}
+    if referenced_accounts:
+        return bool(referenced_accounts & allowed)
+    # Unreferenced shared library/showroom asset is accessible to users with at least one allowed account.
+    return True
+
+
+def principal_can_access_inbound_media(db: Session, principal: Any, file_name: str) -> bool:
+    """Enforce `read_attachments` permission and strict account ownership for cached inbound customer images."""
+    from app.core.models import Conversation
+
+    if not principal.has_permission("read_attachments"):
+        return False
+    if principal.is_master_token or not principal.account_scope_restricted:
+        return True
+    clean_name = (file_name or "").strip()
+    if not clean_name or "/" in clean_name or "\\" in clean_name or ".." in clean_name:
+        return False
+    allowed = set(principal.allowed_account_ids)
+    if not allowed:
+        return False
+    like_pat = f"%{clean_name}%"
+    msg_accounts = set(
+        db.scalars(
+            select(Conversation.account_id)
+            .join(Message, Message.conversation_id == Conversation.id)
+            .join(MessageContent, MessageContent.message_id == Message.id)
+            .where(
+                or_(
+                    MessageContent.media_urls_json.like(like_pat),
+                    MessageContent.metadata_json.like(like_pat),
+                )
+            )
+            .distinct()
+        ).all()
+    )
+    referenced_accounts = {str(a).strip() for a in msg_accounts if a}
+    return bool(referenced_accounts and (referenced_accounts & allowed))
+
+
 def ensure_image_thumbnail(
     media_dir: Path,
     sha256_hex: str,

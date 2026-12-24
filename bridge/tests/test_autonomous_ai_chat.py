@@ -165,22 +165,27 @@ def test_autonomous_chat_sends_unfiltered_catalog_and_dispatches_natural_reply(
     configure(db_session, acc.id, mode, "default")
     monkeypatch.setattr(settings, "current_policy_version", adapter.policy_version)
     queued = trigger_ai_for_inbound_conversation(
-        db_session, conversation_id=conv.id, customer_text="Y7000 2024 còn ko ạ", commit=True,
+        db_session,
+        conversation_id=conv.id,
+        customer_text="Y7000 2024 còn ko ạ",
+        catalog_adapter=adapter,
+        commit=True,
     )
+    if mode == "review":
+        from app.core.models import ConversationInboxState
+
+        assert not sent_texts
+        assert queued["ok"] is True
+        assert db_session.query(Task).filter_by(conversation_id=conv.id, origin=TaskOrigin.AI.value).count() == 0
+        assert conv.handoff_state == HandoffState.AI_AUTO.value
+        draft = db_session.query(ConversationInboxState).filter_by(conversation_id=conv.id).one()
+        assert "28.160.000đ" in draft.ai_draft_text
+        return
     assert queued["action"] == "AI_AUTO_TASK_QUEUED"
     task = db_session.get(Task, queued["task_id"])
 
     orch = AccountWorkerOrchestrator(catalog_adapter=adapter)
     res = orch.run_account_tick(db_session, account_id=acc.id)
-    if mode == "review":
-        from app.core.models import ConversationInboxState
-
-        assert not sent_texts
-        assert task.error_message == "BRAIN_DRAFT_REVIEW", res
-        assert conv.handoff_state == HandoffState.AI_AUTO.value
-        draft = db_session.query(ConversationInboxState).filter_by(conversation_id=conv.id).one()
-        assert "28.160.000đ" in draft.ai_draft_text
-        return
     assert res["ok"] is True, (res, task.error_message)
     assert res["action"] == "EXECUTED_CONNECTOR_REPLY"
 

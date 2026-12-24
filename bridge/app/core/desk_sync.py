@@ -26,6 +26,7 @@ from sqlalchemy import (
     func,
     inspect,
     select,
+    text,
 )
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
@@ -48,6 +49,13 @@ logger = logging.getLogger(__name__)
 
 PRUNED_CURSOR_FLAG_KEY = "DESK_SYNC_PRUNED_CURSOR"
 _PENDING_BROADCASTS_KEY = "_pending_desk_sync_broadcasts"
+_PG_SAFE_VISIBILITY_SQL = (
+    "age(desk_sync_events.xmin) > "
+    "age(((pg_snapshot_xmin(pg_current_snapshot())::text::bigint % 4294967296)::text)::xid)"
+)
+_PG_DEFERRED_LOCK = threading.Lock()
+_PG_DEFERRED_BROADCASTS: dict[int, dict[int, dict[str, Any]]] = {}
+_PG_DEFERRED_MAX_PER_ENGINE = 512
 
 _INVALID_RECEIPT_TOKENS = frozenset({"", "none", "null", "undefined"})
 
@@ -122,6 +130,104 @@ class SyncCursorState:
     min_available_cursor: int | None
     pruned_through_cursor: int
     retention_limit: int
+    available_event_count: int = 0
+    oldest_available_at: str | None = None
+    newest_available_at: str | None = None
+    measured_retention_seconds: float | None = None
+    measured_events_per_minute: float | None = None
+    retention_fill_ratio: float = 0.0
+
+    def retention_coverage_dict(self) -> dict[str, Any]:
+        return {
+            "retention_limit": self.retention_limit,
+            "available_event_count": self.available_event_count,
+            "retention_fill_ratio": self.retention_fill_ratio,
+            "oldest_available_at": self.oldest_available_at,
+            "newest_available_at": self.newest_available_at,
+            "measured_retention_seconds": self.measured_retention_seconds,
+            "measured_events_per_minute": self.measured_events_per_minute,
+            "pruned_through_cursor": self.pruned_through_cursor,
+            "min_available_cursor": self.min_available_cursor,
+            "latest_cursor": self.latest_cursor,
+        }
+
+
+def _is_postgresql_session(db: Session) -> bool:
+    try:
+        bind = db.get_bind()
+        return getattr(getattr(bind, "dialect", None), "name", "") == "postgresql"
+    except Exception:
+        return False
+
+
+def _pg_safe_visibility_clause(db: Session) -> Any | None:
+    """Return PG16 MVCC safe-visibility predicate (`xmin < snapshot_xmin`) or None on SQLite."""
+    if not _is_postgresql_session(db):
+        return None
+    return text(_PG_SAFE_VISIBILITY_SQL)
+
+
+def _session_engine(session: Session) -> Engine | None:
+    try:
+        bind = session.get_bind()
+        if isinstance(bind, Engine):
+            return bind
+        if isinstance(bind, Connection):
+            return bind.engine
+    except Exception:
+        return None
+    return None
+
+
+def _publish_event_dict(ev: dict[str, Any]) -> None:
+    from app.core.realtime_bus import publish_inbox_event
+
+    publish_inbox_event(
+        conv_id=str(ev.get("conversation_id") or ""),
+        source=str(ev.get("source") or ev.get("event_type") or "desk_sync"),
+        event_type=str(ev.get("event_type") or "sync_event"),
+        imported=1 if ev.get("event_type") == "message.created" else 0,
+        cursor=int(ev["cursor"]),
+        sync_event=ev,
+    )
+
+
+def _flush_pg_safe_broadcasts(engine: Engine) -> None:
+    eng_key = id(engine)
+    with _PG_DEFERRED_LOCK:
+        bucket = _PG_DEFERRED_BROADCASTS.get(eng_key)
+        if not bucket:
+            return
+        candidate_cursors = sorted(bucket.keys())
+    try:
+        with engine.connect() as conn:
+            safe_rows = conn.execute(
+                select(DeskSyncEvent.cursor).where(
+                    DeskSyncEvent.cursor.in_(candidate_cursors),
+                    text(_PG_SAFE_VISIBILITY_SQL),
+                )
+            ).scalars().all()
+            safe_set = {int(c) for c in safe_rows}
+    except Exception:
+        logger.debug("PG safe broadcast check failed", exc_info=True)
+        return
+    if not safe_set:
+        return
+    to_emit: list[dict[str, Any]] = []
+    with _PG_DEFERRED_LOCK:
+        bucket = _PG_DEFERRED_BROADCASTS.get(eng_key)
+        if bucket:
+            for cur in sorted(safe_set):
+                ev = bucket.pop(cur, None)
+                if ev is not None:
+                    to_emit.append(ev)
+            if not bucket:
+                _PG_DEFERRED_BROADCASTS.pop(eng_key, None)
+    for ev in to_emit:
+        try:
+            _publish_event_dict(ev)
+        except Exception:
+            logger.debug("Post-commit desk sync broadcast failed", exc_info=True)
 
 
 def _normalize_utc(dt: datetime | None) -> datetime | None:
@@ -154,13 +260,22 @@ def _has_system_flags_table(db: Session) -> bool:
 
 def ensure_desk_sync_tables(bind_or_session: Engine | Connection | Session) -> None:
     """Idempotently create auxiliary DeskSyncBase tables on write paths or `init_db()`."""
+    import app.autosale.sales_tools  # noqa: F401
     import app.core.desk_collab  # noqa: F401
+    import app.core.observability_rollout  # noqa: F401
 
     required = (
         DeskSyncEvent.__tablename__,
         "desk_users",
         "desk_sessions",
         "desk_conversation_assignments",
+        "desk_user_policies",
+        "desk_saved_views",
+        "desk_sales_order_drafts",
+        "desk_sales_appointments",
+        "rollout_stage_state",
+        "rollout_soak_logs",
+        "rollout_connection_rollbacks",
     )
     if isinstance(bind_or_session, Session):
         conn = bind_or_session.connection()
@@ -173,26 +288,37 @@ def ensure_desk_sync_tables(bind_or_session: Engine | Connection | Session) -> N
 
 def _on_session_after_commit(session: Session) -> None:
     pending = session.info.pop(_PENDING_BROADCASTS_KEY, None)
+    if _is_postgresql_session(session):
+        engine = _session_engine(session)
+        if engine is not None:
+            if pending:
+                eng_key = id(engine)
+                with _PG_DEFERRED_LOCK:
+                    bucket = _PG_DEFERRED_BROADCASTS.setdefault(eng_key, {})
+                    for ev in pending:
+                        bucket[int(ev["cursor"])] = ev
+                    if len(bucket) > _PG_DEFERRED_MAX_PER_ENGINE:
+                        overflow = len(bucket) - _PG_DEFERRED_MAX_PER_ENGINE
+                        for old_cur in sorted(bucket.keys())[:overflow]:
+                            bucket.pop(old_cur, None)
+            _flush_pg_safe_broadcasts(engine)
+            return
     if not pending:
         return
-    from app.core.realtime_bus import publish_inbox_event
 
-    for ev in pending:
+    for ev in sorted(pending, key=lambda item: int(item["cursor"])):
         try:
-            publish_inbox_event(
-                conv_id=str(ev.get("conversation_id") or ""),
-                source=str(ev.get("source") or ev.get("event_type") or "desk_sync"),
-                event_type=str(ev.get("event_type") or "sync_event"),
-                imported=1 if ev.get("event_type") == "message.created" else 0,
-                cursor=int(ev["cursor"]),
-                sync_event=ev,
-            )
+            _publish_event_dict(ev)
         except Exception:
             logger.debug("Post-commit desk sync broadcast failed", exc_info=True)
 
 
 def _on_session_after_rollback(session: Session) -> None:
     session.info.pop(_PENDING_BROADCASTS_KEY, None)
+    if _is_postgresql_session(session):
+        engine = _session_engine(session)
+        if engine is not None:
+            _flush_pg_safe_broadcasts(engine)
 
 
 if not event.contains(Session, "after_commit", _on_session_after_commit):
@@ -258,7 +384,7 @@ def _serialize_event_row(row: DeskSyncEvent) -> dict[str, Any]:
 
 
 def get_sync_cursor_state(db: Session) -> SyncCursorState:
-    """Return authoritative monotonic cursor bounds (strictly read-only)."""
+    """Return authoritative monotonic cursor bounds and measured retention coverage (strictly read-only)."""
     retention = max(10, int(settings.desk_sync_event_retention))
     pruned = _read_pruned_through_cursor(db)
     if not _has_desk_sync_table(db):
@@ -268,23 +394,76 @@ def get_sync_cursor_state(db: Session) -> SyncCursorState:
             pruned_through_cursor=pruned,
             retention_limit=retention,
         )
-    row = db.execute(
-        select(func.min(DeskSyncEvent.cursor), func.max(DeskSyncEvent.cursor))
-    ).one()
+    stmt = select(
+        func.min(DeskSyncEvent.cursor),
+        func.max(DeskSyncEvent.cursor),
+        func.count(DeskSyncEvent.cursor),
+        func.min(DeskSyncEvent.created_at),
+        func.max(DeskSyncEvent.created_at),
+    )
+    pg_safe = _pg_safe_visibility_clause(db)
+    if pg_safe is not None:
+        stmt = stmt.where(pg_safe)
+    row = db.execute(stmt).one()
     min_cur = int(row[0]) if row[0] is not None else None
     max_cur = int(row[1]) if row[1] is not None else pruned
+    avail_count = int(row[2] or 0)
+    oldest_dt = _normalize_utc(row[3])
+    newest_dt = _normalize_utc(row[4])
     latest = max(max_cur, pruned)
+
+    measured_seconds: float | None = None
+    measured_epm: float | None = None
+    if avail_count >= 2 and oldest_dt is not None and newest_dt is not None:
+        delta_s = max(0.0, (newest_dt - oldest_dt).total_seconds())
+        measured_seconds = round(delta_s, 3)
+        if delta_s > 0.0:
+            measured_epm = round((avail_count - 1) / (delta_s / 60.0), 3)
+    elif avail_count == 1 and oldest_dt is not None:
+        measured_seconds = 0.0
+
+    fill_ratio = round(avail_count / float(retention), 4) if retention > 0 else 0.0
     return SyncCursorState(
         latest_cursor=latest,
         min_available_cursor=min_cur,
         pruned_through_cursor=pruned,
         retention_limit=retention,
+        available_event_count=avail_count,
+        oldest_available_at=oldest_dt.isoformat() if oldest_dt is not None else None,
+        newest_available_at=newest_dt.isoformat() if newest_dt is not None else None,
+        measured_retention_seconds=measured_seconds,
+        measured_events_per_minute=measured_epm,
+        retention_fill_ratio=fill_ratio,
     )
 
 
 def get_latest_sync_cursor(db: Session) -> int:
     """Return the latest durable server-authoritative Desk sync cursor (read-only)."""
     return get_sync_cursor_state(db).latest_cursor
+
+
+def _prune_beyond_committed_count(db: Session, keep: int) -> int:
+    """Delete rows older than the `keep` newest committed rows (correct across cursor holes)."""
+    pg_safe = _pg_safe_visibility_clause(db)
+    cutoff_stmt = select(DeskSyncEvent.cursor)
+    if pg_safe is not None:
+        cutoff_stmt = cutoff_stmt.where(pg_safe)
+    cutoff_row = db.execute(
+        cutoff_stmt.order_by(DeskSyncEvent.cursor.desc()).offset(keep).limit(1)
+    ).scalar_one_or_none()
+    if cutoff_row is None:
+        return 0
+    cutoff = int(cutoff_row)
+    if cutoff <= 0:
+        return 0
+    del_stmt = delete(DeskSyncEvent).where(DeskSyncEvent.cursor <= cutoff)
+    if pg_safe is not None:
+        del_stmt = del_stmt.where(pg_safe)
+    res = db.execute(del_stmt)
+    deleted = int(getattr(res, "rowcount", 0) or 0)
+    if deleted > 0:
+        _advance_pruned_through_cursor(db, cutoff)
+    return deleted
 
 
 def prune_desk_sync_events(
@@ -297,16 +476,7 @@ def prune_desk_sync_events(
     if not _has_desk_sync_table(db):
         return 0
     keep = max(10, int(keep_last if keep_last is not None else settings.desk_sync_event_retention))
-    latest = db.execute(select(func.max(DeskSyncEvent.cursor))).scalar_one_or_none()
-    if latest is None:
-        return 0
-    cutoff = int(latest) - keep
-    if cutoff <= 0:
-        return 0
-    res = db.execute(delete(DeskSyncEvent).where(DeskSyncEvent.cursor <= cutoff))
-    deleted = int(getattr(res, "rowcount", 0) or 0)
-    if deleted > 0:
-        _advance_pruned_through_cursor(db, cutoff)
+    deleted = _prune_beyond_committed_count(db, keep)
     if commit:
         db.commit()
     return deleted
@@ -340,12 +510,7 @@ def record_desk_sync_event(
     db.flush()
 
     retention = max(10, int(settings.desk_sync_event_retention))
-    cutoff = int(row.cursor) - retention
-    if cutoff > 0:
-        del_res = db.execute(delete(DeskSyncEvent).where(DeskSyncEvent.cursor <= cutoff))
-        deleted = int(getattr(del_res, "rowcount", 0) or 0)
-        if deleted > 0:
-            _advance_pruned_through_cursor(db, cutoff)
+    _prune_beyond_committed_count(db, retention)
 
     serialized = _serialize_event_row(row)
     if defer_broadcast:
@@ -369,6 +534,10 @@ def fetch_desk_sync_events(
         raise ValueError("after_cursor must be >= 0")
     safe_limit = max(1, min(500, int(limit)))
     state = get_sync_cursor_state(db)
+    clean_conv = (conversation_id or "").strip()
+    clean_acc = (account_id or "").strip()
+    clean_types = [t.strip() for t in (event_types or []) if t and t.strip()]
+    is_filtered = bool(clean_conv or clean_acc or clean_types)
 
     resync_required = False
     resync_reason: str | None = None
@@ -379,7 +548,8 @@ def fetch_desk_sync_events(
         resync_required = True
         resync_reason = "CURSOR_PRUNED_BEHIND_RETENTION"
     elif (
-        state.min_available_cursor is not None
+        state.pruned_through_cursor == 0
+        and state.min_available_cursor is not None
         and after_cursor > 0
         and after_cursor + 1 < state.min_available_cursor
     ):
@@ -395,6 +565,8 @@ def fetch_desk_sync_events(
             "min_available_cursor": state.min_available_cursor,
             "pruned_through_cursor": state.pruned_through_cursor,
             "retention_limit": state.retention_limit,
+            "retention_coverage": state.retention_coverage_dict(),
+            "filtered": is_filtered,
             "has_more": False,
             "resync_required": resync_required,
             "resync_reason": resync_reason,
@@ -402,13 +574,13 @@ def fetch_desk_sync_events(
         }
 
     stmt = select(DeskSyncEvent).where(DeskSyncEvent.cursor > after_cursor)
-    clean_conv = (conversation_id or "").strip()
+    pg_safe = _pg_safe_visibility_clause(db)
+    if pg_safe is not None:
+        stmt = stmt.where(pg_safe)
     if clean_conv:
         stmt = stmt.where(DeskSyncEvent.conversation_id == clean_conv)
-    clean_acc = (account_id or "").strip()
     if clean_acc:
         stmt = stmt.where(DeskSyncEvent.account_id == clean_acc)
-    clean_types = [t.strip() for t in (event_types or []) if t and t.strip()]
     if clean_types:
         stmt = stmt.where(DeskSyncEvent.event_type.in_(clean_types))
 
@@ -427,6 +599,8 @@ def fetch_desk_sync_events(
         "min_available_cursor": state.min_available_cursor,
         "pruned_through_cursor": state.pruned_through_cursor,
         "retention_limit": state.retention_limit,
+        "retention_coverage": state.retention_coverage_dict(),
+        "filtered": is_filtered,
         "has_more": has_more,
         "resync_required": False,
         "resync_reason": None,
@@ -966,13 +1140,12 @@ class DeskSyncDbTailer:
         with self._session_factory() as db:
             if not _has_desk_sync_table(db):
                 return 0
+            stmt = select(DeskSyncEvent).where(DeskSyncEvent.cursor > self._last_cursor)
+            pg_safe = _pg_safe_visibility_clause(db)
+            if pg_safe is not None:
+                stmt = stmt.where(pg_safe)
             rows = (
-                db.execute(
-                    select(DeskSyncEvent)
-                    .where(DeskSyncEvent.cursor > self._last_cursor)
-                    .order_by(DeskSyncEvent.cursor.asc())
-                    .limit(200)
-                )
+                db.execute(stmt.order_by(DeskSyncEvent.cursor.asc()).limit(200))
                 .scalars()
                 .all()
             )

@@ -294,21 +294,62 @@ def stock_action(
 
 @router.post("/api/brain/sales/control")
 def sales_control(
-    request: Request, account_id: str = Form(...), mode: str = Form(...), expected: str = Form(...),
-    csrf_token: str | None = Form(None), _auth: str = Depends(require_admin_read),
+    request: Request,
+    account_id: str = Form(...),
+    mode: str = Form(...),
+    expected: str = Form(...),
+    profile: str | None = Form(None),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
     db: Session = Depends(get_db),
 ):
     from app.autosale.inbox_control import configure
 
     verify_admin_form_csrf(request, csrf_token)
     target = "/brain?tab=sales"
+    actor = f"admin:{_auth}" if _auth else "admin"
     try:
-        changed = configure(db, account_id, mode, expected)
+        changed = configure(db, account_id, mode, expected, profile=profile, actor=actor)
         db.commit()
     except ValueError as exc:
         db.rollback()
         return _redirect_flash(target, str(exc), kind="danger")
-    return _redirect_flash(target, "Đã cập nhật chế độ gửi." if changed else "Chế độ gửi không đổi.")
+    return _redirect_flash(target, "Đã cập nhật chính sách AI." if changed else "Chính sách AI không đổi.")
+
+
+@router.post("/api/brain/sales/connector-control")
+def sales_connector_control(
+    request: Request,
+    connection_id: str = Form(...),
+    mode: str = Form("inherit"),
+    profile: str = Form("inherit"),
+    expected: str = Form("default"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.autosale.inbox_control import configure_connector_policy
+
+    verify_admin_form_csrf(request, csrf_token)
+    target = "/brain?tab=sales"
+    actor = f"admin:{_auth}" if _auth else "admin"
+    try:
+        out = configure_connector_policy(
+            db,
+            connection_id,
+            mode=mode,
+            profile=profile,
+            expected=expected,
+            actor=actor,
+        )
+        db.commit()
+    except (ValueError, LookupError) as exc:
+        db.rollback()
+        return _redirect_flash(target, str(exc), kind="danger")
+    return _redirect_flash(
+        target,
+        "Đã cập nhật chính sách AI cho kết nối kênh." if out["changed"] else "Chính sách kết nối kênh không đổi.",
+    )
 
 
 @router.post("/api/brain/sales/examples")

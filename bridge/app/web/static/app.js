@@ -2241,7 +2241,7 @@
       sent: "Đã gửi",
       blocked: "Bị chặn gửi",
       failed: "Gửi thất bại",
-      uncertain: "Không gửi được",
+      uncertain: "Chưa rõ kết quả (UNCERTAIN)",
       recorded_only: "Đã lưu trên Bridge",
     };
 
@@ -2764,14 +2764,153 @@
     const pkReplyForm = $("#pk-live-reply-form");
     const pkReplyInput = $("#pk-live-reply-input");
     const pkSendBtn = $("#pk-live-send-btn");
+    const pkComposerSourceBadge = $("#pk-composer-source-badge");
+    const renderComposerSourceBadge = (sourceRefs, sendBlockReason) => {
+      if (!pkComposerSourceBadge) return;
+      if (!sourceRefs || typeof sourceRefs !== "object") {
+        pkComposerSourceBadge.hidden = true;
+        pkComposerSourceBadge.textContent = "";
+        return;
+      }
+      const verified = Boolean(sourceRefs.verified);
+      const label = String(sourceRefs.badge_text || "").trim()
+        || [sourceRefs.channel_label, sourceRefs.connection_label || sourceRefs.account_name].filter(Boolean).join(" · ");
+      if (!label) {
+        pkComposerSourceBadge.hidden = true;
+        pkComposerSourceBadge.textContent = "";
+        return;
+      }
+      pkComposerSourceBadge.hidden = false;
+      pkComposerSourceBadge.classList.toggle("is-verified", verified);
+      pkComposerSourceBadge.classList.toggle("is-unverified", !verified);
+      const prefix = verified ? "✓ Gửi bằng: " : "⚠ Nguồn chưa xác minh: ";
+      const suffix = (!verified && sendBlockReason) ? ` — ${sendBlockReason}` : "";
+      pkComposerSourceBadge.textContent = `${prefix}${label}${suffix}`;
+    };
     const pkOutcomeForm = $("#pk-outcome-form");
     const pkOutcomeSelect = $("#pk-outcome-select");
     const pkOrderInput = $("#pk-order-code");
     const pkAssignSaleForm = $("#pk-assign-sale-form");
     const pkAssignSaleSelect = $("#pk-assign-sale-select");
     const pkAssignSaleBtn = $("#pk-assign-sale-btn");
+    const pkAssignHandoffVersion = $("#pk-assign-handoff-version");
     const pkSaleAssignBadge = $("#pk-sale-assign-badge");
     const pkSalePresenceHint = $("#pk-sale-presence-hint");
+    const bulkSelectedConvIds = new Set();
+    const SAVED_VIEWS_META_KEY = "citilap_saved_views_scope_v1";
+    const getSavedViewsScope = () => {
+      const origin = (typeof window !== "undefined" && window.location && window.location.origin)
+        ? window.location.origin
+        : (pkRoot.getAttribute("data-server-origin") || "local");
+      const actor = pkRoot.getAttribute("data-actor-id") || "usr_master_owner";
+      return `${origin}::${actor}`;
+    };
+    const clearLocalSavedViewsCache = () => {
+      try {
+        if (typeof window !== "undefined" && window.localStorage) {
+          for (const k of Object.keys(window.localStorage)) {
+            if (k.startsWith("citilap_saved_views_")) {
+              window.localStorage.removeItem(k);
+            }
+          }
+        }
+      } catch (_) {
+        /* ignore storage errors */
+      }
+      const listEl = $("#pk-saved-views-list");
+      if (listEl) {
+        listEl.replaceChildren();
+        const small = document.createElement("small");
+        small.className = "pk-rail-empty";
+        small.textContent = "Chưa có bộ lọc đã lưu.";
+        listEl.appendChild(small);
+      }
+    };
+
+    const pkHandoverWarning = $("#pk-handover-warning");
+    const pkNoteComposerForm = $("#pk-internal-note-composer-form");
+    const pkNoteComposerInput = $("#pk-internal-note-composer");
+    const pkNoteComposerSubmitBtn = $("#pk-internal-note-submit-btn");
+    const convNoteDrafts = new Map();
+    const submittingNoteConvIds = new Set();
+    let composerMode = "public"; // "public" | "note"
+
+    const getNoteDraftStorageKey = () => `citilap_inbox_note_drafts_v1:${getSavedViewsScope()}`;
+    const loadPersistedNoteDrafts = () => {
+      convNoteDrafts.clear();
+      try {
+        const st = window.sessionStorage;
+        if (!st) return;
+        const raw = st.getItem(getNoteDraftStorageKey());
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && parsed.drafts && typeof parsed.drafts === "object") {
+          for (const [cid, txt] of Object.entries(parsed.drafts)) {
+            if (cid && typeof txt === "string" && txt.trim()) {
+              convNoteDrafts.set(cid, txt.slice(0, 10000));
+            }
+          }
+        }
+      } catch (_) {
+        /* ignore malformed note draft storage */
+      }
+    };
+    const persistNoteDraftsToStorage = () => {
+      try {
+        const st = window.sessionStorage;
+        if (!st) return;
+        const key = getNoteDraftStorageKey();
+        if (convNoteDrafts.size === 0) {
+          st.removeItem(key);
+          return;
+        }
+        const obj = {};
+        for (const [cid, txt] of Array.from(convNoteDrafts.entries()).slice(-25)) {
+          if (cid && typeof txt === "string" && txt.trim()) obj[cid] = txt.slice(0, 10000);
+        }
+        if (Object.keys(obj).length === 0) st.removeItem(key);
+        else st.setItem(key, JSON.stringify({ v: 1, drafts: obj }));
+      } catch (_) {
+        /* ignore storage errors */
+      }
+    };
+    const clearLocalNoteDraftsCache = () => {
+      convNoteDrafts.clear();
+      if (pkNoteComposerInput) pkNoteComposerInput.value = "";
+      try {
+        if (typeof window !== "undefined" && window.sessionStorage) {
+          for (const k of Object.keys(window.sessionStorage)) {
+            if (k.startsWith("citilap_inbox_note_drafts_v1:")) {
+              window.sessionStorage.removeItem(k);
+            }
+          }
+        }
+      } catch (_) {
+        /* ignore */
+      }
+    };
+    const saveCurrentNoteDraft = (convId) => {
+      if (!convId || !pkNoteComposerInput) return;
+      const val = pkNoteComposerInput.value || "";
+      if (val.trim()) convNoteDrafts.set(convId, val);
+      else convNoteDrafts.delete(convId);
+      persistNoteDraftsToStorage();
+    };
+    const restoreNoteDraftForConv = (convId) => {
+      if (!pkNoteComposerInput) return;
+      pkNoteComposerInput.value = (convId && convNoteDrafts.get(convId)) || "";
+    };
+    const syncNoteComposerControls = () => {
+      const hasConv = Boolean(selectedConvId);
+      const isSubmitting = hasConv && submittingNoteConvIds.has(selectedConvId);
+      if (pkNoteComposerInput) pkNoteComposerInput.disabled = !hasConv || isSubmitting;
+      if (pkNoteComposerSubmitBtn) {
+        pkNoteComposerSubmitBtn.disabled = !hasConv || isSubmitting;
+        if (isSubmitting) pkNoteComposerSubmitBtn.setAttribute("aria-busy", "true");
+        else pkNoteComposerSubmitBtn.removeAttribute("aria-busy");
+      }
+    };
+    loadPersistedNoteDrafts();
 
     const syncAssignSaleUiFromRow = (row, convId) => {
       const enabled = Boolean(convId);
@@ -2780,15 +2919,24 @@
       }
       if (pkAssignSaleSelect) pkAssignSaleSelect.disabled = !enabled;
       if (pkAssignSaleBtn) pkAssignSaleBtn.disabled = !enabled;
+      if (pkAssignHandoffVersion) {
+        const hv = row ? (row.getAttribute("data-conv-handoff-version") || "") : "";
+        pkAssignHandoffVersion.value = hv;
+      }
       if (!row) {
         if (pkSaleAssignBadge) pkSaleAssignBadge.textContent = "Chưa gán Sale riêng";
         if (pkSalePresenceHint) pkSalePresenceHint.hidden = true;
+        if (pkHandoverWarning) {
+          pkHandoverWarning.hidden = true;
+          pkHandoverWarning.textContent = "";
+        }
         return;
       }
       const asgnUid = row.getAttribute("data-conv-assigned-uid") || "";
       const asgnName = row.getAttribute("data-conv-assigned-name") || "";
       const isNight = row.getAttribute("data-conv-night-queued") === "1";
       const typingNames = row.getAttribute("data-conv-typing-names") || "";
+      const currentActorId = pkRoot.getAttribute("data-actor-id") || "usr_master_owner";
       if (pkSaleAssignBadge) {
         pkSaleAssignBadge.textContent = asgnName
           ? `Phụ trách: ${asgnName}`
@@ -2805,13 +2953,38 @@
           pkSalePresenceHint.hidden = true;
         }
       }
+      if (pkHandoverWarning) {
+        const warnings = [];
+        if (typingNames) {
+          warnings.push(`⚠ Đồng nghiệp ${typingNames} đang gõ — tránh trả lời trùng.`);
+        }
+        if (asgnUid && asgnUid !== currentActorId && asgnName) {
+          warnings.push(`Đang do ${asgnName} phụ trách — cân nhắc bàn giao trước khi gửi.`);
+        }
+        if (warnings.length > 0) {
+          pkHandoverWarning.textContent = warnings.join(" ");
+          pkHandoverWarning.hidden = false;
+        } else {
+          pkHandoverWarning.hidden = true;
+          pkHandoverWarning.textContent = "";
+        }
+      }
     };
 
     pkAssignSaleForm?.addEventListener("submit", async (e) => {
       e.preventDefault();
       if (!selectedConvId) return;
       const targetConvId = selectedConvId;
+      if (pkAssignHandoffVersion && !pkAssignHandoffVersion.value) {
+        const curRow = pkConvList?.querySelector(`[data-pk-conv-item="${CSS.escape(targetConvId)}"]`);
+        if (curRow) {
+          pkAssignHandoffVersion.value = curRow.getAttribute("data-conv-handoff-version") || "";
+        }
+      }
       const fd = new FormData(pkAssignSaleForm);
+      if (!fd.get("expected_handoff_version")) {
+        fd.delete("expected_handoff_version");
+      }
       try {
         if (pkAssignSaleBtn) pkAssignSaleBtn.disabled = true;
         const res = await fetch(`/api/chat/${encodeURIComponent(targetConvId)}/assign-sale`, {
@@ -2820,6 +2993,12 @@
           headers: { Accept: "application/json" },
         });
         const data = await res.json();
+        if (res.status === 409) {
+          showToast(data?.detail || "Hội thoại vừa được người khác tiếp quản. Đang tải lại trạng thái mới...");
+          pollInboxRealtime({ skipActiveConvReload: true });
+          loadSelectedConversation(targetConvId, true);
+          return;
+        }
         if (!res.ok || !data?.ok) {
           showToast(data?.detail || "Không thể giao lại hội thoại.");
           return;
@@ -2827,6 +3006,9 @@
         const row = pkConvList?.querySelector(`[data-pk-conv-item="${CSS.escape(targetConvId)}"]`);
         if (row && data.assignment) {
           row.setAttribute("data-conv-handoff", data.handoff_state || "");
+          if (typeof data.handoff_version === "number") {
+            row.setAttribute("data-conv-handoff-version", String(data.handoff_version));
+          }
           row.setAttribute("data-conv-assigned-uid", data.assignment.assigned_user_id || "");
           row.setAttribute("data-conv-assigned-name", data.assignment.assigned_display_name || "");
           row.setAttribute("data-conv-night-queued", data.assignment.is_night_shift_queued ? "1" : "0");
@@ -2968,7 +3150,12 @@
     const sendingConvIds = new Set();
     const convDrafts = new Map();
     const isConvReadyForSend = (convId) =>
-      Boolean(convId) && loadedConvId === convId && loadedConvMeta?.ctdozlite_mode !== "disabled";
+      Boolean(convId)
+      && loadedConvId === convId
+      && loadedConvMeta !== null
+      && String(loadedConvMeta.id || "") === convId
+      && loadedConvMeta?.ctdozlite_mode !== "disabled"
+      && (!loadedConvMeta.source_refs || loadedConvMeta.source_refs.verified !== false);
     const lite = pkRoot.getAttribute("data-layout") === "lite";
 
     const findPanel = $("#pk-find-panel");
@@ -3112,7 +3299,8 @@
     if (pkToggleCrmBtn) {
       try {
         const saved = localStorage.getItem("citilap_inbox_crm_collapsed");
-        if (saved === "1" || (lite && saved === null && !compactInbox?.matches)) {
+        const isWideFourPane = typeof window !== "undefined" && window.innerWidth >= 1280;
+        if (saved === "1" || (lite && saved === null && !compactInbox?.matches && !isWideFourPane)) {
           applyCrmCollapsedState(true);
         }
       } catch (_) {}
@@ -3528,6 +3716,7 @@
       if (pkQuickUploadImgBtn) pkQuickUploadImgBtn.disabled = !ready || isTextOnlyCtdo || isUploadingQuickMedia;
       if (pkMarkUnreadBtn) pkMarkUnreadBtn.disabled = !ready;
       if (pkAiDraftRedoBtn) pkAiDraftRedoBtn.disabled = !ready || isSuggesting;
+      syncNoteComposerControls();
       if (pkAiDraftUseBtn) pkAiDraftUseBtn.disabled = !ready;
       if (pkAiDraftSendBtn) pkAiDraftSendBtn.disabled = !ready || isSending;
     };
@@ -3592,7 +3781,7 @@
       sent: "Đã gửi",
       blocked: "Bị chặn gửi",
       failed: "Gửi thất bại",
-      uncertain: "Không gửi được",
+      uncertain: "Chưa rõ kết quả (UNCERTAIN)",
       recorded_only: "Đã lưu trên Bridge",
     };
 
@@ -3933,13 +4122,17 @@
         if (!res.ok) {
           if ([401, 403, 404].includes(res.status)) {
             loadedConvId = "";
+            loadedConvMeta = null;
             loadedMessages = [];
             loadedLatestCursor = "";
             olderLoadGen += 1;
             isLoadingOlder = false;
             historyRead?.abort();
+            renderComposerSourceBadge(null, "");
           }
           if (loadedConvId !== convId) {
+            loadedConvMeta = null;
+            renderComposerSourceBadge(null, "");
             clearAiDraftBanner();
             renderStreamStatusMessage("Không thể tải tin nhắn hội thoại này. Vui lòng thử lại.", {
               isError: true,
@@ -3953,6 +4146,8 @@
         if (myGen !== loadingConvGen || convId !== selectedConvId) return;
         if (!data || data.ok !== true || !data.conversation) {
           if (loadedConvId !== convId) {
+            loadedConvMeta = null;
+            renderComposerSourceBadge(null, "");
             clearAiDraftBanner();
             renderStreamStatusMessage("Dữ liệu hội thoại không hợp lệ. Vui lòng thử tải lại.", {
               isError: true,
@@ -3976,7 +4171,12 @@
         if (data.latest_cursor) loadedLatestCursor = String(data.latest_cursor);
         if (pkNameEl) pkNameEl.textContent = c.customer_name || convId;
         syncHandoffButtonsUi(c.handoff_state || "", c.handoff_version);
-        if (unresolvedSend) unresolvedSend.hidden = true;
+        if (c.handoff_version != null) {
+          if (pkAssignHandoffVersion) pkAssignHandoffVersion.value = String(c.handoff_version);
+          const curRowForVer = findConvRow(convId);
+          if (curRowForVer) curRowForVer.setAttribute("data-conv-handoff-version", String(c.handoff_version));
+        }
+        if (unresolvedSend) unresolvedSend.hidden = !c.has_unresolved_send;
         syncWhoStatusUi(c);
         syncYieldSelectUi(c.yield_minutes);
         syncCommentModeBarUi(Boolean(c.is_fanpage_comment));
@@ -3989,6 +4189,7 @@
           pkOrderInput.disabled = false;
         }
         renderMessagesIntoStream(loadedMessages, forceScroll, c);
+        renderComposerSourceBadge(c.source_refs || null, c.send_block_reason || "");
         renderAiActivityBar(c.ai_activity || null);
         renderAiDraftBanner(convId, c.ai_draft_text || "");
         syncComposerControls();
@@ -4014,6 +4215,8 @@
       } catch (_) {
         if (myGen !== loadingConvGen || convId !== selectedConvId) return;
         if (loadedConvId !== convId) {
+          loadedConvMeta = null;
+          renderComposerSourceBadge(null, "");
           clearAiDraftBanner();
           renderStreamStatusMessage("Lỗi kết nối khi tải hội thoại này. Vui lòng thử lại.", {
             isError: true,
@@ -4474,10 +4677,13 @@
       const isSwitching = prevConvId !== convId;
       if (isSwitching && prevConvId) {
         saveCurrentDraft(prevConvId);
+        saveCurrentNoteDraft(prevConvId);
       }
       if (isSwitching) {
+        crmExtrasGen += 1;
         toggleFind(false);
         renderSalesCoach(null);
+        if (pk360Box) pk360Box.replaceChildren();
         if (facts) {
           facts.hidden = true;
           $("#pk-fact-values").replaceChildren();
@@ -4504,12 +4710,14 @@
         displayedHandoffVersion = null;
         if (unresolvedSend) unresolvedSend.hidden = true;
         slashQueryGen += 1;
+        renderComposerSourceBadge(null, "");
         clearAiDraftBanner();
         syncWhoStatusUi(null);
         renderStreamStatusMessage("Đang tải tin nhắn...");
         resetCrmPanelsForSwitch();
         if (isSwitching) {
           restoreDraftForConv(convId);
+          restoreNoteDraftForConv(convId);
         }
       }
       pkRoot.setAttribute("data-selected-conv", convId);
@@ -4656,26 +4864,129 @@
         : `Đang có ${list.length} tab Sale khác cùng mở hội thoại này`;
     };
 
-    const renderCustomer360 = (c360) => {
+    const renderCustomer360 = (c360, convId = selectedConvId) => {
       if (!pk360Box) return;
       pk360Box.replaceChildren();
+      const targetConvId = String(convId || selectedConvId || "").trim();
       const phones = (c360 && Array.isArray(c360.phones)) ? c360.phones : [];
+      const currentNeeds = (c360 && Array.isArray(c360.current_needs)) ? c360.current_needs : [];
+      const budget = (c360 && c360.budget && typeof c360.budget === "object") ? c360.budget : null;
+      const owner = (c360 && c360.owner && typeof c360.owner === "object") ? c360.owner : null;
+      const linkedOwners = (c360 && Array.isArray(c360.linked_owners)) ? c360.linked_owners : [];
+      const linkedProfiles = (c360 && Array.isArray(c360.linked_profiles)) ? c360.linked_profiles : [];
       const linkedConvs = (c360 && Array.isArray(c360.linked_conversations)) ? c360.linked_conversations : [];
+      const visibleHistory = (c360 && Array.isArray(c360.visible_history)) ? c360.visible_history : [];
+      const linkedOrders = (c360 && Array.isArray(c360.linked_orders)) ? c360.linked_orders : [];
       const linkedPosts = (c360 && Array.isArray(c360.linked_group_posts)) ? c360.linked_group_posts : [];
       const deals = (c360 && Array.isArray(c360.deals)) ? c360.deals : [];
+      const links = (c360 && Array.isArray(c360.links)) ? c360.links : [];
 
-      if (!phones.length && !deals.length) {
-        const sm = document.createElement("small");
-        sm.style.color = "var(--muted)";
-        sm.textContent = "Chưa phát hiện SĐT 10 số trong hội thoại này.";
-        pk360Box.appendChild(sm);
-        return;
+      const statusBanner = document.createElement("div");
+      statusBanner.className = "inline-row";
+      statusBanner.style.justifyContent = "space-between";
+      statusBanner.style.flexWrap = "wrap";
+      statusBanner.style.gap = "6px";
+      const summaryBadge = document.createElement("span");
+      summaryBadge.className = `badge ${linkedConvs.length ? "badge-ok" : ""}`;
+      summaryBadge.textContent = linkedConvs.length
+        ? `360 đã xác minh · ${linkedConvs.length} kênh liên kết`
+        : "Hồ sơ độc lập (chưa gộp kênh)";
+      statusBanner.appendChild(summaryBadge);
+
+      if (targetConvId) {
+        const refreshCoachFor360 = (c360Obj, genToken) => {
+          if (!$("#pk-sales-coach")) return;
+          const peers = (c360Obj && Array.isArray(c360Obj.linked_conversations)) ? c360Obj.linked_conversations : [];
+          renderSalesCoach(null);
+          fetch("/api/brain/sales/card/" + encodeURIComponent(targetConvId), { cache: "no-store" })
+            .then((r) => (r.ok ? r.json() : null))
+            .catch(() => null)
+            .then((result) => {
+              if (genToken === crmExtrasGen && targetConvId === selectedConvId) {
+                renderSalesCoach(result?.card, targetConvId, peers);
+              }
+            });
+        };
+
+        const scanBtn = document.createElement("button");
+        scanBtn.type = "button";
+        scanBtn.id = "pk-360-scan-btn";
+        scanBtn.className = "btn btn-sm";
+        scanBtn.textContent = "Quét bằng chứng";
+        scanBtn.title = "Tìm gợi ý liên kết theo SĐT hoặc mã đơn (không tự gộp)";
+        scanBtn.addEventListener("click", async () => {
+          scanBtn.disabled = true;
+          crmExtrasGen += 1;
+          const myMutGen = crmExtrasGen;
+          try {
+            const fd = new FormData();
+            fd.set("csrf_token", pkCsrf);
+            const res = await fetch(`/api/chat/${encodeURIComponent(targetConvId)}/identity-links/propose`, {
+              method: "POST",
+              body: fd,
+              headers: { Accept: "application/json" },
+            });
+            const payload = await res.json().catch(() => null);
+            if (myMutGen !== crmExtrasGen || targetConvId !== selectedConvId) return;
+            if (res.status === 401 || res.status === 403) {
+              if (pk360Box) pk360Box.replaceChildren();
+              renderSalesCoach(null);
+              showToast(payload?.detail || "Phiên đăng nhập hoặc quyền truy cập đã thay đổi.");
+              return;
+            }
+            if (!res.ok) {
+              showToast(payload?.detail || "Không thể quét bằng chứng liên kết.");
+              return;
+            }
+            if (payload && payload.customer_360) {
+              renderCustomer360(payload.customer_360, targetConvId);
+              refreshCoachFor360(payload.customer_360, myMutGen);
+            }
+          } catch (_) {
+            if (myMutGen === crmExtrasGen && targetConvId === selectedConvId) {
+              showToast("Lỗi kết nối khi quét bằng chứng liên kết.");
+            }
+          } finally {
+            scanBtn.disabled = false;
+          }
+        });
+        statusBanner.appendChild(scanBtn);
       }
+      pk360Box.appendChild(statusBanner);
+
+      // Summary metadata (needs, budget, owner) — empty values stay unavailable
+      const metaBox = document.createElement("div");
+      metaBox.className = "pk-360-item";
+      metaBox.style.display = "flex";
+      metaBox.style.flexDirection = "column";
+      metaBox.style.gap = "4px";
+
+      const addMetaLine = (label, valueText) => {
+        const row = document.createElement("div");
+        row.style.fontSize = "12px";
+        const k = document.createElement("strong");
+        k.textContent = `${label}: `;
+        const v = document.createElement("span");
+        v.textContent = valueText || "Chưa có";
+        if (!valueText) v.style.color = "var(--muted)";
+        row.appendChild(k);
+        row.appendChild(v);
+        metaBox.appendChild(row);
+      };
+
+      addMetaLine("Nhu cầu", currentNeeds.length ? currentNeeds.join(", ") : "");
+      addMetaLine("Ngân sách", budget && budget.display ? String(budget.display) : "");
+      const ownerLabel = owner && owner.assigned_display_name
+        ? owner.assigned_display_name
+        : (linkedOwners.length ? `${linkedOwners[0].assigned_display_name} (${linkedOwners[0].channel_short})` : "");
+      addMetaLine("Phụ trách", ownerLabel);
+      pk360Box.appendChild(metaBox);
 
       if (phones.length) {
         const phRow = document.createElement("div");
         phRow.className = "inline-row";
         phRow.style.gap = "4px";
+        phRow.style.flexWrap = "wrap";
         for (const ph of phones) {
           const b = document.createElement("span");
           b.className = "badge badge-ok";
@@ -4685,34 +4996,349 @@
         pk360Box.appendChild(phRow);
       }
 
-      for (const d of deals) {
-        const dBox = document.createElement("div");
-        dBox.className = "pk-360-item";
-        const stStrong = document.createElement("strong");
-        stStrong.textContent = `Kanban: ${d.stage_key}${d.sku ? " · " + d.sku : ""}`;
-        dBox.appendChild(stStrong);
-        pk360Box.appendChild(dBox);
+      // Verified linked profiles / conversations (strictly VERIFIED + authorized)
+      if (linkedConvs.length) {
+        const sec = document.createElement("div");
+        sec.className = "pk-360-item";
+        sec.style.display = "flex";
+        sec.style.flexDirection = "column";
+        sec.style.gap = "6px";
+        const hdr = document.createElement("strong");
+        hdr.textContent = `Hồ sơ liên kết đã xác minh (${linkedConvs.length})`;
+        sec.appendChild(hdr);
+        for (const lc of linkedConvs) {
+          const profObj = linkedProfiles.find((p) => p.conversation_id === lc.conversation_id);
+          const itemWrap = document.createElement("div");
+          itemWrap.style.display = "flex";
+          itemWrap.style.flexDirection = "column";
+          itemWrap.style.gap = "3px";
+          const jumpBtn = document.createElement("button");
+          jumpBtn.type = "button";
+          jumpBtn.className = "btn btn-sm";
+          jumpBtn.style.textAlign = "start";
+          jumpBtn.textContent = `${lc.source_badge || lc.channel_short || lc.channel_type}: ${lc.customer_name}`;
+          jumpBtn.addEventListener("click", () => {
+            const row = pkConvList ? pkConvList.querySelector(`[data-pk-conv-item="${CSS.escape(lc.conversation_id)}"]`) : null;
+            if (row) {
+              activateConvItem(lc.conversation_id);
+              loadCrmExtrasForConv(lc.conversation_id);
+            } else {
+              window.location.href = `/inbox?conv_id=${encodeURIComponent(lc.conversation_id)}`;
+            }
+          });
+          itemWrap.appendChild(jumpBtn);
+          if (profObj && profObj.profile_text) {
+            const pTxt = document.createElement("small");
+            pTxt.style.color = "var(--muted)";
+            pTxt.textContent = String(profObj.profile_text).slice(0, 140);
+            itemWrap.appendChild(pTxt);
+          }
+          sec.appendChild(itemWrap);
+        }
+        pk360Box.appendChild(sec);
       }
 
-      for (const lc of linkedConvs) {
-        const lBox = document.createElement("div");
-        lBox.className = "pk-360-item";
-        const jumpBtn = document.createElement("button");
-        jumpBtn.type = "button";
-        jumpBtn.className = "btn btn-sm";
-        jumpBtn.style.textAlign = "start";
-        jumpBtn.textContent = `Trùng SĐT trên ${lc.channel_type}: ${lc.customer_name}`;
-        jumpBtn.addEventListener("click", () => {
-          const row = pkConvList ? pkConvList.querySelector(`[data-pk-conv-item="${CSS.escape(lc.conversation_id)}"]`) : null;
-          if (row) {
-            activateConvItem(lc.conversation_id);
-            loadCrmExtrasForConv(lc.conversation_id);
-          } else {
-            window.location.href = `/inbox?q=${encodeURIComponent(lc.phone || lc.customer_name)}`;
+      // Existing linked orders & deals (authorized verified component only)
+      if (linkedOrders.length || deals.length) {
+        const ordBox = document.createElement("div");
+        ordBox.className = "pk-360-item";
+        ordBox.style.display = "flex";
+        ordBox.style.flexDirection = "column";
+        ordBox.style.gap = "4px";
+        const hdr = document.createElement("strong");
+        hdr.textContent = `Đơn hàng & Cơ hội (${linkedOrders.length || deals.length})`;
+        ordBox.appendChild(hdr);
+        const rowsToShow = linkedOrders.length ? linkedOrders : deals.map((d) => ({
+          kind: "DEAL",
+          channel_short: d.channel_short || "",
+          order_code: "",
+          sku: d.sku || "",
+          stage_key: d.stage_key || "",
+        }));
+        for (const ord of rowsToShow.slice(0, 8)) {
+          const line = document.createElement("small");
+          const parts = [
+            ord.channel_short ? `[${ord.channel_short}]` : "",
+            ord.order_code ? `Đơn ${ord.order_code}` : "",
+            ord.stage_key ? ord.stage_key : "",
+            ord.sku ? ord.sku : "",
+          ].filter(Boolean);
+          line.textContent = parts.join(" · ");
+          ordBox.appendChild(line);
+        }
+        pk360Box.appendChild(ordBox);
+      }
+
+      // Visible history across authorized verified channels (preserving source)
+      if (visibleHistory.length && linkedConvs.length) {
+        const histBox = document.createElement("div");
+        histBox.className = "pk-360-item";
+        histBox.style.display = "flex";
+        histBox.style.flexDirection = "column";
+        histBox.style.gap = "4px";
+        const hdr = document.createElement("strong");
+        hdr.textContent = "Lịch sử gần đây (giữ nguyên nguồn)";
+        histBox.appendChild(hdr);
+        for (const h of visibleHistory.slice(0, 5)) {
+          const row = document.createElement("small");
+          row.style.color = "var(--muted)";
+          row.textContent = `[${h.channel_short} · ${h.account_name}] ${h.content_text}`;
+          histBox.appendChild(row);
+        }
+        pk360Box.appendChild(histBox);
+      }
+
+      // Explicit Identity Link review controls (PROPOSED / VERIFIED / REJECTED)
+      if (links.length) {
+        const reviewBox = document.createElement("div");
+        reviewBox.className = "pk-360-item";
+        reviewBox.style.display = "flex";
+        reviewBox.style.flexDirection = "column";
+        reviewBox.style.gap = "6px";
+        const hdr = document.createElement("strong");
+        hdr.textContent = `Duyệt liên kết định danh (${links.length})`;
+        reviewBox.appendChild(hdr);
+
+        const mutateLinkStatus = async (lnk, nextStatus) => {
+          crmExtrasGen += 1;
+          const myMutGen = crmExtrasGen;
+          const fd = new FormData();
+          fd.set("csrf_token", pkCsrf);
+          fd.set("status", nextStatus);
+          fd.set("expected_status", lnk.status || "");
+          fd.set("expected_updated_at", lnk.updated_at || "");
+          fd.set("conversation_id", targetConvId);
+          try {
+            const res = await fetch(`/api/chat/identity-links/${encodeURIComponent(lnk.id)}/status`, {
+              method: "POST",
+              body: fd,
+              headers: { Accept: "application/json" },
+            });
+            const payload = await res.json().catch(() => null);
+            if (myMutGen !== crmExtrasGen || targetConvId !== selectedConvId) return;
+            if (res.status === 401 || res.status === 403) {
+              if (pk360Box) pk360Box.replaceChildren();
+              renderSalesCoach(null);
+              showToast(payload?.detail || "Phiên đăng nhập hoặc quyền truy cập đã thay đổi.");
+              return;
+            }
+            if (res.status === 409) {
+              showToast("Liên kết đã thay đổi từ phiên khác — đang tải lại trạng thái mới nhất.");
+              await loadCrmExtrasForConv(targetConvId);
+              return;
+            }
+            if (!res.ok) {
+              showToast(payload?.detail || "Không thể cập nhật trạng thái liên kết.");
+              return;
+            }
+            if (payload && payload.customer_360) {
+              renderCustomer360(payload.customer_360, targetConvId);
+              if ($("#pk-sales-coach")) {
+                const peers = Array.isArray(payload.customer_360.linked_conversations)
+                  ? payload.customer_360.linked_conversations
+                  : [];
+                renderSalesCoach(null);
+                fetch("/api/brain/sales/card/" + encodeURIComponent(targetConvId), { cache: "no-store" })
+                  .then((r) => (r.ok ? r.json() : null))
+                  .catch(() => null)
+                  .then((result) => {
+                    if (myMutGen === crmExtrasGen && targetConvId === selectedConvId) {
+                      renderSalesCoach(result?.card, targetConvId, peers);
+                    }
+                  });
+              }
+            }
+          } catch (_) {
+            if (myMutGen === crmExtrasGen && targetConvId === selectedConvId) {
+              showToast("Lỗi kết nối khi cập nhật trạng thái liên kết.");
+            }
+          }
+        };
+
+        for (const lnk of links) {
+          const row = document.createElement("div");
+          row.className = "pk-360-link-row";
+          row.dataset.linkId = lnk.id;
+          row.dataset.linkStatus = lnk.status;
+          row.style.display = "flex";
+          row.style.flexDirection = "column";
+          row.style.gap = "4px";
+          row.style.padding = "6px";
+          row.style.border = "1px solid var(--border)";
+          row.style.borderRadius = "6px";
+
+          const top = document.createElement("div");
+          top.className = "inline-row";
+          top.style.justifyContent = "space-between";
+          top.style.gap = "4px";
+          top.style.flexWrap = "wrap";
+          const title = document.createElement("span");
+          title.style.fontSize = "12px";
+          title.textContent = `${lnk.peer_channel_short || lnk.peer_channel_type} · ${lnk.peer_customer_name || lnk.peer_conversation_id}`;
+          const stBadge = document.createElement("span");
+          const stMap = {
+            VERIFIED: ["Đã xác minh", "badge-ok"],
+            PROPOSED: ["Đề xuất", "badge-warn"],
+            REJECTED: ["Đã gỡ / Từ chối", "badge-danger"],
+          };
+          const [stLabel, stCls] = stMap[lnk.status] || [lnk.status, ""];
+          stBadge.className = `badge ${stCls}`;
+          stBadge.textContent = stLabel;
+          top.appendChild(title);
+          top.appendChild(stBadge);
+          row.appendChild(top);
+
+          const actions = document.createElement("div");
+          actions.className = "inline-row";
+          actions.style.gap = "4px";
+          actions.style.flexWrap = "wrap";
+          if (lnk.status === "PROPOSED") {
+            const btnOk = document.createElement("button");
+            btnOk.type = "button";
+            btnOk.className = "btn btn-sm btn-primary";
+            btnOk.textContent = "Xác nhận liên kết";
+            btnOk.addEventListener("click", () => mutateLinkStatus(lnk, "VERIFIED"));
+            const btnRej = document.createElement("button");
+            btnRej.type = "button";
+            btnRej.className = "btn btn-sm";
+            btnRej.textContent = "Từ chối";
+            btnRej.addEventListener("click", () => mutateLinkStatus(lnk, "REJECTED"));
+            actions.appendChild(btnOk);
+            actions.appendChild(btnRej);
+          } else if (lnk.status === "VERIFIED") {
+            const btnUnlink = document.createElement("button");
+            btnUnlink.type = "button";
+            btnUnlink.className = "btn btn-sm";
+            btnUnlink.textContent = "Gỡ liên kết";
+            btnUnlink.addEventListener("click", () => mutateLinkStatus(lnk, "REJECTED"));
+            actions.appendChild(btnUnlink);
+          } else if (lnk.status === "REJECTED") {
+            const btnRelink = document.createElement("button");
+            btnRelink.type = "button";
+            btnRelink.className = "btn btn-sm";
+            btnRelink.textContent = "Liên kết lại";
+            btnRelink.addEventListener("click", () => mutateLinkStatus(lnk, "VERIFIED"));
+            actions.appendChild(btnRelink);
+          }
+          row.appendChild(actions);
+          reviewBox.appendChild(row);
+        }
+        pk360Box.appendChild(reviewBox);
+      }
+
+      // Manual link form (collapsible, CSRF-protected)
+      if (targetConvId) {
+        const manDet = document.createElement("details");
+        manDet.className = "pk-360-item";
+        const manSum = document.createElement("summary");
+        manSum.textContent = "Liên kết thủ công hội thoại khác";
+        manSum.style.cursor = "pointer";
+        manSum.style.fontSize = "12px";
+        manDet.appendChild(manSum);
+
+        const manForm = document.createElement("form");
+        manForm.id = "pk-360-manual-link-form";
+        manForm.style.display = "flex";
+        manForm.style.flexDirection = "column";
+        manForm.style.gap = "6px";
+        manForm.style.marginBlockStart = "6px";
+
+        const tgtInput = document.createElement("input");
+        tgtInput.type = "text";
+        tgtInput.name = "target_conversation_id";
+        tgtInput.placeholder = "Mã hội thoại đích (VD: conv_...)";
+        tgtInput.setAttribute("aria-label", "Mã hội thoại đích để liên kết");
+        tgtInput.required = true;
+        tgtInput.style.fontSize = "12px";
+        tgtInput.style.padding = "5px 8px";
+
+        const noteInput = document.createElement("input");
+        noteInput.type = "text";
+        noteInput.name = "evidence_note";
+        noteInput.placeholder = "Bằng chứng xác minh (VD: Khách xác nhận đúng mã đơn)";
+        noteInput.setAttribute("aria-label", "Ghi chú bằng chứng xác minh");
+        noteInput.required = true;
+        noteInput.style.fontSize = "12px";
+        noteInput.style.padding = "5px 8px";
+
+        const verLbl = document.createElement("label");
+        verLbl.style.display = "flex";
+        verLbl.style.alignItems = "center";
+        verLbl.style.gap = "6px";
+        verLbl.style.fontSize = "12px";
+        const verChk = document.createElement("input");
+        verChk.type = "checkbox";
+        verChk.name = "verified";
+        verLbl.appendChild(verChk);
+        verLbl.appendChild(document.createTextNode("Xác nhận ngay (VERIFIED)"));
+
+        const subBtn = document.createElement("button");
+        subBtn.type = "submit";
+        subBtn.className = "btn btn-sm";
+        subBtn.textContent = "Tạo liên kết";
+
+        manForm.appendChild(tgtInput);
+        manForm.appendChild(noteInput);
+        manForm.appendChild(verLbl);
+        manForm.appendChild(subBtn);
+        manForm.addEventListener("submit", async (ev) => {
+          ev.preventDefault();
+          subBtn.disabled = true;
+          crmExtrasGen += 1;
+          const myMutGen = crmExtrasGen;
+          try {
+            const fd = new FormData();
+            fd.set("csrf_token", pkCsrf);
+            fd.set("target_conversation_id", tgtInput.value.trim());
+            fd.set("evidence_note", noteInput.value.trim());
+            fd.set("verified", verChk.checked ? "true" : "false");
+            const res = await fetch(`/api/chat/${encodeURIComponent(targetConvId)}/identity-links/propose`, {
+              method: "POST",
+              body: fd,
+              headers: { Accept: "application/json" },
+            });
+            const payload = await res.json().catch(() => null);
+            if (myMutGen !== crmExtrasGen || targetConvId !== selectedConvId) return;
+            if (res.status === 401 || res.status === 403) {
+              if (pk360Box) pk360Box.replaceChildren();
+              renderSalesCoach(null);
+              showToast(payload?.detail || "Phiên đăng nhập hoặc quyền truy cập đã thay đổi.");
+              return;
+            }
+            if (!res.ok) {
+              showToast(payload?.detail || "Không thể tạo liên kết thủ công.");
+              return;
+            }
+            tgtInput.value = "";
+            noteInput.value = "";
+            verChk.checked = false;
+            if (payload && payload.customer_360) {
+              renderCustomer360(payload.customer_360, targetConvId);
+              if ($("#pk-sales-coach")) {
+                const peers = Array.isArray(payload.customer_360.linked_conversations)
+                  ? payload.customer_360.linked_conversations
+                  : [];
+                renderSalesCoach(null);
+                fetch("/api/brain/sales/card/" + encodeURIComponent(targetConvId), { cache: "no-store" })
+                  .then((r) => (r.ok ? r.json() : null))
+                  .catch(() => null)
+                  .then((result) => {
+                    if (myMutGen === crmExtrasGen && targetConvId === selectedConvId) {
+                      renderSalesCoach(result?.card, targetConvId, peers);
+                    }
+                  });
+              }
+            }
+          } catch (_) {
+            if (myMutGen === crmExtrasGen && targetConvId === selectedConvId) {
+              showToast("Lỗi kết nối khi tạo liên kết thủ công.");
+            }
+          } finally {
+            subBtn.disabled = false;
           }
         });
-        lBox.appendChild(jumpBtn);
-        pk360Box.appendChild(lBox);
+        manDet.appendChild(manForm);
+        pk360Box.appendChild(manDet);
       }
 
       for (const lp of linkedPosts) {
@@ -4983,16 +5609,538 @@
       if (card.follow) action(actions, "Nháp chăm sóc", "Viết tin chăm sóc ngắn theo cuộc trò chuyện. Gợi ý nếu phù hợp: " + card.follow);
     }
 
+    const pkSalesCatalogForm = $("#pk-sales-catalog-form");
+    const pkSalesCatalogQ = $("#pk-sales-catalog-q");
+    const pkSalesCatalogResults = $("#pk-sales-catalog-results");
+    const pkOrderDraftForm = $("#pk-order-draft-form");
+    const pkOrderDraftsList = $("#pk-order-drafts-list");
+    const pkSalesStatusBanner = $("#pk-sales-status-banner");
+    const pkDraftSku = $("#pk-draft-sku");
+    const pkDraftExpectedPrice = $("#pk-draft-expected-price");
+    const pkDraftExpectedVersion = $("#pk-draft-expected-version");
+    const pkDraftPayment = $("#pk-draft-payment");
+    const pkDraftInstallmentFields = $("#pk-draft-installment-fields");
+    const pkVerifiedWarrantyList = $("#pk-verified-warranty-list");
+    const pkAppointmentForm = $("#pk-appointment-form");
+    const pkAppointmentsList = $("#pk-appointments-list");
+    let salesContextGen = 0;
+    let activeSalesAccountId = "";
+    let lastRenderedSalesConvId = "";
+    const draftConfirmKeys = new Map();
+
+    const getSalesCsrf = () => {
+      const el =
+        (pkOrderDraftForm && pkOrderDraftForm.querySelector('input[name="csrf_token"]')) ||
+        (pkAppointmentForm && pkAppointmentForm.querySelector('input[name="csrf_token"]')) ||
+        document.querySelector('input[name="csrf_token"]');
+      return el ? String(el.value || "") : "";
+    };
+
+    const getSelectedConvAccountId = (convId) => {
+      if (activeSalesAccountId) return activeSalesAccountId;
+      const row = document.querySelector(`.pk-conv-item[data-pk-conv-item="${CSS.escape(convId)}"]`);
+      return row ? String(row.getAttribute("data-conv-account-id") || "") : "";
+    };
+
+    const extractSalesErrMsg = (payload, fallback) => {
+      if (!payload) return fallback;
+      if (typeof payload.detail === "string") return payload.detail;
+      if (payload.detail && typeof payload.detail.message === "string") return payload.detail.message;
+      if (typeof payload.message === "string") return payload.message;
+      return fallback;
+    };
+
+    const syncDraftSkuExpectedMeta = () => {
+      if (!pkDraftSku) return;
+      const opt = pkDraftSku.options[pkDraftSku.selectedIndex];
+      if (pkDraftExpectedPrice) pkDraftExpectedPrice.value = opt ? (opt.getAttribute("data-price") || "") : "";
+      if (pkDraftExpectedVersion) pkDraftExpectedVersion.value = opt ? (opt.getAttribute("data-version") || "") : "";
+    };
+    if (pkDraftSku) {
+      syncDraftSkuExpectedMeta();
+      pkDraftSku.addEventListener("change", syncDraftSkuExpectedMeta);
+    }
+    if (pkDraftPayment && pkDraftInstallmentFields) {
+      const syncIns = () => {
+        pkDraftInstallmentFields.hidden = pkDraftPayment.value !== "INSTALLMENT";
+      };
+      syncIns();
+      pkDraftPayment.addEventListener("change", syncIns);
+    }
+
+    const renderSalesContext = (ctx, convId) => {
+      if (!ctx || convId !== selectedConvId) return;
+      lastRenderedSalesConvId = convId;
+      activeSalesAccountId = String(ctx.account_id || "");
+
+      const enableSalesControls = (enabled) => {
+        for (const form of [pkOrderDraftForm, pkAppointmentForm]) {
+          if (!form) continue;
+          for (const ctl of form.querySelectorAll("input, select, button")) {
+            ctl.disabled = !enabled;
+          }
+        }
+      };
+      enableSalesControls(Boolean(convId));
+
+      if (pkSalesStatusBanner) {
+        pkSalesStatusBanner.replaceChildren();
+        const sm = document.createElement("small");
+        if (ctx.stop_all) {
+          sm.textContent = "STOP_ALL đang bật — tạm khóa xác nhận đơn nháp. Chỉ xem nội bộ.";
+          sm.style.color = "var(--danger-text, #f87171)";
+        } else if (ctx.catalog_stale) {
+          sm.textContent = "Kho máy đang cũ (CATALOG_STALE) — cần làm mới kho trước khi chốt đơn nháp.";
+          sm.style.color = "var(--warn-text, #fbbf24)";
+        } else {
+          sm.textContent = "Đơn nháp cục bộ (chưa đồng bộ hệ thống ngoài · không tự đặt hàng hay gửi tin cho khách).";
+        }
+        pkSalesStatusBanner.appendChild(sm);
+      }
+
+      if (pkOrderDraftsList) {
+        pkOrderDraftsList.replaceChildren();
+        const drafts = Array.isArray(ctx.order_drafts) ? ctx.order_drafts : [];
+        if (!drafts.length) {
+          const empty = document.createElement("small");
+          empty.style.color = "var(--muted)";
+          empty.textContent = "Chưa có đơn nháp cục bộ cho hội thoại này.";
+          pkOrderDraftsList.appendChild(empty);
+        } else {
+          for (const d of drafts) {
+            const card = document.createElement("article");
+            card.className = "pk-sales-item";
+            card.setAttribute("data-sales-draft-id", d.id);
+            card.setAttribute("data-sales-draft-status", d.status);
+
+            const head = document.createElement("div");
+            head.className = "pk-sales-item-head";
+            const title = document.createElement("strong");
+            title.textContent = `${d.sku} · ${d.model_name || d.sku}`;
+            const badge = document.createElement("span");
+            badge.className = `badge ${d.status === "CONFIRMED_LOCAL" ? "badge-ok" : d.status === "CANCELLED" ? "badge-neutral" : "badge-warn"}`;
+            badge.textContent = d.status_label || d.status;
+            head.append(title, badge);
+            card.appendChild(head);
+
+            const line1 = document.createElement("div");
+            line1.textContent = `SL: ${d.quantity} · Giá kho: ${d.quoted_price_display || d.quoted_price_vnd} · Tổng: ${d.total_display || d.total_vnd} · Cọc: ${Number(d.deposit_vnd || 0).toLocaleString("vi-VN")}đ`;
+            card.appendChild(line1);
+
+            const line2 = document.createElement("div");
+            line2.className = "pk-sales-meta";
+            line2.textContent = `Thanh toán: ${d.payment_method} · Nhận: ${d.delivery_mode} · Nguồn: ${d.account_id} · Trạng thái đồng bộ: Chưa kết nối ngoài (${d.remote_sync_status})`;
+            card.appendChild(line2);
+
+            if (d.installment_plan) {
+              const insLine = document.createElement("div");
+              insLine.className = "pk-sales-meta";
+              insLine.textContent = `Trả góp ${d.installment_plan.months} tháng (trả trước ${d.installment_plan.down_payment_pct}%): ~${Number(d.installment_plan.monthly_vnd).toLocaleString("vi-VN")}đ/tháng`;
+              card.appendChild(insLine);
+            }
+
+            if (d.requires_reconfirmation && d.status === "DRAFT") {
+              const warn = document.createElement("div");
+              warn.className = "pk-sales-warn";
+              warn.setAttribute("role", "alert");
+              warn.textContent =
+                d.live_quote_status === "QUOTE_CHANGED" && d.live_price_vnd
+                  ? `Giá kho đã thay đổi (${d.quoted_price_display} → ${Number(d.live_price_vnd).toLocaleString("vi-VN")}đ). Cần cập nhật giá mới trước khi xác nhận.`
+                  : `Trạng thái kho đã đổi (${d.live_quote_status}). Cần kiểm tra lại trước khi xác nhận.`;
+              card.appendChild(warn);
+
+              if (d.live_quote_status === "QUOTE_CHANGED") {
+                const refreshBtn = document.createElement("button");
+                refreshBtn.type = "button";
+                refreshBtn.className = "btn btn-sm";
+                refreshBtn.textContent = "Cập nhật giá mới từ kho";
+                refreshBtn.addEventListener("click", async () => {
+                  const fd = new FormData();
+                  fd.append("csrf_token", getSalesCsrf());
+                  fd.append("expected_version", String(d.version));
+                  fd.append("accept_updated_quote", "true");
+                  fd.append("expected_account_id", d.account_id || "");
+                  const r = await fetch(`/api/chat/${encodeURIComponent(convId)}/order-drafts/${encodeURIComponent(d.id)}/edit`, {
+                    method: "POST",
+                    body: fd,
+                    headers: { Accept: "application/json" },
+                  });
+                  const body = await r.json().catch(() => ({}));
+                  if (r.ok) {
+                    showToast("Đã cập nhật đơn nháp theo giá kho mới.");
+                    await loadSalesContextForConv(convId);
+                  } else {
+                    showToast(extractSalesErrMsg(body, "Không cập nhật được giá mới."));
+                  }
+                });
+                card.appendChild(refreshBtn);
+              }
+            }
+
+            if (d.status === "DRAFT" && d.conversation_id === convId) {
+              const confirmWrap = document.createElement("div");
+              confirmWrap.className = "pk-sales-item-actions";
+              const chkLabel = document.createElement("label");
+              chkLabel.className = "pk-sales-confirm-label";
+              const chk = document.createElement("input");
+              chk.type = "checkbox";
+              chk.setAttribute("data-confirm-draft-chk", d.id);
+              const chkText = document.createElement("span");
+              chkText.textContent = "Xác nhận lưu đơn nháp cục bộ";
+              chkLabel.append(chk, chkText);
+
+              const confirmBtn = document.createElement("button");
+              confirmBtn.type = "button";
+              confirmBtn.className = "btn btn-ok btn-sm";
+              confirmBtn.setAttribute("data-confirm-draft-btn", d.id);
+              confirmBtn.textContent = "Xác nhận cục bộ";
+              confirmBtn.addEventListener("click", async () => {
+                if (!chk.checked) {
+                  showToast("Vui lòng tích ô xác nhận trước khi chốt đơn nháp cục bộ.");
+                  return;
+                }
+                const keyBucket = `${d.id}:v${d.version}:p${d.quoted_price_vnd}`;
+                if (!draftConfirmKeys.has(keyBucket)) {
+                  const suffix = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+                    ? crypto.randomUUID().slice(0, 12)
+                    : Math.random().toString(36).slice(2, 12);
+                  draftConfirmKeys.set(keyBucket, `web_${d.id}_${suffix}`);
+                }
+                const fd = new FormData();
+                fd.append("csrf_token", getSalesCsrf());
+                fd.append("confirm_explicit", "true");
+                fd.append("idempotency_key", draftConfirmKeys.get(keyBucket));
+                fd.append("expected_version", String(d.version));
+                fd.append("expected_price_vnd", String(d.quoted_price_vnd));
+                fd.append("expected_item_version", String(d.catalog_item_version || ""));
+                fd.append("expected_account_id", d.account_id || "");
+                confirmBtn.disabled = true;
+                try {
+                  const r = await fetch(`/api/chat/${encodeURIComponent(convId)}/order-drafts/${encodeURIComponent(d.id)}/confirm`, {
+                    method: "POST",
+                    body: fd,
+                    headers: { Accept: "application/json" },
+                  });
+                  const body = await r.json().catch(() => ({}));
+                  if (r.ok) {
+                    showToast(body.idempotent_replay ? "Đơn nháp đã được xác nhận trước đó (chống trùng)." : "Đã xác nhận đơn nháp cục bộ (chưa đồng bộ ngoài).");
+                    await loadSalesContextForConv(convId);
+                  } else {
+                    showToast(extractSalesErrMsg(body, "Không thể xác nhận đơn nháp."));
+                    await loadSalesContextForConv(convId);
+                  }
+                } finally {
+                  confirmBtn.disabled = false;
+                }
+              });
+
+              const cancelBtn = document.createElement("button");
+              cancelBtn.type = "button";
+              cancelBtn.className = "btn btn-sm";
+              cancelBtn.textContent = "Hủy nháp";
+              cancelBtn.addEventListener("click", async () => {
+                const fd = new FormData();
+                fd.append("csrf_token", getSalesCsrf());
+                fd.append("expected_version", String(d.version));
+                fd.append("expected_account_id", d.account_id || "");
+                const r = await fetch(`/api/chat/${encodeURIComponent(convId)}/order-drafts/${encodeURIComponent(d.id)}/cancel`, {
+                  method: "POST",
+                  body: fd,
+                  headers: { Accept: "application/json" },
+                });
+                if (r.ok) {
+                  showToast("Đã hủy đơn nháp cục bộ.");
+                  await loadSalesContextForConv(convId);
+                }
+              });
+
+              confirmWrap.append(chkLabel, confirmBtn, cancelBtn);
+              card.appendChild(confirmWrap);
+            }
+            pkOrderDraftsList.appendChild(card);
+          }
+        }
+      }
+
+      if (pkVerifiedWarrantyList) {
+        pkVerifiedWarrantyList.replaceChildren();
+        const wRecs = Array.isArray(ctx.warranty_records) ? ctx.warranty_records : [];
+        const careRecs = Array.isArray(ctx.post_purchase_care) ? ctx.post_purchase_care : [];
+        if (!wRecs.length && !careRecs.length) {
+          const empty = document.createElement("small");
+          empty.style.color = "var(--muted)";
+          empty.textContent = "Chưa có dữ liệu bảo hành đã xác minh cho khách này.";
+          pkVerifiedWarrantyList.appendChild(empty);
+        } else {
+          for (const w of wRecs) {
+            const row = document.createElement("div");
+            row.className = "pk-sales-item";
+            const head = document.createElement("strong");
+            head.textContent = `Đơn đã xác minh ${w.order_code || w.record_id}${w.sku ? ` · ${w.sku}` : ""}`;
+            const meta = document.createElement("div");
+            meta.className = "pk-sales-meta";
+            meta.textContent = `${w.warranty_policy_summary} · ${w.return_policy_summary}`;
+            row.append(head, meta);
+            pkVerifiedWarrantyList.appendChild(row);
+          }
+          for (const c of careRecs) {
+            const row = document.createElement("div");
+            row.className = "pk-sales-meta";
+            row.textContent = `Lịch chăm sóc sau bán (${c.milestone_type}): ${c.status} · SKU ${c.sku || "—"}`;
+            pkVerifiedWarrantyList.appendChild(row);
+          }
+        }
+      }
+
+      if (pkAppointmentsList) {
+        pkAppointmentsList.replaceChildren();
+        const appts = Array.isArray(ctx.appointments) ? ctx.appointments : [];
+        if (!appts.length) {
+          const empty = document.createElement("small");
+          empty.style.color = "var(--muted)";
+          empty.textContent = "Chưa có lịch hẹn nội bộ.";
+          pkAppointmentsList.appendChild(empty);
+        } else {
+          for (const a of appts) {
+            const card = document.createElement("article");
+            card.className = "pk-sales-item";
+            card.setAttribute("data-sales-appt-id", a.id);
+            const head = document.createElement("div");
+            head.className = "pk-sales-item-head";
+            const t = document.createElement("strong");
+            t.textContent = `${a.purpose_label || a.purpose} · ${a.location}`;
+            const b = document.createElement("span");
+            b.className = `badge ${a.status === "COMPLETED" ? "badge-ok" : a.status === "CANCELLED" ? "badge-neutral" : "badge-info"}`;
+            b.textContent = a.status_label || a.status;
+            head.append(t, b);
+            const meta = document.createElement("div");
+            meta.className = "pk-sales-meta";
+            meta.textContent = `Giờ hẹn: ${a.scheduled_at}${a.sku ? ` · SKU: ${a.sku}` : ""}${a.note ? ` · ${a.note}` : ""}`;
+            card.append(head, meta);
+            pkAppointmentsList.appendChild(card);
+          }
+        }
+      }
+    };
+
+    const clearSalesContextDom = (bannerMsg, isError = false) => {
+      lastRenderedSalesConvId = "";
+      if (pkSalesStatusBanner) {
+        pkSalesStatusBanner.replaceChildren();
+        const sm = document.createElement("small");
+        sm.textContent = bannerMsg || "Đang tải dữ liệu đơn nháp, bảo hành và lịch hẹn...";
+        sm.style.color = isError ? "var(--danger-text, #f87171)" : "var(--muted)";
+        pkSalesStatusBanner.appendChild(sm);
+      }
+      if (pkOrderDraftsList) {
+        pkOrderDraftsList.replaceChildren();
+        const empty = document.createElement("small");
+        empty.style.color = "var(--muted)";
+        empty.textContent = isError
+          ? "Không thể tải đơn nháp cho hội thoại này."
+          : "Đang tải đơn nháp cục bộ...";
+        pkOrderDraftsList.appendChild(empty);
+      }
+      if (pkVerifiedWarrantyList) {
+        pkVerifiedWarrantyList.replaceChildren();
+        const empty = document.createElement("small");
+        empty.style.color = "var(--muted)";
+        empty.textContent = isError
+          ? "Không thể tải dữ liệu bảo hành."
+          : "Đang tải dữ liệu bảo hành đã xác minh...";
+        pkVerifiedWarrantyList.appendChild(empty);
+      }
+      if (pkAppointmentsList) {
+        pkAppointmentsList.replaceChildren();
+        const empty = document.createElement("small");
+        empty.style.color = "var(--muted)";
+        empty.textContent = isError
+          ? "Không thể tải lịch hẹn nội bộ."
+          : "Đang tải lịch hẹn nội bộ...";
+        pkAppointmentsList.appendChild(empty);
+      }
+    };
+
+    const loadSalesContextForConv = async (convId) => {
+      if (!convId) {
+        activeSalesAccountId = "";
+        clearSalesContextDom("Chọn một hội thoại để xem đơn nháp, bảo hành và lịch hẹn.");
+        return;
+      }
+      salesContextGen += 1;
+      const myGen = salesContextGen;
+      if (convId !== lastRenderedSalesConvId) {
+        activeSalesAccountId = "";
+        clearSalesContextDom("Đang tải dữ liệu bán hàng của hội thoại hiện tại...");
+      }
+      try {
+        const res = await fetch(`/api/chat/${encodeURIComponent(convId)}/sales-context`, {
+          headers: { Accept: "application/json" },
+          cache: "no-store",
+        });
+        if (myGen !== salesContextGen || convId !== selectedConvId) return;
+        if (!res.ok) {
+          const errMsg =
+            res.status === 401 || res.status === 403
+              ? "Không có quyền xem dữ liệu bán hàng của hội thoại này."
+              : `Không thể tải dữ liệu bán hàng (HTTP ${res.status}).`;
+          clearSalesContextDom(errMsg, true);
+          return;
+        }
+        const data = await res.json();
+        if (myGen !== salesContextGen || convId !== selectedConvId) return;
+        renderSalesContext(data, convId);
+      } catch (_) {
+        if (myGen !== salesContextGen || convId !== selectedConvId) return;
+        clearSalesContextDom("Lỗi kết nối khi tải dữ liệu bán hàng của hội thoại.", true);
+      }
+    };
+
+    if (pkSalesCatalogForm && pkSalesCatalogResults) {
+      pkSalesCatalogForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const q = pkSalesCatalogQ ? pkSalesCatalogQ.value.trim() : "";
+        const res = await fetch(`/api/chat/catalog/search?q=${encodeURIComponent(q)}&only_in_stock=true&limit=8`, {
+          headers: { Accept: "application/json" },
+          cache: "no-store",
+        });
+        const data = await res.json().catch(() => ({}));
+        pkSalesCatalogResults.replaceChildren();
+        if (data.catalog_stale) {
+          const w = document.createElement("div");
+          w.className = "pk-sales-warn";
+          w.textContent = "Kho máy đang cũ (CATALOG_STALE). Không dùng báo giá cũ.";
+          pkSalesCatalogResults.appendChild(w);
+          return;
+        }
+        const items = Array.isArray(data.items) ? data.items : [];
+        if (!items.length) {
+          const empty = document.createElement("small");
+          empty.style.color = "var(--muted)";
+          empty.textContent = "Không tìm thấy máy CON_HANG khớp từ khóa.";
+          pkSalesCatalogResults.appendChild(empty);
+          return;
+        }
+        for (const it of items) {
+          const card = document.createElement("article");
+          card.className = "pk-sales-item";
+          const head = document.createElement("div");
+          head.className = "pk-sales-item-head";
+          const title = document.createElement("strong");
+          title.textContent = `${it.sku} · ${it.model_name}`;
+          const price = document.createElement("span");
+          price.className = "badge badge-ok";
+          price.textContent = it.price_display || `${Number(it.price_vnd).toLocaleString("vi-VN")}đ`;
+          head.append(title, price);
+
+          const specs = document.createElement("div");
+          specs.className = "pk-sales-meta";
+          specs.textContent = `${it.specs_summary}${it.battery_test ? ` · Pin: ${it.battery_test}` : ""}${it.warranty_note ? ` · BH: ${it.warranty_note}` : ""}`;
+
+          const actions = document.createElement("div");
+          actions.className = "pk-sales-item-actions";
+          const specLink = document.createElement("a");
+          specLink.className = "btn btn-sm";
+          specLink.href = it.spec_card_url || `/api/autosale/spec-card/${encodeURIComponent(it.sku)}?persona_id=sale_1`;
+          specLink.target = "_blank";
+          specLink.rel = "noopener noreferrer";
+          specLink.textContent = "Xem Spec-Card";
+
+          const useBtn = document.createElement("button");
+          useBtn.type = "button";
+          useBtn.className = "btn btn-primary btn-sm";
+          useBtn.textContent = "Chọn lập đơn nháp";
+          useBtn.addEventListener("click", () => {
+            if (pkDraftSku) {
+              let opt = Array.from(pkDraftSku.options).find((o) => o.value === it.sku);
+              if (!opt) {
+                opt = document.createElement("option");
+                opt.value = it.sku;
+                opt.textContent = `${it.sku} · ${it.model_name} (${it.price_display})`;
+                pkDraftSku.appendChild(opt);
+              }
+              opt.setAttribute("data-price", String(it.price_vnd));
+              opt.setAttribute("data-version", String(it.item_version || ""));
+              pkDraftSku.value = it.sku;
+              syncDraftSkuExpectedMeta();
+            }
+            const dealTab = $("#pk-tab-deal");
+            if (dealTab) dealTab.click();
+          });
+
+          actions.append(specLink, useBtn);
+          card.append(head, specs, actions);
+          pkSalesCatalogResults.appendChild(card);
+        }
+      });
+    }
+
+    if (pkOrderDraftForm) {
+      pkOrderDraftForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!selectedConvId) return;
+        const targetConvId = selectedConvId;
+        const fd = new FormData(pkOrderDraftForm);
+        const accId = getSelectedConvAccountId(targetConvId);
+        if (accId) fd.set("expected_account_id", accId);
+        const res = await fetch(`/api/chat/${encodeURIComponent(targetConvId)}/order-drafts`, {
+          method: "POST",
+          body: fd,
+          headers: { Accept: "application/json" },
+        });
+        const body = await res.json().catch(() => ({}));
+        if (targetConvId !== selectedConvId) return;
+        if (res.ok) {
+          showToast("Đã tạo đơn nháp cục bộ (chưa xác nhận).");
+          await loadSalesContextForConv(targetConvId);
+        } else {
+          showToast(extractSalesErrMsg(body, "Không thể tạo đơn nháp."));
+        }
+      });
+    }
+
+    if (pkAppointmentForm) {
+      pkAppointmentForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!selectedConvId) return;
+        const targetConvId = selectedConvId;
+        const fd = new FormData(pkAppointmentForm);
+        const accId = getSelectedConvAccountId(targetConvId);
+        if (accId) fd.set("expected_account_id", accId);
+        const res = await fetch(`/api/chat/${encodeURIComponent(targetConvId)}/appointments`, {
+          method: "POST",
+          body: fd,
+          headers: { Accept: "application/json" },
+        });
+        const body = await res.json().catch(() => ({}));
+        if (targetConvId !== selectedConvId) return;
+        if (res.ok) {
+          showToast("Đã lưu lịch hẹn nội bộ (không gửi tin cho khách).");
+          await loadSalesContextForConv(targetConvId);
+        } else {
+          showToast(extractSalesErrMsg(body, "Không thể lưu lịch hẹn nội bộ."));
+        }
+      });
+    }
+
     const loadCrmExtrasForConv = async (convId) => {
       if (!convId) return;
       crmExtrasGen += 1;
       const myGen = crmExtrasGen;
+      loadSalesContextForConv(convId);
       try {
         const res = await fetch(`/api/chat/${encodeURIComponent(convId)}/crm-extras?tab_id=${encodeURIComponent(pkTabId)}`, {
           headers: { Accept: "application/json" },
           cache: "no-store",
         });
-        if (!res.ok || myGen !== crmExtrasGen || convId !== selectedConvId) return;
+        if (myGen !== crmExtrasGen || convId !== selectedConvId) return;
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403) {
+            if (pk360Box) pk360Box.replaceChildren();
+            renderSalesCoach(null);
+          }
+          return;
+        }
         const data = await res.json();
         if (myGen !== crmExtrasGen || convId !== selectedConvId) return;
         if (pkNoteInput) pkNoteInput.disabled = false;
@@ -5012,7 +6160,7 @@
             });
         }
         renderNotesList(data.notes || []);
-        renderCustomer360(data.customer_360 || null);
+        renderCustomer360(data.customer_360 || null, convId);
         renderQaAndRetention(data.qa_summary || null, data.retention_care || []);
         renderCollisionBanner(data.other_viewers || []);
         renderCustomerProfileCard(data.customer_profile || null);
@@ -5392,7 +6540,7 @@
           } else if (st === "blocked") {
             showToast(`Tin nhắn đang bị chặn gửi${detail ? ` (${detail})` : ""} — chưa gửi tới khách, giữ nguyên bản nháp.`);
           } else if (st === "uncertain") {
-            showToast(`Không gửi được tin nhắn${detail ? `: ${detail}` : ""}.`);
+            showToast(`Chưa rõ kết quả gửi (UNCERTAIN${detail ? `: ${detail}` : ""}) — kiểm tra trên kênh gốc trước khi gửi lại.`);
           } else if (st === "recorded_only") {
             showToast("Đã lưu tin nhắn trên Bridge (chưa có xác nhận gửi trực tiếp tới kênh khách).");
           } else if (st === "ignored") {
@@ -5622,7 +6770,7 @@
             } else if (deliveryStatus === "sending") {
               showToast("Đang gửi, chờ kênh xác nhận. Không gửi lại.");
             } else if (deliveryStatus === "uncertain") {
-              showToast(`Không gửi được tin nhắn${dispatchDetail ? `: ${dispatchDetail}` : ""}.`);
+              showToast(`Chưa rõ kết quả gửi (UNCERTAIN${dispatchDetail ? `: ${dispatchDetail}` : ""}) — kiểm tra trên kênh gốc trước khi gửi lại.`);
             } else if (deliveryStatus === "blocked") {
               showToast(`Tin nhắn đang bị chặn gửi${dispatchDetail ? ` (${dispatchDetail})` : ""} — chưa gửi tới khách.`);
             } else if (deliveryStatus === "failed") {
@@ -6038,6 +7186,7 @@
       row.setAttribute("data-conv-peer-kind", it.peer_kind || "PERSON");
       row.setAttribute("data-conv-account", it.account_name || it.account_id || "");
       row.setAttribute("data-conv-handoff", it.handoff_state || "");
+      row.setAttribute("data-conv-handoff-version", it.handoff_version != null ? String(it.handoff_version) : "");
       row.setAttribute("data-conv-who-label", it.who_label || "");
       row.setAttribute("data-conv-who-sentence", it.who_sentence || "");
       row.setAttribute("data-conv-outcome", it.lead_outcome || "QUALIFIED");
@@ -6164,7 +7313,18 @@
       qActs.appendChild(unreadBtn);
       rowMore.append(rowMoreSum, qActs);
 
-      row.append(selBtn, rowMore);
+      const chkWrap = document.createElement("label");
+      chkWrap.className = "pk-conv-check-wrap";
+      chkWrap.title = "Chọn hội thoại để giao hàng loạt";
+      const chkInp = document.createElement("input");
+      chkInp.type = "checkbox";
+      chkInp.className = "pk-bulk-chk";
+      chkInp.setAttribute("data-bulk-conv-id", it.id);
+      chkInp.setAttribute("aria-label", `Chọn hội thoại ${it.customer_name || it.external_thread_id || it.id}`);
+      if (bulkSelectedConvIds.has(it.id)) chkInp.checked = true;
+      chkWrap.appendChild(chkInp);
+
+      row.append(chkWrap, selBtn, rowMore);
       return row;
     };
 
@@ -6172,6 +7332,7 @@
       const ch = pkRoot.getAttribute("data-channel-filter") || "";
       const accId = pkRoot.getAttribute("data-account-filter") || "";
       const whoF = pkRoot.getAttribute("data-who-filter") || "";
+      const bucketF = pkRoot.getAttribute("data-bucket-filter") || "";
       const ho = pkRoot.getAttribute("data-handoff-filter") || "";
       const out = pkRoot.getAttribute("data-outcome-filter") || "";
       const qVal = pkRoot.getAttribute("data-search-query") || "";
@@ -6185,6 +7346,20 @@
         const tWho = tab.getAttribute("data-pk-who-tab") || "";
         tab.classList.toggle("is-active", Boolean(whoF) && tWho === whoF);
       }
+      for (const tab of $$("[data-pk-bucket-tab]")) {
+        const tBucket = tab.getAttribute("data-pk-bucket-tab") || "";
+        const active = tBucket === bucketF;
+        tab.classList.toggle("is-active", active);
+        tab.setAttribute("aria-pressed", active ? "true" : "false");
+      }
+      for (const btn of $$("[data-pk-rail-channel]")) {
+        const tCh = btn.getAttribute("data-pk-rail-channel") || "";
+        btn.classList.toggle("is-active", tCh === ch);
+      }
+      for (const btn of $$("[data-pk-rail-account]")) {
+        const tAcc = btn.getAttribute("data-pk-rail-account") || "";
+        btn.classList.toggle("is-active", Boolean(accId) && tAcc === accId);
+      }
       if (pkFilterAccountSel && pkFilterAccountSel.value !== accId) {
         pkFilterAccountSel.value = accId;
       }
@@ -6196,6 +7371,7 @@
         if (ch) urlParams.set("channel", ch);
         if (accId) urlParams.set("account_id", accId);
         if (whoF) urlParams.set("who", whoF);
+        if (bucketF) urlParams.set("bucket", bucketF);
         if (ho) urlParams.set("handoff", ho);
         if (out) urlParams.set("outcome", out);
         if (qVal) urlParams.set("q", qVal);
@@ -6243,14 +7419,20 @@
           q: pkRoot.getAttribute("data-search-query") || "",
         });
         const whoFilter = pkRoot.getAttribute("data-who-filter") || "";
+        const bucketFilter = pkRoot.getAttribute("data-bucket-filter") || "";
         if (lite && pkRoot.getAttribute("data-peer")) params.set("peer", pkRoot.getAttribute("data-peer"));
         if (whoFilter) params.set("who", whoFilter);
+        if (bucketFilter) params.set("bucket", bucketFilter);
         if (inboxListLimit > 60) params.set("limit", String(inboxListLimit));
         const res = await fetch(`/api/inbox/live?${params.toString()}`, {
           signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(12000) : undefined,
           headers: { Accept: "application/json" },
           cache: "no-store",
         });
+        if (res && (res.status === 401 || res.status === 403)) {
+          clearLocalSavedViewsCache();
+          clearLocalNoteDraftsCache();
+        }
         if (res && res.ok) {
           let data = null;
           let jsonOk = true;
@@ -6307,6 +7489,30 @@
                   pkWhoOwnerCountEl.textContent = String(data.who_counts.owner);
                 }
               }
+              if (data.filter_counts && typeof data.filter_counts === "object") {
+                for (const el of $$("[data-pk-bucket-count]")) {
+                  const key = el.getAttribute("data-pk-bucket-count") || "";
+                  if (key && data.filter_counts[key] !== undefined) {
+                    el.textContent = String(data.filter_counts[key]);
+                  }
+                }
+              }
+              if (data.channel_counts && typeof data.channel_counts === "object") {
+                for (const el of $$("[data-pk-channel-count]")) {
+                  const key = el.getAttribute("data-pk-channel-count") || "";
+                  if (key && data.channel_counts[key] !== undefined) {
+                    el.textContent = String(data.channel_counts[key]);
+                  }
+                }
+              }
+              if (data.account_counts && typeof data.account_counts === "object") {
+                for (const el of $$("[data-pk-account-count]")) {
+                  const key = el.getAttribute("data-pk-account-count") || "";
+                  if (key) {
+                    el.textContent = String(data.account_counts[key] ?? 0);
+                  }
+                }
+              }
               if (pkConvList) {
                 for (const existingRow of Array.from(pkConvList.querySelectorAll("[data-pk-conv-item]"))) {
                   const existingId = existingRow.getAttribute("data-pk-conv-item") || "";
@@ -6335,6 +7541,9 @@
                     applyWhoClassesToRow(row, it.who || "log");
                     row.setAttribute("data-conv-name", it.customer_name || it.external_thread_id || it.id);
                     row.setAttribute("data-conv-handoff", it.handoff_state || "");
+                    if (it.handoff_version != null) {
+                      row.setAttribute("data-conv-handoff-version", String(it.handoff_version));
+                    }
                     row.setAttribute("data-conv-who-label", it.who_label || "");
                     row.setAttribute("data-conv-who-sentence", it.who_sentence || "");
                     row.setAttribute("data-conv-unread", it.is_unread ? "1" : "0");
@@ -6572,6 +7781,512 @@
       });
     }
 
+    // ==================== Phase 12: 4-Pane Rail, Buckets, Saved Views, Composer Note Mode, Custom Tags & Bulk Assign ====================
+    const enforceSavedViewsScope = () => {
+      const scope = getSavedViewsScope();
+      try {
+        if (typeof window !== "undefined" && window.localStorage) {
+          const prevScope = window.localStorage.getItem(SAVED_VIEWS_META_KEY);
+          if (prevScope && prevScope !== scope) {
+            clearLocalSavedViewsCache();
+            clearLocalNoteDraftsCache();
+          }
+          window.localStorage.setItem(SAVED_VIEWS_META_KEY, scope);
+        }
+      } catch (_) {
+        /* ignore storage errors */
+      }
+    };
+    enforceSavedViewsScope();
+
+    const pkOpenChannelsBtn = $("#pk-open-channels-btn");
+    const pkBackFromChannelsBtn = $("#pk-back-from-channels");
+    if (pkOpenChannelsBtn) {
+      pkOpenChannelsBtn.addEventListener("click", () => {
+        const isNarrow = typeof window !== "undefined" && window.innerWidth <= 760;
+        if (isNarrow) {
+          pkRoot.setAttribute("data-mobile-view", "channels");
+          pkOpenChannelsBtn.setAttribute("aria-expanded", "true");
+        } else {
+          const next = !pkRoot.classList.contains("is-rail-open");
+          pkRoot.classList.toggle("is-rail-open", next);
+          pkOpenChannelsBtn.setAttribute("aria-expanded", next ? "true" : "false");
+        }
+      });
+    }
+    if (pkBackFromChannelsBtn) {
+      pkBackFromChannelsBtn.addEventListener("click", () => {
+        pkRoot.setAttribute("data-mobile-view", "list");
+        if (pkOpenChannelsBtn) pkOpenChannelsBtn.setAttribute("aria-expanded", "false");
+      });
+    }
+
+    const triggerBucketOrRailFilter = () => {
+      filterChangedPendingReselect = true;
+      inboxListLimit = 60;
+      syncFilterTabHighlightsAndUrl();
+      if (typeof window !== "undefined" && window.innerWidth <= 760 && pkRoot.getAttribute("data-mobile-view") === "channels") {
+        pkRoot.setAttribute("data-mobile-view", "list");
+      }
+      pollInboxRealtime();
+    };
+
+    for (const tab of $$("[data-pk-bucket-tab]")) {
+      tab.addEventListener("click", () => {
+        const bVal = tab.getAttribute("data-pk-bucket-tab") || "";
+        const curB = pkRoot.getAttribute("data-bucket-filter") || "";
+        pkRoot.setAttribute("data-bucket-filter", curB === bVal ? "" : bVal);
+        triggerBucketOrRailFilter();
+      });
+    }
+    for (const btn of $$("[data-pk-rail-channel]")) {
+      btn.addEventListener("click", () => {
+        pkRoot.setAttribute("data-channel-filter", btn.getAttribute("data-pk-rail-channel") || "");
+        pkRoot.setAttribute("data-account-filter", "");
+        triggerBucketOrRailFilter();
+      });
+    }
+    for (const btn of $$("[data-pk-rail-account]")) {
+      btn.addEventListener("click", () => {
+        const accVal = btn.getAttribute("data-pk-rail-account") || "";
+        const curAcc = pkRoot.getAttribute("data-account-filter") || "";
+        pkRoot.setAttribute("data-account-filter", curAcc === accVal ? "" : accVal);
+        triggerBucketOrRailFilter();
+      });
+    }
+
+    const pkSavedViewsList = $("#pk-saved-views-list");
+    const pkSaveViewForm = $("#pk-save-view-form");
+    const pkSaveViewNameInp = $("#pk-save-view-name");
+    const renderSavedViewsList = (views) => {
+      if (!pkSavedViewsList) return;
+      pkSavedViewsList.replaceChildren();
+      const arr = Array.isArray(views) ? views : [];
+      if (!arr.length) {
+        const small = document.createElement("small");
+        small.className = "pk-rail-empty";
+        small.textContent = "Chưa có bộ lọc đã lưu.";
+        pkSavedViewsList.appendChild(small);
+        return;
+      }
+      for (const sv of arr) {
+        const row = document.createElement("div");
+        row.className = "pk-saved-view-row";
+        row.setAttribute("data-saved-view-id", sv.id);
+        const applyBtn = document.createElement("button");
+        applyBtn.type = "button";
+        applyBtn.className = "pk-rail-btn pk-saved-view-apply";
+        applyBtn.setAttribute("data-apply-saved-view", sv.id);
+        applyBtn.setAttribute("data-saved-view-filters", JSON.stringify(sv.filters || {}));
+        const sp = document.createElement("span");
+        sp.textContent = sv.name || sv.id;
+        applyBtn.appendChild(sp);
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "pk-saved-view-del";
+        delBtn.setAttribute("data-delete-saved-view", sv.id);
+        delBtn.setAttribute("aria-label", `Xóa bộ lọc ${sv.name || ""}`);
+        delBtn.textContent = "×";
+        row.append(applyBtn, delBtn);
+        pkSavedViewsList.appendChild(row);
+      }
+      try {
+        if (typeof window !== "undefined" && window.localStorage) {
+          window.localStorage.setItem(`citilap_saved_views_data_${getSavedViewsScope()}`, JSON.stringify(arr));
+        }
+      } catch (_) {
+        /* ignore */
+      }
+    };
+    if (pkSavedViewsList) {
+      pkSavedViewsList.addEventListener("click", async (e) => {
+        const delBtn = e.target && e.target.closest ? e.target.closest("[data-delete-saved-view]") : null;
+        if (delBtn) {
+          const vid = delBtn.getAttribute("data-delete-saved-view") || "";
+          if (!vid) return;
+          try {
+            const res = await fetch(`/api/inbox/saved-views/${encodeURIComponent(vid)}`, {
+              method: "DELETE",
+              headers: { "X-CSRF-Token": pkCsrf, Accept: "application/json" },
+            });
+            if (res.status === 401 || res.status === 403) {
+              clearLocalSavedViewsCache();
+              return;
+            }
+            const data = await res.json().catch(() => null);
+            if (res.ok && data && data.ok) {
+              renderSavedViewsList(data.views || []);
+              showToast("Đã xóa bộ lọc đã lưu.");
+            }
+          } catch (_) {
+            showToast("Lỗi khi xóa bộ lọc.");
+          }
+          return;
+        }
+        const applyBtn = e.target && e.target.closest ? e.target.closest("[data-apply-saved-view]") : null;
+        if (applyBtn) {
+          try {
+            const filters = JSON.parse(applyBtn.getAttribute("data-saved-view-filters") || "{}");
+            pkRoot.setAttribute("data-channel-filter", filters.channel || "");
+            pkRoot.setAttribute("data-account-filter", filters.account_id || "");
+            pkRoot.setAttribute("data-bucket-filter", filters.bucket || "");
+            pkRoot.setAttribute("data-who-filter", filters.who || "");
+            pkRoot.setAttribute("data-handoff-filter", filters.handoff || "");
+            pkRoot.setAttribute("data-outcome-filter", filters.outcome || "");
+            pkRoot.setAttribute("data-search-query", filters.q || "");
+            if (pkConvSearch) pkConvSearch.value = filters.q || "";
+            if (pkFilterHandoffSel) pkFilterHandoffSel.value = filters.handoff || "";
+            if (pkFilterOutcomeSel) pkFilterOutcomeSel.value = filters.outcome || "";
+            triggerBucketOrRailFilter();
+          } catch (_) {
+            /* ignore malformed saved filter */
+          }
+        }
+      });
+    }
+    if (pkSaveViewForm) {
+      let savingViewInFlight = false;
+      pkSaveViewForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (savingViewInFlight || !pkSaveViewNameInp) return;
+        const name = pkSaveViewNameInp.value.trim();
+        if (!name) return;
+        savingViewInFlight = true;
+        try {
+          const res = await fetch("/api/inbox/saved-views", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-CSRF-Token": pkCsrf, Accept: "application/json" },
+            body: JSON.stringify({
+              csrf_token: pkCsrf,
+              name,
+              filters: {
+                channel: pkRoot.getAttribute("data-channel-filter") || "",
+                account_id: pkRoot.getAttribute("data-account-filter") || "",
+                bucket: pkRoot.getAttribute("data-bucket-filter") || "",
+                who: pkRoot.getAttribute("data-who-filter") || "",
+                handoff: pkRoot.getAttribute("data-handoff-filter") || "",
+                outcome: pkRoot.getAttribute("data-outcome-filter") || "",
+                q: pkRoot.getAttribute("data-search-query") || "",
+              },
+            }),
+          });
+          if (res.status === 401 || res.status === 403) {
+            clearLocalSavedViewsCache();
+            return;
+          }
+          const data = await res.json().catch(() => null);
+          if (res.ok && data && data.ok) {
+            pkSaveViewNameInp.value = "";
+            renderSavedViewsList(data.views || []);
+            showToast(`Đã lưu bộ lọc "${name}".`);
+          } else {
+            showToast((data && data.detail) || "Không thể lưu bộ lọc.");
+          }
+        } catch (_) {
+          showToast("Lỗi khi lưu bộ lọc.");
+        } finally {
+          savingViewInFlight = false;
+        }
+      });
+    }
+
+    // Composer mode toggle (strictly separated Public Reply form vs Internal Note form)
+    const syncComposerModeUi = () => {
+      const isNote = composerMode === "note";
+      if (pkReplyForm) pkReplyForm.hidden = isNote;
+      if (pkNoteComposerForm) pkNoteComposerForm.hidden = !isNote;
+      for (const btn of $$("[data-pk-composer-mode]")) {
+        const active = (btn.getAttribute("data-pk-composer-mode") || "public") === composerMode;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      }
+      if (isNote) {
+        restoreNoteDraftForConv(selectedConvId);
+        syncNoteComposerControls();
+      } else {
+        syncComposerControls();
+      }
+    };
+    for (const btn of $$("[data-pk-composer-mode]")) {
+      btn.addEventListener("click", () => {
+        if (composerMode === "note" && selectedConvId) {
+          saveCurrentNoteDraft(selectedConvId);
+        } else if (composerMode === "public" && selectedConvId) {
+          saveCurrentDraft(selectedConvId);
+        }
+        composerMode = (btn.getAttribute("data-pk-composer-mode") === "note") ? "note" : "public";
+        syncComposerModeUi();
+      });
+    }
+    if (pkNoteComposerInput) {
+      pkNoteComposerInput.addEventListener("input", () => {
+        if (selectedConvId) saveCurrentNoteDraft(selectedConvId);
+      });
+      pkNoteComposerInput.addEventListener("keydown", (e) => {
+        if (e.isComposing) return;
+        const safeEnter = Boolean($("#pk-safe-enter")?.checked);
+        const shouldSubmit = safeEnter
+          ? (e.key === "Enter" && (e.ctrlKey || e.metaKey))
+          : (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey);
+        if (shouldSubmit) {
+          e.preventDefault();
+          pkNoteComposerForm?.requestSubmit();
+        }
+      });
+    }
+    if (pkNoteComposerForm) {
+      pkNoteComposerForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const noteConvId = selectedConvId;
+        if (!noteConvId || !pkNoteComposerInput) return;
+        if (submittingNoteConvIds.has(noteConvId)) return;
+        const noteText = pkNoteComposerInput.value.trim();
+        if (!noteText) return;
+        submittingNoteConvIds.add(noteConvId);
+        syncNoteComposerControls();
+        const noteFd = new FormData();
+        noteFd.set("csrf_token", pkCsrf);
+        noteFd.set("note_text", noteText);
+        try {
+          const noteRes = await fetch(`/api/chat/${encodeURIComponent(noteConvId)}/notes`, {
+            method: "POST",
+            body: noteFd,
+            headers: { Accept: "application/json" },
+          });
+          if (noteRes.status === 401 || noteRes.status === 403) {
+            clearLocalNoteDraftsCache();
+            clearLocalSavedViewsCache();
+            showToast("Phiên đăng nhập không hợp lệ hoặc bị thu hồi.");
+            return;
+          }
+          const noteData = await noteRes.json().catch(() => null);
+          if (noteRes.ok && noteData && noteData.ok) {
+            convNoteDrafts.delete(noteConvId);
+            persistNoteDraftsToStorage();
+            if (selectedConvId === noteConvId) {
+              pkNoteComposerInput.value = "";
+              if (typeof renderCrmExtras === "function") {
+                renderCrmExtras(noteData);
+              } else if (typeof loadCrmExtrasForConv === "function") {
+                loadCrmExtrasForConv(noteConvId);
+              }
+            }
+            showToast("Đã lưu ghi chú nội bộ (không gửi tới khách).");
+          } else {
+            showToast((noteData && (noteData.detail || noteData.error)) || "Không thể lưu ghi chú nội bộ.");
+          }
+        } catch (_) {
+          showToast("Lỗi kết nối khi lưu ghi chú nội bộ.");
+        } finally {
+          submittingNoteConvIds.delete(noteConvId);
+          syncNoteComposerControls();
+        }
+      });
+    }
+    restoreNoteDraftForConv(selectedConvId);
+    syncNoteComposerControls();
+
+    // Custom editable tag creation
+    const pkCustomTagForm = $("#pk-custom-tag-form");
+    const pkCustomTagInput = $("#pk-custom-tag-input");
+    const pkCustomTagColor = $("#pk-custom-tag-color");
+    if (pkCustomTagForm) {
+      let addingTagInFlight = false;
+      pkCustomTagForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (addingTagInFlight || !selectedConvId || !pkCustomTagInput) return;
+        const label = pkCustomTagInput.value.trim();
+        if (!label) return;
+        addingTagInFlight = true;
+        const targetConvId = selectedConvId;
+        const fd = new FormData();
+        fd.set("csrf_token", pkCsrf);
+        fd.set("tag_key", label);
+        fd.set("tag_label", label);
+        fd.set("tag_color", (pkCustomTagColor && pkCustomTagColor.value) || "#f59e0b");
+        fd.set("action", "add");
+        try {
+          const res = await fetch(`/api/chat/${encodeURIComponent(targetConvId)}/tags/toggle`, {
+            method: "POST",
+            body: fd,
+            headers: { Accept: "application/json" },
+          });
+          const data = await res.json().catch(() => null);
+          if (res.ok && data && data.ok) {
+            pkCustomTagInput.value = "";
+            if (targetConvId === selectedConvId && typeof loadCrmExtrasForConv === "function") {
+              loadCrmExtrasForConv(targetConvId);
+            }
+            showToast(`Đã gắn nhãn "${label}".`);
+          } else {
+            showToast((data && data.detail) || "Không thể gắn nhãn.");
+          }
+        } catch (_) {
+          showToast("Lỗi kết nối khi gắn nhãn.");
+        } finally {
+          addingTagInFlight = false;
+        }
+      });
+    }
+
+    // Multi-select Bulk Assignment with Confirmation, Per-Row Version & Explicit Conflicts
+    const pkBulkSelectAll = $("#pk-bulk-select-all");
+    const pkBulkBar = $("#pk-bulk-assign-bar");
+    const pkBulkCountEl = $("#pk-bulk-count");
+    const pkBulkTargetSel = $("#pk-bulk-target-select");
+    const pkBulkOpenConfirmBtn = $("#pk-bulk-assign-open-confirm");
+    const pkBulkClearBtn = $("#pk-bulk-clear-selection");
+    const pkBulkConfirmBox = $("#pk-bulk-confirm-box");
+    const pkBulkConfirmText = $("#pk-bulk-confirm-text");
+    const pkBulkConfirmCancel = $("#pk-bulk-confirm-cancel");
+    const pkBulkConfirmSubmit = $("#pk-bulk-confirm-submit");
+    const pkBulkConflictBox = $("#pk-bulk-conflict-box");
+    let bulkAssignInFlight = false;
+
+    const syncBulkAssignBar = () => {
+      const count = bulkSelectedConvIds.size;
+      if (pkBulkCountEl) pkBulkCountEl.textContent = String(count);
+      if (pkBulkBar) pkBulkBar.hidden = count === 0;
+      if (count === 0 && pkBulkConfirmBox) pkBulkConfirmBox.hidden = true;
+      if (pkBulkSelectAll && pkConvList) {
+        const allChks = Array.from(pkConvList.querySelectorAll(".pk-bulk-chk"));
+        pkBulkSelectAll.checked = allChks.length > 0 && allChks.every((c) => c.checked);
+      }
+    };
+
+    if (pkConvList) {
+      pkConvList.addEventListener("change", (e) => {
+        const chk = e.target && e.target.closest ? e.target.closest(".pk-bulk-chk") : null;
+        if (!chk) return;
+        const cid = chk.getAttribute("data-bulk-conv-id") || "";
+        if (!cid) return;
+        if (chk.checked) bulkSelectedConvIds.add(cid);
+        else bulkSelectedConvIds.delete(cid);
+        syncBulkAssignBar();
+      });
+    }
+    if (pkBulkSelectAll) {
+      pkBulkSelectAll.addEventListener("change", () => {
+        if (!pkConvList) return;
+        for (const chk of Array.from(pkConvList.querySelectorAll(".pk-bulk-chk"))) {
+          const cid = chk.getAttribute("data-bulk-conv-id") || "";
+          if (!cid) continue;
+          chk.checked = pkBulkSelectAll.checked;
+          if (chk.checked) bulkSelectedConvIds.add(cid);
+          else bulkSelectedConvIds.delete(cid);
+        }
+        syncBulkAssignBar();
+      });
+    }
+    if (pkBulkClearBtn) {
+      pkBulkClearBtn.addEventListener("click", () => {
+        bulkSelectedConvIds.clear();
+        if (pkConvList) {
+          for (const chk of Array.from(pkConvList.querySelectorAll(".pk-bulk-chk"))) {
+            chk.checked = false;
+          }
+        }
+        if (pkBulkConflictBox) {
+          pkBulkConflictBox.hidden = true;
+          pkBulkConflictBox.textContent = "";
+        }
+        syncBulkAssignBar();
+      });
+    }
+    if (pkBulkOpenConfirmBtn) {
+      pkBulkOpenConfirmBtn.addEventListener("click", () => {
+        if (bulkSelectedConvIds.size === 0 || !pkBulkConfirmBox || !pkBulkConfirmText) return;
+        const targetLabel = pkBulkTargetSel && pkBulkTargetSel.selectedOptions && pkBulkTargetSel.selectedOptions[0]
+          ? pkBulkTargetSel.selectedOptions[0].textContent.trim()
+          : "Sale đã chọn";
+        pkBulkConfirmText.textContent = `Xác nhận giao ${bulkSelectedConvIds.size} hội thoại cho "${targetLabel}"? Thao tác này không gửi tin nhắn tới khách.`;
+        pkBulkConfirmBox.hidden = false;
+      });
+    }
+    if (pkBulkConfirmCancel) {
+      pkBulkConfirmCancel.addEventListener("click", () => {
+        if (pkBulkConfirmBox) pkBulkConfirmBox.hidden = true;
+      });
+    }
+    if (pkBulkConfirmSubmit) {
+      pkBulkConfirmSubmit.addEventListener("click", async () => {
+        if (bulkAssignInFlight || bulkSelectedConvIds.size === 0) return;
+        bulkAssignInFlight = true;
+        pkBulkConfirmSubmit.disabled = true;
+        const items = [];
+        for (const cid of bulkSelectedConvIds) {
+          const row = pkConvList ? pkConvList.querySelector(`[data-pk-conv-item="${CSS.escape(cid)}"]`) : null;
+          const rawV = row ? row.getAttribute("data-conv-handoff-version") : "";
+          const parsedV = rawV !== null && rawV !== "" && !Number.isNaN(Number(rawV)) ? Number(rawV) : 0;
+          items.push({ conversation_id: cid, expected_handoff_version: parsedV });
+        }
+        const targetUid = pkBulkTargetSel ? pkBulkTargetSel.value : "__owner__";
+        try {
+          const res = await fetch("/api/inbox/bulk-assign", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-CSRF-Token": pkCsrf, Accept: "application/json" },
+            body: JSON.stringify({
+              csrf_token: pkCsrf,
+              target_user_id: targetUid,
+              confirmed: true,
+              items,
+            }),
+          });
+          const data = await res.json().catch(() => null);
+          if (!res.ok || !data) {
+            if (pkBulkConflictBox) {
+              pkBulkConflictBox.textContent = (data && data.detail) || "Giao hàng loạt thất bại — giữ nguyên lựa chọn và bản nháp.";
+              pkBulkConflictBox.hidden = false;
+            }
+            return;
+          }
+          // Remove only succeeded rows from selection; keep conflicted rows selected without losing drafts!
+          for (const okRow of (data.assigned || [])) {
+            bulkSelectedConvIds.delete(okRow.conversation_id);
+            const domRow = pkConvList ? pkConvList.querySelector(`[data-pk-conv-item="${CSS.escape(okRow.conversation_id)}"]`) : null;
+            if (domRow) {
+              const chk = domRow.querySelector(".pk-bulk-chk");
+              if (chk) chk.checked = false;
+              domRow.setAttribute("data-conv-handoff", okRow.handoff_state || "");
+              if (typeof okRow.handoff_version === "number") {
+                domRow.setAttribute("data-conv-handoff-version", String(okRow.handoff_version));
+              }
+              if (okRow.assignment) {
+                domRow.setAttribute("data-conv-assigned-uid", okRow.assignment.assigned_user_id || "");
+                domRow.setAttribute("data-conv-assigned-name", okRow.assignment.assigned_display_name || "");
+              }
+            }
+          }
+          if (pkBulkConfirmBox) pkBulkConfirmBox.hidden = true;
+          const conflicts = Array.isArray(data.conflicts) ? data.conflicts : [];
+          if (conflicts.length > 0 && pkBulkConflictBox) {
+            const lines = conflicts.map((cf) => {
+              const extra = cf.reason === "version_conflict"
+                ? ` (phiên bản ${cf.expected_version} → ${cf.current_version}${cf.current_assignee ? `, đang do ${cf.current_assignee} giữ` : ""})`
+                : "";
+              return `• ${cf.conversation_id}: ${cf.message || cf.reason}${extra}`;
+            });
+            pkBulkConflictBox.textContent = `Đã giao ${data.assigned_count || 0} hội thoại; ${conflicts.length} xung đột (giữ nguyên chọn & bản nháp): ${lines.join(" | ")}`;
+            pkBulkConflictBox.hidden = false;
+          } else if (pkBulkConflictBox) {
+            pkBulkConflictBox.hidden = true;
+            pkBulkConflictBox.textContent = "";
+            showToast(`Đã giao thành công ${data.assigned_count || 0} hội thoại (không gửi tin khách).`);
+          }
+          syncBulkAssignBar();
+          pollInboxRealtime({ skipActiveConvReload: true });
+        } catch (_) {
+          if (pkBulkConflictBox) {
+            pkBulkConflictBox.textContent = "Lỗi mạng khi giao hàng loạt — giữ nguyên lựa chọn và bản nháp.";
+            pkBulkConflictBox.hidden = false;
+          }
+        } finally {
+          bulkAssignInFlight = false;
+          pkBulkConfirmSubmit.disabled = false;
+        }
+      });
+    }
+
     const loadMoreInboxConvs = async () => {
       if (!inboxHasMoreConvs || isLoadingMoreConvs || inboxListLimit >= 300) return;
       isLoadingMoreConvs = true;
@@ -6718,6 +8433,9 @@
               fallbackTicks = 0;
               if (!document.hidden) pollInboxRealtime();
               return;
+            }
+            if (payload && payload.type === "resync") {
+              loadedLatestCursor = "";
             }
           } catch (_) {}
           if (document.hidden) return;
@@ -7774,9 +9492,101 @@
     }
   }
 
+  // Phase 16 · Progressive enhancement for per-nick rollback/restore on /system
+  const obsSection = $("#obs-rollout-section");
+  if (obsSection) {
+    const obsFeedback = $("#obs-action-feedback");
+    const showObsFeedback = (msg, kind) => {
+      if (!obsFeedback) return;
+      obsFeedback.textContent = msg;
+      obsFeedback.className = "obs-feedback " + (kind === "danger" ? "is-danger" : kind === "warn" ? "is-warn" : "is-ok");
+      obsFeedback.hidden = false;
+    };
+
+    obsSection.addEventListener("submit", async (e) => {
+      const form = e.target;
+      if (!(form instanceof HTMLFormElement) || !form.hasAttribute("data-obs-rollback-form")) return;
+      e.preventDefault();
+      const actionKind = form.getAttribute("data-obs-rollback-form") || "rollback";
+      const connId = form.getAttribute("data-conn-id") || "";
+      const btn = form.querySelector('button[type="submit"]');
+      if (btn) {
+        btn.disabled = true;
+        btn.setAttribute("aria-busy", "true");
+      }
+      try {
+        const fd = new FormData(form);
+        const csrfInput = form.querySelector('input[name="csrf_token"]');
+        const csrfVal = csrfInput ? csrfInput.value : "";
+        const resp = await fetch(form.action, {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "X-CSRF-Token": csrfVal,
+          },
+          body: fd,
+        });
+        const payload = await resp.json().catch(() => ({}));
+        if (!resp.ok || !payload.ok) {
+          const detail = payload.detail;
+          const errMsg =
+            typeof detail === "string"
+              ? detail
+              : (detail && detail.message) || "Thao tác thất bại (" + resp.status + ")";
+          showObsFeedback(errMsg, "danger");
+          if (btn) {
+            btn.disabled = false;
+            btn.removeAttribute("aria-busy");
+          }
+          return;
+        }
+        const row = form.closest("[data-obs-conn-row]");
+        if (row) {
+          const badge = row.querySelector("[data-obs-conn-state-badge]");
+          if (actionKind === "rollback") {
+            if (badge) {
+              badge.className = "badge badge-danger";
+              badge.textContent = "Đã rollback (Cô lập)";
+            }
+            form.setAttribute("data-obs-rollback-form", "restore");
+            form.action = "/api/system/rollout/connections/" + encodeURIComponent(connId) + "/restore";
+            if (btn) {
+              btn.className = "btn btn-ok btn-sm";
+              btn.textContent = "Mở lại";
+            }
+            showObsFeedback("Đã cô lập & rollback riêng kết nối " + connId + ".", "warn");
+          } else {
+            if (badge) {
+              badge.className = "badge badge-ok";
+              badge.textContent = "Đang bật";
+            }
+            form.setAttribute("data-obs-rollback-form", "rollback");
+            form.action = "/api/system/rollout/connections/" + encodeURIComponent(connId) + "/rollback";
+            if (btn) {
+              btn.className = "btn btn-danger btn-sm";
+              btn.textContent = "Rollback nick";
+            }
+            showObsFeedback("Đã mở lại kết nối " + connId + ".", "ok");
+          }
+        }
+        if (btn) {
+          btn.disabled = false;
+          btn.removeAttribute("aria-busy");
+        }
+      } catch (_err) {
+        showObsFeedback("Lỗi kết nối khi cập nhật trạng thái nick.", "danger");
+        if (btn) {
+          btn.disabled = false;
+          btn.removeAttribute("aria-busy");
+        }
+      }
+    });
+  }
+
   for (const form of $$('form[method="post"]')) {
     if (
       form.hasAttribute("data-ajax-mode-form") ||
+      form.hasAttribute("data-obs-rollback-form") ||
       (form.id &&
         (form.id.startsWith("copilot-") ||
           form.id === "kb-diagnose-form" ||

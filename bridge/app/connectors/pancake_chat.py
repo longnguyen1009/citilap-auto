@@ -1421,7 +1421,7 @@ def sync_pancake_to_inbox_and_kb(
     reconciled_uncertain = 0
     kb_batch: list[dict[str, Any]] = []
     touched_conv_ids: list[str] = []
-    latest_customer_text_by_conv: dict[str, tuple[str, datetime | None]] = {}
+    latest_customer_text_by_conv: dict[str, tuple[str, datetime | None, str | None]] = {}
 
     from app.autosale.inbox_pro import (
         mark_conversation_unread,
@@ -1563,7 +1563,7 @@ def sync_pancake_to_inbox_and_kb(
                     from app.autosale.closing_suite import capture_customer_phones_from_text
 
                     mark_conversation_unread(db, local_conv.id, increment=True, commit=False)
-                    latest_customer_text_by_conv[local_conv.id] = (text, sent_at)
+                    latest_customer_text_by_conv[local_conv.id] = (text, sent_at, ext_msg_id)
                     capture_customer_phones_from_text(
                         db,
                         text=text,
@@ -1609,14 +1609,16 @@ def sync_pancake_to_inbox_and_kb(
 
         publish_inbox_event(source="pancake_poll", imported=msgs_imported)
 
-    for cid, (cust_txt, sent_at) in latest_customer_text_by_conv.items():
+    for cid, (cust_txt, sent_at, ext_mid) in latest_customer_text_by_conv.items():
         if partial_read or not can_reply_to_import(db, cid, sent_at):
             continue
         conv_chk = db.get(Conversation, cid)
         if conv_chk is not None and not get_pancake_chat_ai_enabled(conv_chk.external_thread_id):
             continue
         try:
-            trigger_ai_for_inbound_conversation(db, conversation_id=cid, customer_text=cust_txt, commit=True)
+            trigger_ai_for_inbound_conversation(
+                db, conversation_id=cid, customer_text=cust_txt, event_id=ext_mid, commit=True
+            )
         except Exception:
             pass
 
@@ -1882,7 +1884,13 @@ def ingest_pancake_webhook_payload(db: Session, payload: dict[str, Any]) -> dict
         raw_cap = str(norm.get("raw_caption") or norm["text"]).strip()
         if raw_cap:
             try:
-                trigger_ai_for_inbound_conversation(db, conversation_id=local_conv.id, customer_text=raw_cap, commit=True)
+                trigger_ai_for_inbound_conversation(
+                    db,
+                    conversation_id=local_conv.id,
+                    customer_text=raw_cap,
+                    event_id=ext_msg_id or stored_message.id,
+                    commit=True,
+                )
             except Exception:
                 pass
 

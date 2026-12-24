@@ -97,26 +97,63 @@
       <p><strong>Sale duyệt</strong> giữ lại câu trả lời để kiểm tra.
         <strong>Tự động có điều kiện</strong> chỉ gửi khi AI chọn trả lời, có SKU còn hàng và ngữ cảnh vẫn khớp.
         Cả hai chế độ đều yêu cầu Sale duyệt tin chăm sóc lại.</p>
+      <p><strong>Bán hàng thử nghiệm</strong> ưu tiên nháp trước khi bật tự động có điều kiện.
+        <strong>Kỹ thuật</strong> chỉ tạo gợi ý, không tự gửi.
+        <strong>Bảo hành</strong> tắt tự gửi hoàn toàn. Quyền gửi thủ công của Sale luôn được giữ nguyên.</p>
       <p>Đổi chế độ sẽ chặn tin AI đang chờ từ cấu hình cũ. Tin đã bắt đầu gửi không thể thu hồi.</p>
       <div class="sales-grid">
         {% for row in controls.rows %}
         {% set acc = row.account %}
-        <form method="post" action="/api/brain/sales/control" class="sales-tile">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <input type="hidden" name="account_id" value="{{ acc.id }}">
-          <input type="hidden" name="expected" value="{{ row.expected }}">
-          <strong>{{ acc.name }}</strong>
-          <small>{{ acc.channel_type }} · {{ acc.messenger_mode }}
-            {% if controls.stopped or acc.stop_flag or acc.status != 'ACTIVE' %} · Đang dừng
-            {% elif acc.messenger_mode != 'AI_AUTO' %} · Chưa bật tự gửi{% endif %}
-          </small>
-          <select aria-label="Chế độ gửi của {{ acc.name }}" name="mode" style="width:100%">
-            {% for key, label in controls.modes.items() %}
-            <option value="{{ key }}" {% if row.mode == key %}selected{% endif %}>{{ label }}</option>
+        {% set eff = row.effective %}
+        <div class="sales-tile" style="display:flex;flex-direction:column;gap:8px;min-width:0">
+          <form method="post" action="/api/brain/sales/control" style="display:flex;flex-direction:column;gap:6px">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="account_id" value="{{ acc.id }}">
+            <input type="hidden" name="expected" value="{{ row.expected }}">
+            <strong>{{ acc.name }}</strong>
+            <small>{{ acc.channel_type }} · {{ acc.messenger_mode }}
+              {% if controls.stopped or acc.stop_flag or acc.status != 'ACTIVE' %} · Đang dừng
+              {% elif not eff.allow_auto_send %} · {{ controls.profiles.get(eff.profile, eff.profile) }}
+              {% elif acc.messenger_mode != 'AI_AUTO' %} · Chưa bật tự gửi{% endif %}
+            </small>
+            <label for="ai-profile-{{ acc.id }}" style="font-size:12px;opacity:.85">Hồ sơ kênh AI</label>
+            <select id="ai-profile-{{ acc.id }}" aria-label="Hồ sơ kênh AI của {{ acc.name }}" name="profile" style="width:100%">
+              {% for key, label in controls.profiles.items() %}
+              <option value="{{ key }}" {% if row.profile == key %}selected{% endif %}>{{ label }}</option>
+              {% endfor %}
+            </select>
+            <label for="ai-mode-{{ acc.id }}" style="font-size:12px;opacity:.85">Chế độ gửi AI</label>
+            <select id="ai-mode-{{ acc.id }}" aria-label="Chế độ gửi của {{ acc.name }}" name="mode" style="width:100%">
+              {% for key, label in controls.modes.items() %}
+              <option value="{{ key }}" {% if row.mode == key %}selected{% endif %}>{{ label }}</option>
+              {% endfor %}
+            </select>
+            <button type="submit" class="btn">Lưu chính sách</button>
+          </form>
+          {% if row.connectors %}
+          <div style="border-top:1px solid rgba(255,255,255,.08);padding-top:6px;display:flex;flex-direction:column;gap:6px">
+            {% for conn in row.connectors %}
+            <form method="post" action="/api/brain/sales/connector-control" style="display:flex;flex-direction:column;gap:4px">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="connection_id" value="{{ conn.id }}">
+              <input type="hidden" name="expected" value="{{ conn.expected }}">
+              <small><strong>Kết nối: {{ conn.label }}</strong> ({{ conn.connector_type }})</small>
+              <select aria-label="Hồ sơ AI kết nối {{ conn.label }}" name="profile" style="width:100%">
+                {% for key, label in controls.profiles.items() %}
+                <option value="{{ key }}" {% if conn.profile == key %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+              </select>
+              <select aria-label="Chế độ AI kết nối {{ conn.label }}" name="mode" style="width:100%">
+                {% for key, label in controls.modes.items() %}
+                <option value="{{ key }}" {% if conn.mode == key %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+              </select>
+              <button type="submit" class="btn btn-sm">Lưu kết nối</button>
+            </form>
             {% endfor %}
-          </select>
-          <button type="submit" class="btn">Lưu chế độ</button>
-        </form>
+          </div>
+          {% endif %}
+        </div>
         {% else %}<p>Chưa có tài khoản.</p>{% endfor %}
       </div>
     </details>

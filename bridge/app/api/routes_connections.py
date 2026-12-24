@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import shutil
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
 
@@ -87,6 +89,378 @@ def _public_base_url(request: Request) -> str:
     return str(request.base_url).rstrip("/")
 
 
+def _local_poll_label(health: Any, port: Any) -> str:
+    poll = health.get("local_poll") if isinstance(health, dict) else None
+    if not isinstance(poll, dict) or poll.get("port") != port:
+        return "Chưa kiểm tra"
+    checked = poll.get("checked_at")
+    delay = poll.get("retry_seconds", 0)
+    if type(checked) is not int or type(delay) is not int or not 0 <= delay <= 60:
+        return "Chưa kiểm tra"
+    age = int(time.time()) - checked
+    if not 0 <= age <= delay + max(30, 3 * settings.connector_sync_interval_seconds):
+        return "Kết quả kiểm tra đã cũ"
+    label = {
+        "OK": "Đọc tin thành công", "PARTIAL": "Đồng bộ chưa đủ",
+        "NEEDS_QR": "Cần đăng nhập lại", "WRONG_UIN": "Sai tài khoản trên cổng",
+        "ERROR": "Lỗi đọc tin", "OFFLINE": "Ngoại tuyến",
+    }.get(str(poll.get("state")), "Chưa rõ")
+    return f"{label} · {age} giây trước"
+
+
+_VN_TZ = timezone(timedelta(hours=7))
+
+
+def _format_vn_timestamp(epoch: Any, *, now_epoch: int | None = None) -> str:
+    if type(epoch) is not int or not (1_000_000_000 <= epoch <= 4_102_444_800):
+        return ""
+    stamp = datetime.fromtimestamp(epoch, tz=_VN_TZ).strftime("%H:%M:%S %d/%m/%Y")
+    if now_epoch is not None and type(now_epoch) is int:
+        age = now_epoch - epoch
+        if age >= 0:
+            return f"{stamp} ({age} giây trước)"
+    return stamp
+
+
+def _supervisor_status_view(
+    health: Any,
+    meta: dict[str, Any],
+    *,
+    conn_id: str,
+    account_id: str,
+    uin: str,
+    enabled: bool,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    now_ts = int(time.time()) if now_epoch is None else int(now_epoch)
+    port = meta.get("api_port") if isinstance(meta, dict) else None
+    enrolled_raw = meta.get("managed_supervisor") if isinstance(meta, dict) else None
+    enrolled = (
+        enabled
+        and isinstance(meta, dict)
+        and meta.get("relay_mode") is not True
+        and isinstance(enrolled_raw, dict)
+        and enrolled_raw.get("enrolled") is True
+        and enrolled_raw.get("connection_id") == conn_id
+        and enrolled_raw.get("account_id") == account_id
+        and enrolled_raw.get("uin") == uin
+        and not isinstance(port, bool)
+        and isinstance(port, int)
+        and enrolled_raw.get("port") == port
+    )
+    rr_raw = enrolled_raw.get("reboot_recovery") if enrolled and isinstance(enrolled_raw, dict) else None
+    reboot_recovery_enabled = (
+        enrolled
+        and isinstance(rr_raw, dict)
+        and rr_raw.get("enabled") is True
+        and rr_raw.get("connection_id") == conn_id
+        and rr_raw.get("account_id") == account_id
+        and rr_raw.get("uin") == uin
+        and not isinstance(rr_raw.get("port"), bool)
+        and rr_raw.get("port") == port
+        and bool(str(rr_raw.get("host_id") or "").strip())
+        and type(rr_raw.get("authorized_at")) is int
+        and rr_raw["authorized_at"] > 0
+    )
+    sup = health.get("supervisor") if isinstance(health, dict) else None
+    if not enrolled:
+        return {
+            "enrolled": False,
+            "reboot_recovery_enabled": False,
+            "show_badge": False,
+            "badge": "Thủ công (không giám sát nền)",
+            "badge_class": "badge-neutral",
+            "warning": "",
+            "state": "",
+            "reason": str(sup.get("reason") or "") if isinstance(sup, dict) else "",
+            "stale": False,
+            "cooldown_seconds": 0,
+            "checked_at": sup.get("checked_at") if isinstance(sup, dict) else None,
+            "recovery_note": "",
+        }
+    if not isinstance(sup, dict) or sup.get("port") != port:
+        return {
+            "enrolled": True,
+            "reboot_recovery_enabled": reboot_recovery_enabled,
+            "show_badge": True,
+            "badge": "Giám sát nền · Chờ worker kiểm tra",
+            "badge_class": "badge-warn",
+            "warning": "Đã bật giám sát nền. Đảm bảo worker đang chạy để khởi động tiến trình quản lý.",
+            "state": "PENDING",
+            "reason": "PENDING_WORKER",
+            "stale": False,
+            "cooldown_seconds": 0,
+            "checked_at": None,
+            "recovery_note": "",
+        }
+    checked = sup.get("checked_at")
+    cooldown = sup.get("cooldown_seconds", 0)
+    if type(checked) is not int or type(cooldown) is not int or not 0 <= cooldown <= 3600:
+        return {
+            "enrolled": True,
+            "reboot_recovery_enabled": reboot_recovery_enabled,
+            "show_badge": True,
+            "badge": "Giám sát nền · Chưa có mẫu hợp lệ",
+            "badge_class": "badge-warn",
+            "warning": "Chưa nhận được mẫu giám sát hợp lệ từ worker.",
+            "state": "INVALID",
+            "reason": "MALFORMED_HEALTH",
+            "stale": True,
+            "cooldown_seconds": 0,
+            "checked_at": None,
+            "recovery_note": "",
+        }
+    age = now_ts - checked
+    max_age = cooldown + max(30, 3 * settings.connector_sync_interval_seconds)
+    if not 0 <= age <= max_age:
+        return {
+            "enrolled": True,
+            "reboot_recovery_enabled": reboot_recovery_enabled,
+            "show_badge": True,
+            "badge": "Giám sát nền · Trạng thái đã cũ",
+            "badge_class": "badge-warn",
+            "warning": "Mẫu giám sát đã quá hạn hoặc đồng hồ lệch. Kiểm tra worker trước khi khởi động lại thủ công.",
+            "state": "STALE",
+            "reason": "STALE_SAMPLE",
+            "stale": True,
+            "cooldown_seconds": 0,
+            "checked_at": checked,
+            "recovery_note": "",
+        }
+    state = str(sup.get("state") or "UNKNOWN")
+    reason = str(sup.get("reason") or "")
+    attempts = int(sup.get("attempts_5m") or 0) if type(sup.get("attempts_5m")) is int else 0
+    max_attempts = int(sup.get("max_attempts_5m") or 3) if type(sup.get("max_attempts_5m")) is int else 3
+    badge_map = {
+        "CONNECTED": ("Giám sát nền · Đã kết nối", "badge-ok"),
+        "STARTING": ("Giám sát nền · Đang khởi động", "badge-neutral"),
+        "NEEDS_QR": ("Giám sát nền · Cần quét QR lại", "badge-warn"),
+        "WRONG_UIN": ("Giám sát nền · Sai tài khoản (WRONG_UIN)", "badge-danger"),
+        "HUNG": ("Giám sát nền · Tiến trình không phản hồi", "badge-warn"),
+        "BACKOFF": (f"Giám sát nền · Chờ thử lại ({cooldown}s)", "badge-warn"),
+        "CONFLICT": ("Giám sát nền · Trùng cổng/thư mục", "badge-danger"),
+        "ERROR": ("Giám sát nền · Lỗi tiến trình", "badge-danger"),
+        "STOPPED": ("Giám sát nền · Đã dừng", "badge-neutral"),
+    }
+    label, css_class = badge_map.get(state, ("Giám sát nền · Chưa rõ", "badge-neutral"))
+    warning_map = {
+        "NEEDS_QR": "Phiên Zalo đã hết hạn hoặc bị từ chối. Hệ thống không tự khởi động lại; hãy tắt giám sát nền rồi mở ứng dụng để quét QR lại.",
+        "WRONG_UIN": "Tài khoản đang đăng nhập khác UIN đã đăng ký. Hệ thống đã chặn tự phục hồi và chặn đọc/gửi chéo UIN; kiểm tra lại thư mục dữ liệu và cổng.",
+        "PROCESS_UNRESPONSIVE": "Tiến trình vẫn đang chạy nhưng không phản hồi API (cảnh báo treo). Không tự khởi động chồng tiến trình; kiểm tra máy chủ trước khi xử lý.",
+        "RECOVERY_CAP_REACHED": f"Đã chạm giới hạn phục hồi ({attempts}/{max_attempts} lần trong 5 phút). Chờ hết thời gian giãn nhịp ({cooldown}s) hoặc kiểm tra nguyên nhân thoát.",
+        "PORT_OR_HOME_IN_USE": "Cổng hoặc thư mục dữ liệu đang được cửa sổ GUI hoặc tiến trình khác sử dụng. Đóng tiến trình ngoài trước khi bật giám sát nền.",
+        "SAME_BOOT_CHILD_RUNNING": "Tiến trình từ cùng phiên khởi động Windows vẫn đang giữ cổng/thư mục. Hệ thống không tự nhận lại theo PID hoặc chạy chồng; kiểm tra tiến trình hiện có.",
+        "LAUNCH_IN_FLIGHT": "Một worker khác đang khởi chạy cùng thư mục/cổng. Đợi hoàn tất để tránh chạy trùng.",
+        "OWNERSHIP_CHECK_FAILED": "Không xác minh được trạng thái sở hữu tiến trình con; hệ thống dừng tự khởi động lại để tránh chạy trùng.",
+        "UNSUPPORTED_BINARY": "Thiếu bản dựng CitiLap Desk cục bộ hỗ trợ chế độ nền quản lý.",
+        "UNSUPPORTED_STATUS_CONTRACT": "Tiến trình trên cổng không trả về trạng thái quản lý hợp lệ.",
+        "API_AUTH_FAILED": "Xác thực API cục bộ thất bại (kiểm tra khóa api.key).",
+        "API_KEY_MISSING_OR_INVALID": "Thiếu hoặc hỏng tệp khóa API cục bộ (api.key); chặn tự phục hồi sau khởi động lại.",
+        "LAUNCH_FAILED": f"Khởi chạy tiến trình thất bại ({attempts}/{max_attempts} lần trong 5 phút).",
+        "PORT_PROBE_FAILED": "Không xác minh được trạng thái cổng cục bộ (lỗi dò cổng). Hệ thống không tự khởi chạy để tránh xung đột.",
+        "SUPERVISOR_ERROR": "Lỗi nội bộ khi kiểm tra tiến trình quản lý; kiểm tra nhật ký worker.",
+        "RESTART_BACKOFF": f"Tiến trình quản lý đã thoát, sẽ thử khởi động lại sau {cooldown} giây ({attempts}/{max_attempts} lần trong 5 phút).",
+        "REBOOT_RECOVERY_NOT_ENABLED": "Máy chủ vừa khởi động lại nhưng nick này chưa bật Tự phục hồi sau reboot. Mở ứng dụng hoặc bật tùy chọn tự phục hồi sau khi kiểm tra.",
+        "RESTORE_QUARANTINE_ACTIVE": "Đang trong trạng thái cách ly sau phục hồi dữ liệu (Restore Quarantine). Xác minh lại UIN và cấp lại quyền thủ công.",
+        "STOP_ALL_ACTIVE": "STOP_ALL đang bật nên hệ thống tạm dừng tự khởi chạy tiến trình nền (luồng nhận tin cũ không bị ảnh hưởng).",
+        "HOST_MISMATCH": "Dữ liệu kết nối thuộc máy chủ khác (khác Host ID). Hệ thống chặn tự phục hồi để tránh khởi chạy nhầm phiên.",
+        "BOOT_MARKER_UNKNOWN": "Không đọc được dấu mốc khởi động Windows đáng tin cậy; hệ thống chặn tự khởi chạy để đảm bảo an toàn.",
+        "HOST_ID_UNKNOWN": "Không xác định được danh tính máy chủ cục bộ; chặn tự phục hồi.",
+        "REBOOT_BINDING_MISMATCH": "Liên kết cổng/UIN/thư mục đã thay đổi so với lần cấp quyền tự phục hồi. Hãy bật lại Tự phục hồi sau reboot.",
+        "MISSING_RECOVERY_EVIDENCE": "Thiếu bằng chứng phiên trước khi khởi động lại; cần kiểm tra và mở lại thủ công.",
+        "UNCLEAR_PRIOR_STATE": "Trạng thái trước khi khởi động lại chưa sạch (không ở mức Đã kết nối); chặn tự phục hồi.",
+        "VALIDATION_STALE_OR_MISSING": "Lần xác minh kết nối trước khi khởi động lại đã quá hạn hoặc bị thiếu; hãy kiểm tra thủ công.",
+        "REBOOT_STAGGER_WAIT": f"Đang giãn nhịp khởi chạy sau khởi động lại để tránh nghẽn kết nối (thử sau {cooldown} giây).",
+    }
+    recovery_note = ""
+    rec_at = sup.get("recovered_at")
+    rec_mode = str(sup.get("recovery_mode") or "")
+    rec_stamp = _format_vn_timestamp(rec_at)
+    if rec_mode == "REBOOT_AUTO" and rec_stamp:
+        if state == "CONNECTED":
+            recovery_note = f"Đã tự phục hồi sau khởi động lại lúc {rec_stamp}."
+        elif state == "STARTING":
+            recovery_note = f"Đang tự phục hồi sau khởi động lại (khởi chạy lúc {rec_stamp})."
+    return {
+        "enrolled": True,
+        "reboot_recovery_enabled": reboot_recovery_enabled,
+        "show_badge": True,
+        "badge": f"{label} · {age} giây trước",
+        "badge_class": css_class,
+        "warning": warning_map.get(reason, ""),
+        "state": state,
+        "reason": reason,
+        "stale": False,
+        "cooldown_seconds": cooldown,
+        "checked_at": checked,
+        "recovery_note": recovery_note,
+    }
+
+
+def _zalo_alert_view(
+    health: Any,
+    meta: Any,
+    *,
+    conn_id: str,
+    account_id: str,
+    uin: str,
+    enabled: bool,
+    supervisor_view: dict[str, Any],
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Build sanitized per-nick warning with cause, timestamp, next action & recovery indication (no spam)."""
+    del conn_id, account_id, uin
+    now_ts = int(time.time()) if now_epoch is None else int(now_epoch)
+    safe_meta = meta if isinstance(meta, dict) else {}
+    if safe_meta.get("relay_mode") is True:
+        return {
+            "show_alert": False,
+            "severity": "info",
+            "cause": "",
+            "timestamp": "",
+            "next_action": "",
+            "recovery_text": "Relay máy Sale — không tự khởi chạy trên Mini PC.",
+        }
+
+    sup_raw = health.get("supervisor") if isinstance(health, dict) else None
+    sup_reason_raw = str(sup_raw.get("reason") or "") if isinstance(sup_raw, dict) else ""
+    if sup_reason_raw == "RESTORE_QUARANTINE_INVALIDATED" and not supervisor_view.get("enrolled"):
+        return {
+            "show_alert": True,
+            "severity": "warn",
+            "cause": "Quyền giám sát & tự phục hồi đã bị thu hồi sau phục hồi dữ liệu (Restore Quarantine).",
+            "timestamp": _format_vn_timestamp(
+                sup_raw.get("checked_at") if isinstance(sup_raw, dict) else None,
+                now_epoch=now_ts,
+            ),
+            "next_action": (
+                "Xác minh lại UIN và bật lại quyền giám sát nền / tự phục hồi thủ công."
+                if enabled
+                else "Xác minh lại UIN, bật kết nối rồi cấp lại quyền giám sát/tự phục hồi thủ công."
+            ),
+            "recovery_text": "Chờ xác nhận lại từ quản trị viên.",
+        }
+    if not enabled:
+        return {
+            "show_alert": False,
+            "severity": "info",
+            "cause": "",
+            "timestamp": "",
+            "next_action": "",
+            "recovery_text": "",
+        }
+
+    port = safe_meta.get("api_port")
+    if isinstance(port, bool) or not isinstance(port, int) or not (17890 <= port <= 17909):
+        return {
+            "show_alert": True,
+            "severity": "warn",
+            "cause": "Thiếu hoặc sai cấu hình cổng cục bộ trong metadata kết nối.",
+            "timestamp": "",
+            "next_action": "Liên kết lại nick Zalo với cổng cục bộ hợp lệ (17890–17909).",
+            "recovery_text": "Chặn tự phục hồi cho đến khi liên kết hợp lệ.",
+        }
+
+    rr_text = (
+        supervisor_view.get("recovery_note")
+        or (
+            "Tự phục hồi sau reboot: Đang bật."
+            if supervisor_view.get("reboot_recovery_enabled")
+            else ("Giám sát nền đang bật (chưa bật tự phục hồi sau reboot)." if supervisor_view.get("enrolled") else "")
+        )
+    )
+
+    # 1) Supervisor warning takes priority when enrolled and degraded/blocked/stale.
+    sup_warning = str(supervisor_view.get("warning") or "").strip()
+    sup_state = str(supervisor_view.get("state") or "")
+    sup_reason = str(supervisor_view.get("reason") or "")
+    sup_cooldown = int(supervisor_view.get("cooldown_seconds") or 0)
+    if supervisor_view.get("enrolled") and sup_warning and sup_state not in ("CONNECTED",):
+        severity = "danger" if sup_state in ("WRONG_UIN", "CONFLICT", "ERROR") else "warn"
+        if sup_reason in ("RESTART_BACKOFF", "REBOOT_STAGGER_WAIT") and sup_cooldown > 0:
+            next_action = f"Hệ thống sẽ tự thử lại sau {sup_cooldown} giây."
+        elif sup_reason == "RECOVERY_CAP_REACHED" and sup_cooldown > 0:
+            next_action = f"Đã hết lượt thử trong 5 phút; chờ {sup_cooldown} giây hoặc kiểm tra nhật ký worker."
+        elif sup_reason in ("NEEDS_QR", "WRONG_UIN"):
+            next_action = "Tắt giám sát nền, mở ứng dụng kiểm tra đúng tài khoản/quét QR lại rồi bật lại."
+        elif sup_reason in ("RESTORE_QUARANTINE_ACTIVE", "HOST_MISMATCH", "REBOOT_BINDING_MISMATCH"):
+            next_action = "Xác minh phiên trên máy hiện tại rồi tắt/bật lại quyền giám sát & tự phục hồi."
+        elif sup_reason == "STOP_ALL_ACTIVE":
+            next_action = "Tắt STOP_ALL sau khi kiểm tra an toàn để cho phép tự khởi chạy."
+        elif sup_reason == "REBOOT_RECOVERY_NOT_ENABLED":
+            next_action = "Mở ứng dụng thủ công hoặc bật Tự phục hồi sau reboot cho lần khởi động lại tới."
+        elif sup_reason in ("PORT_OR_HOME_IN_USE", "SAME_BOOT_CHILD_RUNNING"):
+            next_action = "Kiểm tra tiến trình/cửa sổ Desk đang giữ cổng và đóng nếu không cần dùng."
+        elif sup_reason == "STALE_SAMPLE":
+            next_action = "Kiểm tra worker còn chạy và đồng hồ hệ thống đúng trước khi thao tác."
+        else:
+            next_action = "Kiểm tra worker, bản dựng Desk cục bộ và tệp khóa api.key."
+        return {
+            "show_alert": True,
+            "severity": severity,
+            "cause": sup_warning,
+            "timestamp": _format_vn_timestamp(supervisor_view.get("checked_at"), now_epoch=now_ts),
+            "next_action": next_action,
+            "recovery_text": rr_text,
+        }
+
+    # 2) Per-nick local_poll disconnect/stale warning (works for both supervised and manual local nicks).
+    poll = health.get("local_poll") if isinstance(health, dict) else None
+    if isinstance(poll, dict) and poll.get("port") == port:
+        checked = poll.get("checked_at")
+        delay = poll.get("retry_seconds", 0)
+        if type(checked) is int and type(delay) is int and 0 <= delay <= 60:
+            age = now_ts - checked
+            max_poll_age = delay + max(30, 3 * settings.connector_sync_interval_seconds)
+            if not (0 <= age <= max_poll_age):
+                return {
+                    "show_alert": True,
+                    "severity": "warn",
+                    "cause": "Mẫu kiểm tra đọc tin cục bộ đã cũ hoặc đồng hồ lệch.",
+                    "timestamp": _format_vn_timestamp(checked, now_epoch=now_ts),
+                    "next_action": "Kiểm tra tiến trình worker và đồng bộ thời gian hệ thống.",
+                    "recovery_text": rr_text,
+                }
+            poll_state = str(poll.get("state") or "")
+            if poll_state == "OK":
+                return {
+                    "show_alert": False,
+                    "severity": "info",
+                    "cause": "",
+                    "timestamp": _format_vn_timestamp(checked, now_epoch=now_ts),
+                    "next_action": "",
+                    "recovery_text": supervisor_view.get("recovery_note") or "",
+                }
+            poll_cause_map = {
+                "NEEDS_QR": ("warn", "Phiên Zalo cần đăng nhập/quét QR lại.", "Mở đúng phiên trên cổng này để quét QR lại."),
+                "WRONG_UIN": ("danger", "Tài khoản đang đăng nhập trên cổng khác UIN đã đăng ký.", "Tạm ngưng gửi và xác minh đúng nick Zalo trên cổng."),
+                "OFFLINE": ("danger", "Nick Zalo đang ngoại tuyến hoặc không kết nối được API cục bộ.", "Kiểm tra tiến trình ctdozlite và kết nối mạng trên Mini PC."),
+                "ERROR": ("danger", "Lỗi đọc tin từ cổng Zalo cục bộ.", f"Worker sẽ tự thử đọc lại sau {delay} giây." if delay > 0 else "Kiểm tra tiến trình ctdozlite trên cổng."),
+                "PARTIAL": ("warn", "Đồng bộ tin nhắn chưa đọc hết trang.", "Bấm Đồng bộ tin ngay hoặc chờ lượt quét tiếp theo."),
+            }
+            sev, cause, action = poll_cause_map.get(
+                poll_state,
+                ("warn", "Trạng thái đọc tin chưa xác định.", "Kiểm tra worker và cổng cục bộ."),
+            )
+            return {
+                "show_alert": True,
+                "severity": sev,
+                "cause": cause,
+                "timestamp": _format_vn_timestamp(checked, now_epoch=now_ts),
+                "next_action": action,
+                "recovery_text": rr_text,
+            }
+
+    return {
+        "show_alert": False,
+        "severity": "info",
+        "cause": "",
+        "timestamp": "",
+        "next_action": "",
+        "recovery_text": supervisor_view.get("recovery_note") or "",
+    }
+
+
 # ==================== HTML Page: /connections ====================
 
 
@@ -140,7 +514,29 @@ def connections_page(
         if c.connector_type == "meta_page":
             meta_pages.append(row)
         elif c.connector_type in ("zalo_personal", "zalo_ctdozlite"):
-            row["live_status"] = zalo_live_pool.get_status(c.id)
+            if c.connector_type == "zalo_personal":
+                row["live_status"] = zalo_live_pool.get_status(c.id)
+            else:
+                row["live_status"] = {}
+                row["meta"] = meta_obj if isinstance(meta_obj, dict) else {}
+                row["poll_label"] = _local_poll_label(health_obj, row["meta"].get("api_port"))
+                row["supervisor"] = _supervisor_status_view(
+                    health_obj,
+                    row["meta"],
+                    conn_id=c.id,
+                    account_id=str(c.account_id or ""),
+                    uin=str(c.external_id or ""),
+                    enabled=bool(c.enabled),
+                )
+                row["alert"] = _zalo_alert_view(
+                    health_obj,
+                    row["meta"],
+                    conn_id=c.id,
+                    account_id=str(c.account_id or ""),
+                    uin=str(c.external_id or ""),
+                    enabled=bool(c.enabled),
+                    supervisor_view=row["supervisor"],
+                )
             zalo_conns.append(row)
         elif c.connector_type == "zalo_oa":
             zalo_oa_conns.append(row)
@@ -149,6 +545,9 @@ def connections_page(
         elif c.connector_type == "pancake_chat":
             pancake_conns.append(row)
 
+    from app.connectors import ctdozlite
+
+    used_ports = ctdozlite.local_ports(db) if active_tab == "zalo" else set()
     personal_sales_count = (
         db.query(Account).filter(Account.channel_type == ChannelType.PERSONAL.value).count()
     )
@@ -162,6 +561,7 @@ def connections_page(
             "active_tab": active_tab,
             "meta_pages": meta_pages,
             "zalo_conns": zalo_conns,
+            "next_zalo_port": next((p for p in range(17890, 17910) if p not in used_ports), None),
             "zalo_oa_conns": zalo_oa_conns,
             "tiktok_conns": tiktok_conns,
             "pancake_conns": pancake_conns,
@@ -597,23 +997,15 @@ def open_citilap_desk_endpoint(
     verify_admin_form_csrf(request, csrf_token)
     target = safe_redirect_path(redirect_to, fallback="/inbox")
     try:
-        existing_ctdo = (
-            db.query(ExternalConnection)
-            .filter(ExternalConnection.connector_type == "zalo_ctdozlite", ExternalConnection.enabled.is_(True))
-            .order_by(ExternalConnection.updated_at.desc())
-            .first()
-        )
-        if existing_ctdo is not None:
-            try:
-                saved_port = int(json.loads(existing_ctdo.meta_json or "{}").get("api_port") or 0)
-                if 17890 <= saved_port <= 17909:
-                    port = saved_port
-            except (TypeError, ValueError):
-                pass
+        ports = ctdozlite.local_ports(db)
+        if ports and port not in ports:
+            port = ports[0]
         launched = _launch_ctdozlite_with_bridge_url(port, request)
         bound_conn_id = ""
         try:
             bound_conn_id = ctdozlite.bind(db, port, readonly=False)
+        except ctdozlite.PortConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception:
             bound_conn_id = ""
         if launched:
@@ -672,10 +1064,73 @@ def ctdozlite_endpoint(
             msg = "Đã khôi phục cấu hình cũ. Kiểm tra lại phiên trước khi bật."
         else:
             raise HTTPException(400, "Thao tác không hợp lệ.")
+    except ctdozlite.PortConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (ctdozlite.NativeError, httpx.HTTPError, OSError) as exc:
         msg = str(exc) if isinstance(exc, ctdozlite.NativeError) else "Không kết nối được ctdozlite. Kiểm tra cửa sổ ứng dụng và cổng."
         return _redirect_flash(target, msg, kind="danger")
     return _redirect_flash(target, msg)
+
+
+@router.post("/api/connections/zalo/{conn_id}/managed")
+def ctdozlite_managed_endpoint(
+    request: Request,
+    conn_id: str,
+    action: str = Form(...),
+    redirect_to: str = Form("/connections?tab=zalo"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+):
+    from app.connectors import ctdozlite
+    from app.connectors.ctdozlite_supervisor import (
+        enroll_managed_connection,
+        set_reboot_recovery_opt_in,
+        unenroll_managed_connection,
+    )
+    from app.core.worker import worker_manager
+
+    verify_admin_form_csrf(request, csrf_token)
+    target = safe_redirect_path(redirect_to, fallback="/connections?tab=zalo")
+    clean_action = (action or "").strip().lower()
+    if clean_action not in (
+        "enable",
+        "disable",
+        "enable_reboot_recovery",
+        "disable_reboot_recovery",
+    ):
+        raise HTTPException(status_code=400, detail="INVALID_MANAGED_ACTION")
+    try:
+        if clean_action == "enable":
+            enrollment = enroll_managed_connection(db, conn_id)
+            msg = f"Đã bật chế độ giám sát nền cho kết nối cổng {enrollment['port']}. Worker sẽ khởi chạy tự động."
+            if _wants_json(request):
+                return {"ok": True, "enrolled": True, "enrollment": enrollment, "message": msg}
+            return _redirect_flash(target, msg, kind="ok")
+        if clean_action == "enable_reboot_recovery":
+            rr_cfg = set_reboot_recovery_opt_in(db, conn_id, enabled=True)
+            msg = f"Đã bật Tự phục hồi sau khởi động lại cho cổng {rr_cfg['port']} trên máy chủ hiện tại."
+            if _wants_json(request):
+                return {"ok": True, "reboot_recovery_enabled": True, "reboot_recovery": rr_cfg, "message": msg}
+            return _redirect_flash(target, msg, kind="ok")
+        if clean_action == "disable_reboot_recovery":
+            set_reboot_recovery_opt_in(db, conn_id, enabled=False)
+            msg = "Đã tắt Tự phục hồi sau khởi động lại cho kết nối Zalo."
+            if _wants_json(request):
+                return {"ok": True, "reboot_recovery_enabled": False, "message": msg}
+            return _redirect_flash(target, msg, kind="ok")
+        unenroll_managed_connection(db, conn_id, reason="OWNER_DISABLED")
+        stopped = worker_manager.zalo_supervisor.stop_owned(conn_id)
+        msg = "Đã tắt chế độ giám sát nền cho kết nối Zalo."
+        if _wants_json(request):
+            return {"ok": True, "enrolled": False, "stopped_owned": stopped, "message": msg}
+        return _redirect_flash(target, msg, kind="ok")
+    except ctdozlite.PortConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ctdozlite.NativeError as exc:
+        if _wants_json(request):
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _redirect_flash(target, str(exc), kind="danger")
 
 
 @router.post("/api/connections/zalo/qr/start")
@@ -1277,7 +1732,29 @@ def connection_toggle_endpoint(
     conn = db.get(ExternalConnection, conn_id)
     if conn is None:
         raise HTTPException(status_code=404, detail="CONNECTION_NOT_FOUND")
+    if conn.connector_type == "zalo_ctdozlite":
+        from app.connectors import ctdozlite
+
+        ctdozlite.lock_zalo_registry(db)
+        db.refresh(conn)
+        meta = ctdozlite._safe_meta_dict(conn.meta_json)
+        if not conn.enabled and meta.get("relay_mode") is not True:
+            try:
+                ctdozlite.ensure_local_port_available(db, meta.get("api_port"), conn)
+            except ctdozlite.PortConflict as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
     conn.enabled = not conn.enabled
+    if conn.connector_type == "zalo_ctdozlite" and not conn.enabled:
+        from app.connectors import ctdozlite
+        from app.connectors.ctdozlite_supervisor import (
+            MANAGED_META_KEY,
+            REBOOT_META_KEY,
+            clear_managed_enrollment_in_row,
+        )
+
+        meta = ctdozlite._safe_meta_dict(conn.meta_json)
+        if MANAGED_META_KEY in meta or REBOOT_META_KEY in meta:
+            clear_managed_enrollment_in_row(conn, reason="CONNECTION_DISABLED")
     conn.updated_at = utcnow()
     if conn.account_id:
         acc = db.get(Account, conn.account_id)
@@ -1287,6 +1764,10 @@ def connection_toggle_endpoint(
     publish_inbox_event(source="connection_changed", imported=0)
     if conn.connector_type == "zalo_personal" and not conn.enabled:
         zalo_live_pool.stop_connection(conn_id)
+    elif conn.connector_type == "zalo_ctdozlite" and not conn.enabled:
+        from app.core.worker import worker_manager
+
+        worker_manager.zalo_supervisor.stop_owned(conn_id)
     if _wants_json(request):
         return {"ok": True, "id": conn.id, "enabled": conn.enabled}
     return _redirect_flash(redirect_to, f"Đã {'bật' if conn.enabled else 'tắt'} kết nối '{conn.label}'.", kind="ok")
@@ -1318,6 +1799,10 @@ def connection_delete_endpoint(
     publish_inbox_event(source="connection_changed", imported=0)
     if ctype == "zalo_personal":
         zalo_live_pool.stop_connection(conn_id)
+    elif ctype == "zalo_ctdozlite":
+        from app.core.worker import worker_manager
+
+        worker_manager.zalo_supervisor.stop_owned(conn_id)
     if _wants_json(request):
         return {"ok": True, "deleted": conn_id}
     return _redirect_flash(redirect_to, f"Đã gỡ kết nối '{label}'.", kind="ok")

@@ -193,6 +193,12 @@ def test_launcher_pins_binary_and_separates_account_secrets(monkeypatch, tmp_pat
     binary = tmp_path / "ctdozlite" / "ctdozlite-0.1.8.exe"
     binary.parent.mkdir()
     binary.write_bytes(b"fixture")
+    from app.connectors import ctdozlite_supervisor as _sup
+
+    def _refused(*_a, **_kw):
+        raise ConnectionRefusedError("offline test port free")
+
+    monkeypatch.setattr(_sup.socket, "create_connection", _refused)
     launches = []
     monkeypatch.setattr(ctdozlite.subprocess, "Popen", lambda args, **kw: launches.append((args, kw)))
     with pytest.raises(ctdozlite.NativeError):
@@ -452,6 +458,12 @@ def test_allowed_file_roots_and_fork_launcher_env(monkeypatch, tmp_path):
         fake_fork = tmp_path / "ctdozlite.exe"
         fake_fork.write_bytes(b"desk-fork")
         monkeypatch.setattr(ctdozlite, "DESK_LOCAL_BINARIES", (fake_fork,))
+        from app.connectors import ctdozlite_supervisor as _sup
+
+        def _refused(*_a, **_kw):
+            raise ConnectionRefusedError("offline test port free")
+
+        monkeypatch.setattr(_sup.socket, "create_connection", _refused)
         launches = []
         monkeypatch.setattr(ctdozlite.subprocess, "Popen", lambda args, **kw: launches.append((args, kw)))
         ctdozlite.start(17890)
@@ -1014,6 +1026,12 @@ def test_start_focuses_existing_window_and_routes_flash_message(
     monkeypatch.setattr(ctdozlite.settings, "offline_test_mode", False)
     monkeypatch.setattr(ctdozlite.os, "name", "nt")
 
+    from app.connectors import ctdozlite_supervisor as _sup
+
+    def _refused(*_a, **_kw):
+        raise ConnectionRefusedError("offline test port free")
+
+    monkeypatch.setattr(_sup.socket, "create_connection", _refused)
     launches = []
     monkeypatch.setattr(ctdozlite.subprocess, "Popen", lambda args, **kw: launches.append((args, kw)))
     monkeypatch.setattr(ctdozlite, "_focus_existing_ctdozlite_window", lambda port: port == 17890)

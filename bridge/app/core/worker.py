@@ -911,9 +911,17 @@ class AccountWorkerOrchestrator:
     def _valid_ai_turn(
         db: Session, aid: str, tid: str, cid: str, wid: str, generation: int,
         versions: tuple[int, int],
+        *,
+        expected_cancel_token: int | None = None,
     ) -> bool:
         """Lock in dispatch order and never transfer an old answer to a new context or owner."""
+        from app.autosale.inbox_control import (
+            effective_ai_policy,
+            evaluate_verified_customer_ai_ownership,
+            is_anyone_typing_on_conversation,
+        )
         from app.autosale.inbox_pro import customer_opted_out, is_conversation_human_yielding
+        from app.core.desk_collab import get_ai_cancel_token
         from app.core.models import HandoffState, SyncState
 
         stopped = is_stop_all_enabled(db, for_share=True)
@@ -923,8 +931,23 @@ class AccountWorkerOrchestrator:
         if (not task or task.status != TaskStatus.LEASED.value or task.lease_owner != wid
                 or task.lease_generation != generation or not task.lease_until or _to_utc(task.lease_until) <= utcnow()):
             return False
+        policy = effective_ai_policy(db, aid)
+        policy_stale = bool(
+            policy.updated_at is not None
+            and (not task.created_at or _to_utc(task.created_at) <= policy.updated_at)
+        )
+        peer_block = (
+            evaluate_verified_customer_ai_ownership(db, conversation, exclude_task_id=tid)[0]
+            if conversation is not None
+            else None
+        )
+        cancel_changed = (
+            expected_cancel_token is not None
+            and get_ai_cancel_token(cid) != expected_cancel_token
+        )
         if (stopped or not account or account.stop_flag or account.status != AccountStatus.ACTIVE.value
                 or account.messenger_mode != MessengerMode.AI_AUTO.value
+                or not policy.allow_auto_send or policy_stale
                 or not conversation or conversation.account_id != aid or task.conversation_id != cid
                 or conversation.handoff_state != HandoffState.AI_AUTO.value
                 or conversation.sync_state != SyncState.READY.value
@@ -933,7 +956,11 @@ class AccountWorkerOrchestrator:
                 or task.expected_handoff_v not in (None, versions[1])
                 or task.expected_policy_v not in (None, settings.current_policy_version)
                 or (task.deadline_at and _to_utc(task.deadline_at) <= utcnow())
-                or is_conversation_human_yielding(db, cid) or customer_opted_out(db, cid)):
+                or cancel_changed
+                or is_anyone_typing_on_conversation(cid)
+                or is_conversation_human_yielding(db, cid)
+                or customer_opted_out(db, cid)
+                or peer_block is not None):
             task.status = TaskStatus.CANCELLED_STALE.value
             task.error_message = "STALE_AI_TURN"
             db.commit()
@@ -1128,9 +1155,15 @@ class AccountWorkerOrchestrator:
 
             if conv is None:
                 return False, "STALE_AI_TURN"
+            from app.core.desk_collab import get_ai_cancel_token
+
             aid, cid, tid = acc.id, conv.id, task.id
             versions = (conv.context_version, conv.handoff_version)
-            if not self._valid_ai_turn(session, aid, tid, cid, worker_id, task_lease_generation, versions):
+            start_cancel_token = get_ai_cancel_token(cid)
+            if not self._valid_ai_turn(
+                session, aid, tid, cid, worker_id, task_lease_generation, versions,
+                expected_cancel_token=start_cancel_token,
+            ):
                 return False, "STALE_AI_TURN"
             persona_id = acc.persona_id or "sale_1"
             src_customer_text = str(payload.get("customer_text") or "").strip()
@@ -1175,7 +1208,10 @@ class AccountWorkerOrchestrator:
                 except Exception as exc:
                     ok_auto, auto_out, auto_info = False, None, f"PROVIDER_EXCEPTION:{type(exc).__name__}"
 
-                if not self._valid_ai_turn(session, aid, tid, cid, worker_id, task_lease_generation, versions):
+                if not self._valid_ai_turn(
+                    session, aid, tid, cid, worker_id, task_lease_generation, versions,
+                    expected_cancel_token=start_cancel_token,
+                ):
                     return False, "STALE_AI_TURN"
                 from app.autosale.inbox_pro import apply_chat_decision, chat_task_context
 
@@ -1194,7 +1230,7 @@ class AccountWorkerOrchestrator:
 
                     # Retry generation once, before dispatch. Never retry a trial, follow-up or send.
                     if (account_lock_generation is None and 0 < ai_orch.retry_delay <= 60
-                            and task.idempotency_key.startswith(("msg:", "msg_batch:"))
+                            and task.idempotency_key.startswith(("msg:", "msg_ev:", "msg_batch:"))
                             and "_trial_mid" not in payload and not payload.get("_ai_retry")
                             and inspect(session.connection()).has_table(TaskSchedule.__tablename__)):
                         from app.core.realtime_bus import set_conversation_ai_activity
@@ -1241,7 +1277,10 @@ class AccountWorkerOrchestrator:
                 except Exception as exc:
                     ok_ai, ai_out, ai_info = False, None, f"PROVIDER_EXCEPTION:{type(exc).__name__}"
 
-                if not self._valid_ai_turn(session, aid, tid, cid, worker_id, task_lease_generation, versions):
+                if not self._valid_ai_turn(
+                    session, aid, tid, cid, worker_id, task_lease_generation, versions,
+                    expected_cancel_token=start_cancel_token,
+                ):
                     return False, "STALE_AI_TURN"
                 if (not ok_ai or not ai_out) and ai_info == "NO_SELLABLE_CATALOG_ITEMS":
                     from app.content.guardrail import generate_conversational_out_of_stock_reply
@@ -1557,8 +1596,20 @@ class AccountWorkerOrchestrator:
                 )
 
             linked = session.get(ExternalConnection, conn_id) if conn_id else None
-            native = linked is not None and linked.connector_type == "zalo_ctdozlite"
-            native_v2 = bool(native and linked is not None and ctdozlite.supports_v2_api(linked))
+            if not conn_id or not raw_tid.strip() or (conv is not None and conv.account_id != task.account_id):
+                _complete_zalo(TaskStatus.FAILED, err="ZALO_MISSING_CONNECTION_ID")
+                return False, "ZALO_MISSING_CONNECTION_ID"
+            if (
+                linked is None
+                or not linked.enabled
+                or linked.status != "CONNECTED"
+                or linked.connector_type not in ("zalo_ctdozlite", "zalo_personal")
+                or linked.account_id != task.account_id
+            ):
+                _complete_zalo(TaskStatus.FAILED, err=f"ZALO_SOURCE_BINDING_MISMATCH:{conn_id}")
+                return False, f"ZALO_SOURCE_BINDING_MISMATCH:{conn_id}"
+            native = linked.connector_type == "zalo_ctdozlite"
+            native_v2 = bool(native and ctdozlite.supports_v2_api(linked))
             if native and (
                 (zl_image_paths and not native_v2)
                 or payload.get("zalo_reply_to")
@@ -1603,6 +1654,7 @@ class AccountWorkerOrchestrator:
                             thread_type=zalo_thread_type,
                             connection_id=conn_id,
                             sender_origin="HUMAN" if is_human_origin else "AI",
+                            expected_account_id=task.account_id,
                         )
                 except Exception as exc:
                     err_str = f"ZALO_SEND_UNCERTAIN:{type(exc).__name__}"[:240]
@@ -1650,6 +1702,7 @@ class AccountWorkerOrchestrator:
                             thread_type=zalo_thread_type,
                             connection_id=conn_id,
                             sender_origin="HUMAN" if is_human_origin else "AI",
+                            expected_account_id=task.account_id,
                         )
                 except Exception as exc:
                     if sent_zl_ids:
@@ -2684,6 +2737,9 @@ class BackgroundWorkerManager:
         self._meta_http_client: httpx.Client | None = None
         self._pancake_http_client: httpx.Client | None = None
         self._connector_send_locks: dict[str, threading.Lock] = {}
+        from app.connectors.ctdozlite_supervisor import ZaloProcessSupervisor
+
+        self.zalo_supervisor = ZaloProcessSupervisor()
 
     def _get_meta_http_client(self) -> httpx.Client:
         with self._http_client_lock:
@@ -2766,6 +2822,10 @@ class BackgroundWorkerManager:
             from app.connectors.zalo_mcp import zalo_live_pool
 
             zalo_live_pool.stop_all()
+        except Exception:
+            pass
+        try:
+            self.zalo_supervisor.stop_all_owned()
         except Exception:
             pass
         t = self._omni_thread
@@ -2957,6 +3017,28 @@ class BackgroundWorkerManager:
         with self._in_flight_lock:
             self._channel_health.clear()
 
+    @staticmethod
+    def _persist_zalo_health(factory: Any, row: Any, state: str, duration_ms: int, retry: int) -> None:
+        from app.connectors.ctdozlite import _safe_meta_dict
+
+        try:
+            with factory() as db:
+                conn = db.get(ExternalConnection, row.id, with_for_update=True)
+                if not conn or not conn.enabled or conn.connector_type != row.connector_type:
+                    return
+                meta = _safe_meta_dict(conn.meta_json)
+                port = meta.get("api_port")
+                if (meta.get("relay_mode") or port != _safe_meta_dict(row.meta_json).get("api_port")
+                        or conn.external_id != row.external_id or conn.account_id != row.account_id):
+                    return
+                health = _safe_meta_dict(conn.health_json)
+                health["local_poll"] = dict(state=state, port=port, checked_at=int(time.time()),
+                                            duration_ms=duration_ms, retry_seconds=retry)
+                conn.health_json = json.dumps(health)
+                db.commit()
+        except Exception:
+            logging.getLogger(__name__).warning("Cannot record Zalo poll health for %s", row.id)
+
     def channel_health_snapshot(self, *, now_mono: float | None = None) -> dict[str, dict[str, Any]]:
         """Return a read-only copy of in-memory connector health keyed by connection_id."""
         now = time.monotonic() if now_mono is None else float(now_mono)
@@ -3014,16 +3096,26 @@ class BackgroundWorkerManager:
         if settings.offline_test_mode or now - self._last_connector_sync_mono < gap:
             return counts
         self._last_connector_sync_mono = now
+        if settings.bridge_process_role != "api_only":
+            try:
+                self.zalo_supervisor.reconcile_tick(session_factory)
+            except Exception:
+                logging.getLogger(__name__).warning("Zalo process supervisor tick failed")
         ingest = now - self._last_pancake_kb_sync_mono >= 60
         if ingest:
             self._last_pancake_kb_sync_mono = now
+
+        from app.connectors.ctdozlite import _safe_meta_dict
 
         kinds = {"meta_page": "meta", "pancake_chat": "pk", "zalo_personal": "zalo", "zalo_ctdozlite": "zalo"}
         with session_factory() as db:
             connections = db.query(
                 ExternalConnection.id, ExternalConnection.connector_type, ExternalConnection.label,
                 ExternalConnection.home_dir, ExternalConnection.last_synced_at,
+                ExternalConnection.meta_json, ExternalConnection.external_id, ExternalConnection.account_id,
             ).filter(ExternalConnection.enabled.is_(True), ExternalConnection.connector_type.in_(kinds.keys())).all()
+        connections = [r for r in connections if r.connector_type != "zalo_ctdozlite"
+                       or not _safe_meta_dict(r.meta_json).get("relay_mode")]
         active = {f"{kinds[row.connector_type]}:{row.id}" for row in connections}
         with self._in_flight_lock:
             for key in self._channel_health.keys() - active:
@@ -3073,7 +3165,7 @@ class BackgroundWorkerManager:
                     else:
                         from app.connectors.zalo_mcp import build_zalo_push_url, sync_zalo_messages_to_inbox, zalo_live_pool
 
-                        if row.home_dir:
+                        if row.connector_type == "zalo_personal" and row.home_dir:
                             zalo_live_pool.ensure_running(connection_id=row.id, home_dir=row.home_dir,
                                                           push_url=build_zalo_push_url(row.id))
                         res = sync_zalo_messages_to_inbox(session, connection_id=row.id)
@@ -3110,7 +3202,19 @@ class BackgroundWorkerManager:
                             ingested=ingested,
                             deduped=deduped,
                         )
-                    self._in_flight_connectors.discard(key)
+                try:
+                    if row.connector_type == "zalo_ctdozlite" and entry:
+                        normalized = self.normalize_health_error_code(err_code)
+                        sample = normalized if normalized in ("NEEDS_QR", "WRONG_UIN") else state
+                        failures = min(6, entry.get("failures", 0) + 1) if state == "ERROR" else 0
+                        delay = min(60, 2 ** failures) if failures else 0
+                        entry.update(failures=failures, retry_at=end + delay)
+                        if sample != entry.get("last_sample") or end >= entry.get("heartbeat", 0):
+                            self._persist_zalo_health(session_factory, row, sample, round((end - start) * 1000), delay)
+                            entry.update(last_sample=sample, heartbeat=end + 10)
+                finally:
+                    with self._in_flight_lock:
+                        self._in_flight_connectors.discard(key)
 
         # Daemon submits at most one job per connection. Manual cycles wait for their own totals.
         executor = pool or ThreadPoolExecutor(max_workers=6)
@@ -3124,6 +3228,12 @@ class BackgroundWorkerManager:
                         continue
                     entry = self._channel_health.setdefault(key, dict(kind=kind, checked=now, state="STARTING"))
                     entry["label"] = row.label
+                    if row.connector_type == "zalo_ctdozlite":
+                        binding = (row.external_id, _safe_meta_dict(row.meta_json).get("api_port"))
+                        if entry.get("binding") != binding:
+                            entry.update(binding=binding, retry_at=0, failures=0, heartbeat=0)
+                        if now < entry["retry_at"]:
+                            continue
                     retry = entry.get("widen") or entry["state"] in ("PARTIAL", "ERROR") or (
                         kind == "pk" and entry["state"] == "STARTING" and row.last_synced_at is not None
                         and (utcnow() - _to_utc(row.last_synced_at)).total_seconds() > max(15, gap * 3)

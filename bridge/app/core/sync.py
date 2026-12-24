@@ -330,15 +330,22 @@ def handle_chatwoot_message_webhook(
         )
         session.add(msg)
         yield_min = get_account_yield_minutes(session, account_id)
+        prior_handoff_state = conv.handoff_state
+        from app.autosale.inbox_pro import is_conversation_human_yielding
+
+        was_yielding = is_conversation_human_yielding(session, conv.id, now_utc=now)
+        entered_yield = False
         if yield_min < 0 or conv.handoff_state == HandoffState.WAITING_HUMAN.value:
             conv.handoff_state = HandoffState.HUMAN_ACTIVE.value
             conv.takeover_acked_at = now
         elif yield_min > 0:
             record_human_yield_window(session, conv.id, minutes=yield_min, now_utc=now, commit=False)
-        conv.handoff_version = (conv.handoff_version or 0) + 1
+            entered_yield = not was_yielding
+        state_changed = conv.handoff_state != prior_handoff_state
         conv.context_version = (conv.context_version or 0) + 1
 
         # Cancel pending AI tasks
+        cancelled_ai = False
         for t in (
             session.query(Task)
             .filter(
@@ -349,6 +356,9 @@ def handle_chatwoot_message_webhook(
             .all()
         ):
             t.status = TaskStatus.CANCELLED_STALE.value
+            cancelled_ai = True
+        if state_changed or entered_yield or cancelled_ai:
+            conv.handoff_version = (conv.handoff_version or 0) + 1
 
         # Create P0 HUMAN task + OutboundDispatch (delivery_status='queued')
         task_id = f"tsk_hum_{uuid.uuid4().hex[:10]}"

@@ -745,6 +745,7 @@ def settings_page(
     from app.core.desk_collab import (
         DeskSession,
         DeskUser,
+        DeskUserPolicy,
         compute_team_kpi_report,
         pop_one_time_minted_token,
         serialize_desk_user,
@@ -754,10 +755,15 @@ def settings_page(
     ensure_desk_sync_tables(db)
     raw_desk_users = db.query(DeskUser).order_by(DeskUser.username.asc()).all()
     raw_desk_sessions = db.query(DeskSession).order_by(DeskSession.created_at.desc()).all()
+    raw_desk_policies = db.query(DeskUserPolicy).all()
+    policies_by_uid = {p.user_id: p for p in raw_desk_policies}
     sessions_by_uid: dict[str, list[DeskSession]] = {}
     for ds in raw_desk_sessions:
         sessions_by_uid.setdefault(ds.user_id, []).append(ds)
-    desk_users_list = [serialize_desk_user(u, sessions=sessions_by_uid.get(u.id, [])) for u in raw_desk_users]
+    desk_users_list = [
+        serialize_desk_user(u, sessions=sessions_by_uid.get(u.id, []), policy=policies_by_uid.get(u.id))
+        for u in raw_desk_users
+    ]
     desk_team_kpi = compute_team_kpi_report(db)
     minted_token_info = pop_one_time_minted_token(request.query_params.get("minted_ref"))
     accounts_list = db.query(Account).order_by(Account.id.asc()).all()
@@ -800,6 +806,7 @@ def inbox_chatwoot_hub_page(
     handoff: str = "",
     outcome: str = "",
     who: str = "",
+    bucket: str = "",
     focus: str = "",
     db: Session = Depends(get_db),
 ) -> Response:
@@ -826,17 +833,21 @@ def inbox_chatwoot_hub_page(
     from app.autosale.closing_suite import VIETQR_BANKS, get_vietqr_bank_config
     from app.autosale.inbox_pro import (
         PRESET_CONVERSATION_TAGS,
+        VALID_INBOX_BUCKETS,
         compute_conversation_who_state,
+        compute_inbox_filter_and_channel_counts,
         ensure_inbox_pro_defaults,
         fetch_latest_messages_and_counts,
         find_matched_message_snippets_by_conv,
         get_conversation_yield_map,
+        inbox_conversation_page,
         inbox_window_metadata,
         list_active_inbox_accounts,
         list_media_library,
         query_inbox_conversations_window,
         summarize_who_counts,
     )
+    from app.core.desk_collab import list_saved_views, normalize_server_origin
     from app.core.engine import is_stop_all_enabled
     from app.core.models import QuickReplyShortcut
     from app.core.message_semantics import conversation_context_map
@@ -852,19 +863,60 @@ def inbox_chatwoot_hub_page(
         if not clean_account_id:
             clean_account_id = db.query(Conversation.account_id).filter_by(id=focus).scalar() or ""
     page_limit = 60
-    raw_conversations = query_inbox_conversations_window(
+    clean_bucket = (bucket or "").strip().lower()
+    if clean_bucket not in VALID_INBOX_BUCKETS:
+        clean_bucket = ""
+    if clean_bucket and clean_bucket != "all":
+        raw_conversations, _who_c_unused, _total_unused, next_c = inbox_conversation_page(
+            db,
+            channel=channel or "",
+            peer=request.query_params.get("peer", "") if request.query_params.get("view") != "classic" else "",
+            account_id=clean_account_id,
+            q=search_q,
+            handoff=handoff,
+            outcome=outcome,
+            limit=page_limit,
+            offset=0,
+            cursor="",
+            stop_all=is_stop_all_enabled(db),
+            who="",
+            tag="",
+            unread_only=False,
+            unread_first=True,
+            bucket=clean_bucket,
+            viewer_user_id="usr_master_owner",
+        )
+        has_more_convs = next_c is not None
+        conversations = raw_conversations[:page_limit]
+    else:
+        raw_conversations = query_inbox_conversations_window(
+            db,
+            channel=channel,
+            peer=request.query_params.get("peer", "") if request.query_params.get("view") != "classic" else "",
+            account_id=clean_account_id,
+            q=search_q,
+            handoff=handoff,
+            outcome=outcome,
+            limit=page_limit + 1,
+        )
+        has_more_convs = len(raw_conversations) > page_limit
+        conversations = raw_conversations[:page_limit]
+    active_inbox_accounts = list_active_inbox_accounts(db)
+    filter_counts, channel_counts, account_counts = compute_inbox_filter_and_channel_counts(
         db,
-        channel=channel,
-        peer=request.query_params.get("peer", "") if request.query_params.get("view") != "classic" else "",
+        viewer_user_id="usr_master_owner",
+        channel=channel or "",
         account_id=clean_account_id,
+        peer=request.query_params.get("peer", "") if request.query_params.get("view") != "classic" else "",
         q=search_q,
         handoff=handoff,
         outcome=outcome,
-        limit=page_limit + 1,
     )
-    active_inbox_accounts = list_active_inbox_accounts(db)
-    has_more_convs = len(raw_conversations) > page_limit
-    conversations = raw_conversations[:page_limit]
+    saved_views = list_saved_views(
+        db,
+        user_id="usr_master_owner",
+        server_origin=normalize_server_origin(str(request.base_url)),
+    )
     if focus:
         from app.autosale.inbox_pro import _apply_active_connection_filter
 
@@ -1011,6 +1063,12 @@ def inbox_chatwoot_hub_page(
             "handoff_filter": handoff.strip(),
             "outcome_filter": outcome.strip(),
             "who_filter": clean_who,
+            "bucket_filter": clean_bucket,
+            "filter_counts": filter_counts,
+            "channel_counts": channel_counts,
+            "account_counts": account_counts,
+            "saved_views": saved_views,
+            "current_actor_id": "usr_master_owner",
             "has_more_convs": has_more_convs,
             "waiting_human_count": waiting_human_count,
             "who_counts": who_counts,
@@ -1285,6 +1343,9 @@ def system_page(
     )
     recent_audit_logs = db.query(AuditLog).order_by(AuditLog.created_at.desc(), AuditLog.id.desc()).limit(30).all()
     ai_usage = system_token_usage(db)
+    from app.core.observability_rollout import build_observability_snapshot
+
+    observability = build_observability_snapshot(db)
 
     return render_html(
         request,
@@ -1303,6 +1364,7 @@ def system_page(
             "personal_accounts": personal_accounts,
             "diagnostics": build_system_diagnostics(db),
             "team_kpi": compute_team_kpi_report(db),
+            "observability": observability,
         },
         db=db,
         active_nav="system",

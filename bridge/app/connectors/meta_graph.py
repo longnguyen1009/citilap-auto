@@ -2780,7 +2780,7 @@ def sync_meta_page_conversations_to_inbox(
     human_takeovers = 0
     reconciled_uncertain = 0
     touched_convs: set[str] = set()
-    latest_customer_text_by_conv: dict[str, str] = {}
+    latest_customer_text_by_conv: dict[str, tuple[str, str | None]] = {}
     for c_row in all_conv_rows:
         if not isinstance(c_row, dict):
             continue
@@ -3020,7 +3020,7 @@ def sync_meta_page_conversations_to_inbox(
                         # Older messages and files without captions supersede preceding text.
                         latest_customer_text_by_conv.pop(conv.id, None)
                     elif has_text_caption:
-                        latest_customer_text_by_conv[conv.id] = text
+                        latest_customer_text_by_conv[conv.id] = (text, mid)
                     if has_text_caption:
                         capture_customer_phones_from_text(
                             db,
@@ -3052,11 +3052,16 @@ def sync_meta_page_conversations_to_inbox(
     db.commit()
 
     queued = None
-    for cid, cust_txt in latest_customer_text_by_conv.items():
+    for cid, (cust_txt, ext_mid) in latest_customer_text_by_conv.items():
         try:
             # A trial attaches its recipient and expiry guards before making the task visible.
             result = trigger_ai_for_inbound_conversation(
-                db, conversation_id=cid, customer_text=cust_txt, commit=only_thread is None, trial=only_thread is not None,
+                db,
+                conversation_id=cid,
+                customer_text=cust_txt,
+                event_id=ext_mid,
+                commit=only_thread is None,
+                trial=only_thread is not None,
             )
             if only_thread is not None and result.get("action") == "AI_AUTO_TASK_QUEUED":
                 queued = result["task_id"]
@@ -3499,7 +3504,7 @@ def ingest_meta_webhook_payload(
     hidden_phone_comments = 0
     reconciled_uncertain = 0
     touched_conv_ids: set[str] = set()
-    latest_webhook_customer_text: dict[str, str] = {}
+    latest_webhook_customer_text: dict[str, tuple[str, str | None]] = {}
 
     for entry in payload.get("entry") or []:
         if not isinstance(entry, dict):
@@ -3716,7 +3721,7 @@ def ingest_meta_webhook_payload(
                     stamp = event.get("timestamp")
                     dated = isinstance(stamp, (int, float)) and 0 < stamp <= (time.time() - META_CLOCK.offset() + 60) * 1000
                     if has_text_caption and (not has_attachments or dated) and not is_late_delivery:
-                        latest_webhook_customer_text[conv.id] = text
+                        latest_webhook_customer_text[conv.id] = (text, mid)
                     else:
                         latest_webhook_customer_text.pop(conv.id, None)
                     if has_text_caption:
@@ -3887,9 +3892,11 @@ def ingest_meta_webhook_payload(
 
     db.commit()
 
-    for cid, cust_txt in latest_webhook_customer_text.items():
+    for cid, (cust_txt, ext_mid) in latest_webhook_customer_text.items():
         try:
-            trigger_ai_for_inbound_conversation(db, conversation_id=cid, customer_text=cust_txt, commit=True)
+            trigger_ai_for_inbound_conversation(
+                db, conversation_id=cid, customer_text=cust_txt, event_id=ext_mid, commit=True
+            )
         except Exception:
             db.rollback()
 

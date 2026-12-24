@@ -126,15 +126,18 @@ _HARDCODED_PRICE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Canonical Pancake-style colored conversation tags
+# Canonical Pancake-style colored conversation tags (Phase 12: hot, showroom, deposit, trade-in, warranty + legacy presets)
 PRESET_CONVERSATION_TAGS: tuple[dict[str, str], ...] = (
-    {"key": "hen-qua-shop", "label": "Hẹn qua shop", "color": "#22c55e"},
+    {"key": "khach-nong", "label": "Khách nóng", "color": "#ef4444"},
+    {"key": "hen-qua-shop", "label": "Hẹn showroom", "color": "#22c55e"},
+    {"key": "dat-coc", "label": "Cọc", "color": "#eab308"},
+    {"key": "thu-cu-doi-moi", "label": "Thu cũ lên đời", "color": "#fb7185"},
+    {"key": "bao-hanh", "label": "Bảo hành", "color": "#6366f1"},
     {"key": "can-tra-gop", "label": "Cần trả góp", "color": "#38bdf8"},
     {"key": "ship-cod-tinh", "label": "Ship COD tỉnh", "color": "#f59e0b"},
     {"key": "cho-video-test", "label": "Chờ video test", "color": "#a78bfa"},
-    {"key": "thu-cu-doi-moi", "label": "Thu cũ lên đời", "color": "#fb7185"},
     {"key": "co-sdt", "label": "Có SĐT khách", "color": "#10b981"},
-    {"key": "da-gui-qr-coc", "label": "Đã tạo QR cọc", "color": "#eab308"},
+    {"key": "da-gui-qr-coc", "label": "Đã tạo QR cọc", "color": "#ca8a04"},
     {"key": "da-bao-gia", "label": "Đã báo giá", "color": "#94a3b8"},
 )
 
@@ -677,12 +680,15 @@ def get_conversation_crm_extras(
     conversation_id: str,
     *,
     viewer_tab_id: str = "",
+    allowed_account_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    can_view_phone: bool = True,
 ) -> dict[str, Any]:
     from app.autosale.closing_suite import get_active_sale_viewers, get_customer_360_by_conversation
     from app.autosale.retention_and_qa import (
         evaluate_conversation_qa,
         list_post_purchase_care_schedules,
     )
+    from app.core.desk_collab import mask_phone_numbers
     from app.core.engine import is_stop_all_enabled
 
     tags = (
@@ -717,6 +723,12 @@ def get_conversation_crm_extras(
         if conv is not None
         else {"who": "log", "who_code": "no_conv", "who_label": "Chưa chọn", "who_sentence": ""}
     )
+    raw_prof = get_customer_profile_for_inbox(db, conversation_id)
+    if not can_view_phone and isinstance(raw_prof, dict):
+        raw_prof = dict(raw_prof)
+        for pk in ("profile_text", "summary_text", "paused_reason"):
+            if isinstance(raw_prof.get(pk), str):
+                raw_prof[pk] = mask_phone_numbers(raw_prof[pk])
     return {
         "preset_tags": list(PRESET_CONVERSATION_TAGS),
         "tags": [{"key": t.tag_key, "label": t.tag_label, "color": t.tag_color} for t in tags],
@@ -724,12 +736,12 @@ def get_conversation_crm_extras(
             {
                 "id": n.id,
                 "author": n.author,
-                "note_text": n.note_text,
+                "note_text": n.note_text if can_view_phone else mask_phone_numbers(n.note_text),
                 "created_at": format_inbox_vn_timestamp(n.created_at),
             }
             for n in notes
         ],
-        "customer_profile": get_customer_profile_for_inbox(db, conversation_id),
+        "customer_profile": raw_prof,
         "ai_chat_settings": {
             "handoff_state": conv.handoff_state if conv is not None else HandoffState.HUMAN_ACTIVE.value,
             "yield_minutes": yield_min,
@@ -737,7 +749,12 @@ def get_conversation_crm_extras(
             "is_yielding": is_conversation_human_yielding(db, conversation_id),
             **who_info,
         },
-        "customer_360": get_customer_360_by_conversation(db, conversation_id),
+        "customer_360": get_customer_360_by_conversation(
+            db,
+            conversation_id,
+            allowed_account_ids=allowed_account_ids,
+            can_view_phone=can_view_phone,
+        ),
         "other_viewers": get_active_sale_viewers(conversation_id, exclude_tab_id=viewer_tab_id),
         "is_fanpage_comment": is_fanpage_comment,
         "retention_care": list_post_purchase_care_schedules(db, conversation_id=conversation_id),
@@ -745,14 +762,29 @@ def get_conversation_crm_extras(
     }
 
 
-def toggle_conversation_tag(db: Session, *, conversation_id: str, tag_key: str) -> list[dict[str, str]]:
+_SAFE_TAG_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def toggle_conversation_tag(
+    db: Session,
+    *,
+    conversation_id: str,
+    tag_key: str,
+    tag_label: str = "",
+    tag_color: str = "",
+    action: str = "toggle",
+) -> list[dict[str, str]]:
     conv = db.get(Conversation, conversation_id)
     if conv is None:
         raise ValueError("Conversation not found")
-    clean_key = _slugify(tag_key)[:48]
+    raw_label = (tag_label or "").strip()[:80]
+    clean_key = _slugify(tag_key or raw_label)[:48]
+    if not clean_key:
+        raise ValueError("Mã nhãn không hợp lệ.")
     preset = next((p for p in PRESET_CONVERSATION_TAGS if p["key"] == clean_key), None)
-    label = preset["label"] if preset else tag_key.strip()[:80]
-    color = preset["color"] if preset else "#f59e0b"
+    label = raw_label or (preset["label"] if preset else tag_key.strip()[:80] or clean_key)
+    raw_color = (tag_color or "").strip()
+    color = raw_color if _SAFE_TAG_COLOR_RE.fullmatch(raw_color) else (preset["color"] if preset else "#f59e0b")
 
     existing = (
         db.query(ConversationTagAssignment)
@@ -762,19 +794,39 @@ def toggle_conversation_tag(db: Session, *, conversation_id: str, tag_key: str) 
         )
         .first()
     )
-    if existing is not None:
-        db.delete(existing)
-    else:
-        db.add(
-            ConversationTagAssignment(
-                id=f"ctag_{uuid.uuid4().hex[:8]}",
-                conversation_id=conversation_id,
-                tag_key=clean_key,
-                tag_label=label,
-                tag_color=color,
-                created_at=utcnow(),
+    clean_action = (action or "toggle").strip().lower()
+    if clean_action == "remove":
+        if existing is not None:
+            db.delete(existing)
+    elif clean_action == "add":
+        if existing is not None:
+            existing.tag_label = label
+            existing.tag_color = color
+        else:
+            db.add(
+                ConversationTagAssignment(
+                    id=f"ctag_{uuid.uuid4().hex[:8]}",
+                    conversation_id=conversation_id,
+                    tag_key=clean_key,
+                    tag_label=label,
+                    tag_color=color,
+                    created_at=utcnow(),
+                )
             )
-        )
+    else:
+        if existing is not None:
+            db.delete(existing)
+        else:
+            db.add(
+                ConversationTagAssignment(
+                    id=f"ctag_{uuid.uuid4().hex[:8]}",
+                    conversation_id=conversation_id,
+                    tag_key=clean_key,
+                    tag_label=label,
+                    tag_color=color,
+                    created_at=utcnow(),
+                )
+            )
     db.commit()
     return get_conversation_crm_extras(db, conversation_id)["tags"]
 
@@ -1632,6 +1684,7 @@ def _inbox_query(
     outcome: str = "",
     include_disconnected: bool = False,
     full_search: bool = False,
+    allowed_account_ids: tuple[str, ...] | None = None,
 ) -> tuple[Any, Any]:
     valid_channels = (
         ChannelType.PERSONAL.value,
@@ -1644,6 +1697,12 @@ def _inbox_query(
     query = db.query(Conversation)
     if not include_disconnected:
         query = _apply_active_connection_filter(db, query)
+
+    if allowed_account_ids is not None:
+        if len(allowed_account_ids) == 0:
+            query = query.filter(literal(False))
+        else:
+            query = query.filter(Conversation.account_id.in_(list(allowed_account_ids)))
 
     clean_acc_id = (account_id or "").strip()
     if clean_acc_id:
@@ -1762,12 +1821,223 @@ def query_inbox_conversations_window(db: Session, *, limit: int = 60, **filters:
     return query.order_by(*order_clauses).limit(safe_limit).all()
 
 
+VALID_INBOX_BUCKETS: tuple[str, ...] = (
+    "all",
+    "mine",
+    "unassigned",
+    "unread",
+    "waiting_sale",
+    "overdue",
+    "ai",
+    "failed",
+    "needs_reconciliation",
+)
+
+
+def _bucket_predicates(
+    *,
+    viewer_user_id: str | None,
+    now_utc: datetime,
+) -> dict[str, Any]:
+    from app.core.desk_collab import ConversationAssignment
+    from app.core.models import OutboundDispatch
+
+    unread_pred = ConversationInboxState.is_unread.is_(True)
+    clean_uid = (viewer_user_id or "").strip()
+    mine_pred = (
+        exists().where(
+            ConversationAssignment.conversation_id == Conversation.id,
+            ConversationAssignment.assigned_user_id == clean_uid,
+        )
+        if clean_uid
+        else literal(False)
+    )
+    unassigned_pred = not_(
+        exists().where(
+            ConversationAssignment.conversation_id == Conversation.id,
+            ConversationAssignment.assigned_user_id.is_not(None),
+            func.trim(ConversationAssignment.assigned_user_id) != "",
+        )
+    )
+    waiting_sale_pred = Conversation.handoff_state == HandoffState.WAITING_HUMAN.value
+    overdue_pred = or_(
+        exists().where(
+            ConversationSlaState.conversation_id == Conversation.id,
+            ConversationSlaState.awaiting_human_since.is_not(None),
+            ConversationSlaState.response_due_at.is_not(None),
+            ConversationSlaState.response_due_at <= now_utc,
+        ),
+        and_(
+            Conversation.handoff_state == HandoffState.WAITING_HUMAN.value,
+            exists().where(
+                ConversationAssignment.conversation_id == Conversation.id,
+                ConversationAssignment.first_human_response_at.is_(None),
+                ConversationAssignment.sla_deadline_at.is_not(None),
+                ConversationAssignment.sla_deadline_at <= now_utc,
+            ),
+        ),
+    )
+    ai_pred = Conversation.handoff_state.in_(
+        [HandoffState.AI_AUTO.value, HandoffState.AI_DRAFT.value]
+    )
+    failed_pred = exists().where(
+        Task.conversation_id == Conversation.id,
+        Task.status == TaskStatus.FAILED.value,
+    )
+    needs_reconciliation_pred = or_(
+        exists().where(
+            Task.conversation_id == Conversation.id,
+            Task.status.in_(
+                [TaskStatus.UNCERTAIN.value, TaskStatus.QUARANTINED_RESTORE.value]
+            ),
+        ),
+        exists().where(
+            OutboundDispatch.task_id == Task.id,
+            Task.conversation_id == Conversation.id,
+            OutboundDispatch.delivery_status == "uncertain",
+        ),
+    )
+    return {
+        "mine": mine_pred,
+        "unassigned": unassigned_pred,
+        "unread": unread_pred,
+        "waiting_sale": waiting_sale_pred,
+        "overdue": overdue_pred,
+        "ai": ai_pred,
+        "failed": failed_pred,
+        "needs_reconciliation": needs_reconciliation_pred,
+    }
+
+
+def compute_inbox_filter_and_channel_counts(
+    db: Session,
+    *,
+    allowed_account_ids: tuple[str, ...] | None = None,
+    viewer_user_id: str | None = None,
+    channel: str = "",
+    account_id: str = "",
+    peer: str = "",
+    q: str = "",
+    handoff: str = "",
+    outcome: str = "",
+    tag: str = "",
+    now: datetime | None = None,
+) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+    """Compute ACL-scoped queue bucket counts, channel counts, and account/nick counts."""
+    from app.core.desk_sync import ensure_desk_sync_tables
+
+    ensure_desk_sync_tables(db)
+    now_utc = normalize_utc_datetime(now) or utcnow()
+
+    # Channel & account counts ignore channel/account_id filters so the rail stays informative,
+    # while strictly honoring `allowed_account_ids` and active connections.
+    rail_query, _ = _inbox_query(
+        db,
+        channel="",
+        account_id="",
+        peer=peer,
+        q=q,
+        handoff=handoff,
+        outcome=outcome,
+        allowed_account_ids=allowed_account_ids,
+        full_search=True,
+    )
+    if tag.strip():
+        rail_query = rail_query.filter(
+            exists().where(
+                ConversationTagAssignment.conversation_id == Conversation.id,
+                func.lower(ConversationTagAssignment.tag_key) == tag.strip().lower(),
+            )
+        )
+    channel_counts: dict[str, int] = {
+        "ALL": 0,
+        "ZALO": 0,
+        "FANPAGE": 0,
+        "PANCAKE": 0,
+        "PERSONAL": 0,
+        "TIKTOK": 0,
+        "WEBSITE": 0,
+    }
+    account_counts: dict[str, int] = {}
+    for cid, ch_type, acc_id, ext_tid in rail_query.with_entities(
+        Conversation.id,
+        Conversation.channel_type,
+        Conversation.account_id,
+        Conversation.external_thread_id,
+    ).all():
+        _ = cid
+        channel_counts["ALL"] += 1
+        acc_key = str(acc_id or "")
+        if acc_key:
+            account_counts[acc_key] = account_counts.get(acc_key, 0) + 1
+        is_pk = acc_key.startswith("acc_pancake_") or str(ext_tid or "").startswith("pancake:")
+        if is_pk:
+            channel_counts["PANCAKE"] = channel_counts.get("PANCAKE", 0) + 1
+        elif ch_type in channel_counts:
+            channel_counts[ch_type] = channel_counts.get(ch_type, 0) + 1
+
+    # Queue bucket counts respect active channel/account_id scope as well as ACL.
+    scoped_query, _ = _inbox_query(
+        db,
+        channel=channel,
+        account_id=account_id,
+        peer=peer,
+        q=q,
+        handoff=handoff,
+        outcome=outcome,
+        allowed_account_ids=allowed_account_ids,
+        full_search=True,
+    )
+    scoped_query = scoped_query.outerjoin(
+        ConversationInboxState,
+        ConversationInboxState.conversation_id == Conversation.id,
+    )
+    if tag.strip():
+        scoped_query = scoped_query.filter(
+            exists().where(
+                ConversationTagAssignment.conversation_id == Conversation.id,
+                func.lower(ConversationTagAssignment.tag_key) == tag.strip().lower(),
+            )
+        )
+    preds = _bucket_predicates(viewer_user_id=viewer_user_id, now_utc=now_utc)
+    row = scoped_query.with_entities(
+        func.count(Conversation.id),
+        func.sum(case((preds["mine"], 1), else_=0)),
+        func.sum(case((preds["unassigned"], 1), else_=0)),
+        func.sum(case((preds["unread"], 1), else_=0)),
+        func.sum(case((preds["waiting_sale"], 1), else_=0)),
+        func.sum(case((preds["overdue"], 1), else_=0)),
+        func.sum(case((preds["ai"], 1), else_=0)),
+        func.sum(case((preds["failed"], 1), else_=0)),
+        func.sum(case((preds["needs_reconciliation"], 1), else_=0)),
+    ).first()
+    filter_counts = {
+        "all": int((row[0] if row else 0) or 0),
+        "mine": int((row[1] if row else 0) or 0),
+        "unassigned": int((row[2] if row else 0) or 0),
+        "unread": int((row[3] if row else 0) or 0),
+        "waiting_sale": int((row[4] if row else 0) or 0),
+        "overdue": int((row[5] if row else 0) or 0),
+        "ai": int((row[6] if row else 0) or 0),
+        "failed": int((row[7] if row else 0) or 0),
+        "needs_reconciliation": int((row[8] if row else 0) or 0),
+    }
+    return filter_counts, channel_counts, account_counts
+
+
 def inbox_conversation_page(
     db: Session, *, stop_all: bool, cursor: str, limit: int, offset: int, who: str,
-    tag: str, unread_only: bool, unread_first: bool = False, **filters: Any,
+    tag: str, unread_only: bool, unread_first: bool = False,
+    bucket: str = "", viewer_user_id: str | None = None, now: datetime | None = None,
+    **filters: Any,
 ) -> tuple[list[Conversation], dict[str, int], int, str | None]:
     """Count filtered roles before seeking through the Inbox or Desk conversation list."""
+    from app.core.desk_sync import ensure_desk_sync_tables
     from app.core.models import SystemFlag
+
+    clean_bucket = (bucket or "").strip().lower()
+    if clean_bucket and clean_bucket != "all":
+        ensure_desk_sync_tables(db)
 
     query, activity = _inbox_query(db, full_search=True, **filters)
     state = ConversationInboxState
@@ -1783,6 +2053,15 @@ def inbox_conversation_page(
             ConversationTagAssignment.conversation_id == Conversation.id,
             func.lower(ConversationTagAssignment.tag_key) == tag.strip().lower(),
         ))
+    if clean_bucket and clean_bucket != "all":
+        preds = _bucket_predicates(
+            viewer_user_id=viewer_user_id,
+            now_utc=normalize_utc_datetime(now) or utcnow(),
+        )
+        if clean_bucket in preds:
+            query = query.filter(preds[clean_bucket])
+        else:
+            raise ValueError(f"Invalid inbox bucket: {clean_bucket}")
     human = Conversation.handoff_state == HandoffState.HUMAN_ACTIVE.value
     paused = or_(literal(stop_all), Account.stop_flag.is_(True), Account.status != AccountStatus.ACTIVE.value)
     yielding = exists().where(
@@ -2126,15 +2405,27 @@ def trigger_ai_for_inbound_conversation(
     session_factory: Any | None = None,
     trial: bool = False,
     draft_versions: tuple[int, int] | None = None,
+    event_id: str | None = None,
+    allowed_account_ids: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """
-    Honor Conversation.handoff_state (`AI_AUTO` vs `AI_DRAFT`) on inbound customer messages across
-    ALL channels (Meta Fanpage Webhook/Polling, Pancake, Zalo, Chatwoot, Manual Mode Switch):
-    - `AI_AUTO`: atomically queues a `MESSENGER_SEND` AI task (idempotent per context_version).
+    Honor Conversation.handoff_state (`AI_AUTO` vs `AI_DRAFT`), per-connector AI policy,
+    and verified-customer single-owner rules on inbound customer messages across ALL channels:
+    - `AI_AUTO`: atomically queues a `MESSENGER_SEND` AI task (idempotent by source/customer/event
+      identity, never text equality) ONLY when connector policy allows auto-send AND no other
+      verified linked thread owns active answering. Otherwise downgrades to draft (or blocks
+      entirely for `warranty` no-auto-send).
     - `AI_DRAFT`: generates a Truth-Guardrail AI draft reply and persists it to `ConversationInboxState`
       so Sales see it immediately in the Inbox with 1-click "Dùng nháp" (NEVER auto-sent!).
-    - `HUMAN_ACTIVE` / `WAITING_HUMAN` / `STOP_ALL` / stopped account: safely no-ops.
+    - `HUMAN_ACTIVE` / `WAITING_HUMAN` / `STOP_ALL` / stopped account / typing: safely no-ops.
     """
+    from app.autosale.inbox_control import (
+        effective_ai_policy,
+        evaluate_verified_customer_ai_ownership,
+        is_anyone_typing_on_conversation,
+        lock_verified_customer_cluster,
+    )
+    from app.core.desk_collab import get_ai_cancel_token
     from app.core.engine import is_stop_all_enabled
 
     if is_stop_all_enabled(db):
@@ -2162,12 +2453,17 @@ def trigger_ai_for_inbound_conversation(
     if acc is None or acc.stop_flag or acc.status != AccountStatus.ACTIVE.value:
         return {"ok": False, "action": "SKIPPED_ACCOUNT_INACTIVE"}
 
-    if draft_versions is not None and (conv.handoff_state != HandoffState.AI_DRAFT.value
-                                       or (conv.context_version, conv.handoff_version) != draft_versions):
+    if draft_versions is not None and (
+        conv.handoff_state not in (HandoffState.AI_DRAFT.value, HandoffState.AI_AUTO.value)
+        or (conv.context_version, conv.handoff_version) != draft_versions
+    ):
         return {"ok": False, "action": "AI_DRAFT_STALE_CONTEXT"}
     clean_text = (customer_text or "").strip()
     if not clean_text:
         return {"ok": False, "action": "SKIPPED_EMPTY_TEXT"}
+
+    if is_anyone_typing_on_conversation(conv.id):
+        return {"ok": False, "action": "SKIPPED_HUMAN_TYPING"}
 
     from app.brain.sales_brain import remembers_stop
 
@@ -2187,120 +2483,166 @@ def trigger_ai_for_inbound_conversation(
             db.flush()
         return {"ok": False, "action": "SKIPPED_CUSTOMER_OPT_OUT"}
 
+    policy = effective_ai_policy(db, acc.id)
+    force_draft_reason: str | None = None
+    peer_owner_conv_id: str | None = None
+    clean_event_id = (event_id or "").strip()
+
     if conv.handoff_state == HandoffState.AI_AUTO.value:
         if is_conversation_human_yielding(db, conv.id):
             return {"ok": False, "action": "SKIPPED_HUMAN_YIELD_COOLDOWN"}
-        from app.core.models import MessengerMode
+        if not policy.allow_auto_send:
+            if not policy.allow_draft:
+                return {
+                    "ok": False,
+                    "action": f"SKIPPED_POLICY:{policy.block_reason or 'NO_AUTO_SEND'}",
+                    "policy_profile": policy.profile,
+                }
+            force_draft_reason = policy.block_reason or "POLICY_DRAFT_ONLY"
+        else:
+            from app.core.models import MessengerMode
 
-        if acc.messenger_mode != MessengerMode.AI_AUTO.value:
-            return {
-                "ok": False,
-                "action": f"SKIPPED_ACCOUNT_MODE:{acc.messenger_mode}",
-                "error": f"Tài khoản đang ở chế độ {acc.messenger_mode} (chưa bật AI_AUTO ở cấp tài khoản).",
-            }
-        idem_key = f"msg:{conv.id}:{conv.context_version}"
-        existing_task = db.query(Task).filter(Task.idempotency_key == idem_key).first()
-        if existing_task is not None:
-            return {"ok": True, "action": "AI_AUTO_ALREADY_QUEUED", "task_id": existing_task.id}
+            if acc.messenger_mode != MessengerMode.AI_AUTO.value:
+                return {
+                    "ok": False,
+                    "action": f"SKIPPED_ACCOUNT_MODE:{acc.messenger_mode}",
+                    "error": f"Tài khoản đang ở chế độ {acc.messenger_mode} (chưa bật AI_AUTO ở cấp tài khoản).",
+                }
 
-        from app.autosale.smart_delay import (
-            coalesce_pending_ai_conversation_tasks,
-            enqueue_inbound_message_batch,
-            try_acquire_contact_circuit,
-        )
+            # Serialize across VERIFIED linked conversations so simultaneous inbound on separate
+            # accounts produces at most ONE active AI auto-send owner while peers stay draft.
+            lock_verified_customer_cluster(db, conv.id)
+            fresh_conv = db.get(Conversation, conv.id, populate_existing=True)
+            if fresh_conv is None or fresh_conv.handoff_state != HandoffState.AI_AUTO.value:
+                return {"ok": False, "action": "SKIPPED_HANDOFF_CHANGED"}
+            conv = fresh_conv
+            if is_stop_all_enabled(db):
+                return {"ok": False, "action": "SKIPPED_STOP_ALL"}
 
-        effective_text = clean_text
-        latest = (
-            db.query(Message.id, Message.sender_origin, Message.content_text)
-            .filter_by(conversation_id=conv.id, account_id=conv.account_id)
-            .order_by(Message.created_at.desc(), Message.id.desc())
-            .first()
-        )
-        if latest and (latest.sender_origin != SenderOrigin.CUSTOMER.value or (latest.content_text or "").strip() != clean_text):
-            return {"ok": False, "action": "SKIPPED_STALE_INBOUND"}
-        if not trial and settings.smart_delay_seconds > 0:
-            msg_ref = latest.id if latest else f"inb_{conv.id}_{conv.context_version}"
-            batch_res = enqueue_inbound_message_batch(
+            peer_block, peer_cid = evaluate_verified_customer_ai_ownership(db, conv)
+            if peer_block is not None:
+                force_draft_reason = f"PEER_OWNER:{peer_block}"
+                peer_owner_conv_id = peer_cid
+
+        if force_draft_reason is None:
+            latest = (
+                db.query(Message.id, Message.external_msg_id, Message.sender_origin, Message.content_text)
+                .filter_by(conversation_id=conv.id, account_id=conv.account_id)
+                .order_by(Message.created_at.desc(), Message.id.desc())
+                .first()
+            )
+            if latest and (latest.sender_origin != SenderOrigin.CUSTOMER.value or (latest.content_text or "").strip() != clean_text):
+                return {"ok": False, "action": "SKIPPED_STALE_INBOUND"}
+            effective_event_id = clean_event_id
+            if not effective_event_id and latest is not None:
+                effective_event_id = str(latest.external_msg_id or latest.id or "").strip()
+            idem_key = (
+                f"msg_ev:{conv.account_id}:{conv.id}:{effective_event_id}"
+                if effective_event_id
+                else f"msg:{conv.id}:{conv.context_version}"
+            )
+            existing_task = db.query(Task).filter(Task.idempotency_key == idem_key).first()
+            if existing_task is not None:
+                return {
+                    "ok": True,
+                    "action": "AI_AUTO_DUPLICATE_EVENT" if effective_event_id else "AI_AUTO_ALREADY_QUEUED",
+                    "task_id": existing_task.id,
+                }
+
+            from app.autosale.smart_delay import (
+                coalesce_pending_ai_conversation_tasks,
+                enqueue_inbound_message_batch,
+                try_acquire_contact_circuit,
+            )
+
+            effective_text = clean_text
+            if not trial and settings.smart_delay_seconds > 0:
+                msg_ref = latest.id if latest else f"inb_{conv.id}_{conv.context_version}"
+                batch_res = enqueue_inbound_message_batch(
+                    db,
+                    conversation_id=conv.id,
+                    account_id=conv.account_id,
+                    message_id=msg_ref,
+                    content_text=clean_text,
+                    delay_seconds=settings.smart_delay_seconds,
+                    now_utc=utcnow(),
+                    commit=False,
+                )
+                if batch_res.action == "IMMEDIATE":
+                    effective_text = batch_res.combined_text
+                elif batch_res.action == "BUFFERED":
+                    if commit:
+                        db.commit()
+                    else:
+                        db.flush()
+                    from app.core.realtime_bus import set_conversation_ai_activity, wake_connector_outbound
+
+                    set_conversation_ai_activity(
+                        conv.id,
+                        phase="queued",
+                        label="AI đang gom cụm tin nhắn liên tiếp của khách...",
+                    )
+                    wake_connector_outbound()
+                    return {
+                        "ok": True,
+                        "action": "AI_AUTO_BATCH_BUFFERED",
+                        "task_id": None,
+                        "message_count": batch_res.message_count,
+                    }
+
+            cb = try_acquire_contact_circuit(
                 db,
-                conversation_id=conv.id,
-                account_id=conv.account_id,
-                message_id=msg_ref,
-                content_text=clean_text,
-                delay_seconds=settings.smart_delay_seconds,
+                rule_key="ai_messenger_reply",
+                contact_key=conv.id,
+                limit=20,
+                window_seconds=60,
                 now_utc=utcnow(),
                 commit=False,
             )
-            if batch_res.action == "IMMEDIATE":
-                effective_text = batch_res.combined_text
-            elif batch_res.action == "BUFFERED":
-                if commit:
-                    db.commit()
-                else:
-                    db.flush()
-                from app.core.realtime_bus import set_conversation_ai_activity, wake_connector_outbound
+            if not cb.allowed:
+                return {"ok": False, "action": "SKIPPED_CIRCUIT_BREAKER"}
 
-                set_conversation_ai_activity(
-                    conv.id,
-                    phase="queued",
-                    label="AI đang gom cụm tin nhắn liên tiếp của khách...",
-                )
-                wake_connector_outbound()
-                return {
-                    "ok": True,
-                    "action": "AI_AUTO_BATCH_BUFFERED",
-                    "task_id": None,
-                    "message_count": batch_res.message_count,
-                }
+            if not trial:
+                effective_text = coalesce_pending_ai_conversation_tasks(db, conversation_id=conv.id, latest_text=effective_text)
+            payload: dict[str, Any] = {"customer_text": effective_text}
+            if latest:
+                payload["last_customer_message_id"] = latest.id
+            if effective_event_id:
+                payload["event_id"] = effective_event_id
+            task_id = f"tsk_ai_{uuid.uuid4().hex[:10]}"
+            ai_task = Task(
+                id=task_id,
+                account_id=conv.account_id,
+                conversation_id=conv.id,
+                origin=TaskOrigin.AI.value,
+                type=TaskType.MESSENGER_SEND.value,
+                priority=5,
+                idempotency_key=idem_key,
+                status=TaskStatus.PENDING.value,
+                expected_handoff_v=conv.handoff_version,
+                expected_context_v=conv.context_version,
+                expected_policy_v=settings.current_policy_version,
+                payload_json=json.dumps(payload, ensure_ascii=False),
+                created_at=utcnow(),
+            )
+            db.add(ai_task)
+            if commit:
+                db.commit()
+            else:
+                db.flush()
+            from app.core.realtime_bus import set_conversation_ai_activity, wake_connector_outbound
 
-        cb = try_acquire_contact_circuit(
-            db,
-            rule_key="ai_messenger_reply",
-            contact_key=conv.id,
-            limit=20,
-            window_seconds=60,
-            now_utc=utcnow(),
-            commit=False,
-        )
-        if not cb.allowed:
-            return {"ok": False, "action": "SKIPPED_CIRCUIT_BREAKER"}
+            set_conversation_ai_activity(
+                conv.id,
+                phase="queued",
+                label="AI đã nhận tin, đang xếp hàng xử lý...",
+            )
+            wake_connector_outbound()
+            return {"ok": True, "action": "AI_AUTO_TASK_QUEUED", "task_id": task_id}
 
-        if not trial:
-            effective_text = coalesce_pending_ai_conversation_tasks(db, conversation_id=conv.id, latest_text=effective_text)
-        payload = {"customer_text": effective_text}
-        if latest:
-            payload["last_customer_message_id"] = latest.id
-        task_id = f"tsk_ai_{uuid.uuid4().hex[:10]}"
-        ai_task = Task(
-            id=task_id,
-            account_id=conv.account_id,
-            conversation_id=conv.id,
-            origin=TaskOrigin.AI.value,
-            type=TaskType.MESSENGER_SEND.value,
-            priority=5,
-            idempotency_key=idem_key,
-            status=TaskStatus.PENDING.value,
-            expected_handoff_v=conv.handoff_version,
-            expected_context_v=conv.context_version,
-            expected_policy_v=settings.current_policy_version,
-            payload_json=json.dumps(payload, ensure_ascii=False),
-            created_at=utcnow(),
-        )
-        db.add(ai_task)
-        if commit:
-            db.commit()
-        else:
-            db.flush()
-        from app.core.realtime_bus import set_conversation_ai_activity, wake_connector_outbound
-
-        set_conversation_ai_activity(
-            conv.id,
-            phase="queued",
-            label="AI đã nhận tin, đang xếp hàng xử lý...",
-        )
-        wake_connector_outbound()
-        return {"ok": True, "action": "AI_AUTO_TASK_QUEUED", "task_id": task_id}
-
-    if conv.handoff_state == HandoffState.AI_DRAFT.value:
+    if conv.handoff_state == HandoffState.AI_DRAFT.value or force_draft_reason is not None:
+        if is_conversation_human_yielding(db, conv.id):
+            return {"ok": False, "action": "SKIPPED_HUMAN_YIELD_COOLDOWN"}
         from app.core.realtime_bus import (
             clear_conversation_ai_activity,
             publish_inbox_event,
@@ -2308,7 +2650,7 @@ def trigger_ai_for_inbound_conversation(
         )
 
         run_async_draft = (not settings.offline_test_mode) if background_draft is None else bool(background_draft)
-        if run_async_draft and commit:
+        if run_async_draft and commit and force_draft_reason is None:
             target_cid = conv.id
             versions = (conv.context_version, conv.handoff_version)
             draft_key = f"{target_cid}:{versions}"
@@ -2340,7 +2682,10 @@ def trigger_ai_for_inbound_conversation(
                             customer_text=clean_text,
                             catalog_adapter=catalog_adapter,
                             commit=True,
-                            background_draft=False, draft_versions=versions,
+                            background_draft=False,
+                            draft_versions=versions,
+                            event_id=clean_event_id or None,
+                            allowed_account_ids=allowed_account_ids,
                         )
                     publish_inbox_event(conv_id=target_cid, source="ai_draft_ready", imported=0)
                     return out_bg
@@ -2355,17 +2700,40 @@ def trigger_ai_for_inbound_conversation(
 
         expected_hv = conv.handoff_version
         expected_cv = conv.context_version
+        expected_handoff_state = conv.handoff_state
+        start_cancel_token = get_ai_cancel_token(conv.id)
+        start_policy_version = policy.version
 
         def _is_draft_conv_still_current() -> bool:
-            fresh_c = db.get(Conversation, conv.id)
+            fresh_c = db.get(Conversation, conv.id, populate_existing=True)
             if fresh_c is None:
                 return False
             db.refresh(fresh_c, with_for_update=True)
+            fresh_acc = db.get(Account, fresh_c.account_id, populate_existing=True)
+            if fresh_acc is None or fresh_acc.stop_flag or fresh_acc.status != AccountStatus.ACTIVE.value:
+                return False
+            if get_ai_cancel_token(conv.id) != start_cancel_token:
+                return False
+            if is_anyone_typing_on_conversation(conv.id) or is_conversation_human_yielding(db, conv.id):
+                return False
+            if effective_ai_policy(db, fresh_acc.id).version != start_policy_version:
+                return False
             return (
-                not is_stop_all_enabled(db) and fresh_c.handoff_state == HandoffState.AI_DRAFT.value
+                not is_stop_all_enabled(db)
+                and fresh_c.handoff_state == expected_handoff_state
+                and fresh_c.handoff_state != HandoffState.HUMAN_ACTIVE.value
                 and fresh_c.handoff_version == expected_hv
                 and fresh_c.context_version == expected_cv
             )
+
+        def _draft_success_payload(action_name: str, draft_text: str) -> dict[str, Any]:
+            res: dict[str, Any] = {"ok": True, "action": action_name, "draft_text": draft_text}
+            if force_draft_reason is not None:
+                res["downgraded_from_auto"] = True
+                res["downgrade_reason"] = force_draft_reason
+                if peer_owner_conv_id:
+                    res["peer_owner_conversation_id"] = peer_owner_conv_id
+            return res
 
         def _fail_ai_draft(action_str: str, err_str: str) -> dict[str, Any]:
             if _is_draft_conv_still_current():
@@ -2410,7 +2778,7 @@ def trigger_ai_for_inbound_conversation(
         if settings.ai_provider_mode in ("direct_9router", "cloud_ai"):
             try:
                 aid, cid = conv.account_id, conv.id
-                memory = build_living_customer_memory(db, conv)
+                memory = build_living_customer_memory(db, conv, allowed_account_ids=allowed_account_ids)
                 if draft_versions is not None:
                     db.rollback()
                 ok_auto, auto_out, auto_info = ai.execute_autonomous_chat_reply(
@@ -2481,7 +2849,7 @@ def trigger_ai_for_inbound_conversation(
             if commit:
                 db.commit()
             clear_conversation_ai_activity(conv.id, emit_event=True)
-            return {"ok": True, "action": "AI_DRAFT_GENERATED", "draft_text": auto_draft}
+            return _draft_success_payload("AI_DRAFT_GENERATED", auto_draft)
 
         allowed_tpls = get_allowed_template_ids(db, persona_id=persona_id, task_type="chat")
         eff_type = "chat"
@@ -2525,11 +2893,7 @@ def trigger_ai_for_inbound_conversation(
                 commit=commit,
             )
             clear_conversation_ai_activity(conv.id, emit_event=True)
-            return {
-                "ok": True,
-                "action": "AI_DRAFT_GENERATED_OUT_OF_STOCK",
-                "draft_text": oos_draft,
-            }
+            return _draft_success_payload("AI_DRAFT_GENERATED_OUT_OF_STOCK", oos_draft)
 
         if not ok_ai or not ai_out or ai_out.get("need_handoff") is True:
             return _fail_ai_draft(f"AI_DRAFT_FAILED:{ai_info}", f"AI chưa thể soạn nháp ({ai_info}).")
@@ -2555,7 +2919,7 @@ def trigger_ai_for_inbound_conversation(
             commit=commit,
         )
         clear_conversation_ai_activity(conv.id, emit_event=True)
-        return {"ok": True, "action": "AI_DRAFT_GENERATED", "draft_text": render_res.rendered_text}
+        return _draft_success_payload("AI_DRAFT_GENERATED", render_res.rendered_text)
 
     return {"ok": False, "action": f"SKIPPED_HANDOFF:{conv.handoff_state}"}
 
@@ -3029,9 +3393,64 @@ def _sale_context(db: Session, conv: Conversation, since: datetime | None) -> di
     return events
 
 
-def build_living_customer_memory(db: Session, conv: Conversation) -> dict[str, Any]:
+def _permitted_verified_linked_context(
+    db: Session,
+    conv: Conversation,
+    *,
+    allowed_account_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """Return PII-redacted summaries ONLY from VERIFIED linked peers on permitted accounts.
+
+    Defaults to `{conv.account_id}` when `allowed_account_ids` is omitted so cross-source
+    data never leaks without explicit account permission.
+    """
+    from app.ai.client import redact_pii
+    from app.autosale.identity_links import collect_verified_linked_conversations
+
+    effective_allowed: set[str] = (
+        {str(a).strip() for a in allowed_account_ids if str(a).strip()}
+        if allowed_account_ids is not None
+        else {conv.account_id}
+    )
+    if conv.account_id not in effective_allowed:
+        return []
+    peers, _, _ = collect_verified_linked_conversations(
+        db, conv.id, allowed_account_ids=effective_allowed
+    )
+    out: list[dict[str, Any]] = []
+    for peer in peers[:5]:
+        latest_msg = (
+            db.query(Message.content_text)
+            .filter_by(
+                conversation_id=peer.id,
+                account_id=peer.account_id,
+                sender_origin=SenderOrigin.CUSTOMER.value,
+            )
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .first()
+        )
+        snippet = redact_pii(str(latest_msg[0] or ""))[:220] if latest_msg else ""
+        out.append(
+            {
+                "conversation_id": peer.id,
+                "account_id": peer.account_id,
+                "channel_type": peer.channel_type,
+                "handoff_state": peer.handoff_state,
+                "lead_outcome": peer.lead_outcome or "OPEN",
+                "latest_customer_snippet": snippet,
+            }
+        )
+    return out
+
+
+def build_living_customer_memory(
+    db: Session,
+    conv: Conversation,
+    *,
+    allowed_account_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     from app.autosale.advisor_memory import boundary, format_turn
-    from app.autosale.inbox_control import mode_for
+    from app.autosale.inbox_control import effective_ai_policy
     from app.brain.customer_profiles import get_customer_profile_context
 
     marker = boundary(db, conv.id)
@@ -3041,6 +3460,7 @@ def build_living_customer_memory(db: Session, conv: Conversation) -> dict[str, A
     if marker:
         customer = customer.filter(Message.created_at > marker.created_at)
     turns = customer.order_by(Message.created_at.desc(), Message.id.desc()).limit(8).all()
+    pol = effective_ai_policy(db, conv.account_id)
     return {
         "conversation_id": conv.id,
         "channel_type": conv.channel_type,
@@ -3051,7 +3471,11 @@ def build_living_customer_memory(db: Session, conv: Conversation) -> dict[str, A
         "handoff_state": conv.handoff_state,
         "owner_preferences": marker.note_text if marker else "", "awaiting_new_turn": bool(marker and not turns),
         **_sale_context(db, conv, marker.created_at if marker else None),
-        "v5_mode": mode_for(db, conv.account_id),
+        "v5_mode": pol.mode,
+        "ai_policy_profile": pol.profile,
+        "verified_linked_context": _permitted_verified_linked_context(
+            db, conv, allowed_account_ids=allowed_account_ids
+        ),
         "customer_turns": [format_turn(m, "received")[:400] for m in reversed(turns)],
         "living_conversation_context": get_customer_profile_context(
             db, conv.id, since=marker.created_at if marker else None, include_activity=False,

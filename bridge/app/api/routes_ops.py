@@ -2109,6 +2109,8 @@ def change_inbox_handoff(
         commit_takeover(db, conversation_id=conv.id, actor="chat_ui_operator")
     else:
         from app.autosale.smart_delay import cancel_inbound_message_batch
+        from app.core.desk_collab import ConversationAssignment
+        from app.core.desk_sync import ensure_desk_sync_tables
 
         # SQLite ignores FOR UPDATE. Check the displayed version in the write itself.
         changed = db.scalar(
@@ -2120,6 +2122,14 @@ def change_inbox_handoff(
         if not changed:
             db.rollback()
             raise HTTPException(409, conflict)
+        ensure_desk_sync_tables(db)
+        stale_asgn = db.get(ConversationAssignment, conv.id, populate_existing=True)
+        if stale_asgn is not None and stale_asgn.assigned_user_id is not None:
+            stale_asgn.assigned_user_id = None
+            stale_asgn.assigned_display_name = ""
+            stale_asgn.assignment_reason = "handoff_reset"
+            stale_asgn.sla_deadline_at = None
+            stale_asgn.updated_at = utcnow()
         cancel_inbound_message_batch(db, conversation_id=conv.id)
         db.commit()
     return conv
@@ -2130,13 +2140,18 @@ def assign_conversation_sale_endpoint(
     request: Request,
     conversation_id: str,
     target_user_id: str = Form(""),
+    expected_handoff_version: int | None = Form(None),
     redirect_to: str = Form("/inbox"),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
     db: Session = Depends(get_db),
 ) -> Response:
     from fastapi.responses import JSONResponse
-    from app.core.desk_collab import assign_conversation_from_admin_web, serialize_assignment
+    from app.core.desk_collab import (
+        TakeoverConflictError,
+        assign_conversation_from_admin_web,
+        serialize_assignment,
+    )
 
     verify_admin_form_csrf(request, csrf_token)
     conv = db.get(Conversation, conversation_id, with_for_update=True, populate_existing=True)
@@ -2147,7 +2162,12 @@ def assign_conversation_sale_endpoint(
             db,
             conv,
             target_user_id=target_user_id,
+            expected_handoff_version=expected_handoff_version,
         )
+    except TakeoverConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Tài khoản Sale này không được cấp quyền cho kênh của hội thoại.") from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản Sale.") from exc
     if "application/json" in (request.headers.get("Accept") or ""):
@@ -2193,6 +2213,7 @@ def set_conversation_handoff_state_endpoint(
                     conversation_id=conv.id,
                     customer_text=last_msg.content_text or "",
                     catalog_adapter=catalog_adapter,
+                    event_id=(last_msg.external_msg_id or last_msg.id),
                     commit=True,
                 )
             except Exception as exc:
@@ -2746,24 +2767,35 @@ def send_human_reply_from_chat_ui_endpoint(
         from app.core.models import ExternalConnection
 
         parts = conv.external_thread_id.split(":", 2)
-        linked = db.get(ExternalConnection, parts[1]) if len(parts) > 1 else None
+        conn_ref = parts[1].strip() if len(parts) == 3 else ""
+        raw_tid_z = parts[2].strip() if len(parts) == 3 else ""
+        linked = db.get(ExternalConnection, conn_ref) if conn_ref else None
+        if not conn_ref or not raw_tid_z:
+            raise HTTPException(403, "Nguồn hội thoại Zalo không hợp lệ.")
+        if (
+            linked is None
+            or not linked.enabled
+            or linked.status != "CONNECTED"
+            or linked.account_id != conv.account_id
+            or linked.connector_type not in ("zalo_ctdozlite", "zalo_personal")
+        ):
+            raise HTTPException(403, "Kết nối Zalo của hội thoại không tồn tại, đã tắt, đổi liên kết hoặc chưa sẵn sàng.")
         if linked and linked.connector_type == "zalo_ctdozlite":
             from app.core.message_semantics import upsert_conversation_context
             from app.core.models import ConversationContext
 
-            if not linked.enabled or linked.account_id != conv.account_id:
-                raise HTTPException(403, "Kết nối ctdozlite đang tắt.")
             ctx = db.get(ConversationContext, conv.id)
-            if (ctx is None or ctx.provider != "ctdozlite") and len(parts) == 3 and parts[2].strip():
-                raw_tid = parts[2].strip()
-                is_grp = not raw_tid.isdigit()
+            if ctx is not None and (ctx.native_thread_id or "").strip() and (ctx.native_thread_id or "").strip() != raw_tid_z:
+                raise HTTPException(403, "Mã luồng Zalo không khớp ngữ cảnh gốc của hội thoại.")
+            if ctx is None or ctx.provider != "ctdozlite":
+                is_grp = bool(ctx is not None and ctx.peer_kind == "GROUP")
                 ctx = upsert_conversation_context(
                     db,
                     conversation_id=conv.id,
                     peer_kind="GROUP" if is_grp else "PERSON",
                     thread_type="group" if is_grp else "user",
-                    native_thread_id=raw_tid,
-                    display_name=(conv.customer_name or raw_tid)[:256],
+                    native_thread_id=raw_tid_z,
+                    display_name=(conv.customer_name or raw_tid_z)[:256],
                     provider="ctdozlite",
                     evidence={"threadType": "group" if is_grp else "user", "threadName": conv.customer_name or ""},
                 )
@@ -2774,6 +2806,46 @@ def send_human_reply_from_chat_ui_endpoint(
                 raise HTTPException(422, "ctdozlite chưa hỗ trợ trích dẫn tin nhắn qua REST.")
             if media_ids and not ctdozlite.supports_v2_api(linked):
                 raise HTTPException(422, "ctdozlite chỉ hỗ trợ gửi văn bản qua REST.")
+    elif conv.external_thread_id.startswith(("meta_msg:", "meta_cmt:", "meta:", "zalo_oa:", "pancake:")):
+        from app.core.models import ConversationContext, ExternalConnection
+
+        ext_prefix, _, ext_tail = conv.external_thread_id.partition(":")
+        ext_ref, _, ext_peer = ext_tail.partition(":")
+        kinds_map = {
+            "meta_msg": ("meta_page",),
+            "meta_cmt": ("meta_page",),
+            "meta": ("meta_page",),
+            "zalo_oa": ("zalo_oa",),
+            "pancake": ("pancake_chat",),
+        }
+        expected_kinds = kinds_map.get(ext_prefix, ())
+        if expected_kinds and ext_ref:
+            matched_conns = (
+                db.query(ExternalConnection)
+                .filter(
+                    ExternalConnection.connector_type.in_(expected_kinds),
+                    (ExternalConnection.id == ext_ref) | (ExternalConnection.external_id == ext_ref),
+                )
+                .all()
+            )
+            if len(matched_conns) > 1:
+                raise HTTPException(403, "Nguồn kết nối bị trùng lặp — không thể gửi an toàn.")
+            if len(matched_conns) == 1:
+                mc_conn = matched_conns[0]
+                if (
+                    not mc_conn.enabled
+                    or mc_conn.status != "CONNECTED"
+                    or mc_conn.account_id != conv.account_id
+                ):
+                    raise HTTPException(403, "Kết nối gốc của hội thoại đã tắt, đổi liên kết hoặc chưa sẵn sàng.")
+        ctx_chk = db.get(ConversationContext, conv.id)
+        if (
+            ctx_chk is not None
+            and (ctx_chk.native_thread_id or "").strip()
+            and ext_peer.strip()
+            and (ctx_chk.native_thread_id or "").strip() != ext_peer.strip()
+        ):
+            raise HTTPException(403, "Mã luồng hội thoại không khớp ngữ cảnh gốc.")
     if len(media_ids) > max_reply_media:
         raise HTTPException(
             status_code=400,
@@ -3383,6 +3455,7 @@ def list_inbox_conversations_live_endpoint(
     handoff: str = "",
     outcome: str = "",
     who: str = "",
+    bucket: str = "",
     tag: str = "",
     unread_only: bool = False,
     cursor: str = Query(default="", max_length=128),
@@ -3393,6 +3466,7 @@ def list_inbox_conversations_live_endpoint(
     from app.api.templating import HANDOFF_STATE_LABELS
     from app.autosale.inbox_pro import (
         compute_conversation_who_state,
+        compute_inbox_filter_and_channel_counts,
         format_inbox_vn_timestamp,
         inbox_conversation_page,
     )
@@ -3424,12 +3498,25 @@ def list_inbox_conversations_live_endpoint(
             cursor=cursor,
             stop_all=stop_all_now,
             who=who,
+            bucket=bucket,
+            viewer_user_id="usr_master_owner",
             tag=tag,
             unread_only=unread_only,
             unread_first=True,
         )
     except (ValueError, OverflowError) as exc:
-        raise HTTPException(400, "Con trỏ danh sách hội thoại không hợp lệ.") from exc
+        raise HTTPException(400, "Con trỏ hoặc bộ lọc danh sách hội thoại không hợp lệ.") from exc
+    filter_counts, channel_counts, account_counts = compute_inbox_filter_and_channel_counts(
+        db,
+        viewer_user_id="usr_master_owner",
+        channel=channel,
+        account_id=account_id,
+        peer=peer,
+        q=q,
+        handoff=handoff,
+        outcome=outcome,
+        tag=tag,
+    )
     conv_ids = [c.id for c in convs]
     (
         contexts,
@@ -3487,6 +3574,7 @@ def list_inbox_conversations_live_endpoint(
                 "account_id": c.account_id,
                 "account_name": accounts_map.get(c.account_id, c.account_id),
                 "handoff_state": c.handoff_state,
+                "handoff_version": c.handoff_version,
                 "handoff_label": hmeta["label"],
                 "handoff_badge": hmeta["badge"],
                 "lead_outcome": c.lead_outcome or "",
@@ -3519,9 +3607,142 @@ def list_inbox_conversations_live_endpoint(
         "waiting_human_count": sum(1 for row in items if row["handoff_state"] == HandoffState.WAITING_HUMAN.value),
         "unread_total_count": sum(1 for row in items if row["is_unread"]),
         "who_counts": who_counts,
+        "filter_counts": filter_counts,
+        "channel_counts": channel_counts,
+        "account_counts": account_counts,
         "channel_health": worker_manager.inbox_channel_health(),
         "conversations": items,
     }
+
+
+@router.post("/api/inbox/bulk-assign")
+async def web_inbox_bulk_assign_endpoint(
+    request: Request,
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.core.desk_collab import DeskPrincipal, bulk_assign_conversations
+
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Dữ liệu giao hàng loạt không hợp lệ.") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Dữ liệu giao hàng loạt không hợp lệ.")
+    verify_admin_form_csrf(request, str(body.get("csrf_token") or request.headers.get("X-CSRF-Token") or ""))
+    raw_items = body.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        raise HTTPException(status_code=400, detail="Cần chọn ít nhất một hội thoại.")
+    owner = DeskPrincipal(
+        user_id="usr_master_owner",
+        username=settings.admin_username,
+        display_name="Chủ shop",
+        role="OWNER",
+        auth_kind="session_cookie",
+        is_master_token=True,
+    )
+    try:
+        return bulk_assign_conversations(
+            db,
+            actor=owner,
+            items=[it for it in raw_items if isinstance(it, dict)],
+            target_user_id=str(body.get("target_user_id") or ""),
+            confirmed=bool(body.get("confirmed")),
+        )
+    except ValueError as exc:
+        if str(exc) == "CONFIRMATION_REQUIRED":
+            raise HTTPException(status_code=400, detail="Cần xác nhận trước khi giao hàng loạt.") from exc
+        raise HTTPException(status_code=400, detail="Danh sách giao hàng loạt không hợp lệ.") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Không đủ quyền giao cho tài khoản này.") from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản Sale.") from exc
+
+
+@router.get("/api/inbox/saved-views")
+def web_inbox_list_saved_views_endpoint(
+    request: Request,
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.core.desk_collab import list_saved_views, normalize_server_origin
+
+    origin = normalize_server_origin(str(request.base_url))
+    return {
+        "ok": True,
+        "user_id": "usr_master_owner",
+        "server_origin": origin,
+        "views": list_saved_views(db, user_id="usr_master_owner", server_origin=origin),
+    }
+
+
+@router.post("/api/inbox/saved-views")
+async def web_inbox_create_saved_view_endpoint(
+    request: Request,
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.core.desk_collab import create_saved_view, list_saved_views, normalize_server_origin
+
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Dữ liệu bộ lọc không hợp lệ.") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Dữ liệu bộ lọc không hợp lệ.")
+    verify_admin_form_csrf(request, str(body.get("csrf_token") or request.headers.get("X-CSRF-Token") or ""))
+    origin = normalize_server_origin(str(request.base_url))
+    raw_filters = body.get("filters")
+    filters_dict: dict[str, Any] = raw_filters if isinstance(raw_filters, dict) else {}
+    try:
+        view = create_saved_view(
+            db,
+            user_id="usr_master_owner",
+            server_origin=origin,
+            name=str(body.get("name") or ""),
+            filters=filters_dict,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "view": view,
+        "views": list_saved_views(db, user_id="usr_master_owner", server_origin=origin),
+    }
+
+
+@router.delete("/api/inbox/saved-views/{view_id}")
+def web_inbox_delete_saved_view_endpoint(
+    request: Request,
+    view_id: str,
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.core.desk_collab import delete_saved_view, list_saved_views, normalize_server_origin
+
+    verify_admin_form_csrf(request, str(request.headers.get("X-CSRF-Token") or request.query_params.get("csrf_token") or ""))
+    origin = normalize_server_origin(str(request.base_url))
+    if not delete_saved_view(db, user_id="usr_master_owner", server_origin=origin, view_id=view_id):
+        raise HTTPException(status_code=404, detail="Không tìm thấy bộ lọc đã lưu.")
+    return {
+        "ok": True,
+        "deleted_id": view_id,
+        "views": list_saved_views(db, user_id="usr_master_owner", server_origin=origin),
+    }
+
+
+@router.delete("/api/inbox/saved-views")
+def web_inbox_clear_saved_views_endpoint(
+    request: Request,
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.core.desk_collab import clear_saved_views_for_user, normalize_server_origin
+
+    verify_admin_form_csrf(request, str(request.headers.get("X-CSRF-Token") or request.query_params.get("csrf_token") or ""))
+    origin = normalize_server_origin(str(request.base_url))
+    cleared = clear_saved_views_for_user(db, user_id="usr_master_owner", server_origin=origin)
+    return {"ok": True, "cleared": cleared, "views": []}
 
 
 @router.get("/api/inbox/stream")
@@ -5279,9 +5500,14 @@ def get_conversation_messages_endpoint(
         acc_label = accounts_map.get(m.account_id) or conv_acc_name
         return acc_label or "Sale CitiLap"
 
+    from app.autosale.inbox_projection import build_thread_contract, channel_short_label
     from app.connectors import ctdozlite
+    from app.core.desk_sync import get_latest_sync_cursor
     from app.core.models import ExternalConnection
 
+    all_conns = db.query(ExternalConnection).all()
+    contract = build_thread_contract(conv, conv_acc_obj, context, all_conns, stop_all_now)
+    ch_short, _is_pancake = channel_short_label(conv)
     native_mode = ""
     native_v2 = False
     if conv.external_thread_id.startswith("zalo:"):
@@ -5293,13 +5519,19 @@ def get_conversation_messages_endpoint(
 
     return {
         "ok": True,
+        "sync_cursor": get_latest_sync_cursor(db),
         **page,
         "conversation": {
             "id": conv.id,
             "customer_name": cust_display,
+            "external_thread_id": conv.external_thread_id,
             "channel_type": conv.channel_type,
+            "channel_short": ch_short,
             "account_id": conv.account_id,
             "account_name": conv_acc_name,
+            "source_refs": contract["source_refs"],
+            "send_block_reason": contract["send_block_reason"],
+            "capabilities": contract["capabilities"],
             "handoff_state": conv.handoff_state,
             "handoff_version": conv.handoff_version,
             "has_unresolved_send": unresolved_send is not None,
@@ -6406,6 +6638,124 @@ def get_conversation_crm_extras_endpoint(
     return {"ok": True, **get_conversation_crm_extras(db, conversation_id, viewer_tab_id=tab_id)}
 
 
+@router.post("/api/chat/{conversation_id}/identity-links/propose")
+def web_propose_identity_links_endpoint(
+    request: Request,
+    conversation_id: str,
+    target_conversation_id: str = Form(""),
+    evidence_note: str = Form(""),
+    verified: bool = Form(False),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Web Inbox CSRF-protected identity link proposal / manual confirmation."""
+    from app.api.routes_desk import _emit_identity_link_invalidation_events
+    from app.autosale.identity_links import (
+        StaleIdentityLinkError,
+        build_authorized_customer_360,
+        create_manual_identity_link,
+        propose_evidence_links_for_conversation,
+    )
+
+    verify_admin_form_csrf(request, csrf_token)
+    eff_actor = (settings.admin_username or "owner").strip()[:64] or "owner"
+    target_id = target_conversation_id.strip()
+    try:
+        if not target_id:
+            res = propose_evidence_links_for_conversation(
+                db,
+                conversation_id,
+                actor=eff_actor,
+                actor_user_id="usr_master_owner",
+            )
+            affected_ids = list(res.get("affected_conversation_ids") or [conversation_id])
+        else:
+            res = create_manual_identity_link(
+                db,
+                conversation_id,
+                target_id,
+                evidence_note=evidence_note,
+                actor=eff_actor,
+                actor_user_id="usr_master_owner",
+                verified=bool(verified),
+            )
+            affected_ids = list(res.get("affected_conversation_ids") or [conversation_id, target_id])
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except StaleIdentityLinkError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    _emit_identity_link_invalidation_events(
+        db,
+        affected_ids,
+        kind="identity_link_updated" if verified else "identity_link_proposed",
+        entity_id=str((res.get("link") or {}).get("id") or conversation_id),
+    )
+    res["customer_360"] = build_authorized_customer_360(db, conversation_id)
+    return res
+
+
+@router.post("/api/chat/identity-links/{link_id}/status")
+def web_update_identity_link_status_endpoint(
+    request: Request,
+    link_id: str,
+    status: str = Form(...),
+    note: str = Form(""),
+    expected_status: str = Form(""),
+    expected_updated_at: str = Form(""),
+    conversation_id: str = Form(""),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Web Inbox CSRF-protected identity link confirm/unlink/relink with stale guard."""
+    from app.api.routes_desk import _emit_identity_link_invalidation_events
+    from app.autosale.identity_links import (
+        StaleIdentityLinkError,
+        build_authorized_customer_360,
+        update_identity_link_status,
+    )
+
+    verify_admin_form_csrf(request, csrf_token)
+    eff_actor = (settings.admin_username or "owner").strip()[:64] or "owner"
+    try:
+        res = update_identity_link_status(
+            db,
+            link_id,
+            status=status,
+            actor=eff_actor,
+            actor_user_id="usr_master_owner",
+            note=note,
+            expected_status=expected_status.strip() or None,
+            expected_updated_at=expected_updated_at.strip() or None,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except StaleIdentityLinkError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    affected_ids = list(
+        res.get("affected_conversation_ids")
+        or [res["link"]["source_conversation_id"], res["link"]["target_conversation_id"]]
+    )
+    _emit_identity_link_invalidation_events(
+        db,
+        affected_ids,
+        kind="identity_link_updated",
+        entity_id=link_id,
+    )
+    view_cid = conversation_id.strip() or res["link"]["source_conversation_id"]
+    res["customer_360"] = build_authorized_customer_360(db, view_cid)
+    return res
+
+
 @router.post("/api/chat/{conversation_id}/heartbeat")
 def post_conversation_presence_heartbeat_endpoint(
     request: Request,
@@ -6701,7 +7051,10 @@ def generate_publish_sold_out_sync_endpoint(
 def toggle_conversation_tag_endpoint(
     request: Request,
     conversation_id: str,
-    tag_key: str = Form(...),
+    tag_key: str = Form(""),
+    tag_label: str = Form(""),
+    tag_color: str = Form(""),
+    action: str = Form("toggle"),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
     db: Session = Depends(get_db),
@@ -6710,9 +7063,17 @@ def toggle_conversation_tag_endpoint(
 
     verify_admin_form_csrf(request, csrf_token)
     try:
-        tags = toggle_conversation_tag(db, conversation_id=conversation_id, tag_key=tag_key)
+        tags = toggle_conversation_tag(
+            db,
+            conversation_id=conversation_id,
+            tag_key=tag_key,
+            tag_label=tag_label,
+            tag_color=tag_color,
+            action=action,
+        )
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        status = 404 if str(exc) == "Conversation not found" else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
     return {"ok": True, "conversation_id": conversation_id, "tags": tags}
 
 
@@ -6768,6 +7129,16 @@ def settings_create_desk_user_endpoint(
     persona_id: str = Form("sale_1"),
     device_label: str = Form("Desk"),
     allowed_accounts_csv: str = Form(""),
+    account_scope_mode: str = Form("LEGACY_UNRESTRICTED"),
+    use_explicit_permissions: bool = Form(False),
+    perm_view: bool = Form(False),
+    perm_send: bool = Form(False),
+    perm_view_phone: bool = Form(False),
+    perm_read_attachments: bool = Form(False),
+    perm_assign: bool = Form(False),
+    perm_ai: bool = Form(False),
+    perm_admin: bool = Form(False),
+    perm_export: bool = Form(False),
     redirect_to: str = Form("/settings"),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
@@ -6777,6 +7148,21 @@ def settings_create_desk_user_endpoint(
 
     verify_admin_form_csrf(request, csrf_token)
     allowed = [a.strip() for a in (allowed_accounts_csv or "").split(",") if a.strip()]
+    explicit_scope = True if account_scope_mode.strip().upper() == "EXPLICIT" else None
+    explicit_perms = (
+        {
+            "view": bool(perm_view),
+            "send": bool(perm_send),
+            "view_phone": bool(perm_view_phone),
+            "read_attachments": bool(perm_read_attachments),
+            "assign": bool(perm_assign),
+            "ai": bool(perm_ai),
+            "admin": bool(perm_admin),
+            "export": bool(perm_export),
+        }
+        if use_explicit_permissions
+        else None
+    )
     try:
         user, _sess, raw_token = create_desk_user(
             db,
@@ -6785,6 +7171,8 @@ def settings_create_desk_user_endpoint(
             role=role,
             persona_id=persona_id,
             allowed_account_ids=allowed,
+            permissions=explicit_perms,
+            explicit_account_scope=explicit_scope,
             issue_initial_token=True,
             device_label=device_label,
         )
@@ -6803,6 +7191,57 @@ def settings_create_desk_user_endpoint(
         redirect_to,
         f"Đã tạo tài khoản Sale '{user.display_name}' ({user.username}) và cấp Token máy trạm (hiển thị 1 lần).",
         minted_ref=minted_ref,
+        kind="ok",
+    )
+
+
+@router.post("/api/settings/desk-users/{user_id}/policy")
+def settings_update_desk_user_policy_endpoint(
+    request: Request,
+    user_id: str,
+    allowed_accounts_csv: str = Form(""),
+    account_scope_mode: str = Form("EXPLICIT"),
+    perm_view: bool = Form(False),
+    perm_send: bool = Form(False),
+    perm_view_phone: bool = Form(False),
+    perm_read_attachments: bool = Form(False),
+    perm_assign: bool = Form(False),
+    perm_ai: bool = Form(False),
+    perm_admin: bool = Form(False),
+    perm_export: bool = Form(False),
+    redirect_to: str = Form("/settings"),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> RedirectResponse:
+    from app.core.desk_collab import update_desk_user_policy
+
+    verify_admin_form_csrf(request, csrf_token)
+    allowed = [a.strip() for a in (allowed_accounts_csv or "").split(",") if a.strip()]
+    explicit_scope = account_scope_mode.strip().upper() == "EXPLICIT"
+    perms = {
+        "view": bool(perm_view),
+        "send": bool(perm_send),
+        "view_phone": bool(perm_view_phone),
+        "read_attachments": bool(perm_read_attachments),
+        "assign": bool(perm_assign),
+        "ai": bool(perm_ai),
+        "admin": bool(perm_admin),
+        "export": bool(perm_export),
+    }
+    try:
+        user, _policy = update_desk_user_policy(
+            db,
+            user_id,
+            allowed_account_ids=allowed,
+            explicit_account_scope=explicit_scope,
+            permissions=perms,
+        )
+    except ValueError as exc:
+        return _redirect_settings_with_minted_ref(redirect_to, str(exc), kind="err")
+    return _redirect_settings_with_minted_ref(
+        redirect_to,
+        f"Đã cập nhật phân quyền cho '{user.display_name}'. Phiên đang mở sẽ tự kiểm tra lại quyền.",
         kind="ok",
     )
 
@@ -6921,5 +7360,531 @@ def settings_save_multisale_policy_endpoint(
             f"giờ trực VN {policy['shop_work_start_hour_vn']:02d}h–{policy['shop_work_end_hour_vn']:02d}h, "
             f"SLA xoay ca {policy['sale_handoff_sla_seconds']}s."
         ),
+        kind="ok",
+    )
+
+
+# ==================== Phase 15: Web Inbox In-Context Sales Tools (CSRF-Protected) ====================
+
+
+def _web_sales_principal():
+    from app.core.desk_collab import DeskPrincipal, default_permissions_for_role
+
+    actor = (settings.admin_username or "owner").strip()[:64] or "owner"
+    return DeskPrincipal(
+        user_id="usr_master_owner",
+        username=actor,
+        display_name=actor,
+        role="OWNER",
+        auth_kind="web_admin",
+        is_master_token=True,
+        permissions=default_permissions_for_role("OWNER"),
+    )
+
+
+@router.get("/api/chat/catalog/search")
+def web_inbox_catalog_search_endpoint(
+    q: str = "",
+    only_in_stock: bool = True,
+    limit: int = 12,
+    _auth: str = Depends(require_admin_read),
+) -> dict[str, Any]:
+    from app.autosale.sales_tools import search_verified_catalog
+
+    return search_verified_catalog(
+        catalog_adapter,
+        q=q,
+        only_in_stock=bool(only_in_stock),
+        limit=limit,
+    )
+
+
+@router.get("/api/chat/{conversation_id}/sales-context")
+def web_inbox_sales_context_endpoint(
+    conversation_id: str,
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.sales_tools import get_authorized_sales_context
+
+    conv = db.get(Conversation, conversation_id, populate_existing=True)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hội thoại.")
+    ctx = get_authorized_sales_context(
+        db,
+        conv=conv,
+        principal=_web_sales_principal(),
+        catalog_adapter=catalog_adapter,
+    )
+    return {"ok": True, **ctx}
+
+
+@router.post("/api/chat/{conversation_id}/order-drafts")
+def web_inbox_create_order_draft_endpoint(
+    request: Request,
+    conversation_id: str,
+    sku: str = Form(...),
+    quantity: int = Form(1),
+    deposit_vnd: int = Form(0),
+    payment_method: str = Form("COD"),
+    installment_down_payment_pct: str = Form(""),
+    installment_months: str = Form(""),
+    delivery_mode: str = Form("SHOWROOM"),
+    delivery_address: str = Form(""),
+    customer_name: str = Form(""),
+    customer_phone: str = Form(""),
+    note: str = Form(""),
+    expected_price_vnd: str = Form(""),
+    expected_item_version: str = Form(""),
+    expected_account_id: str = Form(""),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.sales_tools import SalesToolError, create_sales_order_draft
+
+    verify_admin_form_csrf(request, csrf_token)
+    conv = db.get(Conversation, conversation_id, populate_existing=True)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hội thoại.")
+    try:
+        down_pct = int(installment_down_payment_pct) if installment_down_payment_pct.strip() else None
+        months = int(installment_months) if installment_months.strip() else None
+        exp_price = int(expected_price_vnd) if expected_price_vnd.strip() else None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Giá trị số không hợp lệ.") from exc
+    try:
+        draft = create_sales_order_draft(
+            db,
+            conv=conv,
+            principal=_web_sales_principal(),
+            catalog_adapter=catalog_adapter,
+            sku=sku,
+            quantity=quantity,
+            deposit_vnd=deposit_vnd,
+            payment_method=payment_method,
+            installment_down_payment_pct=down_pct,
+            installment_months=months,
+            delivery_mode=delivery_mode,
+            delivery_address=delivery_address,
+            customer_name=customer_name,
+            customer_phone=customer_phone,
+            note=note,
+            expected_price_vnd=exp_price,
+            expected_item_version=expected_item_version.strip() or None,
+            expected_account_id=expected_account_id.strip() or None,
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "draft": draft}
+
+
+@router.post("/api/chat/{conversation_id}/order-drafts/{draft_id}/edit")
+def web_inbox_edit_order_draft_endpoint(
+    request: Request,
+    conversation_id: str,
+    draft_id: str,
+    expected_version: int = Form(...),
+    sku: str = Form(""),
+    quantity: str = Form(""),
+    deposit_vnd: str = Form(""),
+    payment_method: str = Form(""),
+    installment_down_payment_pct: str = Form(""),
+    installment_months: str = Form(""),
+    delivery_mode: str = Form(""),
+    delivery_address: str = Form(""),
+    note: str = Form(""),
+    accept_updated_quote: bool = Form(False),
+    expected_account_id: str = Form(""),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.sales_tools import SalesToolError, update_sales_order_draft
+
+    verify_admin_form_csrf(request, csrf_token)
+    conv = db.get(Conversation, conversation_id, populate_existing=True)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hội thoại.")
+    try:
+        qty_val = int(quantity) if quantity.strip() else None
+        dep_val = int(deposit_vnd) if deposit_vnd.strip() else None
+        down_val = int(installment_down_payment_pct) if installment_down_payment_pct.strip() else None
+        months_val = int(installment_months) if installment_months.strip() else None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Giá trị số không hợp lệ.") from exc
+    try:
+        draft = update_sales_order_draft(
+            db,
+            conv=conv,
+            draft_id=draft_id,
+            principal=_web_sales_principal(),
+            catalog_adapter=catalog_adapter,
+            expected_version=expected_version,
+            sku=sku.strip() or None,
+            quantity=qty_val,
+            deposit_vnd=dep_val,
+            payment_method=payment_method.strip() or None,
+            installment_down_payment_pct=down_val,
+            installment_months=months_val,
+            delivery_mode=delivery_mode.strip() or None,
+            delivery_address=delivery_address if delivery_address != "" else None,
+            note=note if note != "" else None,
+            accept_updated_quote=bool(accept_updated_quote),
+            expected_account_id=expected_account_id.strip() or None,
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "draft": draft}
+
+
+@router.post("/api/chat/{conversation_id}/order-drafts/{draft_id}/confirm")
+def web_inbox_confirm_order_draft_endpoint(
+    request: Request,
+    conversation_id: str,
+    draft_id: str,
+    confirm_explicit: bool = Form(False),
+    idempotency_key: str = Form(...),
+    expected_version: int = Form(...),
+    expected_price_vnd: int = Form(...),
+    expected_item_version: str = Form(""),
+    expected_account_id: str = Form(""),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.sales_tools import SalesToolError, confirm_sales_order_draft
+
+    verify_admin_form_csrf(request, csrf_token)
+    conv = db.get(Conversation, conversation_id, populate_existing=True)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hội thoại.")
+    try:
+        draft, replayed = confirm_sales_order_draft(
+            db,
+            conv=conv,
+            draft_id=draft_id,
+            principal=_web_sales_principal(),
+            catalog_adapter=catalog_adapter,
+            confirm_explicit=bool(confirm_explicit),
+            idempotency_key=idempotency_key,
+            expected_version=expected_version,
+            expected_price_vnd=expected_price_vnd,
+            expected_item_version=expected_item_version.strip() or None,
+            expected_account_id=expected_account_id.strip() or None,
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "idempotent_replay": replayed, "draft": draft}
+
+
+@router.post("/api/chat/{conversation_id}/order-drafts/{draft_id}/cancel")
+def web_inbox_cancel_order_draft_endpoint(
+    request: Request,
+    conversation_id: str,
+    draft_id: str,
+    expected_version: int = Form(...),
+    reason: str = Form(""),
+    expected_account_id: str = Form(""),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.sales_tools import SalesToolError, cancel_sales_order_draft
+
+    verify_admin_form_csrf(request, csrf_token)
+    conv = db.get(Conversation, conversation_id, populate_existing=True)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hội thoại.")
+    try:
+        draft = cancel_sales_order_draft(
+            db,
+            conv=conv,
+            draft_id=draft_id,
+            principal=_web_sales_principal(),
+            expected_version=expected_version,
+            reason=reason,
+            expected_account_id=expected_account_id.strip() or None,
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "draft": draft}
+
+
+@router.post("/api/chat/{conversation_id}/appointments")
+def web_inbox_create_appointment_endpoint(
+    request: Request,
+    conversation_id: str,
+    scheduled_at: str = Form(...),
+    location: str = Form(...),
+    purpose: str = Form("TEST_MACHINE"),
+    sku: str = Form(""),
+    note: str = Form(""),
+    expected_account_id: str = Form(""),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.sales_tools import SalesToolError, create_internal_appointment
+
+    verify_admin_form_csrf(request, csrf_token)
+    conv = db.get(Conversation, conversation_id, populate_existing=True)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hội thoại.")
+    try:
+        appt = create_internal_appointment(
+            db,
+            conv=conv,
+            principal=_web_sales_principal(),
+            scheduled_at=scheduled_at,
+            location=location,
+            purpose=purpose,
+            sku=sku.strip() or None,
+            note=note,
+            expected_account_id=expected_account_id.strip() or None,
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "appointment": appt}
+
+
+@router.post("/api/chat/{conversation_id}/appointments/{appointment_id}/status")
+def web_inbox_update_appointment_endpoint(
+    request: Request,
+    conversation_id: str,
+    appointment_id: str,
+    expected_version: int = Form(...),
+    status: str = Form(...),
+    expected_account_id: str = Form(""),
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.autosale.sales_tools import SalesToolError, update_internal_appointment
+
+    verify_admin_form_csrf(request, csrf_token)
+    conv = db.get(Conversation, conversation_id, populate_existing=True)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hội thoại.")
+    try:
+        appt = update_internal_appointment(
+            db,
+            conv=conv,
+            appointment_id=appointment_id,
+            principal=_web_sales_principal(),
+            expected_version=expected_version,
+            status=status,
+            expected_account_id=expected_account_id.strip() or None,
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "appointment": appt}
+
+
+# ==================== Phase 16 · Observability & Rollout ====================
+
+
+async def _read_rollout_body(request: Request) -> tuple[dict[str, Any], bool]:
+    ctype = (request.headers.get("content-type") or "").lower()
+    wants_json = "application/json" in (request.headers.get("accept") or "").lower() or "application/json" in ctype
+    if "application/json" in ctype:
+        try:
+            raw = await request.json()
+            data = dict(raw) if isinstance(raw, dict) else {}
+        except Exception:
+            data = {}
+        return data, True
+    form = await request.form()
+    return {k: v for k, v in form.items()}, wants_json
+
+
+@router.get("/api/system/observability")
+def system_observability_endpoint(
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.core.observability_rollout import build_observability_snapshot
+
+    return build_observability_snapshot(db)
+
+
+@router.post("/api/system/rollout/stage", response_model=None)
+async def system_rollout_stage_endpoint(
+    request: Request,
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> Response | dict[str, Any]:
+    from app.core.observability_rollout import RolloutGateError, change_rollout_stage
+
+    data, wants_json = await _read_rollout_body(request)
+    verify_admin_form_csrf(request, str(data.get("csrf_token") or "") or None)
+    target_stage = data.get("target_stage") or data.get("stage") or ""
+    reason = str(data.get("reason") or "")
+    redirect_to = str(data.get("redirect_to") or "/system")
+
+    try:
+        res = change_rollout_stage(db, target_stage, actor="admin_ui", reason=reason)
+    except ValueError as exc:
+        db.rollback()
+        if wants_json:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _redirect_with_flash(redirect_to, str(exc), kind="danger")
+    except RolloutGateError as exc:
+        db.rollback()
+        if wants_json:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": exc.code, "message": exc.message, "blockers": exc.blockers},
+            ) from exc
+        blocker_text = "; ".join(b["label"] for b in exc.blockers)
+        return _redirect_with_flash(redirect_to, f"{exc.message} ({blocker_text})", kind="danger")
+
+    if wants_json:
+        return res
+    msg = f"Đã chuyển mốc rollout từ {res['previous_stage']} sang {res['current_stage']} (trần {res['current_cap']} nick)."
+    return _redirect_with_flash(redirect_to, msg, kind="ok")
+
+
+@router.post("/api/system/rollout/soak-log", response_model=None)
+async def system_rollout_soak_log_endpoint(
+    request: Request,
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> Response | dict[str, Any]:
+    from app.core.observability_rollout import RolloutGateError, record_soak_log
+
+    data, wants_json = await _read_rollout_body(request)
+    verify_admin_form_csrf(request, str(data.get("csrf_token") or "") or None)
+    redirect_to = str(data.get("redirect_to") or "/system")
+
+    def _int_opt(val: Any) -> int | None:
+        s = str(val if val is not None else "").strip()
+        return int(s) if s else None
+
+    def _float_opt(val: Any) -> float | None:
+        s = str(val if val is not None else "").strip()
+        return float(s) if s else None
+
+    def _bool_val(val: Any, default: bool = False) -> bool:
+        if val is None:
+            return default
+        if isinstance(val, bool):
+            return val
+        return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+    try:
+        res = record_soak_log(
+            db,
+            stage=data.get("stage") or None,
+            soak_hours=float(data.get("soak_hours", 0)),
+            active_nicks=int(data.get("active_nicks", 0)),
+            active_desks=int(data.get("active_desks", 0)),
+            expected_msgs=int(data.get("expected_msgs", 0)),
+            received_msgs=int(data.get("received_msgs", 0)),
+            duplicate_msgs=int(data.get("duplicate_msgs", 0)),
+            wrong_source_msgs=int(data.get("wrong_source_msgs", 0)),
+            p95_ms=_int_opt(data.get("p95_ms")),
+            peak_ram_mb=_float_opt(data.get("peak_ram_mb")),
+            notes=str(data.get("notes") or ""),
+            verified=_bool_val(data.get("verified"), default=False),
+            actor="admin_ui",
+        )
+    except (TypeError, ValueError) as exc:
+        db.rollback()
+        if wants_json:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _redirect_with_flash(redirect_to, f"Dữ liệu nhật ký soak không hợp lệ: {exc}", kind="danger")
+    except RolloutGateError as exc:
+        db.rollback()
+        if wants_json:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": exc.code, "message": exc.message, "blockers": exc.blockers},
+            ) from exc
+        return _redirect_with_flash(redirect_to, exc.message, kind="danger")
+
+    if wants_json:
+        return res
+    sl = res["soak_log"]
+    status_label = "ĐẠT cổng 72h" if sl["passes_gate"] else "chưa đủ điều kiện mở mốc"
+    return _redirect_with_flash(
+        redirect_to,
+        f"Đã lưu nhật ký soak cho {sl['stage']} ({sl['soak_hours']}h · {status_label}).",
+        kind="ok" if sl["passes_gate"] else "warn",
+    )
+
+
+@router.post("/api/system/rollout/connections/{conn_id}/rollback", response_model=None)
+async def system_rollout_connection_rollback_endpoint(
+    request: Request,
+    conn_id: str,
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> Response | dict[str, Any]:
+    from app.core.observability_rollout import rollback_connection
+
+    data, wants_json = await _read_rollout_body(request)
+    verify_admin_form_csrf(request, str(data.get("csrf_token") or "") or None)
+    reason = str(data.get("reason") or "")
+    redirect_to = str(data.get("redirect_to") or "/system")
+
+    try:
+        res = rollback_connection(db, conn_id, actor="admin_ui", reason=reason)
+    except KeyError as exc:
+        db.rollback()
+        if wants_json:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return _redirect_with_flash(redirect_to, str(exc), kind="danger")
+
+    if wants_json:
+        return res
+    return _redirect_with_flash(
+        redirect_to,
+        f"Đã cô lập & rollback riêng kết nối {conn_id} (lịch sử & tác vụ UNCERTAIN được giữ nguyên).",
+        kind="warn",
+    )
+
+
+@router.post("/api/system/rollout/connections/{conn_id}/restore", response_model=None)
+async def system_rollout_connection_restore_endpoint(
+    request: Request,
+    conn_id: str,
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> Response | dict[str, Any]:
+    from app.core.observability_rollout import RolloutGateError, restore_connection
+
+    data, wants_json = await _read_rollout_body(request)
+    verify_admin_form_csrf(request, str(data.get("csrf_token") or "") or None)
+    reason = str(data.get("reason") or "")
+    redirect_to = str(data.get("redirect_to") or "/system")
+
+    try:
+        res = restore_connection(db, conn_id, actor="admin_ui", reason=reason)
+    except KeyError as exc:
+        db.rollback()
+        if wants_json:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return _redirect_with_flash(redirect_to, str(exc), kind="danger")
+    except RolloutGateError as exc:
+        db.rollback()
+        if wants_json:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": exc.code, "message": exc.message, "blockers": exc.blockers},
+            ) from exc
+        return _redirect_with_flash(redirect_to, exc.message, kind="danger")
+
+    if wants_json:
+        return res
+    return _redirect_with_flash(
+        redirect_to,
+        f"Đã mở lại kết nối {conn_id} sau khi xác minh an toàn.",
         kind="ok",
     )

@@ -260,10 +260,37 @@ def test_fanpage_comment_phone_shield_and_customer_360_zalo_vietqr_soldout(v22_e
     assert zl_data["phone"] == "0977111222"
     zl_conv_id = zl_data["conversation_id"]
 
-    # 3. A2: Customer 360 on the Fanpage comment thread sees BOTH the Zalo thread AND the Group post!
-    r_360 = client.get(f"/api/chat/{cmt_conv_id}/crm-extras?tab_id=tab_alpha", headers=json_hdrs)
-    assert r_360.status_code == 200
-    c360 = r_360.json()["customer_360"]
+    # 3. A2: Customer 360 does NOT auto-merge unverified same-phone candidate (neither threads nor group posts)
+    r_360_before = client.get(f"/api/chat/{cmt_conv_id}/crm-extras?tab_id=tab_alpha", headers=json_hdrs)
+    assert r_360_before.status_code == 200
+    c360_before = r_360_before.json()["customer_360"]
+    assert "0977111222" in c360_before["phones"]
+    assert not any(lc["conversation_id"] == zl_conv_id for lc in c360_before["linked_conversations"])
+    assert not any(lp["post_id"] == "post_v22_phone" for lp in c360_before["linked_group_posts"])
+
+    # Explicitly propose & verify the identity link (with CSRF) -> now combined Customer 360 includes Zalo thread
+    r_prop = client.post(
+        f"/api/chat/{cmt_conv_id}/identity-links/propose",
+        data={"csrf_token": csrf},
+        headers=json_hdrs,
+    )
+    assert r_prop.status_code == 200
+    prop_links = r_prop.json()["links"]
+    zl_link = next(lnk for lnk in prop_links if lnk["peer_conversation_id"] == zl_conv_id)
+    assert zl_link["status"] == "PROPOSED"
+
+    r_ver = client.post(
+        f"/api/chat/identity-links/{zl_link['id']}/status",
+        data={
+            "csrf_token": csrf,
+            "status": "VERIFIED",
+            "expected_status": "PROPOSED",
+            "conversation_id": cmt_conv_id,
+        },
+        headers=json_hdrs,
+    )
+    assert r_ver.status_code == 200
+    c360 = r_ver.json()["customer_360"]
     assert "0977111222" in c360["phones"]
     assert any(lc["conversation_id"] == zl_conv_id for lc in c360["linked_conversations"])
     assert any(lp["post_id"] == "post_v22_phone" for lp in c360["linked_group_posts"])

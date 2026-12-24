@@ -297,7 +297,8 @@ def test_identity_links_hard_evidence_audit_readonly_and_routing_isolation(
     )
     assert r_ver.status_code == 200
     assert r_ver.json()["link"]["status"] == "VERIFIED"
-    assert r_ver.json()["link"]["verified_by"] == "Owner"
+    # Server-authoritative actor enforced even for master token (client-supplied actor ignored).
+    assert r_ver.json()["link"]["verified_by"] == "admin"
     assert r_ver.json()["link"]["verified_at"] is not None
     assert "0988776655" not in r_ver.json()["link"]["evidence"].get("review_note", "")
 
@@ -358,9 +359,9 @@ def test_identity_links_hard_evidence_audit_readonly_and_routing_isolation(
     assert man_link["status"] == "PROPOSED"
     assert "0911222333" not in man_link["evidence"]["note"]
 
-    # AuditLog recorded for status transitions & manual link creation.
+    # AuditLog recorded for both accounts on each cross-account status transition & manual link creation.
     audit_actions = [a.action for a in db_session.query(AuditLog).all()]
-    assert audit_actions.count("IDENTITY_LINK_STATUS") == 2
+    assert audit_actions.count("IDENTITY_LINK_STATUS") == 4
     assert "IDENTITY_LINK_MANUAL_CREATE" in audit_actions
     assert "IDENTITY_LINK_PROPOSE" in audit_actions
 

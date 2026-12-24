@@ -18,9 +18,10 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
-from sqlalchemy import Boolean, DateTime, Integer, String, Text, func, select
+from sqlalchemy import Boolean, DateTime, Index, Integer, String, Text, delete, func, select
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.config import settings
@@ -28,6 +29,7 @@ from app.core.desk_sync import DeskSyncBase, record_desk_sync_event
 from app.core.models import (
     Account,
     AccountStatus,
+    AuditLog,
     Conversation,
     ConversationTagAssignment,
     HandoffState,
@@ -42,6 +44,17 @@ from app.core.models import (
 )
 
 VALID_DESK_ROLES = ("OWNER", "ADMIN", "SALE")
+VALID_DESK_PERMISSIONS = (
+    "view",
+    "send",
+    "view_phone",
+    "read_attachments",
+    "assign",
+    "ai",
+    "admin",
+    "export",
+)
+VALID_ACCOUNT_SCOPE_MODES = ("LEGACY_UNRESTRICTED", "EXPLICIT")
 VALID_AVAILABILITY_STATUSES = ("ONLINE", "BUSY_AT_COUNTER", "OFFLINE")
 VALID_PRESENCE_STATES = ("viewing", "typing", "idle")
 PRESENCE_TTL_SECONDS = 15.0
@@ -51,6 +64,31 @@ VN_TZ = timezone(timedelta(hours=7))
 
 _USERNAME_RE = re.compile(r"^[a-z0-9_.-]{2,48}$")
 _VN_PHONE_RE = re.compile(r"(?:\+?84|0)(?:3|5|7|8|9)[0-9]{8}")
+_MASK_PHONE_RE = re.compile(r"(?<!\d)(?:\+?84[\s.-]*|0)(?:3|5|7|8|9)(?:[\s.-]*\d){8}(?!\d)")
+
+
+class TakeoverConflictError(RuntimeError):
+    """Raised when a versioned claim/assignment loses a concurrent race or has a stale version."""
+
+
+def default_permissions_for_role(role: str) -> dict[str, bool]:
+    clean = (role or "SALE").strip().upper()
+    if clean in ("OWNER", "ADMIN"):
+        return {k: True for k in VALID_DESK_PERMISSIONS}
+    return {
+        "view": True,
+        "send": True,
+        "view_phone": True,
+        "read_attachments": True,
+        "assign": True,
+        "ai": True,
+        "admin": False,
+        "export": False,
+    }
+
+
+def empty_permissions() -> dict[str, bool]:
+    return {k: False for k in VALID_DESK_PERMISSIONS}
 
 _PRESENCE_LOCK = threading.Lock()
 _PRESENCE_BY_CONV: dict[str, dict[str, dict[str, Any]]] = {}
@@ -71,6 +109,18 @@ class DeskUser(DeskSyncBase):
     allowed_accounts_json: Mapped[str] = mapped_column(Text, default="[]")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class DeskUserPolicy(DeskSyncBase):
+    """Explicit per-user RBAC permission grants & account scope mode (non-destructive companion table)."""
+
+    __tablename__ = "desk_user_policies"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    permissions_json: Mapped[str] = mapped_column(Text, default="{}")
+    account_scope_mode: Mapped[str] = mapped_column(String(24), default="LEGACY_UNRESTRICTED")
+    policy_version: Mapped[int] = mapped_column(Integer, default=1)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -128,6 +178,23 @@ class ConversationAssignment(DeskSyncBase):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class DeskSavedView(DeskSyncBase):
+    """Saved Inbox filter views scoped per authenticated Sale + server origin."""
+
+    __tablename__ = "desk_saved_views"
+    __table_args__ = (
+        Index("ix_desk_saved_views_user_origin", "user_id", "server_origin"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    server_origin: Mapped[str] = mapped_column(String(255), index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    filters_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 @dataclass(frozen=True)
 class DeskPrincipal:
     user_id: str
@@ -139,6 +206,23 @@ class DeskPrincipal:
     session_id: str | None = None
     availability_status: str = "ONLINE"
     allowed_account_ids: tuple[str, ...] = field(default_factory=tuple)
+    account_scope_restricted: bool = False
+    permissions: dict[str, bool] = field(default_factory=lambda: default_permissions_for_role("OWNER"))
+    policy_version: int = 1
+    grants_fingerprint: str = ""
+
+    def has_permission(self, permission: str) -> bool:
+        if self.is_master_token:
+            return True
+        return bool(self.permissions.get(permission, False))
+
+    def can_access_account(self, account_id: str | None) -> bool:
+        if self.is_master_token:
+            return True
+        if not self.account_scope_restricted:
+            return True
+        clean_acc = (account_id or "").strip()
+        return bool(clean_acc and clean_acc in self.allowed_account_ids)
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -149,7 +233,35 @@ class DeskPrincipal:
             "is_master_token": self.is_master_token,
             "availability_status": self.availability_status,
             "allowed_account_ids": list(self.allowed_account_ids),
+            "account_scope_mode": "EXPLICIT" if self.account_scope_restricted else "LEGACY_UNRESTRICTED",
+            "permissions": {k: self.has_permission(k) for k in VALID_DESK_PERMISSIONS},
+            "policy_version": int(self.policy_version),
+            "grants_fingerprint": self.grants_fingerprint,
         }
+
+
+def compute_grants_fingerprint(
+    *,
+    user_id: str,
+    role: str,
+    account_scope_restricted: bool,
+    allowed_account_ids: tuple[str, ...],
+    permissions: dict[str, bool],
+    policy_version: int,
+) -> str:
+    canonical = json.dumps(
+        {
+            "u": user_id,
+            "r": role,
+            "s": bool(account_scope_restricted),
+            "a": sorted(allowed_account_ids),
+            "p": {k: bool(permissions.get(k, False)) for k in VALID_DESK_PERMISSIONS},
+            "v": int(policy_version),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -164,19 +276,205 @@ def hash_desk_token(raw_token: str) -> str:
     return hashlib.sha256((raw_token or "").strip().encode("utf-8")).hexdigest()
 
 
-def parse_allowed_accounts(raw_json: str | None) -> tuple[str, ...]:
-    if not raw_json:
-        return ()
+def parse_allowed_accounts_strict(raw_json: str | None) -> tuple[tuple[str, ...], bool]:
+    """Parse `allowed_accounts_json` strictly.
+
+    Returns `(account_ids, is_malformed)`. Malformed JSON, non-list values,
+    empty strings, or non-string entries set `is_malformed=True` so callers
+    fail closed and NEVER widen malformed grants.
+    """
+    if raw_json is None:
+        return (), False
+    if not isinstance(raw_json, str) or not raw_json.strip():
+        return (), True
     try:
         parsed = json.loads(raw_json)
     except Exception:
-        return ()
+        return (), True
     if not isinstance(parsed, list):
-        return ()
-    return tuple(dict.fromkeys(str(x).strip() for x in parsed if isinstance(x, str) and str(x).strip()))
+        return (), True
+    out: list[str] = []
+    for item in parsed:
+        if not isinstance(item, str) or not item.strip():
+            return (), True
+        out.append(item.strip())
+    return tuple(dict.fromkeys(out)), False
 
 
-def serialize_desk_user(user: DeskUser, *, sessions: list[DeskSession] | None = None) -> dict[str, Any]:
+def parse_allowed_accounts(raw_json: str | None) -> tuple[str, ...]:
+    ids, is_malformed = parse_allowed_accounts_strict(raw_json)
+    return () if is_malformed else ids
+
+
+def parse_permissions_strict(
+    raw_json: str | None,
+    *,
+    role: str,
+    has_policy_row: bool,
+) -> tuple[dict[str, bool], bool]:
+    """Parse explicit permission grants strictly; malformed JSON fails closed to all-False."""
+    if not has_policy_row:
+        return default_permissions_for_role(role), False
+    if not isinstance(raw_json, str) or not raw_json.strip():
+        return empty_permissions(), True
+    try:
+        parsed = json.loads(raw_json)
+    except Exception:
+        return empty_permissions(), True
+    if not isinstance(parsed, dict):
+        return empty_permissions(), True
+    out = empty_permissions()
+    for key, val in parsed.items():
+        if key not in VALID_DESK_PERMISSIONS:
+            return empty_permissions(), True
+        if not isinstance(val, bool):
+            return empty_permissions(), True
+        out[key] = val
+    return out, False
+
+
+def resolve_user_effective_grants(
+    user_row: DeskUser,
+    policy_row: DeskUserPolicy | None,
+) -> tuple[tuple[str, ...], bool, dict[str, bool], int]:
+    """Compute `(allowed_account_ids, account_scope_restricted, permissions, policy_version)` fail-closed."""
+    role = user_row.role if user_row.role in VALID_DESK_ROLES else "SALE"
+    allowed_ids, accounts_malformed = parse_allowed_accounts_strict(user_row.allowed_accounts_json)
+    has_policy = policy_row is not None
+    scope_mode = (
+        str(policy_row.account_scope_mode or "").strip().upper()
+        if policy_row is not None
+        else "LEGACY_UNRESTRICTED"
+    )
+    scope_mode_malformed = has_policy and scope_mode not in VALID_ACCOUNT_SCOPE_MODES
+    perms, perms_malformed = parse_permissions_strict(
+        policy_row.permissions_json if policy_row is not None else None,
+        role=role,
+        has_policy_row=has_policy,
+    )
+    if accounts_malformed or scope_mode_malformed:
+        allowed_ids = ()
+        account_scope_restricted = True
+    elif scope_mode == "EXPLICIT":
+        account_scope_restricted = True
+    else:
+        account_scope_restricted = bool(allowed_ids)
+
+    if perms_malformed:
+        perms = empty_permissions()
+    policy_version = int(policy_row.policy_version or 1) if policy_row is not None else 1
+    return allowed_ids, account_scope_restricted, perms, policy_version
+
+
+def build_principal_from_user(
+    user_row: DeskUser,
+    policy_row: DeskUserPolicy | None,
+    *,
+    auth_kind: str,
+    session_id: str | None = None,
+) -> DeskPrincipal:
+    role = user_row.role if user_row.role in VALID_DESK_ROLES else "SALE"
+    allowed_ids, restricted, perms, policy_version = resolve_user_effective_grants(user_row, policy_row)
+    fp = compute_grants_fingerprint(
+        user_id=user_row.id,
+        role=role,
+        account_scope_restricted=restricted,
+        allowed_account_ids=allowed_ids,
+        permissions=perms,
+        policy_version=policy_version,
+    )
+    return DeskPrincipal(
+        user_id=user_row.id,
+        username=user_row.username,
+        display_name=user_row.display_name,
+        role=role,
+        auth_kind=auth_kind,
+        is_master_token=False,
+        session_id=session_id,
+        availability_status=(
+            user_row.availability_status
+            if user_row.availability_status in VALID_AVAILABILITY_STATUSES
+            else "ONLINE"
+        ),
+        allowed_account_ids=allowed_ids,
+        account_scope_restricted=restricted,
+        permissions=perms,
+        policy_version=policy_version,
+        grants_fingerprint=fp,
+    )
+
+
+def mask_phone_numbers(text: str) -> str:
+    if not text:
+        return ""
+    return _MASK_PHONE_RE.sub("[SĐT đã ẩn]", text)
+
+
+def is_phone_like_query(q: str) -> bool:
+    digits = re.sub(r"\D+", "", q or "")
+    return len(digits) >= 7
+
+
+def _redact_phone_in_payload(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return mask_phone_numbers(obj)
+    if isinstance(obj, list):
+        return [_redact_phone_in_payload(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _redact_phone_in_payload(v) for k, v in obj.items()}
+    return obj
+
+
+def _strip_sensitive_sync_fields(data: dict[str, Any], principal: DeskPrincipal) -> dict[str, Any]:
+    out = dict(data)
+    if not principal.has_permission("ai"):
+        for k in ("ai_draft_text", "ai_activity"):
+            if k in out:
+                out[k] = "" if k == "ai_draft_text" else None
+    if not principal.has_permission("read_attachments"):
+        for k in ("media_urls", "attachments"):
+            if k in out:
+                out[k] = []
+        for k in ("asset_id", "desk_url", "thumb_url", "url"):
+            if k in out:
+                out[k] = None
+    if not principal.has_permission("view_phone"):
+        out = _redact_phone_in_payload(out)
+    return out
+
+
+def filter_and_sanitize_sync_event_for_principal(
+    db: Session | None,
+    ev: dict[str, Any],
+    principal: DeskPrincipal,
+) -> dict[str, Any] | None:
+    """Enforce strict account scoping (including account-less events) and field redaction on sync/SSE events."""
+    if not principal.has_permission("view"):
+        return None
+    if ev.get("event_type") == "auth.changed" or ev.get("source") == "desk_auth_change":
+        return None
+    if principal.account_scope_restricted:
+        acc_id = str(ev.get("account_id") or "").strip()
+        if not acc_id:
+            conv_id = str(ev.get("conversation_id") or ev.get("conv_id") or "").strip()
+            if conv_id and db is not None:
+                conv_acc = db.scalar(select(Conversation.account_id).where(Conversation.id == conv_id))
+                acc_id = str(conv_acc or "").strip()
+        if not acc_id or not principal.can_access_account(acc_id):
+            return None
+    sanitized = dict(ev)
+    if isinstance(sanitized.get("data"), dict):
+        sanitized["data"] = _strip_sensitive_sync_fields(sanitized["data"], principal)
+    return sanitized
+
+
+def serialize_desk_user(
+    user: DeskUser,
+    *,
+    sessions: list[DeskSession] | None = None,
+    policy: DeskUserPolicy | None = None,
+) -> dict[str, Any]:
+    allowed_ids, restricted, perms, policy_version = resolve_user_effective_grants(user, policy)
     out: dict[str, Any] = {
         "id": user.id,
         "username": user.username,
@@ -184,7 +482,10 @@ def serialize_desk_user(user: DeskUser, *, sessions: list[DeskSession] | None = 
         "role": user.role,
         "persona_id": user.persona_id,
         "availability_status": user.availability_status,
-        "allowed_account_ids": list(parse_allowed_accounts(user.allowed_accounts_json)),
+        "allowed_account_ids": list(allowed_ids),
+        "account_scope_mode": "EXPLICIT" if restricted else "LEGACY_UNRESTRICTED",
+        "permissions": dict(perms),
+        "policy_version": int(policy_version),
         "is_active": bool(user.is_active),
         "created_at": (_as_utc(user.created_at) or utcnow()).isoformat(),
         "updated_at": (_as_utc(user.updated_at) or utcnow()).isoformat(),
@@ -254,18 +555,34 @@ def authenticate_desk_principal(
 
     secret = require_admin_secret()
 
-    x_token = request.headers.get("X-Admin-Token")
-    if x_token and hmac.compare_digest(x_token.strip(), secret):
-        if is_mutation:
-            verify_same_origin(request)
+    def _master_principal(kind: str) -> DeskPrincipal:
+        perms = default_permissions_for_role("OWNER")
+        fp = compute_grants_fingerprint(
+            user_id="usr_master_owner",
+            role="OWNER",
+            account_scope_restricted=False,
+            allowed_account_ids=(),
+            permissions=perms,
+            policy_version=1,
+        )
         return DeskPrincipal(
             user_id="usr_master_owner",
             username=settings.admin_username,
             display_name="Chủ shop",
             role="OWNER",
-            auth_kind="header_token",
+            auth_kind=kind,
             is_master_token=True,
+            account_scope_restricted=False,
+            permissions=perms,
+            policy_version=1,
+            grants_fingerprint=fp,
         )
+
+    x_token = request.headers.get("X-Admin-Token")
+    if x_token and hmac.compare_digest(x_token.strip(), secret):
+        if is_mutation:
+            verify_same_origin(request)
+        return _master_principal("header_token")
 
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
@@ -273,14 +590,7 @@ def authenticate_desk_principal(
         if bearer and hmac.compare_digest(bearer, secret):
             if is_mutation:
                 verify_same_origin(request)
-            return DeskPrincipal(
-                user_id="usr_master_owner",
-                username=settings.admin_username,
-                display_name="Chủ shop",
-                role="OWNER",
-                auth_kind="bearer_token",
-                is_master_token=True,
-            )
+            return _master_principal("bearer_token")
     elif auth_header.startswith("Basic "):
         b64_part = auth_header[len("Basic ") :].strip()
         try:
@@ -292,28 +602,14 @@ def authenticate_desk_principal(
             if is_mutation:
                 verify_same_origin(request)
                 verify_admin_form_csrf(request, None)
-            return DeskPrincipal(
-                user_id="usr_master_owner",
-                username=settings.admin_username,
-                display_name="Chủ shop",
-                role="OWNER",
-                auth_kind="basic",
-                is_master_token=True,
-            )
+            return _master_principal("basic")
 
     session_cookie = request.cookies.get(SESSION_COOKIE_NAME)
     if is_valid_session_cookie(session_cookie, secret):
         if is_mutation:
             verify_same_origin(request)
             verify_admin_form_csrf(request, None)
-        return DeskPrincipal(
-            user_id="usr_master_owner",
-            username=settings.admin_username,
-            display_name="Chủ shop",
-            role="OWNER",
-            auth_kind="session_cookie",
-            is_master_token=True,
-        )
+        return _master_principal("session_cookie")
 
     candidate_tok, tok_kind = _extract_candidate_token(request)
     if candidate_tok:
@@ -329,6 +625,7 @@ def authenticate_desk_principal(
                 DeskSession.revoked_at.is_(None),
                 DeskUser.is_active.is_(True),
             )
+            .execution_options(populate_existing=True)
         ).first()
         if row is not None:
             if is_mutation:
@@ -342,20 +639,12 @@ def authenticate_desk_principal(
                     db.commit()
                 except Exception:
                     db.rollback()
-            return DeskPrincipal(
-                user_id=user_row.id,
-                username=user_row.username,
-                display_name=user_row.display_name,
-                role=user_row.role if user_row.role in VALID_DESK_ROLES else "SALE",
+            policy_row = db.get(DeskUserPolicy, user_row.id, populate_existing=True)
+            return build_principal_from_user(
+                user_row,
+                policy_row,
                 auth_kind=f"desk_{tok_kind}",
-                is_master_token=False,
                 session_id=sess_row.id,
-                availability_status=(
-                    user_row.availability_status
-                    if user_row.availability_status in VALID_AVAILABILITY_STATUSES
-                    else "ONLINE"
-                ),
-                allowed_account_ids=parse_allowed_accounts(user_row.allowed_accounts_json),
             )
 
     raise HTTPException(
@@ -365,17 +654,117 @@ def authenticate_desk_principal(
     )
 
 
+def revalidate_desk_principal(db: Session, principal: DeskPrincipal) -> DeskPrincipal | None:
+    """Re-verify an authenticated principal against live DB state (for long-lived SSE streams)."""
+    if principal.is_master_token:
+        if not settings.admin_api_token.strip():
+            return None
+        return principal
+    if not principal.session_id:
+        return None
+    from app.core.desk_sync import ensure_desk_sync_tables
+
+    ensure_desk_sync_tables(db)
+    row = db.execute(
+        select(DeskSession, DeskUser)
+        .join(DeskUser, DeskUser.id == DeskSession.user_id)
+        .where(
+            DeskSession.id == principal.session_id,
+            DeskSession.revoked_at.is_(None),
+            DeskUser.is_active.is_(True),
+        )
+        .execution_options(populate_existing=True)
+    ).first()
+    if row is None:
+        return None
+    sess_row, user_row = row
+    policy_row = db.get(DeskUserPolicy, user_row.id, populate_existing=True)
+    return build_principal_from_user(
+        user_row,
+        policy_row,
+        auth_kind=principal.auth_kind,
+        session_id=sess_row.id,
+    )
+
+
+def ensure_principal_permission(principal: DeskPrincipal, permission: str) -> None:
+    if not principal.has_permission(permission):
+        raise HTTPException(status_code=403, detail=f"PERMISSION_DENIED:{permission}")
+
+
 def ensure_principal_account_access(principal: DeskPrincipal, account_id: str | None) -> None:
-    if principal.role != "SALE" or not principal.allowed_account_ids:
-        return
-    clean_acc = (account_id or "").strip()
-    if not clean_acc or clean_acc not in principal.allowed_account_ids:
+    if not principal.can_access_account(account_id):
         raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
 
 
 def require_desk_owner_or_admin(principal: DeskPrincipal) -> None:
-    if principal.role not in ("OWNER", "ADMIN"):
+    if not principal.has_permission("admin"):
         raise HTTPException(status_code=403, detail="FORBIDDEN_ROLE")
+
+
+def is_unrestricted_owner(principal: DeskPrincipal) -> bool:
+    if principal.is_master_token:
+        return True
+    return (
+        principal.role == "OWNER"
+        and not principal.account_scope_restricted
+        and all(principal.has_permission(k) for k in VALID_DESK_PERMISSIONS)
+    )
+
+
+def ensure_can_manage_desk_target(
+    actor: DeskPrincipal,
+    *,
+    target_user: DeskUser | None = None,
+    target_policy: DeskUserPolicy | None = None,
+    target_role: str | None = None,
+    requested_allowed_accounts: list[str] | None = None,
+    requested_explicit_scope: bool | None = None,
+    requested_permissions: dict[str, bool] | None = None,
+    is_self_policy_mutation: bool = False,
+) -> None:
+    """Enforce strict non-escalation and account-scope bounds on admin user/session/policy mutations."""
+    require_desk_owner_or_admin(actor)
+    if is_unrestricted_owner(actor):
+        return
+
+    if is_self_policy_mutation:
+        raise HTTPException(status_code=403, detail="FORBIDDEN_SELF_POLICY_MUTATION")
+
+    clean_req_role = (target_role or "").strip().upper() if target_role is not None else ""
+    if clean_req_role == "OWNER":
+        raise HTTPException(status_code=403, detail="FORBIDDEN_OWNER_MANAGEMENT")
+    if target_user is not None and (target_user.role or "").strip().upper() == "OWNER":
+        raise HTTPException(status_code=403, detail="FORBIDDEN_OWNER_MANAGEMENT")
+
+    actor_allowed = set(actor.allowed_account_ids)
+    if target_user is not None and actor.account_scope_restricted:
+        t_allowed, t_restricted, _, _ = resolve_user_effective_grants(target_user, target_policy)
+        if not t_restricted or not set(t_allowed).issubset(actor_allowed):
+            raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
+
+    if actor.account_scope_restricted:
+        if requested_explicit_scope is False:
+            raise HTTPException(status_code=403, detail="FORBIDDEN_SCOPE_ESCALATION")
+        if requested_allowed_accounts is not None:
+            req_clean = [str(a).strip() for a in requested_allowed_accounts if str(a).strip()]
+            if any(a not in actor_allowed for a in req_clean):
+                raise HTTPException(status_code=403, detail="FORBIDDEN_SCOPE_ESCALATION")
+            if not req_clean and requested_explicit_scope is not True:
+                raise HTTPException(status_code=403, detail="FORBIDDEN_SCOPE_ESCALATION")
+        elif target_user is None and requested_explicit_scope is not True:
+            raise HTTPException(status_code=403, detail="FORBIDDEN_SCOPE_ESCALATION")
+
+    effective_perms: dict[str, bool] | None = None
+    if requested_permissions is not None:
+        effective_perms = {k: bool(v) for k, v in requested_permissions.items()}
+    elif target_user is None:
+        effective_perms = default_permissions_for_role(clean_req_role or "SALE")
+
+    if effective_perms is not None:
+        for perm_key, granted in effective_perms.items():
+            if granted and not actor.has_permission(perm_key):
+                raise HTTPException(status_code=403, detail=f"FORBIDDEN_PERMISSION_ESCALATION:{perm_key}")
 
 
 def resolve_effective_sender_name(principal: DeskPrincipal, requested_name: str | None, fallback: str = "Sale") -> str:
@@ -387,6 +776,41 @@ def resolve_effective_sender_name(principal: DeskPrincipal, requested_name: str 
     return clean_req or fallback
 
 
+def _notify_auth_policy_changed(user_id: str | None = None) -> None:
+    """Wake up active SSE subscribers so they immediately re-authenticate without leaking data."""
+    try:
+        from app.core.realtime_bus import publish_inbox_event
+
+        publish_inbox_event(
+            conv_id="",
+            source="desk_auth_change",
+            event_type="auth.changed",
+            imported=0,
+            sync_event={
+                "event_type": "auth.changed",
+                "source": "desk_auth_change",
+                "conversation_id": "",
+                "account_id": "",
+                "data": {},
+            },
+        )
+    except Exception:
+        pass
+
+
+def _validate_explicit_permissions(raw_perms: dict[str, Any]) -> dict[str, bool]:
+    if not isinstance(raw_perms, dict):
+        raise ValueError("Danh sách quyền không hợp lệ.")
+    out = empty_permissions()
+    for key, val in raw_perms.items():
+        if key not in VALID_DESK_PERMISSIONS:
+            raise ValueError(f"Quyền không hợp lệ: {key}")
+        if not isinstance(val, bool):
+            raise ValueError(f"Giá trị quyền '{key}' phải là true/false.")
+        out[key] = val
+    return out
+
+
 def create_desk_user(
     db: Session,
     *,
@@ -395,6 +819,8 @@ def create_desk_user(
     role: str = "SALE",
     persona_id: str = "sale_1",
     allowed_account_ids: list[str] | None = None,
+    permissions: dict[str, bool] | None = None,
+    explicit_account_scope: bool | None = None,
     issue_initial_token: bool = True,
     device_label: str = "Desk",
 ) -> tuple[DeskUser, DeskSession | None, str | None]:
@@ -432,6 +858,28 @@ def create_desk_user(
     db.add(user)
     db.flush()
 
+    if permissions is not None or explicit_account_scope is not None:
+        validated_perms = (
+            _validate_explicit_permissions(permissions)
+            if permissions is not None
+            else default_permissions_for_role(clean_role)
+        )
+        scope_mode = (
+            "EXPLICIT"
+            if (explicit_account_scope is True or (explicit_account_scope is None and bool(allowed)))
+            else "LEGACY_UNRESTRICTED"
+        )
+        db.add(
+            DeskUserPolicy(
+                user_id=user.id,
+                permissions_json=json.dumps(validated_perms, ensure_ascii=False, sort_keys=True),
+                account_scope_mode=scope_mode,
+                policy_version=1,
+                updated_at=now,
+            )
+        )
+        db.flush()
+
     sess: DeskSession | None = None
     raw_token: str | None = None
     if issue_initial_token:
@@ -441,6 +889,70 @@ def create_desk_user(
     if sess is not None:
         db.refresh(sess)
     return user, sess, raw_token
+
+
+def update_desk_user_policy(
+    db: Session,
+    user_id: str,
+    *,
+    allowed_account_ids: list[str] | None = None,
+    explicit_account_scope: bool | None = None,
+    permissions: dict[str, bool] | None = None,
+    role: str | None = None,
+    is_active: bool | None = None,
+) -> tuple[DeskUser, DeskUserPolicy]:
+    from app.core.desk_sync import ensure_desk_sync_tables
+
+    ensure_desk_sync_tables(db)
+    user = db.get(DeskUser, user_id)
+    if user is None:
+        raise ValueError("Không tìm thấy người dùng.")
+    now = utcnow()
+    if role is not None:
+        clean_role = role.strip().upper()
+        if clean_role not in VALID_DESK_ROLES:
+            raise ValueError("Vai trò không hợp lệ (OWNER | ADMIN | SALE).")
+        user.role = clean_role
+    if is_active is not None:
+        user.is_active = bool(is_active)
+        if not user.is_active:
+            user.availability_status = "OFFLINE"
+
+    policy = db.get(DeskUserPolicy, user.id)
+    if policy is None:
+        cur_perms = default_permissions_for_role(user.role)
+        cur_allowed, malformed = parse_allowed_accounts_strict(user.allowed_accounts_json)
+        cur_mode = "EXPLICIT" if (malformed or bool(cur_allowed)) else "LEGACY_UNRESTRICTED"
+        policy = DeskUserPolicy(
+            user_id=user.id,
+            permissions_json=json.dumps(cur_perms, ensure_ascii=False, sort_keys=True),
+            account_scope_mode=cur_mode,
+            policy_version=1,
+            updated_at=now,
+        )
+        db.add(policy)
+        db.flush()
+
+    if allowed_account_ids is not None:
+        allowed = list(dict.fromkeys(str(a).strip() for a in allowed_account_ids if str(a).strip()))
+        user.allowed_accounts_json = json.dumps(allowed, ensure_ascii=False)
+        if explicit_account_scope is None:
+            # Explicit policy update with account list (even empty) stays EXPLICIT and never widens.
+            policy.account_scope_mode = "EXPLICIT"
+    if explicit_account_scope is not None:
+        policy.account_scope_mode = "EXPLICIT" if explicit_account_scope else "LEGACY_UNRESTRICTED"
+    if permissions is not None:
+        validated = _validate_explicit_permissions(permissions)
+        policy.permissions_json = json.dumps(validated, ensure_ascii=False, sort_keys=True)
+
+    policy.policy_version = int(policy.policy_version or 1) + 1
+    policy.updated_at = now
+    user.updated_at = now
+    db.commit()
+    db.refresh(user)
+    db.refresh(policy)
+    _notify_auth_policy_changed(user.id)
+    return user, policy
 
 
 def issue_desk_session_token(
@@ -482,8 +994,18 @@ def revoke_desk_session(db: Session, session_id: str) -> DeskSession | None:
         return None
     if sess.revoked_at is None:
         sess.revoked_at = utcnow()
+        db.flush()
+        remaining_active = db.scalar(
+            select(func.count(DeskSession.id)).where(
+                DeskSession.user_id == sess.user_id,
+                DeskSession.revoked_at.is_(None),
+            )
+        )
+        if not remaining_active:
+            db.execute(delete(DeskSavedView).where(DeskSavedView.user_id == sess.user_id))
         db.commit()
         db.refresh(sess)
+        _notify_auth_policy_changed(sess.user_id)
     return sess
 
 
@@ -505,7 +1027,9 @@ def revoke_all_user_sessions(db: Session, user_id: str, *, deactivate_user: bool
         user.is_active = False
         user.availability_status = "OFFLINE"
         user.updated_at = now
+    db.execute(delete(DeskSavedView).where(DeskSavedView.user_id == user_id))
     db.commit()
+    _notify_auth_policy_changed(user_id)
     return len(sessions)
 
 
@@ -647,13 +1171,102 @@ def get_online_eligible_sales(
         .scalars()
         .all()
     )
+    policies_by_uid = {
+        p.user_id: p
+        for p in db.execute(
+            select(DeskUserPolicy).where(DeskUserPolicy.user_id.in_([u.id for u in users]))
+        )
+        .scalars()
+        .all()
+    } if users else {}
     out: list[DeskUser] = []
     for u in users:
-        allowed = parse_allowed_accounts(u.allowed_accounts_json)
-        if account_id and u.role == "SALE" and allowed and account_id not in allowed:
+        allowed, restricted, perms, _pv = resolve_user_effective_grants(u, policies_by_uid.get(u.id))
+        if not perms.get("view") or not perms.get("send"):
+            continue
+        if account_id and restricted and account_id not in allowed:
             continue
         out.append(u)
     return out
+
+
+def _expertise_flag_key(user_id: str) -> str:
+    return "desk_exp_" + hashlib.sha256((user_id or "").encode("utf-8")).hexdigest()[:40]
+
+
+VALID_SALE_EXPERTISE = ("sales", "tech_support", "warranty")
+
+
+def set_user_expertise(
+    db: Session,
+    user_id: str,
+    specialties: list[str] | tuple[str, ...] | set[str],
+    *,
+    commit: bool = True,
+) -> tuple[str, ...]:
+    """Store optional per-Sale expertise tags in SystemFlag without altering baseline tables."""
+    from app.core.models import SystemFlag
+
+    clean = tuple(
+        sorted({str(s).strip().lower() for s in specialties if str(s).strip().lower() in VALID_SALE_EXPERTISE})
+    )
+    key = _expertise_flag_key(user_id)
+    row = db.get(SystemFlag, key, populate_existing=True)
+    if row is None:
+        row = SystemFlag(key=key, value=json.dumps(list(clean)), updated_at=utcnow())
+        db.add(row)
+    else:
+        row.value = json.dumps(list(clean))
+        row.updated_at = utcnow()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+    return clean
+
+
+def get_user_expertise(db: Session, user: DeskUser) -> set[str]:
+    from app.core.models import SystemFlag
+
+    tags: set[str] = set()
+    persona = (user.persona_id or "").strip().lower()
+    if persona in VALID_SALE_EXPERTISE:
+        tags.add(persona)
+    elif persona.startswith("tech"):
+        tags.add("tech_support")
+    elif persona.startswith("warranty") or persona.startswith("bh"):
+        tags.add("warranty")
+    elif persona.startswith("sale"):
+        tags.add("sales")
+
+    flag = db.get(SystemFlag, _expertise_flag_key(user.id), populate_existing=True)
+    if flag and flag.value:
+        try:
+            parsed = json.loads(flag.value)
+            if isinstance(parsed, list):
+                for item in parsed:
+                    s = str(item).strip().lower()
+                    if s in VALID_SALE_EXPERTISE:
+                        tags.add(s)
+        except ValueError:
+            pass
+    return tags
+
+
+def _required_expertise_for_account(db: Session, account_id: str) -> str | None:
+    try:
+        from app.autosale.inbox_control import effective_ai_policy
+
+        prof = effective_ai_policy(db, account_id).profile
+    except Exception:
+        return None
+    if prof == "tech_support":
+        return "tech_support"
+    if prof == "warranty":
+        return "warranty"
+    if prof == "sales_pilot":
+        return "sales"
+    return None
 
 
 def _pick_least_loaded_sale(
@@ -661,6 +1274,7 @@ def _pick_least_loaded_sale(
     candidates: list[DeskUser],
     *,
     exclude_user_id: str | None = None,
+    required_expertise: str | None = None,
 ) -> DeskUser | None:
     pool = [u for u in candidates if u.id != exclude_user_id]
     if not pool:
@@ -687,7 +1301,21 @@ def _pick_least_loaded_sale(
             if max_dt is not None:
                 last_assigned[uid] = _as_utc(max_dt) or utcnow()
     epoch = datetime(1970, 1, 1, tzinfo=UTC)
-    pool.sort(key=lambda u: (open_count[u.id], last_assigned.get(u.id, epoch), u.username))
+    expertise_rank: dict[str, int] = {}
+    if required_expertise:
+        for u in pool:
+            expertise_rank[u.id] = 0 if required_expertise in get_user_expertise(db, u) else 1
+    else:
+        for u in pool:
+            expertise_rank[u.id] = 0
+    pool.sort(
+        key=lambda u: (
+            expertise_rank[u.id],
+            open_count[u.id],
+            last_assigned.get(u.id, epoch),
+            u.username,
+        )
+    )
     return pool[0]
 
 
@@ -699,7 +1327,7 @@ def _find_sticky_owner_user_id(
     now: datetime,
 ) -> str | None:
     cutoff = now - timedelta(days=STICKY_OWNERSHIP_DAYS)
-    own = db.get(ConversationAssignment, conv.id)
+    own = db.get(ConversationAssignment, conv.id, populate_existing=True)
     if (
         own is not None
         and own.assigned_user_id
@@ -709,22 +1337,12 @@ def _find_sticky_owner_user_id(
         return own.assigned_user_id
 
     try:
-        from app.autosale.identity_links import list_identity_links
+        from app.autosale.identity_links import collect_verified_linked_conversations
 
-        links = list_identity_links(db, conv.id)
+        linked_peers, _, _ = collect_verified_linked_conversations(db, conv.id)
     except Exception:
-        links = []
-    linked_conv_ids: list[str] = []
-    for lnk in links:
-        if str(lnk.get("status") or "").upper() != "VERIFIED":
-            continue
-        other_id = str(lnk.get("other_conversation_id") or "").strip()
-        if not other_id:
-            a = str(lnk.get("source_conversation_id") or "").strip()
-            b = str(lnk.get("target_conversation_id") or "").strip()
-            other_id = b if a == conv.id else a
-        if other_id and other_id != conv.id:
-            linked_conv_ids.append(other_id)
+        linked_peers = []
+    linked_conv_ids = [p.id for p in linked_peers if p.id and p.id != conv.id]
     if not linked_conv_ids:
         return None
     linked_rows = (
@@ -737,6 +1355,7 @@ def _find_sticky_owner_user_id(
             )
             .order_by(ConversationAssignment.updated_at.desc())
             .limit(1)
+            .execution_options(populate_existing=True)
         )
         .scalars()
         .all()
@@ -859,15 +1478,30 @@ def assign_waiting_human_conversation(
     now: datetime | None = None,
     commit: bool = True,
 ) -> ConversationAssignment:
-    """Assign a `WAITING_HUMAN` conversation using Sticky Owner -> Weighted Round-Robin -> Night-Shift Queue."""
+    """Assign a `WAITING_HUMAN` conversation using Verified-Cluster Lock -> Sticky Owner (30d) -> Expertise+Load -> Night-Shift Queue."""
+    from app.autosale.inbox_control import lock_verified_customer_cluster
     from app.core.desk_sync import ensure_desk_sync_tables
 
     ensure_desk_sync_tables(db)
     cur_now = _as_utc(now) or utcnow()
-    row = db.get(ConversationAssignment, conv.id)
+    lock_verified_customer_cluster(db, conv.id)
+    fresh_conv = db.get(Conversation, conv.id, populate_existing=True)
+    if fresh_conv is not None:
+        conv = fresh_conv
+
+    row = db.get(ConversationAssignment, conv.id, populate_existing=True)
     if row is None:
         row = ConversationAssignment(conversation_id=conv.id, updated_at=cur_now)
         db.add(row)
+
+    # Guard against competing takeover: never overwrite a HUMAN_ACTIVE claim.
+    if conv.handoff_state == HandoffState.HUMAN_ACTIVE.value and row.assigned_user_id:
+        if commit:
+            db.commit()
+            db.refresh(row)
+        else:
+            db.flush()
+        return row
 
     online_sales = get_online_eligible_sales(db, account_id=conv.account_id, now=cur_now)
     online_by_id = {u.id: u for u in online_sales}
@@ -894,7 +1528,8 @@ def assign_waiting_human_conversation(
             chosen = online_by_id[sticky_uid]
             reason = "sticky_history"
         else:
-            chosen = _pick_least_loaded_sale(db, online_sales)
+            req_exp = _required_expertise_for_account(db, conv.account_id)
+            chosen = _pick_least_loaded_sale(db, online_sales, required_expertise=req_exp)
             if chosen is not None:
                 reason = "round_robin"
 
@@ -941,25 +1576,30 @@ def escalate_overdue_waiting_conversations(
     db: Session,
     *,
     now: datetime | None = None,
+    allowed_account_ids: tuple[str, ...] | None = None,
 ) -> list[str]:
-    """Rotate overdue `WAITING_HUMAN` assignments and drain morning-queued threads when Sales come online."""
+    """Rotate overdue `WAITING_HUMAN` assignments (180s default) with competing-update guard, and drain morning queue."""
+    from sqlalchemy import update as sa_update
+
     from app.core.desk_sync import ensure_desk_sync_tables
 
     ensure_desk_sync_tables(db)
     cur_now = _as_utc(now) or utcnow()
     rotated: list[str] = []
 
-    rows = (
-        db.execute(
-            select(ConversationAssignment, Conversation)
-            .join(Conversation, Conversation.id == ConversationAssignment.conversation_id)
-            .where(
-                Conversation.handoff_state == HandoffState.WAITING_HUMAN.value,
-                ConversationAssignment.first_human_response_at.is_(None),
-            )
+    stmt = (
+        select(ConversationAssignment, Conversation)
+        .join(Conversation, Conversation.id == ConversationAssignment.conversation_id)
+        .where(
+            Conversation.handoff_state == HandoffState.WAITING_HUMAN.value,
+            ConversationAssignment.first_human_response_at.is_(None),
         )
-        .all()
     )
+    if allowed_account_ids is not None:
+        if not allowed_account_ids:
+            return []
+        stmt = stmt.where(Conversation.account_id.in_(list(allowed_account_ids)))
+    rows = db.execute(stmt).all()
     for row, conv in rows:
         online_sales = get_online_eligible_sales(db, account_id=conv.account_id, now=cur_now)
         if not online_sales:
@@ -977,31 +1617,89 @@ def escalate_overdue_waiting_conversations(
             continue
 
         deadline = _as_utc(row.sla_deadline_at)
-        if deadline is not None and deadline <= cur_now:
-            next_sale = _pick_least_loaded_sale(db, online_sales, exclude_user_id=row.assigned_user_id)
-            if next_sale is not None:
-                row.assigned_user_id = next_sale.id
-                row.assigned_display_name = next_sale.display_name
-                row.assignment_reason = "sla_reassigned"
-                row.assigned_at = cur_now
-                row.sla_deadline_at = cur_now + timedelta(seconds=int(settings.sale_handoff_sla_seconds))
-                row.reassigned_count = int(row.reassigned_count or 0) + 1
-                row.updated_at = cur_now
-                record_desk_sync_event(
-                    db,
-                    event_type="thread.updated",
-                    conversation_id=conv.id,
-                    account_id=conv.account_id,
-                    entity_id=conv.id,
-                    source="sla_escalation",
-                    payload={
-                        "assigned_user_id": next_sale.id,
-                        "assigned_display_name": next_sale.display_name,
-                        "assignment_reason": "sla_reassigned",
-                        "reassigned_count": row.reassigned_count,
-                    },
-                )
-                rotated.append(conv.id)
+        if deadline is None or deadline > cur_now:
+            continue
+
+        # Re-lock conversation + assignment and guard against competing takeover or concurrent rotation.
+        fresh_conv = (
+            db.execute(
+                select(Conversation)
+                .where(Conversation.id == conv.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            .scalar_one_or_none()
+        )
+        fresh_row = db.get(ConversationAssignment, conv.id, populate_existing=True)
+        if (
+            fresh_conv is None
+            or fresh_row is None
+            or fresh_conv.handoff_state != HandoffState.WAITING_HUMAN.value
+            or fresh_row.first_human_response_at is not None
+        ):
+            continue
+        fresh_deadline = _as_utc(fresh_row.sla_deadline_at)
+        if fresh_deadline is None or fresh_deadline > cur_now:
+            continue
+
+        prev_uid = fresh_row.assigned_user_id
+        prev_reassigned = int(fresh_row.reassigned_count or 0)
+        req_exp = _required_expertise_for_account(db, fresh_conv.account_id)
+        next_sale = _pick_least_loaded_sale(
+            db,
+            online_sales,
+            exclude_user_id=prev_uid,
+            required_expertise=req_exp,
+        )
+        if next_sale is None:
+            continue
+
+        next_deadline = cur_now + timedelta(seconds=int(settings.sale_handoff_sla_seconds))
+        next_reassigned = prev_reassigned + 1
+        updated_cid = db.scalar(
+            sa_update(ConversationAssignment)
+            .where(
+                ConversationAssignment.conversation_id == fresh_conv.id,
+                ConversationAssignment.assigned_user_id == prev_uid,
+                ConversationAssignment.reassigned_count == prev_reassigned,
+                ConversationAssignment.first_human_response_at.is_(None),
+            )
+            .values(
+                assigned_user_id=next_sale.id,
+                assigned_display_name=next_sale.display_name,
+                assignment_reason="sla_reassigned",
+                assigned_at=cur_now,
+                sla_deadline_at=next_deadline,
+                reassigned_count=next_reassigned,
+                updated_at=cur_now,
+            )
+            .returning(ConversationAssignment.conversation_id)
+        )
+        if updated_cid is None:
+            continue
+        fresh_row.assigned_user_id = next_sale.id
+        fresh_row.assigned_display_name = next_sale.display_name
+        fresh_row.assignment_reason = "sla_reassigned"
+        fresh_row.assigned_at = cur_now
+        fresh_row.sla_deadline_at = next_deadline
+        fresh_row.reassigned_count = next_reassigned
+        fresh_row.updated_at = cur_now
+
+        record_desk_sync_event(
+            db,
+            event_type="thread.updated",
+            conversation_id=fresh_conv.id,
+            account_id=fresh_conv.account_id,
+            entity_id=fresh_conv.id,
+            source="sla_escalation",
+            payload={
+                "assigned_user_id": next_sale.id,
+                "assigned_display_name": next_sale.display_name,
+                "assignment_reason": "sla_reassigned",
+                "reassigned_count": next_reassigned,
+            },
+        )
+        rotated.append(fresh_conv.id)
 
     if rotated:
         db.commit()
@@ -1013,13 +1711,65 @@ def claim_conversation_for_principal(
     conv: Conversation,
     principal: DeskPrincipal,
     *,
+    expected_handoff_version: int | None = None,
     now: datetime | None = None,
 ) -> ConversationAssignment:
+    from sqlalchemy import update as sa_update
+
     from app.core.desk_sync import ensure_desk_sync_tables
 
     ensure_desk_sync_tables(db)
     cur_now = _as_utc(now) or utcnow()
-    row = db.get(ConversationAssignment, conv.id)
+    prior_state = conv.handoff_state
+    target_v = (
+        int(expected_handoff_version)
+        if expected_handoff_version is not None
+        else int(conv.handoff_version or 0)
+    )
+    next_v = db.scalar(
+        sa_update(Conversation)
+        .where(
+            Conversation.id == conv.id,
+            Conversation.handoff_version == target_v,
+        )
+        .values(
+            handoff_state=HandoffState.HUMAN_ACTIVE.value,
+            handoff_version=target_v + 1,
+        )
+        .returning(Conversation.handoff_version)
+    )
+    if next_v is None:
+        db.rollback()
+        raise TakeoverConflictError(
+            "Hội thoại vừa được người khác tiếp quản hoặc thay đổi trạng thái. Hãy tải lại."
+        )
+    conv.handoff_state = HandoffState.HUMAN_ACTIVE.value
+    conv.handoff_version = int(next_v)
+
+    cancelled_ids = db.scalars(
+        sa_update(Task)
+        .where(
+            Task.conversation_id == conv.id,
+            Task.origin == TaskOrigin.AI.value,
+            Task.status.in_([TaskStatus.PENDING.value, TaskStatus.LEASED.value]),
+        )
+        .values(
+            status=TaskStatus.CANCELLED_STALE.value,
+            error_message="Cancelled by desk_claim",
+        )
+        .returning(Task.id)
+    ).all()
+    if cancelled_ids:
+        db.execute(
+            sa_update(OutboundDispatch)
+            .where(
+                OutboundDispatch.task_id.in_(cancelled_ids),
+                OutboundDispatch.delivery_status == "queued",
+            )
+            .values(delivery_status="cancelled")
+        )
+
+    row = db.get(ConversationAssignment, conv.id, populate_existing=True)
     if row is None:
         row = ConversationAssignment(conversation_id=conv.id, updated_at=cur_now)
         db.add(row)
@@ -1031,9 +1781,30 @@ def claim_conversation_for_principal(
     row.is_night_shift_queued = False
     row.updated_at = cur_now
 
-    if conv.handoff_state != HandoffState.HUMAN_ACTIVE.value:
-        conv.handoff_state = HandoffState.HUMAN_ACTIVE.value
-        conv.handoff_version = (conv.handoff_version or 0) + 1
+    db.add(
+        AuditLog(
+            actor=principal.user_id[:64],
+            action="desk_conversation_claim",
+            account_id=conv.account_id,
+            result="SUCCEEDED",
+            details_json=json.dumps(
+                {
+                    "actor_user_id": principal.user_id,
+                    "actor_name": principal.display_name,
+                    "conversation_id": conv.id,
+                    "target_user_id": row.assigned_user_id or "",
+                    "target_display_name": row.assigned_display_name or "",
+                    "prior_handoff_state": prior_state,
+                    "new_handoff_state": conv.handoff_state,
+                    "prior_handoff_version": target_v,
+                    "new_handoff_version": conv.handoff_version,
+                    "assignment_reason": "manual_takeover",
+                },
+                ensure_ascii=False,
+            ),
+            created_at=cur_now,
+        )
+    )
     record_desk_sync_event(
         db,
         event_type="thread.updated",
@@ -1042,6 +1813,8 @@ def claim_conversation_for_principal(
         entity_id=conv.id,
         source="desk_claim",
         payload={
+            "actor_user_id": principal.user_id,
+            "actor_name": principal.display_name,
             "handoff_state": conv.handoff_state,
             "handoff_version": conv.handoff_version,
             "assigned_user_id": row.assigned_user_id,
@@ -1051,6 +1824,17 @@ def claim_conversation_for_principal(
     )
     db.commit()
     db.refresh(row)
+    # Bump AI cancel token on this conversation and any VERIFIED linked peers so
+    # in-flight AI draft/auto-reply on related channels immediately yields to the Sale.
+    bump_ai_cancel_token(conv.id)
+    try:
+        from app.autosale.identity_links import collect_verified_component_ids
+
+        for peer_cid in collect_verified_component_ids(db, [conv.id]):
+            if peer_cid != conv.id:
+                bump_ai_cancel_token(peer_cid)
+    except Exception:
+        pass
     return row
 
 
@@ -1117,6 +1901,7 @@ def assign_conversation_from_admin_web(
     *,
     target_user_id: str,
     actor_name: str = "Chủ shop",
+    expected_handoff_version: int | None = None,
     now: datetime | None = None,
 ) -> ConversationAssignment:
     from app.core.desk_sync import ensure_desk_sync_tables
@@ -1133,15 +1918,51 @@ def assign_conversation_from_admin_web(
             auth_kind="session_cookie",
             is_master_token=True,
         )
-        return claim_conversation_for_principal(db, conv, owner, now=now)
+        return claim_conversation_for_principal(
+            db,
+            conv,
+            owner,
+            expected_handoff_version=expected_handoff_version,
+            now=now,
+        )
 
     target_user = db.get(DeskUser, clean_target)
     if target_user is None or not target_user.is_active:
         raise ValueError("DESK_USER_NOT_FOUND")
+    target_policy = db.get(DeskUserPolicy, target_user.id)
+    allowed_ids, restricted, perms, _pv = resolve_user_effective_grants(target_user, target_policy)
+    if not perms.get("view") or (restricted and conv.account_id not in allowed_ids):
+        raise PermissionError("TARGET_SALE_FORBIDDEN_FOR_ACCOUNT")
 
     from sqlalchemy import update as sa_update
 
     cur_now = _as_utc(now) or utcnow()
+    prior_state = conv.handoff_state
+    target_v = (
+        int(expected_handoff_version)
+        if expected_handoff_version is not None
+        else int(conv.handoff_version or 0)
+    )
+    next_v = db.scalar(
+        sa_update(Conversation)
+        .where(
+            Conversation.id == conv.id,
+            Conversation.handoff_version == target_v,
+        )
+        .values(
+            handoff_state=HandoffState.WAITING_HUMAN.value,
+            handoff_version=target_v + 1,
+        )
+        .returning(Conversation.handoff_version)
+    )
+    if next_v is None:
+        db.rollback()
+        raise TakeoverConflictError(
+            "Hội thoại vừa được người khác tiếp quản hoặc thay đổi trạng thái. Hãy tải lại."
+        )
+    conv.handoff_state = HandoffState.WAITING_HUMAN.value
+    conv.handoff_version = int(next_v)
+
     cancelled_ids = db.scalars(
         sa_update(Task)
         .where(
@@ -1165,9 +1986,7 @@ def assign_conversation_from_admin_web(
             .values(delivery_status="cancelled")
         )
 
-    conv.handoff_state = HandoffState.WAITING_HUMAN.value
-    conv.handoff_version = (conv.handoff_version or 0) + 1
-    row = db.get(ConversationAssignment, conv.id)
+    row = db.get(ConversationAssignment, conv.id, populate_existing=True)
     if row is None:
         row = ConversationAssignment(conversation_id=conv.id, updated_at=cur_now)
         db.add(row)
@@ -1179,6 +1998,30 @@ def assign_conversation_from_admin_web(
     row.is_night_shift_queued = False
     row.updated_at = cur_now
     ser = serialize_assignment(row) or {}
+    db.add(
+        AuditLog(
+            actor="usr_master_owner",
+            action="web_conversation_assign",
+            account_id=conv.account_id,
+            result="SUCCEEDED",
+            details_json=json.dumps(
+                {
+                    "actor_user_id": "usr_master_owner",
+                    "actor_name": actor_name,
+                    "conversation_id": conv.id,
+                    "target_user_id": target_user.id,
+                    "target_display_name": target_user.display_name,
+                    "prior_handoff_state": prior_state,
+                    "prior_handoff_version": target_v,
+                    "new_handoff_version": conv.handoff_version,
+                    "new_handoff_state": conv.handoff_state,
+                    "assignment_reason": "admin_web_assign",
+                },
+                ensure_ascii=False,
+            ),
+            created_at=cur_now,
+        )
+    )
     record_desk_sync_event(
         db,
         event_type="thread.updated",
@@ -1187,6 +2030,8 @@ def assign_conversation_from_admin_web(
         entity_id=conv.id,
         source="web_inbox_assign",
         payload={
+            "actor_user_id": "usr_master_owner",
+            "actor_name": actor_name,
             "conversation_id": conv.id,
             "handoff_state": conv.handoff_state,
             "handoff_version": conv.handoff_version,
@@ -1398,27 +2243,63 @@ def record_outcome_attribution(
         _stage_won_draft_edit_exemplars(db, conv.id)
 
 
-def compute_team_kpi_report(db: Session) -> dict[str, Any]:
+def compute_team_kpi_report(
+    db: Session,
+    *,
+    allowed_account_ids: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     from app.core.desk_sync import ensure_desk_sync_tables
     from app.core.models import KBExample
 
     ensure_desk_sync_tables(db)
     users = db.execute(select(DeskUser).order_by(DeskUser.username.asc())).scalars().all()
     user_map = {u.id: u for u in users}
-    rows = db.execute(
-        select(ConversationAssignment, Conversation).join(
-            Conversation, Conversation.id == ConversationAssignment.conversation_id
-        )
-    ).all()
-    edited_rows = db.execute(
+    rows_stmt = select(ConversationAssignment, Conversation).join(
+        Conversation, Conversation.id == ConversationAssignment.conversation_id
+    )
+    rows: list[Any]
+    if allowed_account_ids is not None:
+        if not allowed_account_ids:
+            rows = []
+        else:
+            rows = list(
+                db.execute(
+                    rows_stmt.where(Conversation.account_id.in_(list(allowed_account_ids)))
+                ).all()
+            )
+    else:
+        rows = list(db.execute(rows_stmt).all())
+    edited_stmt = (
         select(
             DeskDraftLearningCandidate.sale_user_id,
             DeskDraftLearningCandidate.sale_display_name,
             func.count(DeskDraftLearningCandidate.id),
         )
+        .join(Conversation, Conversation.id == DeskDraftLearningCandidate.conversation_id)
         .where(DeskDraftLearningCandidate.was_verbatim.is_(False))
-        .group_by(DeskDraftLearningCandidate.sale_user_id, DeskDraftLearningCandidate.sale_display_name)
-    ).all()
+    )
+    edited_rows: list[Any]
+    if allowed_account_ids is not None:
+        if not allowed_account_ids:
+            edited_rows = []
+        else:
+            edited_rows = list(
+                db.execute(
+                    edited_stmt.where(Conversation.account_id.in_(list(allowed_account_ids))).group_by(
+                        DeskDraftLearningCandidate.sale_user_id,
+                        DeskDraftLearningCandidate.sale_display_name,
+                    )
+                ).all()
+            )
+    else:
+        edited_rows = list(
+            db.execute(
+                edited_stmt.group_by(
+                    DeskDraftLearningCandidate.sale_user_id,
+                    DeskDraftLearningCandidate.sale_display_name,
+                )
+            ).all()
+        )
     pending_won_candidates = int(
         db.query(func.count(KBExample.id))
         .filter(
@@ -1620,3 +2501,455 @@ def load_multisale_runtime_policy(db: Session) -> dict[str, Any] | None:
     if "sale_handoff_sla_seconds" in data:
         settings.sale_handoff_sla_seconds = max(30, min(3600, int(data["sale_handoff_sla_seconds"])))
     return data
+
+
+# ==================== Phase 12: Saved Views & Permission-Checked Bulk Assignment ====================
+
+_SAVED_VIEW_ALLOWED_KEYS = frozenset(
+    {"channel", "account_id", "bucket", "who", "peer", "handoff", "outcome", "tag", "unread_only", "q"}
+)
+_MAX_SAVED_VIEWS_PER_SCOPE = 30
+_MAX_BULK_ASSIGN_ITEMS = 50
+
+
+def normalize_server_origin(raw: str | None) -> str:
+    """Normalize a server origin (`scheme://host[:port]`) for strict saved-view scoping."""
+    clean = (raw or "").strip()
+    if not clean:
+        return "local"
+    parts = urlsplit(clean)
+    if parts.scheme in ("http", "https") and parts.netloc:
+        return f"{parts.scheme.lower()}://{parts.netloc.lower()}"[:255]
+    # Fallback for bare host:port
+    if "://" not in clean and "/" not in clean:
+        return f"http://{clean.lower()}"[:255]
+    return clean.lower()[:255]
+
+
+def sanitize_saved_view_filters(raw: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key in sorted(_SAVED_VIEW_ALLOWED_KEYS):
+        val = raw.get(key)
+        if key == "unread_only":
+            if bool(val):
+                out[key] = True
+            continue
+        if isinstance(val, str):
+            s = val.strip()[:120]
+            if s:
+                out[key] = s
+    return out
+
+
+def serialize_saved_view(row: DeskSavedView) -> dict[str, Any]:
+    try:
+        parsed = json.loads(row.filters_json or "{}")
+    except (TypeError, ValueError):
+        parsed = {}
+    return {
+        "id": row.id,
+        "user_id": row.user_id,
+        "server_origin": row.server_origin,
+        "name": row.name,
+        "filters": sanitize_saved_view_filters(parsed if isinstance(parsed, dict) else {}),
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+def list_saved_views(
+    db: Session,
+    *,
+    user_id: str,
+    server_origin: str,
+) -> list[dict[str, Any]]:
+    from app.core.desk_sync import ensure_desk_sync_tables
+
+    ensure_desk_sync_tables(db)
+    norm_origin = normalize_server_origin(server_origin)
+    rows = (
+        db.execute(
+            select(DeskSavedView)
+            .where(
+                DeskSavedView.user_id == user_id,
+                DeskSavedView.server_origin == norm_origin,
+            )
+            .order_by(DeskSavedView.updated_at.desc(), DeskSavedView.id.desc())
+        )
+        .scalars()
+        .all()
+    )
+    return [serialize_saved_view(r) for r in rows]
+
+
+def create_saved_view(
+    db: Session,
+    *,
+    user_id: str,
+    server_origin: str,
+    name: str,
+    filters: dict[str, Any],
+) -> dict[str, Any]:
+    from app.core.desk_sync import ensure_desk_sync_tables
+
+    ensure_desk_sync_tables(db)
+    clean_name = (name or "").strip()[:80]
+    if not clean_name:
+        raise ValueError("Tên bộ lọc đã lưu không được trống.")
+    norm_origin = normalize_server_origin(server_origin)
+    clean_filters = sanitize_saved_view_filters(filters)
+    now = utcnow()
+
+    existing = (
+        db.execute(
+            select(DeskSavedView).where(
+                DeskSavedView.user_id == user_id,
+                DeskSavedView.server_origin == norm_origin,
+                func.lower(DeskSavedView.name) == clean_name.lower(),
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if existing is not None:
+        existing.name = clean_name
+        existing.filters_json = json.dumps(clean_filters, ensure_ascii=False)
+        existing.updated_at = now
+        db.commit()
+        db.refresh(existing)
+        return serialize_saved_view(existing)
+
+    current_count = int(
+        db.scalar(
+            select(func.count(DeskSavedView.id)).where(
+                DeskSavedView.user_id == user_id,
+                DeskSavedView.server_origin == norm_origin,
+            )
+        )
+        or 0
+    )
+    if current_count >= _MAX_SAVED_VIEWS_PER_SCOPE:
+        raise ValueError(f"Tối đa {_MAX_SAVED_VIEWS_PER_SCOPE} bộ lọc đã lưu cho mỗi tài khoản.")
+
+    row = DeskSavedView(
+        id=f"sv_{uuid.uuid4().hex[:12]}",
+        user_id=user_id,
+        server_origin=norm_origin,
+        name=clean_name,
+        filters_json=json.dumps(clean_filters, ensure_ascii=False),
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return serialize_saved_view(row)
+
+
+def delete_saved_view(
+    db: Session,
+    *,
+    user_id: str,
+    server_origin: str,
+    view_id: str,
+) -> bool:
+    from app.core.desk_sync import ensure_desk_sync_tables
+
+    ensure_desk_sync_tables(db)
+    norm_origin = normalize_server_origin(server_origin)
+    row = (
+        db.execute(
+            select(DeskSavedView).where(
+                DeskSavedView.id == view_id,
+                DeskSavedView.user_id == user_id,
+                DeskSavedView.server_origin == norm_origin,
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if row is None:
+        return False
+    db.delete(row)
+    db.commit()
+    return True
+
+
+def clear_saved_views_for_user(
+    db: Session,
+    *,
+    user_id: str,
+    server_origin: str | None = None,
+) -> int:
+    from app.core.desk_sync import ensure_desk_sync_tables
+
+    ensure_desk_sync_tables(db)
+    stmt = delete(DeskSavedView).where(DeskSavedView.user_id == user_id)
+    if server_origin is not None:
+        stmt = stmt.where(DeskSavedView.server_origin == normalize_server_origin(server_origin))
+    res = db.execute(stmt)
+    db.commit()
+    return int(getattr(res, "rowcount", 0) or 0)
+
+
+def bulk_assign_conversations(
+    db: Session,
+    *,
+    actor: DeskPrincipal,
+    items: list[dict[str, Any]],
+    target_user_id: str,
+    confirmed: bool,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Permission-checked, per-row optimistic-concurrency bulk assignment (never sends customer messages)."""
+    from sqlalchemy import update as sa_update
+
+    from app.core.desk_sync import ensure_desk_sync_tables
+
+    ensure_desk_sync_tables(db)
+    ensure_principal_permission(actor, "assign")
+    if not confirmed:
+        raise ValueError("CONFIRMATION_REQUIRED")
+    if not items or len(items) > _MAX_BULK_ASSIGN_ITEMS:
+        raise ValueError("INVALID_BATCH_SIZE")
+
+    clean_target = (target_user_id or "").strip()
+    target_mode: str  # "owner" | "unassigned" | "user"
+    target_user: DeskUser | None = None
+    target_allowed_ids: tuple[str, ...] = ()
+    target_restricted = False
+    target_display_name = ""
+    target_uid_resolved: str | None = None
+
+    if clean_target in ("", "__owner__"):
+        if not (actor.is_master_token or actor.role in ("OWNER", "ADMIN")):
+            raise PermissionError("ACTOR_CANNOT_ASSIGN_OWNER")
+        target_mode = "owner"
+        target_uid_resolved = "usr_master_owner" if actor.is_master_token else actor.user_id
+        target_display_name = actor.display_name or "Chủ shop"
+    elif clean_target == "__unassigned__":
+        target_mode = "unassigned"
+        target_uid_resolved = None
+        target_display_name = ""
+    else:
+        if clean_target == "__self__":
+            clean_target = actor.user_id
+        if clean_target == "usr_master_owner" and actor.is_master_token:
+            target_mode = "owner"
+            target_uid_resolved = "usr_master_owner"
+            target_display_name = actor.display_name or "Chủ shop"
+        else:
+            target_user = db.get(DeskUser, clean_target)
+            if target_user is None or not target_user.is_active:
+                raise LookupError("TARGET_USER_NOT_FOUND")
+            target_policy = db.get(DeskUserPolicy, target_user.id)
+            target_allowed_ids, target_restricted, target_perms, _pv = resolve_user_effective_grants(
+                target_user, target_policy
+            )
+            if not target_perms.get("view"):
+                raise PermissionError("TARGET_USER_LACKS_VIEW")
+            target_mode = "user"
+            target_uid_resolved = target_user.id
+            target_display_name = target_user.display_name
+
+    cur_now = _as_utc(now) or utcnow()
+    assigned: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
+    seen_cids: set[str] = set()
+
+    for raw_item in items:
+        cid = str(raw_item.get("conversation_id") or "").strip()
+        raw_ver = raw_item.get("expected_handoff_version")
+        if not cid or cid in seen_cids:
+            continue
+        seen_cids.add(cid)
+        if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver < 0:
+            conflicts.append(
+                {
+                    "conversation_id": cid,
+                    "reason": "invalid_version",
+                    "message": "Thiếu hoặc sai phiên bản hội thoại.",
+                }
+            )
+            continue
+
+        conv = db.get(Conversation, cid, populate_existing=True)
+        if conv is None:
+            conflicts.append(
+                {
+                    "conversation_id": cid,
+                    "reason": "not_found",
+                    "message": "Không tìm thấy hội thoại.",
+                }
+            )
+            continue
+
+        if not actor.can_access_account(conv.account_id):
+            conflicts.append(
+                {
+                    "conversation_id": cid,
+                    "reason": "actor_forbidden",
+                    "message": "Bạn không có quyền truy cập kênh của hội thoại này.",
+                }
+            )
+            continue
+
+        if target_mode == "user" and target_restricted and conv.account_id not in target_allowed_ids:
+            conflicts.append(
+                {
+                    "conversation_id": cid,
+                    "reason": "target_forbidden",
+                    "message": f"Sale {target_display_name} không được cấp quyền kênh của hội thoại này.",
+                }
+            )
+            continue
+
+        prior_state = conv.handoff_state
+        next_state = (
+            HandoffState.HUMAN_ACTIVE.value
+            if target_mode == "owner"
+            else HandoffState.WAITING_HUMAN.value
+        )
+        next_v = db.scalar(
+            sa_update(Conversation)
+            .where(
+                Conversation.id == conv.id,
+                Conversation.handoff_version == raw_ver,
+            )
+            .values(
+                handoff_state=next_state,
+                handoff_version=raw_ver + 1,
+            )
+            .returning(Conversation.handoff_version)
+        )
+        if next_v is None:
+            db.refresh(conv)
+            cur_assign = db.get(ConversationAssignment, conv.id, populate_existing=True)
+            conflicts.append(
+                {
+                    "conversation_id": cid,
+                    "reason": "version_conflict",
+                    "expected_version": raw_ver,
+                    "current_version": int(conv.handoff_version or 0),
+                    "current_handoff_state": conv.handoff_state,
+                    "current_assignee": (cur_assign.assigned_display_name if cur_assign else "") or "",
+                    "message": "Hội thoại đã thay đổi trạng thái hoặc người phụ trách trước đó.",
+                }
+            )
+            continue
+
+        conv.handoff_state = next_state
+        conv.handoff_version = int(next_v)
+        bump_ai_cancel_token(conv.id)
+
+        cancelled_ids = db.scalars(
+            sa_update(Task)
+            .where(
+                Task.conversation_id == conv.id,
+                Task.origin == TaskOrigin.AI.value,
+                Task.status.in_([TaskStatus.PENDING.value, TaskStatus.LEASED.value]),
+            )
+            .values(
+                status=TaskStatus.CANCELLED_STALE.value,
+                error_message="Cancelled by bulk_assign",
+            )
+            .returning(Task.id)
+        ).all()
+        if cancelled_ids:
+            db.execute(
+                sa_update(OutboundDispatch)
+                .where(
+                    OutboundDispatch.task_id.in_(cancelled_ids),
+                    OutboundDispatch.delivery_status == "queued",
+                )
+                .values(delivery_status="cancelled")
+            )
+
+        row = db.get(ConversationAssignment, conv.id, populate_existing=True)
+        if row is None:
+            row = ConversationAssignment(conversation_id=conv.id, updated_at=cur_now)
+            db.add(row)
+        row.assigned_user_id = target_uid_resolved
+        row.assigned_display_name = target_display_name
+        row.assignment_reason = (
+            "bulk_unassign"
+            if target_mode == "unassigned"
+            else ("bulk_owner_takeover" if target_mode == "owner" else "bulk_assign")
+        )
+        row.assigned_at = cur_now
+        row.sla_deadline_at = (
+            cur_now + timedelta(seconds=int(settings.sale_handoff_sla_seconds))
+            if target_mode == "user"
+            else None
+        )
+        row.is_night_shift_queued = False
+        row.updated_at = cur_now
+
+        db.add(
+            AuditLog(
+                actor=actor.user_id[:64],
+                action="bulk_conversation_assign",
+                account_id=conv.account_id,
+                result="SUCCEEDED",
+                details_json=json.dumps(
+                    {
+                        "actor_user_id": actor.user_id,
+                        "actor_name": actor.display_name,
+                        "conversation_id": conv.id,
+                        "target_user_id": row.assigned_user_id or "",
+                        "target_display_name": row.assigned_display_name or "",
+                        "prior_handoff_state": prior_state,
+                        "new_handoff_state": conv.handoff_state,
+                        "prior_handoff_version": raw_ver,
+                        "new_handoff_version": conv.handoff_version,
+                        "assignment_reason": row.assignment_reason,
+                    },
+                    ensure_ascii=False,
+                ),
+                created_at=cur_now,
+            )
+        )
+        record_desk_sync_event(
+            db,
+            event_type="thread.updated",
+            conversation_id=conv.id,
+            account_id=conv.account_id,
+            entity_id=conv.id,
+            source="bulk_assign",
+            payload={
+                "conversation_id": conv.id,
+                "handoff_state": conv.handoff_state,
+                "handoff_version": conv.handoff_version,
+                "assigned_user_id": row.assigned_user_id or "",
+                "assigned_display_name": row.assigned_display_name or "",
+                "assignment_reason": row.assignment_reason,
+                "actor_user_id": actor.user_id,
+                "actor_name": actor.display_name,
+            },
+            commit=False,
+            defer_broadcast=True,
+        )
+        assigned.append(
+            {
+                "conversation_id": conv.id,
+                "handoff_state": conv.handoff_state,
+                "handoff_version": conv.handoff_version,
+                "assignment": serialize_assignment(row),
+            }
+        )
+
+    if assigned:
+        db.commit()
+
+    return {
+        "ok": len(conflicts) == 0,
+        "partial": len(assigned) > 0 and len(conflicts) > 0,
+        "target_user_id": target_uid_resolved or "",
+        "target_display_name": target_display_name,
+        "assigned_count": len(assigned),
+        "conflict_count": len(conflicts),
+        "assigned": assigned,
+        "conflicts": conflicts,
+    }

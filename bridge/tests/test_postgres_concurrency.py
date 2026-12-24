@@ -1107,3 +1107,826 @@ def test_pg_stale_reader_cannot_clear_manual_unread(pg_session_factory):
         result = mark_conversation_read(reader, "tabs", expected_context_version=2,
                                         expected_unread_version=version, commit=True)
         assert result["stale"] and result["is_unread"]
+
+
+def test_pg_zalo_local_port_registry_race(
+    pg_session_factory: tuple[Engine, sessionmaker[Session]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two real PG16 transactions racing for the same local Zalo port via production ctdozlite.bind."""
+    from contextlib import nullcontext
+
+    from app.connectors import ctdozlite
+    from app.core.models import ExternalConnection
+
+    eng, SessionFactory = pg_session_factory
+    with eng.connect() as conn:
+        server_major = int(conn.execute(text("SELECT current_setting('server_version_num')::int")).scalar_one()) // 10000
+        assert server_major >= 16
+
+    tls = threading.local()
+    monkeypatch.setattr(ctdozlite, "_client", lambda _port: nullcontext())
+    monkeypatch.setattr(
+        ctdozlite,
+        "_identity",
+        lambda _client: {"uin": tls.uin, "display_name": f"Zalo PG {tls.uin}"},
+    )
+
+    barrier = threading.Barrier(2)
+    winners: list[str] = []
+    conflicts: list[str] = []
+    errors: list[Exception] = []
+    out_lock = threading.Lock()
+
+    def _race_bind(uin: str) -> None:
+        tls.uin = uin
+        with SessionFactory() as sess:
+            try:
+                barrier.wait(timeout=5)
+                cid = ctdozlite.bind(sess, 17895)
+                with out_lock:
+                    winners.append(cid)
+            except ctdozlite.PortConflict as exc:
+                sess.rollback()
+                with out_lock:
+                    conflicts.append(str(exc))
+            except Exception as exc:
+                sess.rollback()
+                with out_lock:
+                    errors.append(exc)
+
+    t1 = threading.Thread(target=_race_bind, args=("9301",))
+    t2 = threading.Thread(target=_race_bind, args=("9302",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert not t1.is_alive() and not t2.is_alive()
+    assert not errors
+    assert len(winners) == 1
+    assert len(conflicts) == 1
+    winner_cid = winners[0]
+    assert winner_cid in ("conn_ctdo_9301", "conn_ctdo_9302")
+    winner_uin = winner_cid.removeprefix("conn_ctdo_")
+    loser_uin = "9302" if winner_uin == "9301" else "9301"
+
+    with SessionFactory() as verify:
+        zalo_conns = (
+            verify.query(ExternalConnection)
+            .filter(ExternalConnection.connector_type == "zalo_ctdozlite")
+            .all()
+        )
+        assert len(zalo_conns) == 1
+        assert zalo_conns[0].id == winner_cid
+        assert json.loads(zalo_conns[0].meta_json)["api_port"] == 17895
+        assert verify.get(Account, f"acc_zalo_{winner_uin}") is not None
+        assert verify.get(Account, f"acc_zalo_{loser_uin}") is None
+
+
+def test_pg_desk_sync_commit_inversion_never_loses_lower_cursor(
+    pg_session_factory: tuple[Engine, sessionmaker[Session]],
+) -> None:
+    """
+    Phase 10 real PG16 two-transaction commit inversion test:
+    Tx1 allocates lower cursor (stays uncommitted), Tx2 allocates higher cursor and COMMITS first.
+    Readers (`fetch_desk_sync_events`, `get_sync_cursor_state`, `DeskSyncDbTailer`) MUST NOT
+    expose or advance past the uncommitted lower cursor. Once Tx1 commits, both events appear
+    in strict ascending cursor order without sleeps or data loss.
+    """
+    from app.core.desk_sync import (
+        DeskSyncDbTailer,
+        ensure_desk_sync_tables,
+        fetch_desk_sync_events,
+        get_sync_cursor_state,
+        record_desk_sync_event,
+    )
+
+    engine, SessionFactory = pg_session_factory
+    ensure_desk_sync_tables(engine)
+
+    with SessionFactory() as seed_db:
+        base_ev = record_desk_sync_event(
+            seed_db,
+            event_type="thread.updated",
+            conversation_id="conv_pg_base",
+            account_id="acc_1",
+            entity_id="base_1",
+            source="pg_test",
+            payload={"step": "base"},
+            commit=True,
+            defer_broadcast=False,
+        )
+        base_cursor = int(base_ev["cursor"])
+
+    tailer = DeskSyncDbTailer(session_factory=SessionFactory)
+    assert tailer.seed_cursor() == base_cursor
+
+    tx1 = SessionFactory()
+    tx2 = SessionFactory()
+    try:
+        # Tx1 allocates lower cursor and holds transaction open (uncommitted)
+        ev_low = record_desk_sync_event(
+            tx1,
+            event_type="message.created",
+            conversation_id="conv_pg_inv",
+            account_id="acc_1",
+            entity_id="msg_low",
+            source="pg_tx1",
+            payload={"step": "low"},
+            commit=False,
+            defer_broadcast=True,
+        )
+        low_cursor = int(ev_low["cursor"])
+
+        # Tx2 allocates higher cursor and COMMITS while Tx1 is still open
+        ev_high = record_desk_sync_event(
+            tx2,
+            event_type="message.created",
+            conversation_id="conv_pg_inv",
+            account_id="acc_1",
+            entity_id="msg_high",
+            source="pg_tx2",
+            payload={"step": "high"},
+            commit=True,
+            defer_broadcast=True,
+        )
+        high_cursor = int(ev_high["cursor"])
+        assert high_cursor > low_cursor > base_cursor
+
+        # Reader while Tx1 is uncommitted MUST NOT see high_cursor or advance past base_cursor
+        with SessionFactory() as reader:
+            mid_state = get_sync_cursor_state(reader)
+            assert mid_state.latest_cursor == base_cursor
+            mid_sync = fetch_desk_sync_events(reader, after_cursor=base_cursor, limit=50)
+            assert mid_sync["resync_required"] is False
+            assert mid_sync["events"] == []
+            assert mid_sync["next_cursor"] == base_cursor
+
+        # Split-process tailer MUST NOT advance past base_cursor either
+        assert tailer.poll_once() == 0
+
+        # Now Tx1 commits!
+        tx1.commit()
+
+        # Reader now sees BOTH low_cursor and high_cursor in strict ascending order
+        with SessionFactory() as reader:
+            final_state = get_sync_cursor_state(reader)
+            assert final_state.latest_cursor == high_cursor
+            final_sync = fetch_desk_sync_events(reader, after_cursor=base_cursor, limit=50)
+            assert final_sync["resync_required"] is False
+            assert [e["cursor"] for e in final_sync["events"]] == [low_cursor, high_cursor]
+            assert final_sync["next_cursor"] == high_cursor
+
+        # Tailer now emits BOTH events in order
+        assert tailer.poll_once() == 2
+        assert tailer.poll_once() == 0
+    finally:
+        tx1.close()
+        tx2.close()
+
+
+def test_pg_desk_sync_rollback_hole_does_not_stall_or_corrupt_retention(
+    pg_session_factory: tuple[Engine, sessionmaker[Session]],
+) -> None:
+    """
+    Phase 10 real PG16 rollback-hole test:
+    Tx1 allocates lower cursor and ROLLS BACK; Tx2 allocates higher cursor and COMMITS.
+    Once Tx1 rolls back, Tx2 becomes immediately visible without false CURSOR_GAP_DETECTED,
+    and retention pruning keeps the exact requested count of committed rows across the hole.
+    """
+    from app.core.desk_sync import (
+        ensure_desk_sync_tables,
+        fetch_desk_sync_events,
+        get_sync_cursor_state,
+        prune_desk_sync_events,
+        record_desk_sync_event,
+    )
+
+    engine, SessionFactory = pg_session_factory
+    ensure_desk_sync_tables(engine)
+
+    # Seed 10 baseline committed events
+    base_cursors: list[int] = []
+    with SessionFactory() as seed_db:
+        for idx in range(10):
+            ev = record_desk_sync_event(
+                seed_db,
+                event_type="thread.updated",
+                conversation_id="conv_pg_rb",
+                account_id="acc_1",
+                entity_id=f"rb_base_{idx}",
+                source="pg_rb_seed",
+                payload={"idx": idx},
+                commit=False,
+                defer_broadcast=False,
+            )
+            base_cursors.append(int(ev["cursor"]))
+        seed_db.commit()
+
+    tx1 = SessionFactory()
+    tx2 = SessionFactory()
+    try:
+        ev_aborted = record_desk_sync_event(
+            tx1,
+            event_type="message.created",
+            conversation_id="conv_pg_rb",
+            account_id="acc_1",
+            entity_id="aborted_msg",
+            source="pg_rb_tx1",
+            payload={"aborted": True},
+            commit=False,
+            defer_broadcast=True,
+        )
+        aborted_cursor = int(ev_aborted["cursor"])
+
+        ev_committed = record_desk_sync_event(
+            tx2,
+            event_type="message.created",
+            conversation_id="conv_pg_rb",
+            account_id="acc_1",
+            entity_id="committed_msg",
+            source="pg_rb_tx2",
+            payload={"committed": True},
+            commit=True,
+            defer_broadcast=True,
+        )
+        committed_cursor = int(ev_committed["cursor"])
+        assert committed_cursor > aborted_cursor > base_cursors[-1]
+
+        # While Tx1 is open, committed_cursor is held behind xmin barrier
+        with SessionFactory() as reader:
+            held = fetch_desk_sync_events(reader, after_cursor=base_cursors[-1], limit=50)
+            assert held["events"] == []
+
+        # Tx1 rolls back -> creates a permanent cursor hole at aborted_cursor
+        tx1.rollback()
+
+        # Immediately visible after rollback, no stall, no false CURSOR_GAP_DETECTED
+        with SessionFactory() as reader:
+            after_rb = fetch_desk_sync_events(reader, after_cursor=base_cursors[-1], limit=50)
+            assert after_rb["resync_required"] is False
+            assert [e["cursor"] for e in after_rb["events"]] == [committed_cursor]
+
+            # Retention with keep_last=10 across the rollback hole must prune ONLY 1 oldest committed row
+            deleted = prune_desk_sync_events(reader, keep_last=10, commit=True)
+            assert deleted == 1
+            st = get_sync_cursor_state(reader)
+            assert st.available_event_count == 10
+            assert st.pruned_through_cursor == base_cursors[0]
+            assert st.latest_cursor == committed_cursor
+    finally:
+        tx1.close()
+        tx2.close()
+
+
+def test_pg_concurrent_versioned_takeover_exactly_one_winner(
+    pg_session_factory: tuple[Engine, sessionmaker[Session]],
+) -> None:
+    """Phase 11 real PG16 test: two concurrent Sales racing versioned claim yield exactly one winner."""
+    from app.core.desk_collab import (
+        ConversationAssignment,
+        DeskPrincipal,
+        TakeoverConflictError,
+        claim_conversation_for_principal,
+    )
+    from app.core.desk_sync import ensure_desk_sync_tables
+
+    engine, SessionFactory = pg_session_factory
+    ensure_desk_sync_tables(engine)
+
+    acc_id = f"acc_pg_takeover_{uuid.uuid4().hex[:8]}"
+    conv_id = f"conv_pg_takeover_{uuid.uuid4().hex[:8]}"
+    with SessionFactory() as seed_db:
+        seed_db.add(
+            Account(
+                id=acc_id,
+                name="Acc PG Takeover",
+                channel_type=ChannelType.FANPAGE.value,
+                status=AccountStatus.ACTIVE.value,
+                messenger_mode=MessengerMode.AI_AUTO.value,
+            )
+        )
+        seed_db.flush()
+        seed_db.add(
+            Conversation(
+                id=conv_id,
+                account_id=acc_id,
+                channel_type=ChannelType.FANPAGE.value,
+                external_thread_id=f"meta_msg:{conv_id}",
+                customer_name="Khách Tranh Tiếp Quản PG16",
+                handoff_state=HandoffState.WAITING_HUMAN.value,
+                sync_state=SyncState.READY.value,
+                handoff_version=1,
+                context_version=1,
+            )
+        )
+        seed_db.commit()
+
+    p1 = DeskPrincipal(
+        user_id="usr_pg_sale_1",
+        username="pg_sale_1",
+        display_name="PG Sale 1",
+        role="SALE",
+        auth_kind="desk_bearer_token",
+        allowed_account_ids=(acc_id,),
+        account_scope_restricted=True,
+    )
+    p2 = DeskPrincipal(
+        user_id="usr_pg_sale_2",
+        username="pg_sale_2",
+        display_name="PG Sale 2",
+        role="SALE",
+        auth_kind="desk_bearer_token",
+        allowed_account_ids=(acc_id,),
+        account_scope_restricted=True,
+    )
+
+    barrier = threading.Barrier(2)
+    winners: list[str] = []
+    conflicts: list[str] = []
+    errors: list[Exception] = []
+    res_lock = threading.Lock()
+
+    def _worker(principal: DeskPrincipal) -> None:
+        try:
+            with SessionFactory() as db:
+                conv = db.get(Conversation, conv_id)
+                assert conv is not None
+                barrier.wait(timeout=10.0)
+                try:
+                    claim_conversation_for_principal(
+                        db,
+                        conv,
+                        principal,
+                        expected_handoff_version=1,
+                    )
+                    with res_lock:
+                        winners.append(principal.user_id)
+                except TakeoverConflictError:
+                    with res_lock:
+                        conflicts.append(principal.user_id)
+        except Exception as exc:  # pragma: no cover - surfaced in assertion
+            with res_lock:
+                errors.append(exc)
+
+    t1 = threading.Thread(target=_worker, args=(p1,))
+    t2 = threading.Thread(target=_worker, args=(p2,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=15.0)
+    t2.join(timeout=15.0)
+
+    assert not errors, f"Unexpected worker errors: {errors!r}"
+    assert len(winners) == 1, f"Expected exactly 1 winner, got winners={winners}, conflicts={conflicts}"
+    assert len(conflicts) == 1, f"Expected exactly 1 conflict, got winners={winners}, conflicts={conflicts}"
+
+    with SessionFactory() as check_db:
+        final_conv = check_db.get(Conversation, conv_id)
+        final_asgn = check_db.get(ConversationAssignment, conv_id)
+        assert final_conv is not None
+        assert final_conv.handoff_state == HandoffState.HUMAN_ACTIVE.value
+        assert final_conv.handoff_version == 2
+        assert final_asgn is not None
+        assert final_asgn.assigned_user_id == winners[0]
+
+
+def test_pg_phase14_simultaneous_verified_linked_inbound_single_owner_and_no_multi_ai(
+    pg_session_factory: tuple[Engine, sessionmaker[Session]],
+    catalog_fixture: CatalogAdapter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """True two-transaction PostgreSQL 16 race on verified linked threads in separate accounts:
+
+    1. Simultaneous inbound AI triggers on `conv_a` (acc_sale_1) and `conv_b` (acc_sale_2) ->
+       at most ONE active AI auto-send task is queued while the verified peer stays draft.
+    2. Simultaneous WAITING_HUMAN routing on `conv_a` and `conv_b` with two online Sales ->
+       both verified linked threads converge to ONE responsible Sale (no split ownership).
+    """
+    from app.autosale.identity_links import create_manual_identity_link
+    from app.autosale.inbox_pro import trigger_ai_for_inbound_conversation
+    from app.config import settings
+    from app.core.desk_collab import (
+        ConversationAssignment,
+        assign_waiting_human_conversation,
+        create_desk_user,
+        reset_presence_for_test,
+    )
+    from app.core.desk_sync import ensure_desk_sync_tables
+    from app.core.models import Message, SenderOrigin
+
+    reset_presence_for_test()
+    monkeypatch.setattr(settings, "night_shift_autopilot_enabled", False)
+    monkeypatch.setattr(settings, "smart_delay_seconds", 0)
+    monkeypatch.setattr(settings, "sale_handoff_sla_seconds", 180)
+
+    _engine, SessionFactory = pg_session_factory
+    conv_a_id = f"conv_pg_p14_a_{uuid.uuid4().hex[:8]}"
+    conv_b_id = f"conv_pg_p14_b_{uuid.uuid4().hex[:8]}"
+
+    with SessionFactory() as seed_db:
+        ensure_desk_sync_tables(seed_db)
+        create_desk_user(seed_db, username="pg_p14_sale_a", display_name="PG Sale A")
+        create_desk_user(seed_db, username="pg_p14_sale_b", display_name="PG Sale B")
+        seed_db.add_all(
+            [
+                Conversation(
+                    id=conv_a_id,
+                    account_id="acc_sale_1",
+                    channel_type=ChannelType.PERSONAL.value,
+                    external_thread_id=f"zalo:acc_sale_1:{conv_a_id}",
+                    customer_name="Khách PG A",
+                    handoff_state=HandoffState.AI_AUTO.value,
+                    sync_state=SyncState.READY.value,
+                    handoff_version=1,
+                    context_version=1,
+                ),
+                Conversation(
+                    id=conv_b_id,
+                    account_id="acc_sale_2",
+                    channel_type=ChannelType.PERSONAL.value,
+                    external_thread_id=f"zalo:acc_sale_2:{conv_b_id}",
+                    customer_name="Khách PG B",
+                    handoff_state=HandoffState.AI_AUTO.value,
+                    sync_state=SyncState.READY.value,
+                    handoff_version=1,
+                    context_version=1,
+                ),
+            ]
+        )
+        seed_db.flush()
+        seed_db.add_all(
+            [
+                Message(
+                    id=f"m_{conv_a_id}",
+                    conversation_id=conv_a_id,
+                    channel_type=ChannelType.PERSONAL.value,
+                    account_id="acc_sale_1",
+                    external_msg_id=f"ev_{conv_a_id}",
+                    sender_origin=SenderOrigin.CUSTOMER.value,
+                    content_text="Shop ơi còn máy Dell 7420 không?",
+                    created_at=utcnow(),
+                ),
+                Message(
+                    id=f"m_{conv_b_id}",
+                    conversation_id=conv_b_id,
+                    channel_type=ChannelType.PERSONAL.value,
+                    account_id="acc_sale_2",
+                    external_msg_id=f"ev_{conv_b_id}",
+                    sender_origin=SenderOrigin.CUSTOMER.value,
+                    content_text="Shop ơi còn máy Dell 7420 không?",
+                    created_at=utcnow(),
+                ),
+            ]
+        )
+        seed_db.flush()
+        create_manual_identity_link(
+            seed_db, conv_a_id, conv_b_id, actor="pg_admin", evidence_note="verified_pg_race", verified=True
+        )
+        seed_db.commit()
+
+    # Part A: Simultaneous inbound AI triggers across separate accounts on verified linked threads.
+    from app.content.guardrail import seed_default_templates
+    from app.core.models import ConversationInboxState
+
+    with SessionFactory() as tpl_db:
+        seed_default_templates(tpl_db)
+        tpl_db.commit()
+
+    barrier_ai = threading.Barrier(2)
+    ai_results: list[dict[str, Any]] = []
+    ai_errors: list[Exception] = []
+    res_lock = threading.Lock()
+
+    def _ai_worker(cid: str, ev_id: str) -> None:
+        try:
+            with SessionFactory() as db:
+                barrier_ai.wait(timeout=10.0)
+                out = trigger_ai_for_inbound_conversation(
+                    db,
+                    conversation_id=cid,
+                    customer_text="Shop ơi còn máy Dell 7420 không?",
+                    catalog_adapter=catalog_fixture,
+                    event_id=ev_id,
+                    commit=True,
+                    background_draft=False,
+                )
+                with res_lock:
+                    ai_results.append({"cid": cid, **out})
+        except Exception as exc:  # pragma: no cover
+            with res_lock:
+                ai_errors.append(exc)
+
+    ta1 = threading.Thread(target=_ai_worker, args=(conv_a_id, f"ev_{conv_a_id}"))
+    ta2 = threading.Thread(target=_ai_worker, args=(conv_b_id, f"ev_{conv_b_id}"))
+    ta1.start()
+    ta2.start()
+    ta1.join(timeout=20.0)
+    ta2.join(timeout=20.0)
+
+    assert not ai_errors, f"Unexpected PG AI race errors: {ai_errors!r}"
+    queued = [r for r in ai_results if r.get("action") == "AI_AUTO_TASK_QUEUED"]
+    downgraded = [r for r in ai_results if r.get("downgraded_from_auto") is True]
+    assert len(queued) == 1, f"Expected exactly 1 AI auto task winner, got: {ai_results!r}"
+    assert len(downgraded) == 1, f"Expected peer to downgrade to draft, got: {ai_results!r}"
+    assert downgraded[0].get("ok") is True and downgraded[0].get("action") != "SKIPPED_CATALOG_STALE"
+
+    with SessionFactory() as check_db:
+        peer_draft = check_db.get(ConversationInboxState, downgraded[0]["cid"])
+        assert peer_draft is not None and bool((peer_draft.ai_draft_text or "").strip())
+        ai_task_count = (
+            check_db.query(Task)
+            .filter(
+                Task.conversation_id.in_([conv_a_id, conv_b_id]),
+                Task.origin == TaskOrigin.AI.value,
+                Task.type == TaskType.MESSENGER_SEND.value,
+            )
+            .count()
+        )
+        assert ai_task_count == 1
+
+        # Transition both verified linked threads to WAITING_HUMAN for Part B.
+        for cid in (conv_a_id, conv_b_id):
+            c = check_db.get(Conversation, cid)
+            assert c is not None
+            c.handoff_state = HandoffState.WAITING_HUMAN.value
+            c.handoff_version = 2
+        check_db.commit()
+
+    # Part B: Simultaneous WAITING_HUMAN routing on verified linked threads -> ONE responsible Sale.
+    barrier_route = threading.Barrier(2)
+    route_owners: list[str] = []
+    route_errors: list[Exception] = []
+
+    def _route_worker(cid: str) -> None:
+        try:
+            with SessionFactory() as db:
+                conv = db.get(Conversation, cid)
+                assert conv is not None
+                barrier_route.wait(timeout=10.0)
+                asgn = assign_waiting_human_conversation(
+                    db,
+                    conv,
+                    handoff_reason="pg_simultaneous_handoff",
+                    commit=True,
+                )
+                with res_lock:
+                    route_owners.append(str(asgn.assigned_user_id or ""))
+        except Exception as exc:  # pragma: no cover
+            with res_lock:
+                route_errors.append(exc)
+
+    tr1 = threading.Thread(target=_route_worker, args=(conv_a_id,))
+    tr2 = threading.Thread(target=_route_worker, args=(conv_b_id,))
+    tr1.start()
+    tr2.start()
+    tr1.join(timeout=20.0)
+    tr2.join(timeout=20.0)
+
+    assert not route_errors, f"Unexpected PG route race errors: {route_errors!r}"
+    assert len(route_owners) == 2 and all(route_owners)
+    assert route_owners[0] == route_owners[1], (
+        f"Verified linked threads split across two different Sales: {route_owners!r}"
+    )
+
+    with SessionFactory() as verify_db:
+        asgn_a = verify_db.get(ConversationAssignment, conv_a_id)
+        asgn_b = verify_db.get(ConversationAssignment, conv_b_id)
+        assert asgn_a is not None and asgn_b is not None
+        assert asgn_a.assigned_user_id == asgn_b.assigned_user_id == route_owners[0]
+
+
+def test_pg_sales_order_draft_concurrent_confirm_idempotency(
+    pg_session_factory: tuple[Engine, sessionmaker[Session]],
+    tmp_path: Any,
+) -> None:
+    """
+    Phase 15 real PostgreSQL 16 concurrency proof:
+    - Part A: Two concurrent PG connections confirming the same draft with the same idempotency_key
+      produce exactly 1 fresh confirmation + 1 idempotent replay, single version bump, single audit row.
+    - Part B: Two concurrent PG connections confirming two different drafts with the same idempotency_key
+      produce exactly 1 winner + 1 `409 IDEMPOTENCY_CONFLICT` loser (enforced by DB unique index).
+    """
+    import csv
+
+    from app.autosale.sales_tools import (
+        LOCAL_ONLY_REMOTE_STATUS,
+        SalesOrderDraft,
+        SalesToolError,
+        confirm_sales_order_draft,
+        create_sales_order_draft,
+    )
+    from app.core.desk_collab import DeskPrincipal, default_permissions_for_role
+    from app.core.desk_sync import ensure_desk_sync_tables
+    from app.core.models import AuditLog
+
+    test_engine, SessionFactory = pg_session_factory
+    ensure_desk_sync_tables(test_engine)
+
+    with SessionFactory() as vdb:
+        pg_ver = str(vdb.execute(text("SELECT version()")).scalar() or "")
+        assert "PostgreSQL 16" in pg_ver, f"Unexpected PG version: {pg_ver}"
+
+    csv_path = tmp_path / "pg_phase15_catalog.csv"
+    with csv_path.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(
+            f,
+            fieldnames=[
+                "sku",
+                "model_name",
+                "specs_summary",
+                "price_vnd",
+                "status",
+                "image_urls",
+                "warranty_note",
+                "battery_test",
+                "source_updated_at",
+            ],
+        )
+        w.writeheader()
+        w.writerow(
+            {
+                "sku": "PG-T14-G3",
+                "model_name": "ThinkPad T14 Gen 3",
+                "specs_summary": "i5-1245U / 16GB / 512GB",
+                "price_vnd": "14500000",
+                "status": "CON_HANG",
+                "image_urls": "https://cdn.citilap.vn/t14.jpg",
+                "warranty_note": "Bao hanh 6 thang",
+                "battery_test": "Pin 92%",
+                "source_updated_at": "2026-12-24T10:00:00Z",
+            }
+        )
+
+    adapter = CatalogAdapter(source_mode="csv", csv_path=str(csv_path), stale_seconds=600)
+    adapter.prepare_snapshot(force_refresh=True)
+
+    principal = DeskPrincipal(
+        user_id="usr_pg_sale_1",
+        username="pg_sale_1",
+        display_name="PG Sale 1",
+        role="SALE",
+        auth_kind="desk_token",
+        allowed_account_ids=("acc_sale_1",),
+        account_scope_restricted=True,
+        permissions=default_permissions_for_role("SALE"),
+    )
+
+    conv_id = f"conv_pg_p15_{uuid.uuid4().hex[:8]}"
+    with SessionFactory() as seed:
+        conv = Conversation(
+            id=conv_id,
+            channel_type=ChannelType.PERSONAL.value,
+            account_id="acc_sale_1",
+            external_thread_id=f"ext_{conv_id}",
+            customer_name="PG Customer Alpha",
+            handoff_state=HandoffState.HUMAN_ACTIVE.value,
+        )
+        seed.add(conv)
+        seed.commit()
+
+        d_same = create_sales_order_draft(
+            seed,
+            conv=conv,
+            principal=principal,
+            catalog_adapter=adapter,
+            sku="PG-T14-G3",
+            quantity=1,
+            deposit_vnd=1_000_000,
+            payment_method="COD",
+            delivery_mode="SHOWROOM",
+        )
+        d_diff_1 = create_sales_order_draft(
+            seed,
+            conv=conv,
+            principal=principal,
+            catalog_adapter=adapter,
+            sku="PG-T14-G3",
+            quantity=1,
+            deposit_vnd=500_000,
+            payment_method="TRANSFER",
+            delivery_mode="SHOWROOM",
+        )
+        d_diff_2 = create_sales_order_draft(
+            seed,
+            conv=conv,
+            principal=principal,
+            catalog_adapter=adapter,
+            sku="PG-T14-G3",
+            quantity=2,
+            deposit_vnd=500_000,
+            payment_method="TRANSFER",
+            delivery_mode="SHOWROOM",
+        )
+
+    # Part A: Concurrent confirmation of the SAME draft with the SAME idempotency_key
+    same_key = f"pg_idem_same_{uuid.uuid4().hex[:10]}"
+    barrier_a = threading.Barrier(2)
+    res_lock = threading.Lock()
+    a_results: list[tuple[dict[str, Any], bool]] = []
+    a_errors: list[Exception] = []
+
+    def _confirm_same() -> None:
+        try:
+            with SessionFactory() as db:
+                c_row = db.get(Conversation, conv_id)
+                assert c_row is not None
+                barrier_a.wait(timeout=10.0)
+                draft_out, replayed = confirm_sales_order_draft(
+                    db,
+                    conv=c_row,
+                    draft_id=d_same["id"],
+                    principal=principal,
+                    catalog_adapter=adapter,
+                    confirm_explicit=True,
+                    idempotency_key=same_key,
+                    expected_version=1,
+                    expected_price_vnd=14_500_000,
+                )
+                with res_lock:
+                    a_results.append((draft_out, replayed))
+        except Exception as exc:  # pragma: no cover
+            with res_lock:
+                a_errors.append(exc)
+
+    t1 = threading.Thread(target=_confirm_same)
+    t2 = threading.Thread(target=_confirm_same)
+    t1.start()
+    t2.start()
+    t1.join(timeout=20.0)
+    t2.join(timeout=20.0)
+
+    assert not a_errors, f"Unexpected PG concurrent confirm errors: {a_errors!r}"
+    assert len(a_results) == 2
+    replays = [r[1] for r in a_results]
+    assert sorted(replays) == [False, True], f"Expected 1 fresh + 1 replay, got: {replays!r}"
+    assert all(r[0]["status"] == "CONFIRMED_LOCAL" for r in a_results)
+    assert all(r[0]["remote_sync_status"] == LOCAL_ONLY_REMOTE_STATUS for r in a_results)
+    assert all(r[0]["version"] == 2 for r in a_results)
+
+    with SessionFactory() as chk:
+        row = chk.get(SalesOrderDraft, d_same["id"])
+        assert row is not None and row.status == "CONFIRMED_LOCAL" and row.version == 2
+        conf_audits = [
+            a
+            for a in chk.query(AuditLog).filter(AuditLog.action == "SALES_ORDER_DRAFT_CONFIRMED_LOCAL").all()
+            if d_same["id"] in (a.details_json or "")
+        ]
+        assert len(conf_audits) == 1
+
+    # Part B: Concurrent confirmation of TWO DIFFERENT drafts with the SAME idempotency_key -> 1 winner, 1 409 conflict
+    conflict_key = f"pg_idem_conflict_{uuid.uuid4().hex[:10]}"
+    barrier_b = threading.Barrier(2)
+    b_winners: list[str] = []
+    b_conflicts: list[SalesToolError] = []
+    b_other_errors: list[Exception] = []
+
+    def _confirm_diff(target_draft_id: str) -> None:
+        try:
+            with SessionFactory() as db:
+                c_row = db.get(Conversation, conv_id)
+                assert c_row is not None
+                barrier_b.wait(timeout=10.0)
+                draft_out, _replayed = confirm_sales_order_draft(
+                    db,
+                    conv=c_row,
+                    draft_id=target_draft_id,
+                    principal=principal,
+                    catalog_adapter=adapter,
+                    confirm_explicit=True,
+                    idempotency_key=conflict_key,
+                    expected_version=1,
+                    expected_price_vnd=14_500_000,
+                )
+                with res_lock:
+                    b_winners.append(draft_out["id"])
+        except SalesToolError as exc:
+            with res_lock:
+                b_conflicts.append(exc)
+        except Exception as exc:  # pragma: no cover
+            with res_lock:
+                b_other_errors.append(exc)
+
+    tb1 = threading.Thread(target=_confirm_diff, args=(d_diff_1["id"],))
+    tb2 = threading.Thread(target=_confirm_diff, args=(d_diff_2["id"],))
+    tb1.start()
+    tb2.start()
+    tb1.join(timeout=20.0)
+    tb2.join(timeout=20.0)
+
+    assert not b_other_errors, f"Unexpected PG conflict race errors: {b_other_errors!r}"
+    assert len(b_winners) == 1
+    assert len(b_conflicts) == 1
+    assert b_conflicts[0].status_code == 409
+    assert b_conflicts[0].code == "IDEMPOTENCY_CONFLICT"
+
+    with SessionFactory() as chk2:
+        r1 = chk2.get(SalesOrderDraft, d_diff_1["id"])
+        r2 = chk2.get(SalesOrderDraft, d_diff_2["id"])
+        assert r1 is not None and r2 is not None
+        assert sorted([r1.status, r2.status]) == ["CONFIRMED_LOCAL", "DRAFT"]
+
+
+
+
+

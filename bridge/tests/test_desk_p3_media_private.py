@@ -145,7 +145,17 @@ def test_p3_media_send_meta_and_zalo_e2e_missing_url_and_partial_uncertain(
         zalo_calls.append("text")
         return {"ok": True, "message_id": "z_txt_1"}
 
-    def _fake_zalo_img(_db, *, thread_id, image_path, thread_type=0, connection_id=None, sender_origin="HUMAN"):
+    def _fake_zalo_img(
+        _db,
+        *,
+        thread_id,
+        image_path,
+        thread_type=0,
+        connection_id=None,
+        sender_origin="HUMAN",
+        expected_account_id=None,
+    ):
+        assert expected_account_id == acc_zalo.id
         zalo_calls.append("image")
         assert image_path.is_file()
         return {"ok": True, "message_id": "z_img_1"}

@@ -560,8 +560,29 @@ toàn tại một nơi duy nhất{% endblock %}
         <input type="text" id="du-device" name="device_label" value="PC-Quay-01">
       </div>
       <div class="field" style="grid-column: 1 / -1;">
-        <label for="du-accounts">Giới hạn kênh/tài khoản (mã ID cách nhau dấu phẩy — bỏ trống = xem tất cả)</label>
+        <label for="du-accounts">Giới hạn kênh/tài khoản (mã ID cách nhau dấu phẩy)</label>
         <input type="text" id="du-accounts" name="allowed_accounts_csv" placeholder="{% for a in accounts_list[:3] %}{{ a.id }}{% if not loop.last %},{% endif %}{% endfor %}">
+      </div>
+      <div class="field" style="grid-column: 1 / -1;">
+        <label for="du-scope-mode">Phạm vi kênh</label>
+        <select id="du-scope-mode" name="account_scope_mode">
+          <option value="EXPLICIT">Chỉ đúng danh sách kênh ở trên (khuyên dùng)</option>
+          <option value="LEGACY_UNRESTRICTED">Tương thích cũ (nếu danh sách trống thì xem tất cả)</option>
+        </select>
+      </div>
+      <div class="field" style="grid-column: 1 / -1;">
+        <input type="hidden" name="use_explicit_permissions" value="true">
+        <label>Phân quyền chi tiết (tích để cấp quyền)</label>
+        <div style="display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px;">
+          <label><input type="checkbox" name="perm_view" value="true" checked> Xem hội thoại</label>
+          <label><input type="checkbox" name="perm_send" value="true" checked> Gửi tin</label>
+          <label><input type="checkbox" name="perm_view_phone" value="true"> Xem SĐT</label>
+          <label><input type="checkbox" name="perm_read_attachments" value="true" checked> Xem/tải tệp</label>
+          <label><input type="checkbox" name="perm_assign" value="true" checked> Giao/tiếp quản</label>
+          <label><input type="checkbox" name="perm_ai" value="true"> Dùng AI</label>
+          <label><input type="checkbox" name="perm_export" value="true"> Xuất dữ liệu</label>
+          <label><input type="checkbox" name="perm_admin" value="true"> Quản trị</label>
+        </div>
       </div>
     </div>
     <div class="inline-row" style="justify-content: flex-end; margin-top: 10px;">
@@ -621,6 +642,34 @@ toàn tại một nơi duy nhất{% endblock %}
           </td>
           <td style="padding: 8px; text-align: right;">
             {% if u.is_active %}
+            <details style="text-align: left; margin-bottom: 6px;">
+              <summary style="cursor: pointer; font-size: 12px;">Chỉnh quyền &amp; kênh (v{{ u.policy_version or 1 }})</summary>
+              <form method="post" action="/api/settings/desk-users/{{ u.id }}/policy" style="margin-top: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 6px;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="redirect_to" value="/settings">
+                <div style="margin-bottom: 6px;">
+                  <input type="text" name="allowed_accounts_csv" value="{{ (u.allowed_account_ids or []) | join(',') }}" placeholder="acc_1,acc_2" style="width: 100%; font-size: 12px;">
+                </div>
+                <div style="margin-bottom: 6px;">
+                  <select name="account_scope_mode" style="width: 100%; font-size: 12px;">
+                    <option value="EXPLICIT" {% if u.account_scope_mode == 'EXPLICIT' %}selected{% endif %}>Giới hạn đúng danh sách kênh</option>
+                    <option value="LEGACY_UNRESTRICTED" {% if u.account_scope_mode != 'EXPLICIT' %}selected{% endif %}>Tương thích cũ</option>
+                  </select>
+                </div>
+                {% set up = u.permissions or {} %}
+                <div style="display: flex; flex-wrap: wrap; gap: 6px; font-size: 11px; margin-bottom: 6px;">
+                  <label><input type="checkbox" name="perm_view" value="true" {% if up.get('view') %}checked{% endif %}> Xem</label>
+                  <label><input type="checkbox" name="perm_send" value="true" {% if up.get('send') %}checked{% endif %}> Gửi</label>
+                  <label><input type="checkbox" name="perm_view_phone" value="true" {% if up.get('view_phone') %}checked{% endif %}> SĐT</label>
+                  <label><input type="checkbox" name="perm_read_attachments" value="true" {% if up.get('read_attachments') %}checked{% endif %}> Tệp</label>
+                  <label><input type="checkbox" name="perm_assign" value="true" {% if up.get('assign') %}checked{% endif %}> Tiếp quản</label>
+                  <label><input type="checkbox" name="perm_ai" value="true" {% if up.get('ai') %}checked{% endif %}> AI</label>
+                  <label><input type="checkbox" name="perm_export" value="true" {% if up.get('export') %}checked{% endif %}> Xuất</label>
+                  <label><input type="checkbox" name="perm_admin" value="true" {% if up.get('admin') %}checked{% endif %}> Quản trị</label>
+                </div>
+                <button type="submit" class="btn btn-xs btn-primary">Lưu phân quyền</button>
+              </form>
+            </details>
             <form method="post" action="/api/settings/desk-users/{{ u.id }}/issue-token" style="display: inline-flex; gap: 4px; margin-right: 6px;">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <input type="hidden" name="redirect_to" value="/settings">

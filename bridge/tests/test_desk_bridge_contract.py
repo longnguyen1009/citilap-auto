@@ -116,6 +116,7 @@ def _seed_zalo_v2(
     enabled: bool = True,
     acc_status: str = AccountStatus.ACTIVE.value,
     stop_flag: bool = False,
+    api_port: int = 17890,
 ) -> tuple[Account, ExternalConnection, Conversation, Message]:
     acc = Account(
         id=f"acc_zalo_{uin}",
@@ -136,7 +137,7 @@ def _seed_zalo_v2(
         perm_level=perm_level,
         enabled=enabled,
         status=status,
-        meta_json=json.dumps({"api_port": 17890, "api_version": "0.2.0-beta", "supports_v2_api": True}),
+        meta_json=json.dumps({"api_port": api_port, "api_version": "0.2.0-beta", "supports_v2_api": True}),
         created_at=utcnow() - timedelta(days=1),
         updated_at=utcnow() - timedelta(days=1),
     )
@@ -568,13 +569,15 @@ def test_auto_bind_hardening_restrictions_and_wrong_account_uin(
     assert db_session.get(ExternalConnection, conn1.id).enabled is False
 
     # 3. Enabled readonly/safe stays readonly/safe; PAUSED account is NOT auto-resumed
-    for perm in ("readonly", "safe"):
+    for perm, uin_p, port_p in (("readonly", "881102", 17890), ("safe", "881103", 17891)):
         acc_p, conn_p, _cp, _mp = _seed_zalo_v2(
-            db_session, uin=f"88110{2 if perm == 'readonly' else 3}", perm_level=perm,
-            acc_status=AccountStatus.PAUSED.value,
+            db_session, uin=uin_p, perm_level=perm,
+            acc_status=AccountStatus.PAUSED.value, api_port=port_p,
         )
         r_ref = api_client.post(
-            "/api/desk/v1/zalo/auto-bind", headers=admin_headers, json={"uin": conn_p.external_id}
+            "/api/desk/v1/zalo/auto-bind",
+            headers=admin_headers,
+            json={"uin": conn_p.external_id, "api_port": port_p},
         )
         assert r_ref.status_code == 200
         assert r_ref.json()["perm_level"] == perm
@@ -582,14 +585,24 @@ def test_auto_bind_hardening_restrictions_and_wrong_account_uin(
         assert db_session.get(ExternalConnection, conn_p.id).perm_level == perm
         assert db_session.get(Account, acc_p.id).status == AccountStatus.PAUSED.value
 
+    # 3b. Explicit same-port conflict: second enabled local UIN cannot steal occupied port 17890 -> 409
+    r_port_conflict = api_client.post(
+        "/api/desk/v1/zalo/auto-bind",
+        headers=admin_headers,
+        json={"uin": "881103", "api_port": 17890},
+    )
+    assert r_port_conflict.status_code == 409
+
     # 4. Duplicate UIN -> 409
-    _acc_d, conn_d, _cd, _md = _seed_zalo_v2(db_session, uin="881104")
+    _acc_d, conn_d, _cd, _md = _seed_zalo_v2(db_session, uin="881104", api_port=17892)
     db_session.add(ExternalConnection(
         id="conn_ctdo_881104_dup", connector_type="zalo_ctdozlite", label="Dup",
         account_id=conn_d.account_id, external_id="881104", perm_level="full", enabled=True, status="CONNECTED",
     ))
     db_session.commit()
-    assert api_client.post("/api/desk/v1/zalo/auto-bind", headers=admin_headers, json={"uin": "881104"}).status_code == 409
+    assert api_client.post(
+        "/api/desk/v1/zalo/auto-bind", headers=admin_headers, json={"uin": "881104", "api_port": 17892}
+    ).status_code == 409
 
     # 5. Wrong row.account_id != acc_zalo_{uin} -> 409
     wrong_acc = Account(id="acc_zalo_other", name="Other", channel_type=ChannelType.ZALO.value)
@@ -600,12 +613,16 @@ def test_auto_bind_hardening_restrictions_and_wrong_account_uin(
         account_id=wrong_acc.id, external_id="881105", perm_level="full", enabled=True, status="CONNECTED",
     ))
     db_session.commit()
-    assert api_client.post("/api/desk/v1/zalo/auto-bind", headers=admin_headers, json={"uin": "881105"}).status_code == 409
+    assert api_client.post(
+        "/api/desk/v1/zalo/auto-bind", headers=admin_headers, json={"uin": "881105", "api_port": 17893}
+    ).status_code == 409
 
     # 6. Wrong Account.channel_type -> 409
     db_session.add(Account(id="acc_zalo_881106", name="Meta Wrong", channel_type=ChannelType.FANPAGE.value))
     db_session.commit()
-    assert api_client.post("/api/desk/v1/zalo/auto-bind", headers=admin_headers, json={"uin": "881106"}).status_code == 409
+    assert api_client.post(
+        "/api/desk/v1/zalo/auto-bind", headers=admin_headers, json={"uin": "881106", "api_port": 17894}
+    ).status_code == 409
 
     # 7. Occupied conn_ctdo_{uin} belonging to another UIN -> 409
     db_session.add(ExternalConnection(
@@ -613,7 +630,9 @@ def test_auto_bind_hardening_restrictions_and_wrong_account_uin(
         account_id=wrong_acc.id, external_id="999999", perm_level="full", enabled=True, status="CONNECTED",
     ))
     db_session.commit()
-    assert api_client.post("/api/desk/v1/zalo/auto-bind", headers=admin_headers, json={"uin": "881107"}).status_code == 409
+    assert api_client.post(
+        "/api/desk/v1/zalo/auto-bind", headers=admin_headers, json={"uin": "881107", "api_port": 17895}
+    ).status_code == 409
 
 
 def test_mark_read_unread_version_and_provider_safeguards(

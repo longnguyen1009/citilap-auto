@@ -23,13 +23,113 @@
   data-handoff-filter="{{ handoff_filter or '' }}"
   data-outcome-filter="{{ outcome_filter or '' }}"
   data-who-filter="{{ who_filter or '' }}"
+  data-bucket-filter="{{ bucket_filter or '' }}"
+  data-actor-id="{{ current_actor_id or 'usr_master_owner' }}"
+  data-server-origin="{{ request.base_url }}"
   data-search-query="{{ search_query or '' }}"
   aria-label="Hộp chat đa kênh CitiLap"
 >
-  <!-- CỘT 1: Trạm lọc kênh + Danh sách hội thoại Real-Time -->
+  <!-- CỘT 1: Thanh Kênh, Nick, Hàng đợi & Bộ lọc đã lưu (4-pane Pancake UX) -->
+  <aside id="pk-channel-rail" class="pk-channel-rail" aria-label="Kênh bán hàng, hàng đợi và bộ lọc đã lưu">
+    <div class="pk-rail-head">
+      <strong class="pk-rail-title">Kênh &amp; Hàng đợi</strong>
+      <button type="button" class="btn btn-sm pk-mobile-back" id="pk-back-from-channels" aria-label="Quay lại danh sách hội thoại">← Danh sách</button>
+    </div>
+
+    <div class="pk-rail-section" role="navigation" aria-label="Hàng đợi xử lý">
+      <div class="pk-rail-label">Hàng đợi</div>
+      {% set fc = filter_counts or {} %}
+      {% for bkey, blabel in [
+        ('', 'Tất cả'),
+        ('mine', 'Của tôi'),
+        ('unassigned', 'Chưa nhận'),
+        ('unread', 'Chưa đọc'),
+        ('waiting_sale', 'Chờ Sale'),
+        ('overdue', 'Quá SLA'),
+        ('ai', 'AI'),
+        ('failed', 'Lỗi gửi'),
+        ('needs_reconciliation', 'Cần đối soát'),
+      ] %}
+      <button
+        type="button"
+        class="pk-rail-btn {{ 'is-active' if (bucket_filter or '') == bkey else '' }} {{ 'is-alert' if bkey in ('overdue', 'failed', 'needs_reconciliation') and (fc.get(bkey, 0) > 0) else '' }}"
+        data-pk-bucket-tab="{{ bkey }}"
+        aria-pressed="{{ 'true' if (bucket_filter or '') == bkey else 'false' }}"
+      >
+        <span>{{ blabel }}</span>
+        <span class="pk-rail-count" data-pk-bucket-count="{{ bkey or 'all' }}">{{ fc.get(bkey or 'all', 0) }}</span>
+      </button>
+      {% endfor %}
+    </div>
+
+    <div class="pk-rail-section" role="navigation" aria-label="Kênh &amp; Nick">
+      <div class="pk-rail-label">Kênh</div>
+      {% set cc = channel_counts or {} %}
+      {% for ckey, clabel in [
+        ('', 'Mọi kênh'),
+        ('ZALO', 'Zalo'),
+        ('FANPAGE', 'Fanpage'),
+        ('PANCAKE', 'Pancake'),
+        ('PERSONAL', 'FB cá nhân'),
+        ('TIKTOK', 'TikTok'),
+        ('WEBSITE', 'Website'),
+      ] %}
+      <button
+        type="button"
+        class="pk-rail-btn {{ 'is-active' if (channel_filter or '') == ckey else '' }}"
+        data-pk-rail-channel="{{ ckey }}"
+      >
+        <span>{{ clabel }}</span>
+        <span class="pk-rail-count" data-pk-channel-count="{{ ckey or 'ALL' }}">{{ cc.get(ckey or 'ALL', 0) }}</span>
+      </button>
+      {% endfor %}
+
+      {% if active_inbox_accounts %}
+      <div class="pk-rail-label" style="margin-block-start: 8px;">Nick / Page</div>
+      {% set ac = account_counts or {} %}
+      <div id="pk-rail-accounts-list" class="pk-rail-sublist">
+        {% for acc_opt in active_inbox_accounts %}
+        <button
+          type="button"
+          class="pk-rail-btn is-nick {{ 'is-active' if account_filter == acc_opt.id else '' }}"
+          data-pk-rail-account="{{ acc_opt.id }}"
+          title="{{ acc_opt.channel_label }} · {{ acc_opt.name }}"
+        >
+          <span class="pk-rail-nick-name">{{ acc_opt.name }}</span>
+          <span class="pk-rail-count" data-pk-account-count="{{ acc_opt.id }}">{{ ac.get(acc_opt.id, 0) }}</span>
+        </button>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </div>
+
+    <div class="pk-rail-section" aria-label="Bộ lọc đã lưu">
+      <div class="pk-rail-label">Bộ lọc đã lưu</div>
+      <div id="pk-saved-views-list" class="pk-saved-views-list">
+        {% for sv in saved_views or [] %}
+        <div class="pk-saved-view-row" data-saved-view-id="{{ sv.id }}">
+          <button type="button" class="pk-rail-btn pk-saved-view-apply" data-apply-saved-view="{{ sv.id }}" data-saved-view-filters='{{ sv.filters | tojson }}'>
+            <span>{{ sv.name }}</span>
+          </button>
+          <button type="button" class="pk-saved-view-del" data-delete-saved-view="{{ sv.id }}" aria-label="Xóa bộ lọc {{ sv.name }}" title="Xóa bộ lọc">×</button>
+        </div>
+        {% else %}
+        <small class="pk-rail-empty">Chưa có bộ lọc đã lưu.</small>
+        {% endfor %}
+      </div>
+      <form id="pk-save-view-form" class="pk-save-view-form">
+        <label for="pk-save-view-name" class="visually-hidden">Tên bộ lọc muốn lưu</label>
+        <input type="text" id="pk-save-view-name" name="name" maxlength="80" placeholder="Lưu bộ lọc hiện tại..." autocomplete="off">
+        <button type="submit" id="pk-save-view-btn" class="btn btn-sm">Lưu</button>
+      </form>
+    </div>
+  </aside>
+
+  <!-- CỘT 2: Danh sách hội thoại Real-Time -->
   <div class="pk-conv-sidebar">
     <div class="pk-sidebar-dock">
       <div class="pk-sidebar-header-row">
+        <button type="button" id="pk-open-channels-btn" class="btn btn-sm pk-rail-toggle-btn" aria-controls="pk-channel-rail" aria-expanded="false" title="Mở thanh Kênh, Hàng đợi &amp; Bộ lọc đã lưu">☰ Kênh</button>
         <span class="pk-sidebar-heading">{{ 'Tin nhắn' if lite else 'Kênh bán hàng' }}</span>
         <a class="chat-switch" href="/inbox?{{ request.url.remove_query_params('peer').include_query_params(view='classic' if lite else 'lite').query }}">{{ 'Bản cũ' if lite else 'Chat Lite' }}</a>
         <div class="pk-dock-icons">
@@ -170,13 +270,41 @@
       <div id="pk-stock-list"></div>
     </details>
     <div class="pk-queue-bar">
-      <strong>Hội thoại <span id="pk-queue-total"></span></strong>
+      <label class="pk-bulk-all-wrap" title="Chọn tất cả hội thoại đang hiển thị để giao hàng loạt">
+        <input type="checkbox" id="pk-bulk-select-all" aria-label="Chọn tất cả hội thoại đang hiển thị">
+        <strong>Hội thoại <span id="pk-queue-total"></span></strong>
+      </label>
       <select id="pk-queue-order" aria-label="Thứ tự hội thoại đã tải">
         <option value="recent">Mặc định</option>
         <option value="buy">Muốn mua trước</option>
         <option value="priority">Ưu tiên xử lý</option>
         <option value="unread">Chưa đọc trước</option>
       </select>
+    </div>
+
+    <!-- Thanh giao hội thoại hàng loạt có kiểm quyền & xác nhận -->
+    <div id="pk-bulk-assign-bar" class="pk-bulk-assign-bar" role="region" aria-label="Giao hội thoại hàng loạt" hidden>
+      <div class="pk-bulk-assign-row">
+        <span class="pk-bulk-count-pill">Đã chọn <strong id="pk-bulk-count">0</strong></span>
+        <label for="pk-bulk-target-select" class="visually-hidden">Chọn Sale nhận hàng loạt</label>
+        <select id="pk-bulk-target-select" aria-label="Chọn Sale nhận hàng loạt">
+          <option value="__owner__">✋ Chủ shop tiếp quản</option>
+          <option value="__unassigned__">↩ Bỏ gán (Chưa nhận)</option>
+          {% for ds in desk_sales or [] %}
+          <option value="{{ ds.id }}">{{ ds.display_name }} ({{ ds.availability_status }})</option>
+          {% endfor %}
+        </select>
+        <button type="button" id="pk-bulk-assign-open-confirm" class="btn btn-primary btn-sm">Giao…</button>
+        <button type="button" id="pk-bulk-clear-selection" class="btn btn-sm" title="Bỏ chọn tất cả">Bỏ chọn</button>
+      </div>
+      <div id="pk-bulk-confirm-box" class="pk-bulk-confirm-box" role="alertdialog" aria-label="Xác nhận giao hàng loạt" hidden>
+        <p id="pk-bulk-confirm-text" style="margin: 0 0 6px; font-size: 12px;"></p>
+        <div class="inline-row" style="gap: 6px; justify-content: flex-end;">
+          <button type="button" id="pk-bulk-confirm-cancel" class="btn btn-sm">Hủy</button>
+          <button type="button" id="pk-bulk-confirm-submit" class="btn btn-primary btn-sm">Xác nhận giao</button>
+        </div>
+      </div>
+      <div id="pk-bulk-conflict-box" class="pk-bulk-conflict-box" role="alert" hidden></div>
     </div>
     <div id="pk-conv-list" class="pk-conv-list" role="list">
       {% if conv_cards %}
@@ -193,7 +321,9 @@
           data-conv-name="{{ c.customer_name or c.external_thread_id }}"
           data-conv-channel="{{ item.channel_short }}"
           data-conv-account="{{ accounts_map.get(c.account_id, c.account_id) }}"
+          data-conv-account-id="{{ c.account_id }}"
           data-conv-handoff="{{ c.handoff_state }}"
+          data-conv-handoff-version="{{ c.handoff_version or '' }}"
           data-conv-who="{{ item.who or 'log' }}"
           data-conv-who-label="{{ item.who_label or '' }}"
           data-conv-who-sentence="{{ item.who_sentence or '' }}"
@@ -210,6 +340,9 @@
           data-conv-night-queued="{{ '1' if item.assignment and item.assignment.is_night_shift_queued else '0' }}"
           data-conv-typing-names="{{ (item.presence | selectattr('state', 'equalto', 'typing') | map(attribute='display_name') | list | join(', ')) if item.presence else '' }}"
         >
+          <label class="pk-conv-check-wrap" title="Chọn hội thoại để giao hàng loạt">
+            <input type="checkbox" class="pk-bulk-chk" data-bulk-conv-id="{{ c.id }}" aria-label="Chọn hội thoại {{ c.customer_name or c.external_thread_id }}">
+          </label>
           <button type="button" class="pk-conv-select-btn" data-select-conv="{{ c.id }}">
             <div class="pk-avatar" aria-hidden="true">{{ (c.customer_name or c.external_thread_id or 'K')[:1]|upper }}</div>
             <div class="pk-conv-body">
@@ -435,65 +568,94 @@
       <span id="pk-private-target" role="status" class="muted" hidden></span>
     </div>
 
-    <!-- Khung soạn tin nhắn: 1 bộ công cụ gọn sạch, không trùng lặp -->
-    <form
-      id="pk-live-reply-form"
-      class="pk-composer"
-      method="post"
-      action="{{ '/api/chat/' ~ selected_conv_id ~ '/human-reply' if selected_conv_id else '' }}"
-    >
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <input type="hidden" id="pk-reply-media-ids" name="media_asset_ids_csv" value="">
-      <input type="file" id="pk-inline-image-input" accept="image/png,image/jpeg,image/webp" multiple class="visually-hidden">
-
-      <div id="pk-slash-menu" class="pk-slash-popup" role="listbox" aria-label="Gợi ý trả lời nhanh bằng dấu gạch chéo" hidden></div>
-      <div id="pk-attached-media-tray" class="pk-media-tray" hidden></div>
-
-      <small id="chat-native-mode" role="status" hidden></small>
-      <div class="pk-composer-tools">
-        <button type="button" class="pk-tool-btn" id="pk-trigger-slash-btn" title="Mở danh sách mẫu câu gõ tắt /">
-          <code>/</code> Mẫu nhanh
-        </button>
-        <button type="button" class="pk-tool-btn" data-open-dialog="quick-reply-dialog" title="Thêm/sửa danh sách phím tắt / ({{ quick_replies|length }} mẫu)">
-          ⚙ Mẫu ({{ quick_replies|length }})
-        </button>
-        <button type="button" class="pk-tool-btn" id="pk-quick-upload-img-btn" title="Tải nhanh ảnh từ máy hoặc dán ảnh chụp màn hình bằng Ctrl+V">
-          📎 Ảnh / Ctrl+V
-        </button>
-        <button type="button" class="pk-tool-btn" data-open-media-library="inbox" title="Chọn hoặc tải ảnh lên theo thư mục">
-          Kho ảnh ({{ media_total_assets }})
-        </button>
-        <button type="button" class="pk-tool-btn" data-open-dialog="vietqr-deposit-dialog" title="Sinh phiếu giữ máy & mã VietQR đặt cọc chuẩn giá kho">
-          VietQR Cọc
-        </button>
+    <!-- Khung soạn tin nhắn: tách biệt hoàn toàn Trả lời khách và Ghi chú nội bộ -->
+    <div class="pk-composer-dock">
+      <div id="pk-handover-warning" class="pk-handover-warning" role="status" aria-live="polite" hidden></div>
+      <div class="pk-composer-meta-row">
+        <div id="pk-composer-mode-bar" class="pk-composer-mode-bar" role="group" aria-label="Chế độ soạn thảo">
+          <button type="button" class="pk-composer-mode-btn is-active" data-pk-composer-mode="public" aria-pressed="true">💬 Trả lời khách</button>
+          <button type="button" class="pk-composer-mode-btn" data-pk-composer-mode="note" aria-pressed="false" title="Ghi chú nội bộ chỉ Sale thấy, không gửi tới khách">📝 Ghi chú nội bộ</button>
+        </div>
+        <div id="pk-composer-source-badge" class="pk-composer-source-badge" role="status" hidden></div>
       </div>
 
-      <label for="pk-live-reply-input" class="visually-hidden">Nhập tin nhắn trả lời khách hoặc ý ngắn cho A.I. soạn</label>
-      <textarea
-        id="pk-live-reply-input"
-        name="reply_text"
-        rows="2"
-        placeholder="Nhập tin nhắn gửi khách, dán ảnh Ctrl+V, gõ /kho tên-máy, hoặc gõ ý ngắn rồi bấm ✨ AI soạn..."
-        {% if not selected_conv_id %}disabled{% endif %}
-      ></textarea>
-      <div class="pk-composer-foot">
-        <label class="pk-send-pref" title="Dùng Ctrl+Enter để gửi"><input type="checkbox" id="pk-safe-enter" aria-label="Dùng Ctrl+Enter để gửi"> <span>Dùng </span>Ctrl+Enter<span> để gửi</span></label>
-        <div class="inline-row" style="gap: 6px; flex: none;">
-          <button
-            type="button"
-            id="pk-inline-ai-draft-btn"
-            class="btn btn-sm pk-javis-draft-btn"
-            title="Dùng nội dung bạn vừa gõ làm lệnh chỉ đạo để A.I. soạn câu trả lời chuẩn giá kho"
-            {% if not selected_conv_id %}disabled{% endif %}
-          >
-            ✨ AI soạn
+      <form
+        id="pk-live-reply-form"
+        class="pk-composer"
+        method="post"
+        action="{{ '/api/chat/' ~ selected_conv_id ~ '/human-reply' if selected_conv_id else '' }}"
+      >
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" id="pk-reply-media-ids" name="media_asset_ids_csv" value="">
+        <input type="file" id="pk-inline-image-input" accept="image/png,image/jpeg,image/webp" multiple class="visually-hidden">
+
+        <div id="pk-slash-menu" class="pk-slash-popup" role="listbox" aria-label="Gợi ý trả lời nhanh bằng dấu gạch chéo" hidden></div>
+        <div id="pk-attached-media-tray" class="pk-media-tray" hidden></div>
+
+        <small id="chat-native-mode" role="status" hidden></small>
+        <div class="pk-composer-tools">
+          <button type="button" class="pk-tool-btn" id="pk-trigger-slash-btn" title="Mở danh sách mẫu câu gõ tắt /">
+            <code>/</code> Mẫu nhanh
           </button>
-          <button type="submit" id="pk-live-send-btn" class="btn btn-primary btn-sm" {% if not selected_conv_id %}disabled{% endif %}>
-            Gửi ngay
+          <button type="button" class="pk-tool-btn" data-open-dialog="quick-reply-dialog" title="Thêm/sửa danh sách phím tắt / ({{ quick_replies|length }} mẫu)">
+            ⚙ Mẫu ({{ quick_replies|length }})
+          </button>
+          <button type="button" class="pk-tool-btn" id="pk-quick-upload-img-btn" title="Tải nhanh ảnh từ máy hoặc dán ảnh chụp màn hình bằng Ctrl+V">
+            📎 Ảnh / Ctrl+V
+          </button>
+          <button type="button" class="pk-tool-btn" data-open-media-library="inbox" title="Chọn hoặc tải ảnh lên theo thư mục">
+            Kho ảnh ({{ media_total_assets }})
+          </button>
+          <button type="button" class="pk-tool-btn" data-open-dialog="vietqr-deposit-dialog" title="Sinh phiếu giữ máy & mã VietQR đặt cọc chuẩn giá kho">
+            VietQR Cọc
           </button>
         </div>
-      </div>
-    </form>
+
+        <label for="pk-live-reply-input" class="visually-hidden">Nhập tin nhắn trả lời khách hoặc ý ngắn cho A.I. soạn</label>
+        <textarea
+          id="pk-live-reply-input"
+          name="reply_text"
+          rows="2"
+          placeholder="Nhập tin nhắn gửi khách, dán ảnh Ctrl+V, gõ /kho tên-máy, hoặc gõ ý ngắn rồi bấm ✨ AI soạn..."
+          {% if not selected_conv_id %}disabled{% endif %}
+        ></textarea>
+        <div class="pk-composer-foot">
+          <label class="pk-send-pref" title="Dùng Ctrl+Enter để gửi"><input type="checkbox" id="pk-safe-enter" aria-label="Dùng Ctrl+Enter để gửi"> <span>Dùng </span>Ctrl+Enter<span> để gửi</span></label>
+          <div class="inline-row" style="gap: 6px; flex: none;">
+            <button
+              type="button"
+              id="pk-inline-ai-draft-btn"
+              class="btn btn-sm pk-javis-draft-btn"
+              title="Dùng nội dung bạn vừa gõ làm lệnh chỉ đạo để A.I. soạn câu trả lời chuẩn giá kho"
+              {% if not selected_conv_id %}disabled{% endif %}
+            >
+              ✨ AI soạn
+            </button>
+            <button type="submit" id="pk-live-send-btn" class="btn btn-primary btn-sm" {% if not selected_conv_id %}disabled{% endif %}>
+              Gửi ngay
+            </button>
+          </div>
+        </div>
+      </form>
+
+      <form id="pk-internal-note-composer-form" class="pk-composer is-internal-note" hidden>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="pk-internal-note-composer" class="visually-hidden">Nhập ghi chú nội bộ chỉ Sale thấy</label>
+        <textarea
+          id="pk-internal-note-composer"
+          name="note_text"
+          rows="2"
+          placeholder="Viết ghi chú nội bộ cho đồng nghiệp Sale (KHÔNG gửi tới khách)..."
+          {% if not selected_conv_id %}disabled{% endif %}
+        ></textarea>
+        <div class="pk-composer-foot">
+          <small class="pk-note-safety-hint">🔒 Ghi chú nội bộ · Chỉ Sale thấy · Không gửi tới khách</small>
+          <button type="submit" id="pk-internal-note-submit-btn" class="btn btn-sm pk-note-submit-btn" {% if not selected_conv_id %}disabled{% endif %}>
+            Lưu ghi chú nội bộ
+          </button>
+        </div>
+      </form>
+    </div>
   </div>
 
   <!-- CỘT 3: CRM & Copilot gọn sạch (Có thể thu gọn để đọc tin/ảnh rộng toàn màn) -->
@@ -524,6 +686,7 @@
       <form id="pk-assign-sale-form" method="post" action="{{ '/api/chat/' ~ selected_conv_id ~ '/assign-sale' if selected_conv_id else '' }}" class="inline-row" style="gap: 6px;">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="redirect_to" value="/inbox">
+        <input type="hidden" id="pk-assign-handoff-version" name="expected_handoff_version" value="{{ conv_cards[0].handoff_version if conv_cards else '' }}">
         <label for="pk-assign-sale-select" class="visually-hidden">Chọn Sale phụ trách</label>
         <select id="pk-assign-sale-select" name="target_user_id" style="flex: 1; padding: 5px 8px; font-size: 12px;" {% if not selected_conv_id %}disabled{% endif %}>
           <option value="__owner__">✋ Chủ shop tiếp quản ngay</option>
@@ -589,6 +752,19 @@
     </div>
     </section>
     <section class="pk-work-pane" role="tabpanel" id="pk-pane-stock" aria-labelledby="pk-tab-stock" hidden>
+    <details class="pk-crm-acc" id="pk-sales-catalog-box" open>
+      <summary>Tra cứu kho &amp; Spec-Card (CatalogAdapter)</summary>
+      <div class="pk-crm-acc-body">
+        <form id="pk-sales-catalog-form" class="inline-row" style="gap: 6px; margin-block-end: 8px;">
+          <label for="pk-sales-catalog-q" class="sr-only">Tìm mã máy hoặc cấu hình</label>
+          <input type="search" id="pk-sales-catalog-q" name="q" placeholder="Tìm SKU, ThinkPad, i7..." style="flex: 1; min-inline-size: 0; padding: 5px 8px; font-size: 12px;">
+          <button type="submit" id="pk-sales-catalog-btn" class="btn btn-primary btn-sm">Tìm kho</button>
+        </form>
+        <div id="pk-sales-catalog-results" class="pk-sales-list" aria-live="polite">
+          <small style="color: var(--muted);">Nhập từ khóa để tra giá, tồn kho CON_HANG, ảnh đã kiểm tra và Spec-Card.</small>
+        </div>
+      </div>
+    </details>
     <details class="pk-crm-acc" id="copilot-root" data-csrf="{{ csrf_token }}" open>
       <summary>Sale Copilot chuẩn giá kho</summary>
       <div class="pk-crm-acc-body">
@@ -684,7 +860,7 @@
     <section class="pk-work-pane" role="tabpanel" id="pk-pane-deal" aria-labelledby="pk-tab-deal" hidden>
     <div class="pk-crm-block">
       <div class="pk-crm-label">Thẻ phân loại &amp; Chốt đơn</div>
-      <div id="pk-crm-tags-box" class="pk-tag-palette" style="margin-block-end: 10px;">
+      <div id="pk-crm-tags-box" class="pk-tag-palette" style="margin-block-end: 8px;">
         {% for pt in preset_tags %}
         <button
           type="button"
@@ -695,6 +871,14 @@
         >{{ pt.label }}</button>
         {% endfor %}
       </div>
+      <form id="pk-custom-tag-form" class="inline-row" style="gap: 6px; margin-block-end: 10px;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="pk-custom-tag-input" class="visually-hidden">Thêm nhãn tùy chỉnh</label>
+        <input type="text" id="pk-custom-tag-input" name="tag_label" maxlength="60" placeholder="+ Nhãn tùy chỉnh..." style="flex: 1; padding: 4px 8px; font-size: 12px;" {% if not selected_conv_id %}disabled{% endif %}>
+        <label for="pk-custom-tag-color" class="visually-hidden">Màu nhãn</label>
+        <input type="color" id="pk-custom-tag-color" name="tag_color" value="#f59e0b" style="inline-size: 30px; block-size: 28px; padding: 1px; border-radius: 6px;" {% if not selected_conv_id %}disabled{% endif %}>
+        <button type="submit" id="pk-custom-tag-btn" class="btn btn-sm" {% if not selected_conv_id %}disabled{% endif %}>Thêm</button>
+      </form>
       <form
         id="pk-outcome-form"
         method="post"
@@ -729,6 +913,116 @@
     </div>
     <button class="btn btn-sm" type="button" data-open-dialog="vietqr-deposit-dialog">Tạo phiếu cọc VietQR</button>
     <button class="btn btn-sm" type="button" id="pk-jump-finance">Tính trả góp</button>
+
+    <details class="pk-crm-acc" id="pk-order-draft-box" open style="margin-block-start: 8px;">
+      <summary>Đơn nháp cục bộ (Chưa đồng bộ ngoài)</summary>
+      <div class="pk-crm-acc-body" style="display: flex; flex-direction: column; gap: 8px;">
+        <div id="pk-sales-status-banner" class="pk-sales-meta" aria-live="polite">
+          <small style="color: var(--muted);">Đơn nháp chỉ lưu cục bộ tại Bridge, không tự đặt hàng hay gửi tin cho khách.</small>
+        </div>
+        <form id="pk-order-draft-form" class="pk-copilot-form" style="gap: 6px;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" id="pk-draft-expected-price" name="expected_price_vnd" value="">
+          <input type="hidden" id="pk-draft-expected-version" name="expected_item_version" value="">
+          <label for="pk-draft-sku" style="font-size: 11.5px; color: var(--muted);">Mã máy (CON_HANG)</label>
+          <select id="pk-draft-sku" name="sku" {% if not selected_conv_id %}disabled{% endif %} required>
+            {% if sellable_items %}
+              {% for it in sellable_items %}
+              <option value="{{ it.sku }}" data-price="{{ it.price_vnd }}" data-version="{{ it.version }}">{{ it.sku }} · {{ it.model_name }} ({{ it.price_vnd|vnd }})</option>
+              {% endfor %}
+            {% else %}
+              <option value="">Chưa có máy CON_HANG</option>
+            {% endif %}
+          </select>
+          <div class="inline-row" style="gap: 6px; flex-wrap: wrap;">
+            <div style="flex: 1; min-inline-size: 70px;">
+              <label for="pk-draft-qty" style="font-size: 11px; color: var(--muted);">SL</label>
+              <input type="number" id="pk-draft-qty" name="quantity" value="1" min="1" max="20" {% if not selected_conv_id %}disabled{% endif %}>
+            </div>
+            <div style="flex: 2; min-inline-size: 110px;">
+              <label for="pk-draft-deposit" style="font-size: 11px; color: var(--muted);">Tiền cọc (VND)</label>
+              <input type="number" id="pk-draft-deposit" name="deposit_vnd" value="0" min="0" step="100000" {% if not selected_conv_id %}disabled{% endif %}>
+            </div>
+          </div>
+          <div class="inline-row" style="gap: 6px; flex-wrap: wrap;">
+            <div style="flex: 1; min-inline-size: 110px;">
+              <label for="pk-draft-payment" style="font-size: 11px; color: var(--muted);">Thanh toán</label>
+              <select id="pk-draft-payment" name="payment_method" {% if not selected_conv_id %}disabled{% endif %}>
+                <option value="COD">COD đồng kiểm</option>
+                <option value="TRANSFER">Chuyển khoản</option>
+                <option value="CASH">Tiền mặt tại shop</option>
+                <option value="INSTALLMENT">Trả góp</option>
+              </select>
+            </div>
+            <div style="flex: 1; min-inline-size: 110px;">
+              <label for="pk-draft-delivery" style="font-size: 11px; color: var(--muted);">Nhận máy</label>
+              <select id="pk-draft-delivery" name="delivery_mode" {% if not selected_conv_id %}disabled{% endif %}>
+                <option value="SHOWROOM">Tại Showroom</option>
+                <option value="COD">Ship COD toàn quốc</option>
+                <option value="INNER_CITY">Giao nội thành</option>
+              </select>
+            </div>
+          </div>
+          <div id="pk-draft-installment-fields" class="inline-row" style="gap: 6px; flex-wrap: wrap;" hidden>
+            <div style="flex: 1; min-inline-size: 90px;">
+              <label for="pk-draft-down-pct" style="font-size: 11px; color: var(--muted);">Trả trước (%)</label>
+              <input type="number" id="pk-draft-down-pct" name="installment_down_payment_pct" value="20" min="0" max="80" step="10">
+            </div>
+            <div style="flex: 1; min-inline-size: 90px;">
+              <label for="pk-draft-months" style="font-size: 11px; color: var(--muted);">Kỳ hạn</label>
+              <select id="pk-draft-months" name="installment_months">
+                <option value="3">3 tháng</option>
+                <option value="6" selected>6 tháng</option>
+                <option value="9">9 tháng</option>
+                <option value="12">12 tháng</option>
+              </select>
+            </div>
+          </div>
+          <label for="pk-draft-address" class="sr-only">Địa chỉ nhận hàng</label>
+          <input type="text" id="pk-draft-address" name="delivery_address" placeholder="Địa chỉ nhận hàng (bắt buộc nếu ship COD/nội thành)" maxlength="400" {% if not selected_conv_id %}disabled{% endif %}>
+          <label for="pk-draft-note" class="sr-only">Ghi chú đơn nháp</label>
+          <input type="text" id="pk-draft-note" name="note" placeholder="Ghi chú đơn nháp (VD: cài sẵn Office, kiểm tra pin)..." maxlength="1000" {% if not selected_conv_id %}disabled{% endif %}>
+          <button type="submit" id="pk-draft-create-btn" class="btn btn-primary btn-sm" {% if not selected_conv_id %}disabled{% endif %}>Tạo đơn nháp cục bộ</button>
+        </form>
+        <div id="pk-order-drafts-list" class="pk-sales-list" aria-live="polite">
+          <small style="color: var(--muted);">Chưa có đơn nháp cục bộ cho hội thoại này.</small>
+        </div>
+      </div>
+    </details>
+
+    <details class="pk-crm-acc" id="pk-warranty-appt-box" open style="margin-block-start: 8px;">
+      <summary>Bảo hành đã xác minh &amp; Lịch hẹn nội bộ</summary>
+      <div class="pk-crm-acc-body" style="display: flex; flex-direction: column; gap: 8px;">
+        <div id="pk-verified-warranty-list" class="pk-sales-list" aria-live="polite">
+          <small style="color: var(--muted);">Chưa có dữ liệu bảo hành đã xác minh cho khách này.</small>
+        </div>
+        <form id="pk-appointment-form" class="pk-copilot-form" style="gap: 6px;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <label for="pk-appt-time" style="font-size: 11px; color: var(--muted);">Thời gian hẹn nội bộ</label>
+          <input type="datetime-local" id="pk-appt-time" name="scheduled_at" {% if not selected_conv_id %}disabled{% endif %} required>
+          <label for="pk-appt-location" style="font-size: 11px; color: var(--muted);">Địa điểm / Showroom</label>
+          <input type="text" id="pk-appt-location" name="location" value="Showroom HN: 23/40 Tạ Quang Bửu" maxlength="160" {% if not selected_conv_id %}disabled{% endif %} required>
+          <div class="inline-row" style="gap: 6px; flex-wrap: wrap;">
+            <label for="pk-appt-purpose" class="sr-only">Mục đích hẹn</label>
+            <select id="pk-appt-purpose" name="purpose" style="flex: 1;" {% if not selected_conv_id %}disabled{% endif %}>
+              <option value="TEST_MACHINE">Hẹn xem &amp; test máy</option>
+              <option value="PICKUP">Hẹn nhận máy</option>
+              <option value="WARRANTY_CHECK">Hẹn kiểm tra bảo hành</option>
+              <option value="TRADE_IN">Hẹn định giá thu cũ</option>
+              <option value="CONSULT">Hẹn tư vấn</option>
+            </select>
+            <label for="pk-appt-sku" class="sr-only">SKU liên quan</label>
+            <input type="text" id="pk-appt-sku" name="sku" placeholder="SKU (tùy chọn)" maxlength="64" style="inline-size: 100px;" {% if not selected_conv_id %}disabled{% endif %}>
+          </div>
+          <label for="pk-appt-note" class="sr-only">Ghi chú lịch hẹn</label>
+          <input type="text" id="pk-appt-note" name="note" placeholder="Ghi chú nội bộ (không gửi khách)..." maxlength="1000" {% if not selected_conv_id %}disabled{% endif %}>
+          <button type="submit" id="pk-appt-create-btn" class="btn btn-sm" {% if not selected_conv_id %}disabled{% endif %}>Lưu lịch hẹn nội bộ</button>
+        </form>
+        <div id="pk-appointments-list" class="pk-sales-list" aria-live="polite">
+          <small style="color: var(--muted);">Chưa có lịch hẹn nội bộ.</small>
+        </div>
+      </div>
+    </details>
     </section>
     <section class="pk-work-pane" role="tabpanel" id="pk-pane-history" aria-labelledby="pk-tab-history" hidden>
     <div class="pk-crm-block">
@@ -754,10 +1048,10 @@
     </div>
 
     <details class="pk-crm-acc" open>
-      <summary>Hồ sơ 360 (SĐT) &amp; QA Coach</summary>
+      <summary>Hồ sơ Khách 360 (Đã xác minh) &amp; QA Coach</summary>
       <div class="pk-crm-acc-body" style="display: flex; flex-direction: column; gap: 8px;">
-        <div id="pk-customer-360-box" class="pk-360-box">
-          <small style="color: var(--muted);">Tự động nhận diện SĐT 10 số khách nhắn để gộp lịch sử Group · Zalo · Pancake.</small>
+        <div id="pk-customer-360-box" class="pk-360-box" aria-live="polite">
+          <small style="color: var(--muted);">Chỉ gộp hồ sơ qua liên kết đã xác minh theo quyền truy cập. Dữ liệu trống giữ nguyên chưa có.</small>
         </div>
         <div id="pk-qa-retention-box" class="pk-360-box">
           <small style="color: var(--muted);">Tự động gợi ý bước chốt còn thiếu &amp; nhắc lịch 3 ngày / 6 tháng khi đơn WON.</small>

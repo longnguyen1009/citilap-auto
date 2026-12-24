@@ -1027,13 +1027,27 @@ def post_restore_quarantine(
         .execution_options(synchronize_session="fetch")
     )
     quarantined_count = _cursor_rowcount(res)
+    # Persist restore-quarantine marker and invalidate Zalo reboot/managed opt-ins even with zero tasks.
+    from app.connectors.ctdozlite_supervisor import (
+        POST_RESTORE_QUARANTINE_FLAG,
+        invalidate_zalo_recovery_on_restore,
+    )
+
+    q_flag = session.get(SystemFlag, POST_RESTORE_QUARANTINE_FLAG)
+    q_epoch_str = str(int(now.timestamp()))
+    if q_flag is None:
+        session.add(SystemFlag(key=POST_RESTORE_QUARANTINE_FLAG, value=q_epoch_str, updated_at=now))
+    else:
+        q_flag.value = q_epoch_str
+        q_flag.updated_at = now
+    invalidated_zalo = invalidate_zalo_recovery_on_restore(session, now_epoch=int(now.timestamp()))
     # Cover RPO gap on groups (07-operations-and-budget.md §4.1)
     session.execute(update(FacebookGroup).values(discovery_after=now))
     session.add(
         AuditLog(
             actor="cli",
             action="POST_RESTORE_QUARANTINE",
-            result=f"quarantined={quarantined_count}",
+            result=f"quarantined={quarantined_count};zalo_invalidated={invalidated_zalo}",
             created_at=now,
         )
     )
@@ -1500,6 +1514,82 @@ def authorize_dispatch(
         block = dispatch_block(session, task, conv if task.conversation_id else None)
         if block:
             return cancel_stale(block)
+
+    # 4b. Queued Desk HUMAN send re-authorization before dispatch/relay (Phase 11 B2)
+    if task.type == TaskType.MESSENGER_SEND.value and task.origin == TaskOrigin.HUMAN.value:
+        try:
+            _human_payload = json.loads(task.payload_json or "{}")
+        except (TypeError, ValueError):
+            _human_payload = {}
+        if isinstance(_human_payload, dict) and str(_human_payload.get("submitted_by_user_id") or "").strip():
+            from app.core.desk_collab import (
+                ConversationAssignment,
+                DeskSession,
+                DeskUser,
+                DeskUserPolicy,
+                build_principal_from_user,
+            )
+            from app.core.desk_sync import ensure_desk_sync_tables
+
+            ensure_desk_sync_tables(session)
+            sub_uid = str(_human_payload.get("submitted_by_user_id") or "").strip()
+            sub_sid = str(_human_payload.get("submitted_by_session_id") or "").strip()
+            user_row = session.get(DeskUser, sub_uid, populate_existing=True)
+            if user_row is None or not user_row.is_active:
+                return cancel_stale("DESK_SENDER_INACTIVE", "Người gửi đã bị khóa hoặc không còn tồn tại.")
+            if sub_sid:
+                sess_row = session.get(DeskSession, sub_sid, populate_existing=True)
+                if sess_row is None or sess_row.user_id != user_row.id or sess_row.revoked_at is not None:
+                    return cancel_stale("DESK_SESSION_REVOKED", "Phiên đăng nhập của người gửi đã bị thu hồi.")
+            policy_row = session.get(DeskUserPolicy, user_row.id, populate_existing=True)
+            live_principal = build_principal_from_user(
+                user_row,
+                policy_row,
+                auth_kind="desk_queued_recheck",
+                session_id=sub_sid or None,
+            )
+            if not live_principal.has_permission("send") or not live_principal.can_access_account(task.account_id):
+                return cancel_stale("DESK_SENDER_FORBIDDEN", "Người gửi không còn quyền gửi tin trên kênh này.")
+            raw_media = _human_payload.get("desk_media_ids")
+            if isinstance(raw_media, list) and any(str(x).strip() for x in raw_media):
+                if not live_principal.has_permission("read_attachments"):
+                    return cancel_stale("DESK_SENDER_MEDIA_FORBIDDEN", "Người gửi không còn quyền đính kèm tệp.")
+            if conv is not None:
+                raw_sub_hv = _human_payload.get("submitted_handoff_version")
+                if raw_sub_hv is not None:
+                    try:
+                        expected_sub_hv = int(raw_sub_hv)
+                    except (TypeError, ValueError):
+                        return cancel_stale(
+                            "DESK_HANDOFF_VERSION_MISMATCH",
+                            "Phiên bản quyền tiếp quản không hợp lệ.",
+                        )
+                    if int(conv.handoff_version or 0) != expected_sub_hv:
+                        return cancel_stale(
+                            "DESK_HANDOFF_VERSION_MISMATCH",
+                            "Trạng thái tiếp quản hội thoại đã thay đổi trước khi gửi.",
+                        )
+                raw_sub_state = str(_human_payload.get("submitted_handoff_state") or "").strip()
+                if raw_sub_state and conv.handoff_state != raw_sub_state:
+                    return cancel_stale(
+                        "DESK_HANDOFF_VERSION_MISMATCH",
+                        "Chế độ tiếp quản hội thoại đã thay đổi trước khi gửi.",
+                    )
+                if live_principal.role == "SALE":
+                    from app.autosale.inbox_pro import is_conversation_human_yielding
+
+                    asgn = session.get(ConversationAssignment, conv.id, populate_existing=True)
+                    in_timed_yield = (
+                        raw_sub_state in (HandoffState.AI_AUTO.value, HandoffState.AI_DRAFT.value)
+                        and conv.handoff_state == raw_sub_state
+                        and is_conversation_human_yielding(session, conv.id)
+                    )
+                    state_valid = conv.handoff_state == HandoffState.HUMAN_ACTIVE.value or in_timed_yield
+                    if not state_valid or asgn is None or asgn.assigned_user_id != user_row.id:
+                        return cancel_stale(
+                            "DESK_SENDER_NO_LONGER_OWNER",
+                            "Hội thoại không còn thuộc quyền tiếp quản của người gửi.",
+                        )
 
     # 5. Group AI gate (IMP-02 + IMP-03): allowlist AI_AUTO, fresh locked Group permissions,
     #    account assignment, and stable author ID requirement for GROUP_COMMENT

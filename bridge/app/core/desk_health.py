@@ -190,38 +190,68 @@ def _compute_dedup_rate(ingested: int | None, deduped: int | None) -> float | No
     return _compute_rate(deduped, ingested + deduped)
 
 
-def desk_health(db: Session, *, now: datetime | None = None) -> dict[str, Any]:
+def desk_health(
+    db: Session,
+    *,
+    now: datetime | None = None,
+    allowed_account_ids: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     """Assemble read-only P4 Desk health metrics across connections, providers, queue, and SSE."""
     now_utc = _to_utc(now) if now is not None else utcnow()
     assert now_utc is not None
     stop_all = is_stop_all_enabled(db)
+    allowed_set = set(allowed_account_ids) if allowed_account_ids is not None else None
 
-    conn_rows = [
-        _ConnRow(
-            id=c_row.id,
-            connector_type=c_row.connector_type,
-            label=c_row.label or c_row.id,
-            external_id=c_row.external_id,
-            account_id=c_row.account_id,
-            perm_level=c_row.perm_level or "readonly",
-            enabled=bool(c_row.enabled),
-            status=c_row.status or "UNKNOWN",
-            last_synced_at=_to_utc(c_row.last_synced_at),
-        )
-        for c_row in db.execute(
-            select(
-                ExternalConnection.id,
-                ExternalConnection.connector_type,
-                ExternalConnection.label,
-                ExternalConnection.external_id,
-                ExternalConnection.account_id,
-                ExternalConnection.perm_level,
-                ExternalConnection.enabled,
-                ExternalConnection.status,
-                ExternalConnection.last_synced_at,
-            ).order_by(ExternalConnection.connector_type.asc(), ExternalConnection.id.asc())
-        ).all()
-    ]
+    conn_query = select(
+        ExternalConnection.id,
+        ExternalConnection.connector_type,
+        ExternalConnection.label,
+        ExternalConnection.external_id,
+        ExternalConnection.account_id,
+        ExternalConnection.perm_level,
+        ExternalConnection.enabled,
+        ExternalConnection.status,
+        ExternalConnection.last_synced_at,
+    )
+    if allowed_set is not None:
+        if not allowed_set:
+            conn_rows = []
+        else:
+            conn_rows = [
+                _ConnRow(
+                    id=c_row.id,
+                    connector_type=c_row.connector_type,
+                    label=c_row.label or c_row.id,
+                    external_id=c_row.external_id,
+                    account_id=c_row.account_id,
+                    perm_level=c_row.perm_level or "readonly",
+                    enabled=bool(c_row.enabled),
+                    status=c_row.status or "UNKNOWN",
+                    last_synced_at=_to_utc(c_row.last_synced_at),
+                )
+                for c_row in db.execute(
+                    conn_query.where(ExternalConnection.account_id.in_(list(allowed_set))).order_by(
+                        ExternalConnection.connector_type.asc(), ExternalConnection.id.asc()
+                    )
+                ).all()
+            ]
+    else:
+        conn_rows = [
+            _ConnRow(
+                id=c_row.id,
+                connector_type=c_row.connector_type,
+                label=c_row.label or c_row.id,
+                external_id=c_row.external_id,
+                account_id=c_row.account_id,
+                perm_level=c_row.perm_level or "readonly",
+                enabled=bool(c_row.enabled),
+                status=c_row.status or "UNKNOWN",
+                last_synced_at=_to_utc(c_row.last_synced_at),
+            )
+            for c_row in db.execute(
+                conn_query.order_by(ExternalConnection.connector_type.asc(), ExternalConnection.id.asc())
+            ).all()
+        ]
 
     accounts_map: dict[str, _AccountRow] = {
         acc_row.id: _AccountRow(
@@ -282,12 +312,21 @@ def desk_health(db: Session, *, now: datetime | None = None) -> dict[str, Any]:
     task_group_cols: list[Any] = [Task.status, Conversation.account_id, Conversation.external_thread_id]
     if has_ctx:
         task_group_cols.append(ConversationContext.provider)
-    task_groups = db.execute(
-        task_stmt.where(
+    task_groups: list[Any]
+    if allowed_set is not None and not allowed_set:
+        task_groups = []
+    else:
+        task_where = [
             Task.type == TaskType.MESSENGER_SEND.value,
             Task.status.in_(_QUERY_TASK_STATUSES),
-        ).group_by(*task_group_cols)
-    ).all()
+        ]
+        if allowed_set is not None:
+            task_where.append(Task.account_id.in_(list(allowed_set)))
+        task_groups = list(
+            db.execute(
+                task_stmt.where(*task_where).group_by(*task_group_cols)
+            ).all()
+        )
 
     conn_queue_depth: dict[str, int] = {c.id: 0 for c in conn_rows}
     conn_oldest_dt: dict[str, datetime] = {}
@@ -383,12 +422,21 @@ def desk_health(db: Session, *, now: datetime | None = None) -> dict[str, Any]:
     disp_group_cols: list[Any] = [norm_status_expr, Conversation.account_id, Conversation.external_thread_id]
     if has_ctx:
         disp_group_cols.append(ConversationContext.provider)
-    dispatch_groups = db.execute(
-        disp_stmt.where(
+    dispatch_groups: list[Any]
+    if allowed_set is not None and not allowed_set:
+        dispatch_groups = []
+    else:
+        disp_where = [
             Task.type == TaskType.MESSENGER_SEND.value,
             OutboundDispatch.created_at >= window_cutoff,
-        ).group_by(*disp_group_cols)
-    ).all()
+        ]
+        if allowed_set is not None:
+            disp_where.append(Task.account_id.in_(list(allowed_set)))
+        dispatch_groups = list(
+            db.execute(
+                disp_stmt.where(*disp_where).group_by(*disp_group_cols)
+            ).all()
+        )
 
     conn_receipt_confirmed: dict[str, int] = {c.id: 0 for c in conn_rows}
     conn_receipt_terminal: dict[str, int] = {c.id: 0 for c in conn_rows}

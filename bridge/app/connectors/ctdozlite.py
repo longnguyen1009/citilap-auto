@@ -583,68 +583,98 @@ def _write_local_desk_config(home: Path, bridge_url: str) -> os.stat_result | No
 def start(port: int, *, bridge_url: str = _DEFAULT_BRIDGE_URL) -> bool:
     if settings.offline_test_mode or os.name != "nt":
         raise NativeError("Cần chạy trên máy Windows của CitiLap.")
+    from app.connectors import ctdozlite_supervisor as _sup
+
     home = _home(port)
     if _focus_existing_ctdozlite_window(port):
         return False
-    home.mkdir(parents=True, exist_ok=True)
-    binary, is_local_desk_fork = resolve_desk_binary(home)
-    if not is_local_desk_fork:
-        if not binary.exists():
-            response = httpx.get(URL, follow_redirects=True, timeout=60)
-            response.raise_for_status()
-            if hashlib.sha256(response.content).hexdigest() != SHA256:
-                raise NativeError("Bản tải về sai SHA-256.")
-            with binary.open("xb") as output:
-                output.write(response.content)
-        if hashlib.sha256(binary.read_bytes()).hexdigest() != SHA256:
-            raise NativeError("Sai SHA-256 ctdozlite v0.1.8.")
-    key = home / "api.key"
-    if not key.exists():
-        with key.open("x", encoding="ascii") as f:
-            f.write(encrypt_secret(secrets.token_urlsafe(32)))
-    # Keep Bridge keys and DB credentials out of the upstream desktop process;
-    # only pass CITILAP_BRIDGE_* and CTDOZLITE_MCP_FILE_ROOTS to our locally built CitiLap Desk fork binary.
-    allowed = {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "PATH", "USERPROFILE", "USERNAME",
-               "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "PROGRAMFILES", "COMSPEC", "HOMEDRIVE", "HOMEPATH"}
-    env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
-    child_env = dict(env, CTDOZLITE_API_TOKEN=_token(port))
-    created_cfg: os.stat_result | None = None
-    if is_local_desk_fork:
-        clean_bridge_url = _clean_bridge_url(bridge_url, child_env["CTDOZLITE_API_TOKEN"])
-        child_env["CITILAP_BRIDGE_URL"] = clean_bridge_url
-        admin_tok = settings.admin_api_token.strip()
-        if admin_tok:
-            child_env["CITILAP_BRIDGE_TOKEN"] = admin_tok
-        home_resolved = home.resolve(strict=False)
-        roots = [
-            p for p in allowed_file_roots()
-            if not home_resolved.is_relative_to(p) and not p.is_relative_to(home_resolved)
-        ]
-        if roots:
-            child_env["CTDOZLITE_MCP_FILE_ROOTS"] = os.pathsep.join(str(p) for p in roots)
-        created_cfg = _write_local_desk_config(home, clean_bridge_url)
-    _allow_set_foreground_window()
+    launch_mtx = _sup.get_shared_launch_mutex(home, port)
+    if not launch_mtx.acquire(blocking=False):
+        raise NativeError("Đang có tiến trình khác khởi chạy cùng cổng/thư mục ctdozlite. Vui lòng thử lại.")
+    file_lock = None
     try:
-        subprocess.Popen(
-            [str(binary), "--gui", "--api-port", str(port), "--data-dir", str(home)],
-            cwd=home, env=child_env,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-    except Exception:
-        if created_cfg is not None:
-            try:
-                cfg_path = home / "citilap_desk_config.json"
-                current = cfg_path.lstat()
-                if (
-                    stat.S_ISREG(current.st_mode) and os.path.samestat(current, created_cfg)
-                    and current.st_size == created_cfg.st_size
-                    and current.st_mtime_ns == created_cfg.st_mtime_ns
-                ):
-                    cfg_path.unlink()
-            except OSError:
-                pass
-        raise
-    return True
+        home = _sup.validate_safe_home(port)
+        file_lock = _sup._acquire_launch_file_lock(home)
+        if file_lock is None:
+            raise NativeError("Đang có tiến trình khác khởi chạy cùng cổng/thư mục ctdozlite. Vui lòng thử lại.")
+        try:
+            lock_held = _sup._is_desk_instance_lock_held(home)
+            port_busy = _sup._is_loopback_port_listening(port)
+        except NativeError:
+            raise
+        except Exception as exc:
+            raise NativeError("Không thể xác minh trạng thái cổng hoặc thư mục ctdozlite.") from exc
+        if not isinstance(lock_held, bool) or not isinstance(port_busy, bool):
+            raise NativeError("Không thể xác minh trạng thái cổng hoặc thư mục ctdozlite.")
+        if lock_held or port_busy:
+            if _focus_existing_ctdozlite_window(port):
+                return False
+            raise NativeError(
+                "Cổng hoặc thư mục dữ liệu đang được tiến trình nền quản lý hoặc ứng dụng khác sử dụng. "
+                "Hãy tắt giám sát nền trước khi mở cửa sổ GUI."
+            )
+        home.mkdir(parents=True, exist_ok=True)
+        binary, is_local_desk_fork = resolve_desk_binary(home)
+        if not is_local_desk_fork:
+            if not binary.exists():
+                response = httpx.get(URL, follow_redirects=True, timeout=60)
+                response.raise_for_status()
+                if hashlib.sha256(response.content).hexdigest() != SHA256:
+                    raise NativeError("Bản tải về sai SHA-256.")
+                with binary.open("xb") as output:
+                    output.write(response.content)
+            if hashlib.sha256(binary.read_bytes()).hexdigest() != SHA256:
+                raise NativeError("Sai SHA-256 ctdozlite v0.1.8.")
+        key = home / "api.key"
+        if not key.exists():
+            with key.open("x", encoding="ascii") as f:
+                f.write(encrypt_secret(secrets.token_urlsafe(32)))
+        # Keep Bridge keys and DB credentials out of the upstream desktop process;
+        # only pass CITILAP_BRIDGE_* and CTDOZLITE_MCP_FILE_ROOTS to our locally built CitiLap Desk fork binary.
+        allowed = {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "PATH", "USERPROFILE", "USERNAME",
+                   "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "PROGRAMFILES", "COMSPEC", "HOMEDRIVE", "HOMEPATH"}
+        env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
+        child_env = dict(env, CTDOZLITE_API_TOKEN=_token(port))
+        created_cfg: os.stat_result | None = None
+        if is_local_desk_fork:
+            clean_bridge_url = _clean_bridge_url(bridge_url, child_env["CTDOZLITE_API_TOKEN"])
+            child_env["CITILAP_BRIDGE_URL"] = clean_bridge_url
+            admin_tok = settings.admin_api_token.strip()
+            if admin_tok:
+                child_env["CITILAP_BRIDGE_TOKEN"] = admin_tok
+            home_resolved = home.resolve(strict=False)
+            roots = [
+                p for p in allowed_file_roots()
+                if not home_resolved.is_relative_to(p) and not p.is_relative_to(home_resolved)
+            ]
+            if roots:
+                child_env["CTDOZLITE_MCP_FILE_ROOTS"] = os.pathsep.join(str(p) for p in roots)
+            created_cfg = _write_local_desk_config(home, clean_bridge_url)
+        _allow_set_foreground_window()
+        try:
+            subprocess.Popen(
+                [str(binary), "--gui", "--api-port", str(port), "--data-dir", str(home)],
+                cwd=home, env=child_env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            if created_cfg is not None:
+                try:
+                    cfg_path = home / "citilap_desk_config.json"
+                    current = cfg_path.lstat()
+                    if (
+                        stat.S_ISREG(current.st_mode) and os.path.samestat(current, created_cfg)
+                        and current.st_size == created_cfg.st_size
+                        and current.st_mtime_ns == created_cfg.st_mtime_ns
+                    ):
+                        cfg_path.unlink()
+                except OSError:
+                    pass
+            raise
+        return True
+    finally:
+        _sup._release_launch_file_lock(file_lock)
+        launch_mtx.release()
 
 
 def _token(port: int) -> str:
@@ -676,11 +706,31 @@ def _is_valid_uin(raw: Any) -> bool:
     return isinstance(raw, str) and bool(_UIN_RE.fullmatch(raw))
 
 
+class SessionProblem(NativeError):
+    pass
+
+
 def _identity(client: httpx.Client, expected: str = "") -> dict[str, Any]:
     if expected and not _is_valid_uin(expected):
         raise NativeError("Chưa đăng nhập hoặc sai tài khoản ctdozlite.")
     data = _json(client.get("status"))
     uin = data.get("uin")
+    managed_state = data.get("managed_state")
+    if data.get("app") == "ctdozlite":
+        if data.get("managed_mode") is True and (
+            not isinstance(managed_state, str)
+            or managed_state not in ("STARTING", "CONNECTED", "NEEDS_QR", "WRONG_UIN", "ERROR")
+        ):
+            raise NativeError("Phản hồi trạng thái quản lý ctdozlite không hợp lệ.")
+        if expected:
+            if managed_state == "NEEDS_QR" or data.get("logged_in") is False:
+                raise SessionProblem("NEEDS_QR")
+            if managed_state == "WRONG_UIN" or (
+                data.get("logged_in") is True and _is_valid_uin(uin) and uin != expected
+            ):
+                raise SessionProblem("WRONG_UIN")
+            if data.get("managed_mode") is True and managed_state == "ERROR":
+                raise NativeError("Tiến trình quản lý ctdozlite đang ở trạng thái lỗi.")
     if (data.get("app") != "ctdozlite" or data.get("logged_in") is not True
             or not _is_valid_uin(uin)
             or (expected and uin != expected)):
@@ -862,6 +912,7 @@ def bind(db: Session, port: int, readonly: bool = False) -> str:
     with _client(port) as client:
         status = _identity(client)
     uid = status["uin"]
+    lock_zalo_registry(db)
     ver_meta = _status_version_meta(status)
     label = str(status.get("display_name") or uid)[:100]
     row = db.query(ExternalConnection).filter(
@@ -870,6 +921,10 @@ def bind(db: Session, port: int, readonly: bool = False) -> str:
     ).with_for_update().one_or_none()
     if row and row.connector_type == "zalo_personal" and row.enabled:
         raise NativeError("Tắt kết nối Zalo cũ trước khi chuyển.")
+    if row and _safe_meta_dict(row.meta_json).get("relay_mode") is True:
+        raise PortConflict("UIN đang dùng Relay. Kiểm tra kết nối trước khi liên kết cục bộ.")
+    if row is None or row.enabled:
+        ensure_local_port_available(db, port, row)
     if row is None:
         acc = _ensure_zalo_sale_account(db, own_id=uid, label=label)
         row = ExternalConnection(
@@ -884,6 +939,14 @@ def bind(db: Session, port: int, readonly: bool = False) -> str:
     if row.connector_type == "zalo_personal":
         meta["legacy_home"] = row.home_dir
         meta["legacy_perm"] = row.perm_level
+    managed = meta.get("managed_supervisor")
+    if isinstance(managed, dict) and (
+        managed.get("connection_id") != row.id
+        or managed.get("account_id") != row.account_id
+        or managed.get("uin") != uid
+        or managed.get("port") != port
+    ):
+        meta.pop("managed_supervisor", None)
     row.home_dir = None
     row.meta_json = json.dumps({**meta, "api_port": port, **ver_meta})
     row.connector_type = "zalo_ctdozlite"
@@ -897,6 +960,42 @@ def bind(db: Session, port: int, readonly: bool = False) -> str:
         consolidate_orphan_zalo_threads(db, row)
     db.commit()
     return row.id
+
+
+class PortConflict(NativeError):
+    pass
+
+
+def lock_zalo_registry(db: Session) -> None:
+    # Empty slots have no row to lock. Serialize these rare writes until commit.
+    from sqlalchemy import text
+
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(17890, 17909)"))
+    elif dialect == "sqlite":
+        db.execute(text("UPDATE external_connections SET enabled = enabled WHERE 0"))
+
+
+def local_ports(db: Session, exclude: ExternalConnection | None = None) -> list[int]:
+    ports = []
+    for cid, raw in db.query(ExternalConnection.id, ExternalConnection.meta_json).filter(
+        ExternalConnection.connector_type == "zalo_ctdozlite", ExternalConnection.enabled.is_(True)
+    ).order_by(ExternalConnection.updated_at.desc(), ExternalConnection.id):
+        meta = _safe_meta_dict(raw)
+        if (exclude and cid == exclude.id) or meta.get("relay_mode") is True:
+            continue
+        port = meta.get("api_port")
+        if isinstance(port, int) and 17890 <= port <= 17909:
+            ports.append(port)
+    return ports
+
+
+def ensure_local_port_available(db: Session, port: Any, row: ExternalConnection | None) -> None:
+    if not isinstance(port, int) or not 17890 <= port <= 17909:
+        raise PortConflict("Cổng ctdozlite không hợp lệ.")
+    if port in local_ports(db, row):
+        raise PortConflict(f"Cổng {port} đã có Zalo khác sử dụng. Chọn cổng khác trên Mini PC.")
 
 
 def _extract_native_message_fields(msg: dict[str, Any]) -> dict[str, Any]:
@@ -1363,7 +1462,10 @@ def _port(conn: ExternalConnection) -> int:
         or not conn.enabled
     ):
         raise NativeError("Kết nối đã tắt hoặc sai tài khoản.")
-    raw_port = _safe_meta_dict(conn.meta_json).get("api_port")
+    meta = _safe_meta_dict(conn.meta_json)
+    if meta.get("relay_mode"):
+        raise NativeError("Relay không sử dụng cổng Mini PC.")
+    raw_port = meta.get("api_port")
     if isinstance(raw_port, bool) or not isinstance(raw_port, int) or not (17890 <= raw_port <= 17909):
         raise NativeError("Cổng ctdozlite không hợp lệ.")
     return raw_port
@@ -1518,7 +1620,7 @@ def _ensure_live_ctdozlite_context(
     is_grp = (
         (ctx.peer_kind == "GROUP")
         if (ctx is not None and ctx.peer_kind in ("PERSON", "GROUP"))
-        else (not raw_tid.isdigit())
+        else False
     )
     if not _is_valid_native_thread_id(raw_tid, is_group=is_grp):
         return None
@@ -1565,6 +1667,17 @@ def dispatch_text(db: Session, conn: ExternalConnection, conv: Conversation, tex
             or conv.account_id != conn.account_id or conv.external_thread_id != f"zalo:{conn.id}:{ctx.native_thread_id}"
             or not text.strip() or len(text.encode()) > 16000):
         return {"ok": False, "error": "CTDOZLITE_INVALID_TARGET_OR_TEXT"}
+    acc_pre = db.get(Account, conv.account_id, populate_existing=True)
+    if (
+        not acc_pre
+        or acc_pre.stop_flag
+        or acc_pre.status != AccountStatus.ACTIVE.value
+        or is_stop_all_enabled(db)
+        or not conn.enabled
+        or conn.status != "CONNECTED"
+        or conn.connector_type != "zalo_ctdozlite"
+    ):
+        return {"ok": False, "error": "CTDOZLITE_SEND_BLOCKED"}
     try:
         port = _port(conn)
         uid = str(conn.external_id)
@@ -1634,6 +1747,7 @@ def dispatch_file(
         or acc_pre.status != AccountStatus.ACTIVE.value
         or is_stop_all_enabled(db)
         or not conn.enabled
+        or conn.status != "CONNECTED"
         or conn.connector_type != "zalo_ctdozlite"
     ):
         return {"ok": False, "error": "CTDOZLITE_SEND_BLOCKED"}

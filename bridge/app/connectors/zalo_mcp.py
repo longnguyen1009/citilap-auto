@@ -1380,6 +1380,7 @@ def zalo_send_message(
     thread_type: int = 0,
     connection_id: str | None = None,
     sender_origin: str = "AI",
+    expected_account_id: str | None = None,
 ) -> dict[str, Any]:
     """Send a Zalo message via `javis-zalo` (strictly enforces STOP_ALL & Account.stop_flag).
 
@@ -1391,9 +1392,15 @@ def zalo_send_message(
     from app.connectors import zalo_sent_ledger
     if is_stop_all_enabled(db):
         return {"ok": False, "error": "STOP_ALL_ACTIVE", "blocked_by_stop_all": True}
+    if expected_account_id is not None and not (connection_id or "").strip():
+        return {"ok": False, "error": "ZALO_MISSING_CONNECTION_ID"}
     conn, err = _resolve_zalo_conn(db, connection_id)
     if err or conn is None or not conn.home_dir:
         return {"ok": False, "error": err or "Thiếu thư mục phiên Zalo."}
+    if expected_account_id is not None and conn.account_id != expected_account_id:
+        return {"ok": False, "error": f"ZALO_SOURCE_BINDING_MISMATCH:{conn.id}"}
+    if getattr(conn, "status", None) != "CONNECTED":
+        return {"ok": False, "error": f"ZALO_CONNECTION_NOT_CONNECTED:{conn.id}"}
     if conn.account_id:
         acc = db.get(Account, conn.account_id)
         if acc is not None and (acc.stop_flag or acc.status != AccountStatus.ACTIVE.value):
@@ -1535,6 +1542,7 @@ def zalo_send_image(
     thread_type: int = 0,
     connection_id: str | None = None,
     sender_origin: str = "AI",
+    expected_account_id: str | None = None,
 ) -> dict[str, Any]:
     """
     Ported from Javis OS `zalo_personal_channel.py`:
@@ -1543,9 +1551,15 @@ def zalo_send_image(
     """
     if is_stop_all_enabled(db):
         return {"ok": False, "error": "STOP_ALL_ACTIVE", "blocked_by_stop_all": True}
+    if expected_account_id is not None and not (connection_id or "").strip():
+        return {"ok": False, "error": "ZALO_MISSING_CONNECTION_ID"}
     conn, err = _resolve_zalo_conn(db, connection_id)
     if err or conn is None or not conn.home_dir:
         return {"ok": False, "error": err or "Thiếu thư mục phiên Zalo."}
+    if expected_account_id is not None and conn.account_id != expected_account_id:
+        return {"ok": False, "error": f"ZALO_SOURCE_BINDING_MISMATCH:{conn.id}"}
+    if getattr(conn, "status", None) != "CONNECTED":
+        return {"ok": False, "error": f"ZALO_CONNECTION_NOT_CONNECTED:{conn.id}"}
     if conn.account_id:
         acc = db.get(Account, conn.account_id)
         if acc is not None and (acc.stop_flag or acc.status != AccountStatus.ACTIVE.value):
@@ -2209,10 +2223,16 @@ def sync_zalo_messages_to_inbox(
     else:
         try:
             if native:
-                from app.connectors.ctdozlite import poll_messages
+                from app.connectors.ctdozlite import SessionProblem, poll_messages
 
                 before_poll = json.loads(conn.meta_json or "{}")
-                poll_res = poll_messages(conn, history=history)
+                if before_poll.get("relay_mode"):
+                    return {"ok": False, "error": "ZALO_RELAY_PUSH_ONLY"}
+                try:
+                    poll_res = poll_messages(conn, history=history)
+                except SessionProblem as problem:
+                    db.rollback()
+                    return {"ok": False, "error": str(problem)}
                 after_poll = json.loads(conn.meta_json or "{}")
                 poll_offset = after_poll.get("offset")
                 if "api_version" in after_poll or "supports_v2_api" in after_poll:
@@ -2267,7 +2287,7 @@ def sync_zalo_messages_to_inbox(
             return {"ok": False, "error": "CTDOZLITE_ACCOUNT_CHANGED"}
         if raw_messages is None:
             current = json.loads(conn.meta_json or "{}")
-            if current.get("api_port") != before_poll.get("api_port"):
+            if current.get("relay_mode") or current.get("api_port") != before_poll.get("api_port"):
                 return {"ok": False, "error": "CTDOZLITE_ACCOUNT_CHANGED"}
             updated_meta = dict(current)
             meta_changed = False
@@ -2425,7 +2445,7 @@ def sync_zalo_messages_to_inbox(
     touched_convs: set[str] = set()
     from datetime import datetime
 
-    latest_customer_text_by_conv: dict[str, tuple[str, datetime | None]] = {}
+    latest_customer_text_by_conv: dict[str, tuple[str, datetime | None, str | None]] = {}
     placeholder_prefixes = ("Khach Zalo ", "Khách Zalo ", "Nhom Zalo ")
     upgrade_prefixes = ("Khach Zalo ", "Khách Zalo ", "Kh?ch Zalo ", "Nhom Zalo ")
     expected_provider = "ctdozlite" if native else "zalo"
@@ -2729,7 +2749,7 @@ def sync_zalo_messages_to_inbox(
             if has_attachments:
                 latest_customer_text_by_conv.pop(conv.id, None)
             elif raw_caption:
-                latest_customer_text_by_conv[conv.id] = (raw_caption, sent_at)
+                latest_customer_text_by_conv[conv.id] = (raw_caption, sent_at, mid)
             if raw_caption:
                 capture_customer_phones_from_text(
                     db,
@@ -2802,11 +2822,13 @@ def sync_zalo_messages_to_inbox(
     # Desktop REST exposes a history window, not a live inbound event.
     if native or history:
         latest_customer_text_by_conv.clear()
-    for cid, (cust_txt, sent_at) in latest_customer_text_by_conv.items():
+    for cid, (cust_txt, sent_at, ext_mid) in latest_customer_text_by_conv.items():
         if poll_res.get("partial_read") or not can_reply_to_import(db, cid, sent_at):
             continue
         try:
-            trigger_ai_for_inbound_conversation(db, conversation_id=cid, customer_text=cust_txt, commit=True)
+            trigger_ai_for_inbound_conversation(
+                db, conversation_id=cid, customer_text=cust_txt, event_id=ext_mid, commit=True
+            )
         except Exception:
             pass
 

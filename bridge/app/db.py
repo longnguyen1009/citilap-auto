@@ -129,7 +129,9 @@ def init_db(target_engine: Engine | None = None) -> None:
             conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {quoted_schema}"))
     Base.metadata.create_all(bind=eng)
     from app.core.desk_sync import DeskSyncBase
+    import app.autosale.sales_tools  # noqa: F401
     import app.core.desk_collab  # noqa: F401
+    import app.core.observability_rollout  # noqa: F401
 
     DeskSyncBase.metadata.create_all(bind=eng)
     with eng.begin() as conn:

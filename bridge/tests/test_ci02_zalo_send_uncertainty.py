@@ -16,7 +16,13 @@ from app.connectors import zalo_mcp
 ])
 def test_ambiguous_live_text_send_never_falls_back_to_cli(db_session, monkeypatch, live_result):
     calls = []
-    connection = SimpleNamespace(id="ci02-zalo", home_dir="unused-mocked-home", perm_level="full", account_id="acc_sale_1")
+    connection = SimpleNamespace(
+        id="ci02-zalo",
+        home_dir="unused-mocked-home",
+        perm_level="full",
+        account_id="acc_sale_1",
+        status="CONNECTED",
+    )
     monkeypatch.setattr(zalo_mcp, "_resolve_zalo_conn", lambda *args: (connection, None))
     monkeypatch.setattr(settings, "ai_provider_mode", "direct_9router")
 
@@ -42,7 +48,13 @@ def test_live_text_send_succeeds_exactly_once_and_confirms_ledger(db_session, mo
 
     zalo_sent_ledger.clear()
     calls = []
-    connection = SimpleNamespace(id="ci02-zalo-ok", home_dir="unused-mocked-home", perm_level="full", account_id="acc_sale_1")
+    connection = SimpleNamespace(
+        id="ci02-zalo-ok",
+        home_dir="unused-mocked-home",
+        perm_level="full",
+        account_id="acc_sale_1",
+        status="CONNECTED",
+    )
     monkeypatch.setattr(zalo_mcp, "_resolve_zalo_conn", lambda *args: (connection, None))
     monkeypatch.setattr(settings, "ai_provider_mode", "direct_9router")
 
@@ -69,7 +81,13 @@ def test_live_text_ambiguous_keeps_ledger_and_hides_message_and_secret(db_sessio
     from app.connectors import zalo_sent_ledger
 
     zalo_sent_ledger.clear()
-    connection = SimpleNamespace(id="ci02-zalo-sec", home_dir="unused-mocked-home", perm_level="full", account_id="acc_sale_1")
+    connection = SimpleNamespace(
+        id="ci02-zalo-sec",
+        home_dir="unused-mocked-home",
+        perm_level="full",
+        account_id="acc_sale_1",
+        status="CONNECTED",
+    )
     monkeypatch.setattr(zalo_mcp, "_resolve_zalo_conn", lambda *args: (connection, None))
     monkeypatch.setattr(settings, "ai_provider_mode", "direct_9router")
 
@@ -98,7 +116,13 @@ def test_cli_text_timeout_unconfirmed_vs_definite_failure_ledger(db_session, mon
 
     from app.connectors import zalo_sent_ledger
 
-    connection = SimpleNamespace(id="ci02-zalo-cli", home_dir="unused-mocked-home", perm_level="full", account_id="acc_sale_1")
+    connection = SimpleNamespace(
+        id="ci02-zalo-cli",
+        home_dir="unused-mocked-home",
+        perm_level="full",
+        account_id="acc_sale_1",
+        status="CONNECTED",
+    )
     monkeypatch.setattr(zalo_mcp, "_resolve_zalo_conn", lambda *args: (connection, None))
     monkeypatch.setattr(settings, "ai_provider_mode", "heuristic_fallback")
 
@@ -163,7 +187,13 @@ def test_image_send_never_falls_back_to_msg_send(
     zalo_sent_ledger.clear()
     img = tmp_path / "laptop.png"
     img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
-    connection = SimpleNamespace(id="ci02-zalo-img", home_dir="unused-mocked-home", perm_level="full", account_id="acc_sale_1")
+    connection = SimpleNamespace(
+        id="ci02-zalo-img",
+        home_dir="unused-mocked-home",
+        perm_level="full",
+        account_id="acc_sale_1",
+        status="CONNECTED",
+    )
     monkeypatch.setattr(zalo_mcp, "_resolve_zalo_conn", lambda *args: (connection, None))
 
     subcommands_called = []
@@ -198,6 +228,7 @@ def _seed_zalo_worker_task(db_session, *, suffix: str, text: str, media_files: l
         AccountStatus,
         ChannelType,
         Conversation,
+        ExternalConnection,
         GroupMode,
         HandoffState,
         MediaAsset,
@@ -223,6 +254,19 @@ def _seed_zalo_worker_task(db_session, *, suffix: str, text: str, media_files: l
         status=AccountStatus.ACTIVE.value,
         created_at=utcnow(),
     )
+    conn = ExternalConnection(
+        id=f"conn_ci02_{suffix}",
+        connector_type="zalo_personal",
+        label=f"Zalo CI02 {suffix}",
+        account_id=acc.id,
+        external_id=f"uin_ci02_{suffix}",
+        perm_level="full",
+        enabled=True,
+        status="CONNECTED",
+        home_dir="unused-mocked-home",
+        created_at=utcnow(),
+        updated_at=utcnow(),
+    )
     conv = Conversation(
         id=f"conv_zalo_ci02_{suffix}",
         channel_type=ChannelType.ZALO.value,
@@ -234,7 +278,7 @@ def _seed_zalo_worker_task(db_session, *, suffix: str, text: str, media_files: l
         context_version=1,
         created_at=utcnow(),
     )
-    db_session.add_all([acc, conv])
+    db_session.add_all([acc, conn, conv])
     db_session.flush()
 
     asset_ids = []

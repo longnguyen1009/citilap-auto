@@ -93,6 +93,12 @@ def build_thread_contract(
         ]
         conn = matches[0] if len(matches) == 1 and matches[0].account_id == conv.account_id else None
         same_account_meta_fallback = False
+    peer_kind = (
+        ctx.peer_kind
+        if ctx is not None and ctx.peer_kind in ("PERSON", "GROUP", "COMMENT")
+        else ("COMMENT" if prefix == "meta_cmt" else "PERSON")
+    )
+    is_group_effective = peer_kind == "GROUP"
     native = bool(conn and conn.connector_type == "zalo_ctdozlite")
     native_v2 = bool(native and conn and ctdozlite.supports_v2_api(conn))
     active = bool(
@@ -107,12 +113,21 @@ def build_thread_contract(
         or (route == InboxType.PANCAKE_API_CHANNEL and prefix == "pancake")
         or (route == InboxType.ZALO_API_CHANNEL and prefix in {"zalo", "zalo_oa"})
     )
+    ctx_tid_mismatch = bool(
+        ctx is not None
+        and (ctx.native_thread_id or "").strip()
+        and peer.strip()
+        and (ctx.native_thread_id or "").strip() != peer.strip()
+    )
     native_ctx_ok = bool(
-        not native
-        or (ctx and ctx.provider == "ctdozlite")
-        or ctdozlite._is_valid_native_thread_id(
-            peer.strip(),
-            is_group=(ctx.peer_kind == "GROUP" if ctx else not peer.strip().isdigit()),
+        not ctx_tid_mismatch
+        and (
+            not native
+            or (ctx and ctx.provider == "ctdozlite")
+            or ctdozlite._is_valid_native_thread_id(
+                peer.strip(),
+                is_group=is_group_effective,
+            )
         )
     )
     connected = bool(
@@ -161,6 +176,39 @@ def build_thread_contract(
     )
     read_receipt = bool(connected and active and native_v2)
     provider = conn.connector_type if conn else (ctx.provider if ctx and ctx.provider else route)
+    ch_short, _is_pk = channel_short_label(conv)
+    raw_ext_id = str(conn.external_id or "").strip() if conn is not None else ""
+    verified_uin = (
+        raw_ext_id
+        if (
+            conn is not None
+            and conn.enabled
+            and conn.account_id == conv.account_id
+            and conn.connector_type in ("zalo_ctdozlite", "zalo_personal")
+            and bool(re.fullmatch(r"[1-9][0-9]{0,23}", raw_ext_id))
+        )
+        else None
+    )
+    verified_source = bool(
+        (conn is not None and connected and valid_route and active)
+        or (personal and active and not reason)
+    )
+    source_nick = (
+        (conn.label or "").strip()
+        if conn is not None and (conn.label or "").strip()
+        else ((acc.name or "").strip() if acc is not None and (acc.name or "").strip() else conv.account_id)
+    )
+    native_tid = (
+        (ctx.native_thread_id or "").strip()
+        if ctx is not None and (ctx.native_thread_id or "").strip()
+        else (peer.strip() if kinds and peer.strip() else conv.external_thread_id)
+    )
+    if verified_source and verified_uin:
+        badge_text = f"{ch_short} · {source_nick} · UIN {verified_uin}"
+    elif verified_source:
+        badge_text = f"{ch_short} · {source_nick}"
+    else:
+        badge_text = f"{ch_short} · {source_nick} (chưa xác minh nguồn)"
     return {
         "account": {
             "id": conv.account_id,
@@ -168,13 +216,21 @@ def build_thread_contract(
             "status": acc.status if acc else "MISSING",
             "stop_flag": bool(not acc or acc.stop_flag),
         },
-        "peer_kind": ctx.peer_kind if ctx else ("COMMENT" if prefix == "meta_cmt" else "PERSON"),
-        "thread_type": ctx.thread_type if ctx else None,
+        "peer_kind": peer_kind,
+        "thread_type": ctx.thread_type if ctx else ("comment" if prefix == "meta_cmt" else "user"),
         "source_refs": {
             "provider": provider,
             "connection_id": conn.id if conn else None,
+            "connection_label": conn.label if conn else None,
             "external_thread_id": conv.external_thread_id,
+            "native_thread_id": native_tid,
+            "thread_type": peer_kind,
             "account_id": conv.account_id,
+            "account_name": acc.name if acc else conv.account_id,
+            "channel_label": ch_short,
+            "verified_uin": verified_uin,
+            "verified": verified_source,
+            "badge_text": badge_text,
         },
         "handoff_version": conv.handoff_version,
         "context_version": conv.context_version,
