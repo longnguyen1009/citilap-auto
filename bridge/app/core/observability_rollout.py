@@ -18,6 +18,7 @@ import os
 import sys
 import uuid
 from collections.abc import Callable
+from ctypes import wintypes
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -234,8 +235,8 @@ def _default_system_probe() -> dict[str, Any]:
         try:
             class _MEMORYSTATUSEX(ctypes.Structure):
                 _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("dwLength", wintypes.DWORD),
+                    ("dwMemoryLoad", wintypes.DWORD),
                     ("ullTotalPhys", ctypes.c_ulonglong),
                     ("ullAvailPhys", ctypes.c_ulonglong),
                     ("ullTotalPageFile", ctypes.c_ulonglong),
@@ -247,7 +248,11 @@ def _default_system_probe() -> dict[str, Any]:
 
             mem = _MEMORYSTATUSEX()
             mem.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+            kernel32 = ctypes.WinDLL("kernel32")
+            global_memory_status = kernel32.GlobalMemoryStatusEx
+            global_memory_status.argtypes = [ctypes.POINTER(_MEMORYSTATUSEX)]
+            global_memory_status.restype = wintypes.BOOL
+            if global_memory_status(ctypes.byref(mem)):
                 host_ram_total_mb = round(mem.ullTotalPhys / (1024 * 1024), 1)
                 host_ram_used_mb = round((mem.ullTotalPhys - mem.ullAvailPhys) / (1024 * 1024), 1)
                 host_ram_pct = round(float(mem.dwMemoryLoad), 1)
@@ -255,8 +260,8 @@ def _default_system_probe() -> dict[str, Any]:
 
             class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
                 _fields_ = [
-                    ("cb", ctypes.c_ulong),
-                    ("PageFaultCount", ctypes.c_ulong),
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
                     ("PeakWorkingSetSize", ctypes.c_size_t),
                     ("WorkingSetSize", ctypes.c_size_t),
                     ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
@@ -269,8 +274,16 @@ def _default_system_probe() -> dict[str, Any]:
 
             pmc = _PROCESS_MEMORY_COUNTERS()
             pmc.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
-            handle = ctypes.windll.kernel32.GetCurrentProcess()
-            if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+            get_current_process = kernel32.GetCurrentProcess
+            get_current_process.argtypes = []
+            # The borrowed pseudo-handle is pointer-sized, not ctypes' default int.
+            get_current_process.restype = wintypes.HANDLE
+            get_process_memory_info = kernel32.K32GetProcessMemoryInfo
+            get_process_memory_info.argtypes = [
+                wintypes.HANDLE, ctypes.POINTER(_PROCESS_MEMORY_COUNTERS), wintypes.DWORD,
+            ]
+            get_process_memory_info.restype = wintypes.BOOL
+            if get_process_memory_info(get_current_process(), ctypes.byref(pmc), pmc.cb):
                 process_rss_mb = round(pmc.WorkingSetSize / (1024 * 1024), 1)
                 probe_source = "win32_ctypes"
         except Exception:
@@ -426,6 +439,7 @@ def _compute_commit_to_display_latency(
 ) -> dict[str, Any]:
     cutoff = now_utc - timedelta(hours=_COMMIT_TO_DISPLAY_WINDOW_HOURS)
     c2d_samples: list[int] = []
+    message_to_event_samples: list[int] = []
 
     if _has_table(db, DeskSyncEvent.__tablename__) and (allowed_set is None or len(allowed_set) > 0):
         stmt = (
@@ -444,17 +458,20 @@ def _compute_commit_to_display_latency(
         for ev_created, payload_raw, msg_created in db.execute(stmt).all():
             payload = _safe_json_dict(payload_raw)
             explicit_ms = payload.get("commit_to_display_ms")
-            if isinstance(explicit_ms, (int, float)) and not isinstance(explicit_ms, bool):
-                val = int(explicit_ms)
-                if 0 <= val <= 3_600_000:
-                    c2d_samples.append(val)
-                    continue
+            if (
+                isinstance(explicit_ms, (int, float))
+                and not isinstance(explicit_ms, bool)
+                and 0 <= explicit_ms <= 3_600_000
+            ):
+                c2d_samples.append(int(explicit_ms))
+            # These timestamps say when the provider message and server event
+            # were recorded, not when a Desk or Web client rendered the message.
             ev_dt = _to_utc(ev_created)
             msg_dt = _to_utc(msg_created)
             if ev_dt is not None and msg_dt is not None:
                 delta_ms = int((ev_dt - msg_dt).total_seconds() * 1000)
                 if 0 <= delta_ms <= 3_600_000:
-                    c2d_samples.append(delta_ms)
+                    message_to_event_samples.append(delta_ms)
 
     poll_p50_vals = [int(c["p50_ms"]) for c in base_connections if c.get("p50_ms") is not None]
     poll_p95_vals = [int(c["p95_ms"]) for c in base_connections if c.get("p95_ms") is not None]
@@ -464,6 +481,9 @@ def _compute_commit_to_display_latency(
         "commit_to_display_p50_ms": _percentile_ms(c2d_samples, 50.0),
         "commit_to_display_p95_ms": _percentile_ms(c2d_samples, 95.0),
         "sample_count": len(c2d_samples),
+        "message_to_event_p50_ms": _percentile_ms(message_to_event_samples, 50.0),
+        "message_to_event_p95_ms": _percentile_ms(message_to_event_samples, 95.0),
+        "message_to_event_sample_count": len(message_to_event_samples),
         "poll_p50_ms": _percentile_ms(poll_p50_vals, 50.0),
         "poll_p95_ms": _percentile_ms(poll_p95_vals, 95.0),
     }

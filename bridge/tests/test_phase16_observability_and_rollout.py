@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,7 @@ from app.core.models import (
 )
 from app.core.observability_rollout import (
     RolloutGateError,
+    _default_system_probe,
     build_observability_snapshot,
     change_rollout_stage,
     record_soak_log,
@@ -238,7 +240,7 @@ def test_observability_snapshot_metrics_qr_sales_and_no_secret_leak(db_session: 
     db_session.add_all([conv_a1, conv_a2, conv_b1])
     db_session.flush()
 
-    # Commit-to-display latency samples: 150ms, 350ms, 900ms
+    # Provider message-to-event timestamp deltas: 150ms, 350ms, 900ms.
     for idx, delta_ms in enumerate((150, 350, 900), start=1):
         msg_ts = now - timedelta(minutes=10 - idx)
         ev_ts = msg_ts + timedelta(milliseconds=delta_ms)
@@ -347,9 +349,24 @@ def test_observability_snapshot_metrics_qr_sales_and_no_secret_leak(db_session: 
     assert snap["ok"] is True
     assert snap["host_resources"]["process_rss_mb"] == 256.5
     assert snap["host_resources"]["cpu_pct"] == 14.2
-    assert snap["latency"]["sample_count"] == 3
-    assert snap["latency"]["commit_to_display_p50_ms"] == 350
-    assert snap["latency"]["commit_to_display_p95_ms"] == 900
+    assert snap["latency"]["sample_count"] == 0
+    assert snap["latency"]["commit_to_display_p50_ms"] is None
+    assert snap["latency"]["commit_to_display_p95_ms"] is None
+    assert snap["latency"]["message_to_event_sample_count"] == 3
+    assert snap["latency"]["message_to_event_p50_ms"] == 350
+    assert snap["latency"]["message_to_event_p95_ms"] == 900
+
+    explicit_event = db_session.query(DeskSyncEvent).filter_by(entity_id="msg_lat_1").one()
+    explicit_event.payload_json = '{"commit_to_display_ms": 725}'
+    invalid_event = db_session.query(DeskSyncEvent).filter_by(entity_id="msg_lat_2").one()
+    invalid_event.payload_json = '{"commit_to_display_ms": 1e309}'
+    db_session.commit()
+    mixed = build_observability_snapshot(db_session, now=now, system_probe=fake_probe)["latency"]
+    assert mixed["sample_count"] == 1
+    assert mixed["commit_to_display_p50_ms"] == 725
+    assert mixed["commit_to_display_p95_ms"] == 725
+    assert mixed["message_to_event_sample_count"] == 3
+    assert mixed["message_to_event_p95_ms"] == 900
     assert snap["delivery_receipts"]["receipt_rate"] == pytest.approx(2 / 3, abs=1e-4)
 
     by_conn = {c["id"]: c for c in snap["connections"]}
@@ -373,6 +390,16 @@ def test_observability_snapshot_metrics_qr_sales_and_no_secret_leak(db_session: 
     assert "SECRET_ENC_TOKEN_SHOULD_NEVER_LEAK" not in serialized
     assert "0912345678" not in serialized
     assert "0987654321" not in serialized
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Exercises the native Windows fallback")
+def test_windows_resource_probe_without_psutil(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "psutil", None)
+    probe = _default_system_probe()
+    assert probe["probe_source"] == "win32_ctypes"
+    assert probe["process_rss_mb"] > 0
+    assert 0 <= probe["host_ram_used_mb"] <= probe["host_ram_total_mb"]
+    assert 0 < probe["host_ram_total_mb"]
 
 
 def test_rollout_stage_gating_advance_skip_and_immediate_rollback(db_session: Session) -> None:

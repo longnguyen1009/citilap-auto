@@ -53,6 +53,43 @@ def channel_short_label(conv: Conversation) -> tuple[str, bool]:
     return str(conv.channel_type or "OTHER"), False
 
 
+def _supports_native_draft_approval(
+    conv: Conversation,
+    conn: ExternalConnection,
+    ctx: ConversationContext | None,
+    peer: str,
+    connections: list[ExternalConnection],
+) -> bool:
+    """Allow human-approved text only for a canonical local personal Zalo thread."""
+    if (
+        conn.perm_level not in {"safe", "full"}
+        or ctx is None
+        or ctx.provider != "ctdozlite"
+        or ctx.peer_kind != "PERSON"
+        or ctx.thread_type != "user"
+        or ctx.native_thread_id != peer
+        or not ctdozlite._is_valid_native_thread_id(peer, is_group=False)
+        or peer == conn.external_id
+        or conv.external_thread_id != f"zalo:{conn.id}:{peer}"
+    ):
+        return False
+    # A sibling can switch the entire account to remote relay. Keep this pilot on
+    # one unambiguous local connector; use the same binding as the text sender.
+    if any(
+        other.id != conn.id
+        and other.enabled
+        and other.account_id == conv.account_id
+        and other.connector_type in {"zalo_ctdozlite", "zalo_personal", "zalo_oa"}
+        for other in connections
+    ):
+        return False
+    try:
+        ctdozlite._port(conn)
+    except ctdozlite.NativeError:
+        return False
+    return True
+
+
 def build_thread_contract(
     conv: Conversation,
     acc: Account | None,
@@ -209,6 +246,10 @@ def build_thread_contract(
         badge_text = f"{ch_short} · {source_nick}"
     else:
         badge_text = f"{ch_short} · {source_nick} (chưa xác minh nguồn)"
+    approve_draft = text and conv.handoff_state == HandoffState.AI_DRAFT.value
+    if approve_draft and native:
+        # Desk approval uses the existing HUMAN text task, never autonomous AI.
+        approve_draft = bool(conn and _supports_native_draft_approval(conv, conn, ctx, peer, connections))
     return {
         "account": {
             "id": conv.account_id,
@@ -243,7 +284,7 @@ def build_thread_contract(
             "send_file": bool(text and native_v2 and prefix == "zalo"),
             "spec_card": media,
             "private_reply": text and prefix == "meta_cmt",
-            "approve_draft": text and not native and conv.handoff_state == HandoffState.AI_DRAFT.value,
+            "approve_draft": approve_draft,
             "quote": text and prefix == "zalo" and not native and settings.ai_provider_mode != "heuristic_fallback",
             "reaction": False,
             "read_receipt": read_receipt,

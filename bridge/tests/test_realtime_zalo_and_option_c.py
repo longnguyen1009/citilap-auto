@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import time
 
 import httpx
 from fastapi.testclient import TestClient
@@ -278,11 +279,39 @@ def test_option_c_connections_ui_and_zalo_oa_tiktok_oauth_and_webhooks(db_sessio
 
     assert db_session.query(Conversation).filter(Conversation.channel_type == ChannelType.TIKTOK.value).count() >= 1
 
-    # Also verify optional TikTok webhook HMAC signature enforcement
+    # Both provider routes require authentication before ingestion.
     raw_tt = json.dumps({"event_id": "tt_ev_sig", "content": {"conversation_id": "tt_conv_55", "text": "Alo"}}).encode("utf-8")
-    sig_tt = hmac.new(b"tt_sec_444", raw_tt, hashlib.sha256).hexdigest()
+    ts = str(int(time.time()))
+
+    def signed_at(stamp: str) -> str:
+        digest = hmac.new(b"tt_sec_444", stamp.encode("ascii") + b"." + raw_tt, hashlib.sha256).hexdigest()
+        return f"t={stamp},s={digest}"
+
+    sig_tt = signed_at(ts)
     client2, _csrf2 = _admin_client(db_session, monkeypatch)
     try:
+        assert client2.post("/api/webhooks/tiktok", content=raw_tt).status_code == 401
+        stale = client2.post("/api/webhooks/tiktok", content=raw_tt, headers={"TikTok-Signature": signed_at(str(int(ts) - 301))})
+        assert stale.status_code == 401
+        assert client2.post("/api/webhooks/zalo-oa", content=b"{}").status_code == 401
+        raw_oa = json.dumps(
+            {
+                "event_name": "user_send_text",
+                "app_id": "88776655",
+                "timestamp": str(int(ts) * 1000),
+                "sender": {"id": "zuser_77"},
+                "message": {"msg_id": "oa_signed_fixture", "text": "Signed fixture"},
+            }
+        ).encode("utf-8")
+        mac = hashlib.sha256(b"88776655" + raw_oa + str(int(ts) * 1000).encode() + b"z_secret_222").hexdigest()
+        ok_oa = client2.post("/api/webhooks/zalo-oa", content=raw_oa, headers={"X-ZEvent-Signature": f"mac={mac}"})
+        assert ok_oa.status_code == 200
+        assert ok_oa.json()["ingested"] == 1
+        with monkeypatch.context() as m:
+            m.setattr(settings, "zalo_oa_app_secret", "")
+            m.setattr(settings, "tiktok_client_secret", "")
+            assert client2.post("/api/webhooks/zalo-oa", content=b"{}").status_code == 503
+            assert client2.post("/api/webhooks/tiktok", content=raw_tt).status_code == 503
         bad_sig = client2.post("/api/webhooks/tiktok", content=raw_tt, headers={"TikTok-Signature": "deadbeef"})
         assert bad_sig.status_code == 401
         ok_sig = client2.post("/api/webhooks/tiktok", content=raw_tt, headers={"TikTok-Signature": sig_tt})

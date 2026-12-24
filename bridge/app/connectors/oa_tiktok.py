@@ -12,6 +12,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import threading
 import time
@@ -962,13 +963,24 @@ def _tiktok_connection(db: Session, payload: dict[str, Any], content: dict[str, 
 
 
 def check_oa_tiktok_secret(raw_body: bytes, sig_header: str | None, secret: str) -> bool:
-    """Verify optional HMAC-SHA256 webhook header if secret is configured."""
-    if not secret:
-        return True
-    if not sig_header:
+    """Verify the provider's timestamped TikTok-Signature, rejecting stale requests."""
+    if not secret or not sig_header or len(sig_header) > 1024:
         return False
-    expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(sig_header.strip().lower(), expected.lower())
+    parts = [part.strip().partition("=") for part in sig_header.split(",")]
+    stamps = [value for key, sep, value in parts if sep and key == "t"]
+    signatures = [value for key, sep, value in parts if sep and key == "s"]
+    if len(stamps) != 1 or not re.fullmatch(r"[0-9]{1,12}", stamps[0]):
+        return False
+    timestamp = stamps[0]
+    if abs(time.time() - int(timestamp)) > 300:
+        return False
+    payload = timestamp.encode("ascii") + b"." + raw_body
+    expected = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    return any(
+        re.fullmatch(r"[0-9a-fA-F]{64}", signature) is not None
+        and hmac.compare_digest(signature.lower(), expected)
+        for signature in signatures
+    )
 
 
 def get_decrypted_oa_token(conn: ExternalConnection) -> str:

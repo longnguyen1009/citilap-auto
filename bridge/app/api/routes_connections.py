@@ -1575,10 +1575,10 @@ async def zalo_oa_webhook_endpoint(
 ) -> dict[str, Any]:
     raw_body = await request.body()
     secret = (settings.zalo_oa_app_secret or "").strip()
-    if secret:
-        sig = request.headers.get("X-ZEvent-Signature")
-        if sig and not verify_zalo_oa_webhook_signature(raw_body, sig, secret):
-            raise HTTPException(status_code=401, detail="ZALO_OA_WEBHOOK_SIGNATURE_INVALID")
+    if not secret:
+        raise HTTPException(status_code=503, detail="ZALO_OA_WEBHOOK_SECRET_NOT_CONFIGURED")
+    if not verify_zalo_oa_webhook_signature(raw_body, request.headers.get("X-ZEvent-Signature"), secret):
+        raise HTTPException(status_code=401, detail="ZALO_OA_WEBHOOK_SIGNATURE_INVALID")
     try:
         payload = json.loads(raw_body.decode("utf-8"))
     except Exception as exc:
@@ -1702,9 +1702,10 @@ async def tiktok_webhook_endpoint(
 ) -> dict[str, Any]:
     raw_body = await request.body()
     secret = (settings.tiktok_client_secret or "").strip()
-    if secret and request.headers.get("TikTok-Signature"):
-        if not check_oa_tiktok_secret(raw_body, request.headers.get("TikTok-Signature"), secret):
-            raise HTTPException(status_code=401, detail="TIKTOK_WEBHOOK_SIGNATURE_INVALID")
+    if not secret:
+        raise HTTPException(status_code=503, detail="TIKTOK_WEBHOOK_SECRET_NOT_CONFIGURED")
+    if not check_oa_tiktok_secret(raw_body, request.headers.get("TikTok-Signature"), secret):
+        raise HTTPException(status_code=401, detail="TIKTOK_WEBHOOK_SIGNATURE_INVALID")
     try:
         payload = json.loads(raw_body.decode("utf-8"))
     except Exception as exc:

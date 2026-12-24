@@ -136,6 +136,20 @@ class SyncCursorState:
     measured_retention_seconds: float | None = None
     measured_events_per_minute: float | None = None
     retention_fill_ratio: float = 0.0
+    retention_target_seconds: int = 0
+
+    @property
+    def retention_target_status(self) -> str:
+        if self.retention_target_seconds <= 0:
+            return "disabled"
+        measured = self.measured_retention_seconds
+        if measured is None:
+            return "insufficient_history"
+        if measured >= self.retention_target_seconds:
+            return "met"
+        if self.pruned_through_cursor > 0:
+            return "shortfall_after_pruning"
+        return "insufficient_history"
 
     def retention_coverage_dict(self) -> dict[str, Any]:
         return {
@@ -146,6 +160,8 @@ class SyncCursorState:
             "newest_available_at": self.newest_available_at,
             "measured_retention_seconds": self.measured_retention_seconds,
             "measured_events_per_minute": self.measured_events_per_minute,
+            "retention_target_seconds": self.retention_target_seconds,
+            "retention_target_status": self.retention_target_status,
             "pruned_through_cursor": self.pruned_through_cursor,
             "min_available_cursor": self.min_available_cursor,
             "latest_cursor": self.latest_cursor,
@@ -386,6 +402,7 @@ def _serialize_event_row(row: DeskSyncEvent) -> dict[str, Any]:
 def get_sync_cursor_state(db: Session) -> SyncCursorState:
     """Return authoritative monotonic cursor bounds and measured retention coverage (strictly read-only)."""
     retention = max(10, int(settings.desk_sync_event_retention))
+    retention_target_seconds = int(settings.desk_sync_retention_target_hours) * 3600
     pruned = _read_pruned_through_cursor(db)
     if not _has_desk_sync_table(db):
         return SyncCursorState(
@@ -393,6 +410,7 @@ def get_sync_cursor_state(db: Session) -> SyncCursorState:
             min_available_cursor=None,
             pruned_through_cursor=pruned,
             retention_limit=retention,
+            retention_target_seconds=retention_target_seconds,
         )
     stmt = select(
         func.min(DeskSyncEvent.cursor),
@@ -434,6 +452,7 @@ def get_sync_cursor_state(db: Session) -> SyncCursorState:
         measured_retention_seconds=measured_seconds,
         measured_events_per_minute=measured_epm,
         retention_fill_ratio=fill_ratio,
+        retention_target_seconds=retention_target_seconds,
     )
 
 
