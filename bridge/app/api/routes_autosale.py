@@ -90,7 +90,7 @@ def ai_hub_page(
     kb_page: int = 1,
     db: Session = Depends(get_db),
 ) -> Response:
-    redir = _authorize_html_or_redirect(request)
+    redir = _authorize_html_or_redirect(request, db=db)
     if redir is not None:
         return redir
 

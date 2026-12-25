@@ -276,6 +276,7 @@ def _has_system_flags_table(db: Session) -> bool:
 
 def ensure_desk_sync_tables(bind_or_session: Engine | Connection | Session) -> None:
     """Idempotently create auxiliary DeskSyncBase tables on write paths or `init_db()`."""
+    import app.autosale.comment_tools  # noqa: F401
     import app.autosale.sales_tools  # noqa: F401
     import app.core.desk_collab  # noqa: F401
     import app.core.observability_rollout  # noqa: F401
@@ -289,6 +290,11 @@ def ensure_desk_sync_tables(bind_or_session: Engine | Connection | Session) -> N
         "desk_saved_views",
         "desk_sales_order_drafts",
         "desk_sales_appointments",
+        "desk_serial_reservations",
+        "desk_deposit_reconciliations",
+        "desk_sales_shipments",
+        "desk_comment_post_rules",
+        "desk_comment_rule_events",
         "rollout_stage_state",
         "rollout_soak_logs",
         "rollout_connection_rollbacks",

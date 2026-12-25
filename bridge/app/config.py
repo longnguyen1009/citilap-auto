@@ -155,6 +155,10 @@ class Settings(BaseSettings):
     zalo_cli_package: str = "https://codeload.github.com/blogminhquy/javis-zalo/tar.gz/refs/tags/v1.16.0"
     pancake_api_base_url: str = "https://pages.fm/api"
     pancake_webhook_secret: str = ""
+    # VietQR / bank deposit webhook HMAC-SHA256 secret (fail-closed when empty)
+    vietqr_bank_webhook_secret: str = ""
+    # Carrier shipment webhook HMAC-SHA256 secret (fail-closed when empty)
+    carrier_webhook_secret: str = ""
     connector_sync_interval_seconds: int = Field(default=2, ge=1, le=300)
     auto_omnichannel_sync_enabled: bool = True
 

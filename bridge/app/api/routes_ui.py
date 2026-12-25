@@ -11,12 +11,15 @@ from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.api.auth import (
+    SALE_SESSION_COOKIE_NAME,
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
     attach_csrf_cookie,
     ensure_csrf_token,
     is_browser_html_navigation,
+    issue_sale_session_cookie_value,
     issue_session_cookie_value,
+    parse_sale_session_cookie,
     require_admin_read,
     require_admin_secret,
     safe_redirect_path,
@@ -28,10 +31,21 @@ from app.api.state import catalog_adapter, seed_initial_demo_data
 from app.api.templating import POST_STATUS_LABELS, humanize_task_error, render_html
 from app.config import settings
 from app.core.desk_collab import (
+    DeskPrincipal,
+    DeskSession,
+    DeskUser,
+    DeskUserPolicy,
+    authenticate_desk_principal,
+    build_principal_from_user,
     compute_team_kpi_report,
+    ensure_principal_permission,
+    hash_desk_token,
+    is_phone_like_query,
     list_assignable_desk_users,
     load_assignments_and_presence_map,
+    mask_phone_numbers,
 )
+from app.core.desk_sync import ensure_desk_sync_tables
 from app.core.engine import QuotaUsage, is_stop_all_enabled, quota_by_account
 from app.core.kpi import compute_business_kpi_report, system_token_usage
 from app.core.models import (
@@ -54,7 +68,7 @@ from app.core.models import (
 )
 from app.core.startup_sync import sync_coordinator
 from app.core.worker import worker_manager
-from app.db import get_db
+from app.db import SessionLocal, get_db
 from app.supervisor import LOGIN_STATE_LOGGED_IN, supervisor
 from app.transport.playwright_facebook import extract_vn_phones
 
@@ -93,22 +107,64 @@ async def desktop_launch_auto_login(request: Request, token: str = "") -> Respon
     return resp
 
 
-def _authorize_html_or_redirect(request: Request) -> RedirectResponse | None:
+def _authorize_html_or_redirect(request: Request, db: Session | None = None) -> RedirectResponse | None:
     """
-    Fail-closed auth for HTML pages:
+    Fail-closed auth for Admin-only HTML pages:
     - Always returns 503 if `ADMIN_API_TOKEN` is unconfigured.
+    - If a valid Desk Sale session cookie is present on browser navigation, redirect safely to `/inbox`.
     - For real browser HTML requests lacking credentials, redirects cleanly to `/login?next=...`.
     - For API/non-HTML callers (e.g. `Accept: */*`), raises 401 preserving Basic Auth/Token contracts.
     """
-    require_admin_secret()
+    secret = require_admin_secret()
     try:
         verify_admin_auth(request)
         return None
     except HTTPException as exc:
         if exc.status_code == 401 and is_browser_html_navigation(request):
+            sale_sid = parse_sale_session_cookie(request.cookies.get(SALE_SESSION_COOKIE_NAME), secret)
+            if sale_sid:
+                def _check_sale_active(sess_db: Session) -> bool:
+                    ensure_desk_sync_tables(sess_db)
+                    row = (
+                        sess_db.query(DeskSession.id)
+                        .join(DeskUser, DeskUser.id == DeskSession.user_id)
+                        .filter(
+                            DeskSession.id == sale_sid,
+                            DeskSession.revoked_at.is_(None),
+                            DeskUser.is_active.is_(True),
+                        )
+                        .first()
+                    )
+                    return row is not None
+
+                is_active_sale = False
+                if db is not None:
+                    is_active_sale = _check_sale_active(db)
+                else:
+                    with SessionLocal() as tmp_db:
+                        is_active_sale = _check_sale_active(tmp_db)
+                if is_active_sale:
+                    msg = quote("Tài khoản Sale chỉ truy cập Hộp chat", safe="")
+                    return RedirectResponse(url=f"/inbox?msg={msg}&kind=warn", status_code=303)
             next_path = safe_redirect_path(request.url.path, fallback="/")
             return RedirectResponse(url=f"/login?next={quote(next_path, safe='/?=&')}", status_code=303)
         raise
+
+
+def _authorize_inbox_html_or_redirect(
+    request: Request,
+    db: Session,
+) -> tuple[DeskPrincipal | None, RedirectResponse | None]:
+    """Authenticate Master Admin or Desk Sale session for `/inbox` HTML."""
+    require_admin_secret()
+    try:
+        principal = authenticate_desk_principal(request, db, is_mutation=False)
+    except HTTPException as exc:
+        if exc.status_code == 401 and is_browser_html_navigation(request):
+            return None, RedirectResponse(url="/login?next=/inbox", status_code=303)
+        raise
+    ensure_principal_permission(principal, "view")
+    return principal, None
 
 
 def _decorate_post_items(
@@ -214,47 +270,105 @@ def login_submit(
     username: str = Form(...),
     password: str = Form(...),
     next: str = Form("/"),
+    db: Session = Depends(get_db),
 ) -> Response:
     secret = require_admin_secret()
     safe_next = safe_redirect_path(next, fallback="/")
+    clean_user = username.strip()
+    clean_pass = password.strip()
 
-    user_ok = hmac.compare_digest(username.strip(), settings.admin_username)
-    pass_ok = hmac.compare_digest(password.strip(), secret)
-    if not (user_ok and pass_ok):
-        return render_html(
-            request,
-            "login.html",
-            {
-                "default_username": username.strip() or settings.admin_username,
-                "next_url": safe_next,
-                "error_message": "Tên đăng nhập hoặc mã ADMIN_API_TOKEN chưa đúng. Hãy kiểm tra lại file .env.",
-            },
-            db=None,
-            issue_csrf=False,
+    user_ok = hmac.compare_digest(clean_user, settings.admin_username)
+    pass_ok = hmac.compare_digest(clean_pass, secret)
+    if user_ok and pass_ok:
+        resp = RedirectResponse(url=safe_next, status_code=303)
+        resp.delete_cookie(key=SALE_SESSION_COOKIE_NAME, path="/")
+        resp.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=issue_session_cookie_value(settings.admin_username, secret),
+            max_age=SESSION_TTL_SECONDS,
+            httponly=True,
+            samesite="lax",
+            path="/",
+            secure=(request.url.scheme == "https"),
         )
+        attach_csrf_cookie(resp, ensure_csrf_token(request))
+        return resp
 
-    resp = RedirectResponse(url=safe_next, status_code=303)
-    resp.set_cookie(
-        key=SESSION_COOKIE_NAME,
-        value=issue_session_cookie_value(settings.admin_username, secret),
-        max_age=SESSION_TTL_SECONDS,
-        httponly=True,
-        samesite="lax",
-        path="/",
+    # Branch 2: Desk Sale login using DeskUser.username + DeskSession raw token (ctk_...)
+    if clean_user and clean_pass:
+        ensure_desk_sync_tables(db)
+        tok_hash = hash_desk_token(clean_pass)
+        row = (
+            db.query(DeskSession, DeskUser)
+            .join(DeskUser, DeskUser.id == DeskSession.user_id)
+            .filter(
+                DeskUser.username == clean_user.lower(),
+                DeskSession.token_sha256 == tok_hash,
+                DeskSession.revoked_at.is_(None),
+                DeskUser.is_active.is_(True),
+            )
+            .first()
+        )
+        if row is not None:
+            sess_row, user_row = row
+            policy_row = db.get(DeskUserPolicy, user_row.id, populate_existing=True)
+            principal = build_principal_from_user(
+                user_row,
+                policy_row,
+                auth_kind="desk_sale_cookie",
+                session_id=sess_row.id,
+            )
+            if not principal.has_permission("view"):
+                return render_html(
+                    request,
+                    "login.html",
+                    {
+                        "default_username": clean_user,
+                        "next_url": safe_next,
+                        "error_message": "Tài khoản Sale chưa được cấp quyền xem Hộp chat.",
+                    },
+                    db=None,
+                    issue_csrf=False,
+                )
+            inbox_dest = safe_next if safe_next.startswith("/inbox") else "/inbox"
+            resp = RedirectResponse(url=inbox_dest, status_code=303)
+            resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+            resp.set_cookie(
+                key=SALE_SESSION_COOKIE_NAME,
+                value=issue_sale_session_cookie_value(sess_row.id, secret),
+                max_age=SESSION_TTL_SECONDS,
+                httponly=True,
+                samesite="lax",
+                path="/",
+                secure=(request.url.scheme == "https"),
+            )
+            attach_csrf_cookie(resp, ensure_csrf_token(request))
+            return resp
+
+    return render_html(
+        request,
+        "login.html",
+        {
+            "default_username": clean_user or settings.admin_username,
+            "next_url": safe_next,
+            "error_message": "Tên đăng nhập hoặc mật khẩu/token chưa đúng. Vui lòng kiểm tra lại.",
+        },
+        db=None,
+        issue_csrf=False,
     )
-    attach_csrf_cookie(resp, ensure_csrf_token(request))
-    return resp
 
 
 @router.post("/logout")
 def logout_submit(
     request: Request,
     csrf_token: str | None = Form(None),
-    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
 ) -> RedirectResponse:
+    authenticate_desk_principal(request, db, is_mutation=False)
     verify_admin_form_csrf(request, csrf_token)
     resp = RedirectResponse(url="/login", status_code=303)
     resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    resp.delete_cookie(key=SALE_SESSION_COOKIE_NAME, path="/")
     return resp
 
 
@@ -263,7 +377,7 @@ def overview_page(
     request: Request,
     db: Session = Depends(get_db),
 ) -> Response:
-    redir = _authorize_html_or_redirect(request)
+    redir = _authorize_html_or_redirect(request, db=db)
     if redir is not None:
         return redir
 
@@ -463,7 +577,7 @@ def accounts_page(
     request: Request,
     db: Session = Depends(get_db),
 ) -> Response:
-    redir = _authorize_html_or_redirect(request)
+    redir = _authorize_html_or_redirect(request, db=db)
     if redir is not None:
         return redir
 
@@ -657,7 +771,7 @@ def leads_page(
     from app.core.leads_query import query_leads_page_data
     from app.hunting.shift import board
 
-    redir = _authorize_html_or_redirect(request)
+    redir = _authorize_html_or_redirect(request, db=db)
     if redir is not None:
         return redir
 
@@ -727,7 +841,7 @@ def settings_page(
     db: Session = Depends(get_db),
 ) -> Response:
     """Unified App Settings, APIs & Keys Center."""
-    redir = _authorize_html_or_redirect(request)
+    redir = _authorize_html_or_redirect(request, db=db)
     if redir is not None:
         return redir
 
@@ -810,14 +924,23 @@ def inbox_chatwoot_hub_page(
     focus: str = "",
     db: Session = Depends(get_db),
 ) -> Response:
-    redir = _authorize_html_or_redirect(request)
+    principal, redir = _authorize_inbox_html_or_redirect(request, db)
     if redir is not None:
         return redir
+    assert principal is not None
 
-    if db.query(Account).count() == 0:
+    if db.query(Account).count() == 0 and principal.is_master_token:
         seed_initial_demo_data(db)
 
-    accounts = db.query(Account).order_by(Account.id).all()
+    scoped_allowed = principal.allowed_account_ids if principal.account_scope_restricted else None
+    can_view_phone = principal.has_permission("view_phone")
+    can_use_ai = principal.has_permission("ai")
+    can_assign = principal.has_permission("assign")
+    can_read_attachments = principal.has_permission("read_attachments")
+    is_sale_web_session = not principal.is_master_token
+
+    all_accounts = db.query(Account).order_by(Account.id).all()
+    accounts = [a for a in all_accounts if principal.can_access_account(a.id)]
     accounts_map = {a.id: (a.name or a.id) for a in accounts}
     omnichannel_accounts = [
         a
@@ -844,7 +967,6 @@ def inbox_chatwoot_hub_page(
         inbox_window_metadata,
         list_active_inbox_accounts,
         list_media_library,
-        query_inbox_conversations_window,
         summarize_who_counts,
     )
     from app.core.desk_collab import list_saved_views, normalize_server_origin
@@ -866,7 +988,38 @@ def inbox_chatwoot_hub_page(
     clean_bucket = (bucket or "").strip().lower()
     if clean_bucket not in VALID_INBOX_BUCKETS:
         clean_bucket = ""
-    if clean_bucket and clean_bucket != "all":
+    blocked_filter = (
+        (bool(clean_account_id) and not principal.can_access_account(clean_account_id))
+        or (not can_view_phone and bool(search_q) and is_phone_like_query(search_q))
+    )
+    if focus and clean_account_id and not principal.can_access_account(clean_account_id):
+        raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
+
+    if blocked_filter:
+        conversations: list[Conversation] = []
+        has_more_convs = False
+        filter_counts = {
+            "all": 0,
+            "mine": 0,
+            "unassigned": 0,
+            "unread": 0,
+            "waiting_sale": 0,
+            "overdue": 0,
+            "ai": 0,
+            "failed": 0,
+            "needs_reconciliation": 0,
+        }
+        channel_counts = {
+            "ALL": 0,
+            "ZALO": 0,
+            "FANPAGE": 0,
+            "PANCAKE": 0,
+            "PERSONAL": 0,
+            "TIKTOK": 0,
+            "WEBSITE": 0,
+        }
+        account_counts: dict[str, int] = {}
+    else:
         raw_conversations, _who_c_unused, _total_unused, next_c = inbox_conversation_page(
             db,
             channel=channel or "",
@@ -884,47 +1037,48 @@ def inbox_chatwoot_hub_page(
             unread_only=False,
             unread_first=True,
             bucket=clean_bucket,
-            viewer_user_id="usr_master_owner",
+            viewer_user_id=principal.user_id,
+            allowed_account_ids=scoped_allowed,
         )
         has_more_convs = next_c is not None
         conversations = raw_conversations[:page_limit]
-    else:
-        raw_conversations = query_inbox_conversations_window(
+        filter_counts, channel_counts, account_counts = compute_inbox_filter_and_channel_counts(
             db,
-            channel=channel,
-            peer=request.query_params.get("peer", "") if request.query_params.get("view") != "classic" else "",
+            allowed_account_ids=scoped_allowed,
+            viewer_user_id=principal.user_id,
+            channel=channel or "",
             account_id=clean_account_id,
+            peer=request.query_params.get("peer", "") if request.query_params.get("view") != "classic" else "",
             q=search_q,
             handoff=handoff,
             outcome=outcome,
-            limit=page_limit + 1,
         )
-        has_more_convs = len(raw_conversations) > page_limit
-        conversations = raw_conversations[:page_limit]
-    active_inbox_accounts = list_active_inbox_accounts(db)
-    filter_counts, channel_counts, account_counts = compute_inbox_filter_and_channel_counts(
-        db,
-        viewer_user_id="usr_master_owner",
-        channel=channel or "",
-        account_id=clean_account_id,
-        peer=request.query_params.get("peer", "") if request.query_params.get("view") != "classic" else "",
-        q=search_q,
-        handoff=handoff,
-        outcome=outcome,
-    )
+
+    active_inbox_accounts = [
+        opt for opt in list_active_inbox_accounts(db)
+        if principal.can_access_account(str(opt.get("id") or ""))
+    ]
     saved_views = list_saved_views(
         db,
-        user_id="usr_master_owner",
+        user_id=principal.user_id,
         server_origin=normalize_server_origin(str(request.base_url)),
     )
     if focus:
         from app.autosale.inbox_pro import _apply_active_connection_filter
 
+        if not clean_account_id:
+            focus_acc_id = db.query(Conversation.account_id).filter_by(id=focus).scalar() or ""
+            if focus_acc_id and not principal.can_access_account(focus_acc_id):
+                raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
+            clean_account_id = focus_acc_id
+        if clean_account_id and not principal.can_access_account(clean_account_id):
+            raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
         target = _apply_active_connection_filter(db, db.query(Conversation)).filter_by(
             id=focus, account_id=clean_account_id,
         ).first()
         if not target:
-            raise HTTPException(status_code=404, detail="Không tìm thấy hội thoại của sale này.")
+            raise HTTPException(status_code=403 if principal.account_scope_restricted else 404,
+                                detail="ACCOUNT_FORBIDDEN" if principal.account_scope_restricted else "Không tìm thấy hội thoại của sale này.")
         conversations = [target, *(c for c in conversations if c.id != target.id)][:page_limit]
     waiting_human_count = sum(1 for c in conversations if c.handoff_state == HandoffState.WAITING_HUMAN.value)
 
@@ -938,8 +1092,8 @@ def inbox_chatwoot_hub_page(
 
     yield_map = get_conversation_yield_map(db, conv_ids)
     assignments_map, presence_map = load_assignments_and_presence_map(db, conv_ids)
-    desk_sales = list_assignable_desk_users(db)
-    media_lib = list_media_library(db)
+    desk_sales = list_assignable_desk_users(db) if can_assign else []
+    media_lib = list_media_library(db) if can_read_attachments else {"folders": [], "total_assets": 0}
     quick_replies = db.query(QuickReplyShortcut).order_by(QuickReplyShortcut.shortcut.asc()).all()
     last_msg_by_conv, msg_count_by_conv = fetch_latest_messages_and_counts(db, conv_ids)
 
@@ -963,8 +1117,8 @@ def inbox_chatwoot_hub_page(
         )
         cw_url = (
             f"{cw_base}/app/accounts/{settings.chatwoot_account_id}/conversations/{c.chatwoot_conversation_id}"
-            if c.chatwoot_conversation_id
-            else cw_base
+            if (c.chatwoot_conversation_id and principal.is_master_token)
+            else ""
         )
         from app.autosale.inbox_pro import format_inbox_vn_timestamp, normalize_utc_datetime
 
@@ -976,28 +1130,41 @@ def inbox_chatwoot_hub_page(
             c,
             account=accounts_obj_map.get(c.account_id),
             is_unread=bool(ist.get("is_unread")),
-            ai_draft_text=str(ist.get("ai_draft_text") or ""),
+            ai_draft_text=str(ist.get("ai_draft_text") or "") if can_use_ai else "",
             stop_all=stop_all_now,
             yield_until=yield_map.get(c.id),
         )
         sem = context_map.get(c.id)
+        disp_cust_name = c.customer_name or c.external_thread_id
+        disp_last_text = matched_snippets.get(c.id) or ((last_m.content_text or "").strip() if last_m else "")
+        disp_ai_draft = str(ist.get("ai_draft_text") or "") if can_use_ai else ""
+        disp_order_code = c.order_code or ""
+        if not can_view_phone:
+            disp_cust_name = mask_phone_numbers(disp_cust_name)
+            disp_last_text = mask_phone_numbers(disp_last_text)
+            disp_ai_draft = mask_phone_numbers(disp_ai_draft)
+            disp_order_code = mask_phone_numbers(disp_order_code)
         conv_cards.append(
             {
                 "conv": c,
+                "display_customer_name": disp_cust_name,
+                "display_order_code": disp_order_code,
                 "account_name": accounts_map.get(c.account_id, c.account_id or ""),
-                "last_message_text": matched_snippets.get(c.id) or ((last_m.content_text or "").strip() if last_m else ""),
+                "last_message_text": disp_last_text,
                 "last_sender_origin": last_m.sender_origin if last_m else "",
                 "last_message_at": format_inbox_vn_timestamp(last_m.created_at) if last_m else "",
                 "messages_count": msg_count_by_conv.get(c.id, 0),
                 "channel_short": ch_short,
                 "is_pancake": is_pancake,
                 "peer_kind": sem.peer_kind if sem is not None else "PERSON",
-                "peer_display_name": sem.display_name if sem is not None else (c.customer_name or ""),
+                "peer_display_name": (
+                    mask_phone_numbers(sem.display_name or "") if (sem is not None and not can_view_phone) else (sem.display_name if sem is not None else disp_cust_name)
+                ),
                 "chatwoot_thread_url": cw_url,
                 "is_unread": bool(ist.get("is_unread")),
                 "unread_count": int(ist.get("unread_count") or 0),
                 "marked_unread_manually": bool(ist.get("marked_unread_manually")),
-                "ai_draft_text": str(ist.get("ai_draft_text") or ""),
+                "ai_draft_text": disp_ai_draft,
                 "assignment": assignments_map.get(c.id),
                 "presence": presence_map.get(c.id, []),
                 **who_info,
@@ -1039,7 +1206,7 @@ def inbox_chatwoot_hub_page(
     catalog_stale = catalog_adapter.is_stale()
     catalog_error = catalog_adapter.last_refresh_error
 
-    return render_html(
+    resp = render_html(
         request,
         "inbox.html",
         {
@@ -1068,7 +1235,9 @@ def inbox_chatwoot_hub_page(
             "channel_counts": channel_counts,
             "account_counts": account_counts,
             "saved_views": saved_views,
-            "current_actor_id": "usr_master_owner",
+            "current_actor_id": principal.user_id,
+            "current_principal": principal.to_public_dict(),
+            "is_sale_web_session": is_sale_web_session,
             "has_more_convs": has_more_convs,
             "waiting_human_count": waiting_human_count,
             "who_counts": who_counts,
@@ -1082,16 +1251,18 @@ def inbox_chatwoot_hub_page(
             "catalog_stale": catalog_stale,
             "catalog_error": catalog_error,
             "vietqr_banks": list(VIETQR_BANKS),
-            "vietqr_config": vietqr_cfg,
+            "vietqr_config": vietqr_cfg if principal.is_master_token else {"bank_bin": vietqr_cfg.get("bank_bin", "970422"), "bank_short_name": vietqr_cfg.get("bank_short_name", "MBBank"), "account_no": "", "account_name": vietqr_cfg.get("account_name", "")},
         },
         db=db,
         active_nav="inbox",
     )
+    resp.headers["Cache-Control"] = "no-store, private"
+    return resp
 
 
 @router.get("/chat", response_model=None)
-def legacy_chat_redirect(request: Request) -> Response:
-    redir = _authorize_html_or_redirect(request)
+def legacy_chat_redirect(request: Request, db: Session = Depends(get_db)) -> Response:
+    redir = _authorize_html_or_redirect(request, db=db)
     if redir is not None:
         return redir
     return RedirectResponse(url="/inbox", status_code=303)
@@ -1104,7 +1275,7 @@ def publish_page(
 ) -> Response:
     import json
 
-    redir = _authorize_html_or_redirect(request)
+    redir = _authorize_html_or_redirect(request, db=db)
     if redir is not None:
         return redir
 
@@ -1319,7 +1490,7 @@ def system_page(
     task_status: str = "ALL",
     db: Session = Depends(get_db),
 ) -> Response:
-    redir = _authorize_html_or_redirect(request)
+    redir = _authorize_html_or_redirect(request, db=db)
     if redir is not None:
         return redir
 
@@ -1343,9 +1514,16 @@ def system_page(
     )
     recent_audit_logs = db.query(AuditLog).order_by(AuditLog.created_at.desc(), AuditLog.id.desc()).limit(30).all()
     ai_usage = system_token_usage(db)
+    from app.autosale.sales_tools import list_deposit_reconciliations, list_sales_shipments
     from app.core.observability_rollout import build_observability_snapshot
 
     observability = build_observability_snapshot(db)
+    accounting_deposits = [
+        d
+        for d in list_deposit_reconciliations(db, limit=100)
+        if d["status"] in ("ACCOUNTING_QUEUE", "MATCHED_PENDING_REVIEW")
+    ]
+    pending_cod_shipments = list_sales_shipments(db, cod_status="COLLECTED_PENDING_RECONCILE", limit=100)
 
     return render_html(
         request,
@@ -1365,6 +1543,8 @@ def system_page(
             "diagnostics": build_system_diagnostics(db),
             "team_kpi": compute_team_kpi_report(db),
             "observability": observability,
+            "accounting_deposits": accounting_deposits,
+            "pending_cod_shipments": pending_cod_shipments,
         },
         db=db,
         active_nav="system",

@@ -14,7 +14,7 @@
         <div class="brand-mark" aria-hidden="true">CL</div>
         <div>
           <h1 id="login-heading" class="brand-title" style="margin: 0; font-size: 18px;">Đăng nhập CitiLap Auto</h1>
-          <div class="brand-sub">Bảng điều khiển cục bộ cho Chủ shop &amp; Quản trị</div>
+          <div class="brand-sub">Đăng nhập Chủ shop hoặc nhân viên Sale (Hộp chat)</div>
         </div>
       </div>
 
@@ -42,7 +42,7 @@
         </div>
 
         <div class="field">
-          <label for="password">Mật khẩu / Mã quản trị (ADMIN_API_TOKEN)</label>
+          <label for="password">Mật khẩu / Token (ADMIN_API_TOKEN hoặc mã ctk_... của Sale)</label>
           <div class="password-wrap">
             <input
               type="password"
@@ -62,8 +62,8 @@
       </form>
 
       <p class="card-desc" style="margin-block-start: 16px;">
-        Mật khẩu quản trị được cấu hình tại biến <code>ADMIN_API_TOKEN</code> trong file <code>.env</code> của dự án.
-        Khi chạy bằng <code>.\start_citilap.ps1</code>, hệ thống sẽ tự tạo sẵn file <code>.env</code> nếu chưa có.
+        Chủ shop đăng nhập bằng <code>ADMIN_API_TOKEN</code> trong file <code>.env</code>.
+        Nhân viên Sale đăng nhập bằng <code>username</code> và token <code>ctk_...</code> được Chủ shop cấp tại mục <strong>Cài đặt</strong> (chỉ truy cập Hộp chat trong phạm vi được phân quyền).
       </p>
     </section>
   </main>

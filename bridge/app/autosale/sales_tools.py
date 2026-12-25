@@ -22,10 +22,10 @@ import hashlib
 import json
 import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import DateTime, Index, Integer, String, Text, select
+from sqlalchemy import Boolean, DateTime, Index, Integer, String, Text, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -49,7 +49,9 @@ from app.core.models import (
     AuditLog,
     Conversation,
     DealPipelineItem,
+    Message,
     PostPurchaseCareSchedule,
+    SenderOrigin,
     Task,
     TaskStatus,
     utcnow,
@@ -63,9 +65,24 @@ VALID_APPOINTMENT_PURPOSES: frozenset[str] = frozenset(
     {"TEST_MACHINE", "PICKUP", "WARRANTY_CHECK", "TRADE_IN", "CONSULT"}
 )
 VALID_APPOINTMENT_STATUSES: frozenset[str] = frozenset({"SCHEDULED", "COMPLETED", "CANCELLED"})
+VALID_RESERVATION_STATUSES: frozenset[str] = frozenset({"ACTIVE", "EXPIRED", "RELEASED", "CONVERTED_WON"})
+VALID_DEPOSIT_STATUSES: frozenset[str] = frozenset(
+    {"MATCHED_PENDING_REVIEW", "ACCOUNTING_QUEUE", "CONFIRMED", "REJECTED"}
+)
+VALID_SHIPMENT_CARRIERS: frozenset[str] = frozenset(
+    {"GHTK", "GHN", "VIETTEL_POST", "INNER_CITY", "SHOWROOM_PICKUP"}
+)
+VALID_SHIPMENT_STATUSES: frozenset[str] = frozenset(
+    {"CREATED_LOCAL", "HANDED_OVER", "IN_TRANSIT", "DELIVERED", "FAILED_DELIVERY", "RETURNED", "CANCELLED"}
+)
+VALID_COD_STATUSES: frozenset[str] = frozenset(
+    {"UNCOLLECTED", "COLLECTED_PENDING_RECONCILE", "RECONCILED", "WAIVED"}
+)
 LOCAL_ONLY_REMOTE_STATUS = "LOCAL_ONLY_NO_CONNECTOR"
 
 _SAFE_IDEM_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{4,128}$")
+_SAFE_SERIAL_NO_RE = re.compile(r"^[A-Z0-9][A-Z0-9._/-]{2,63}$")
+_DEPOSIT_MEMO_SKU_RE = re.compile(r"\bCOC\s+([A-Z0-9][A-Z0-9._-]{1,63})\b", re.IGNORECASE)
 _VN_PHONE_CLEAN_RE = re.compile(r"[^\d+]")
 
 
@@ -169,6 +186,130 @@ class SalesAppointment(DeskSyncBase):
     created_by_display_name: Mapped[str] = mapped_column(String(80), default="")
     updated_by_user_id: Mapped[str] = mapped_column(String(64), default="")
     updated_by_display_name: Mapped[str] = mapped_column(String(80), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SalesSerialReservation(DeskSyncBase):
+    """P1.1: Serial-level soft reservation (`GIU_MAY`) with TTL and atomic release.
+
+    Invariant: At most ONE active non-expired reservation per normalized `serial_no`.
+    """
+
+    __tablename__ = "desk_serial_reservations"
+    __table_args__ = (
+        Index("ix_desk_serial_res_serial_status", "serial_no", "status"),
+        Index("ix_desk_serial_res_conv_status", "conversation_id", "status"),
+        Index("ix_desk_serial_res_draft_status", "order_draft_id", "status"),
+        Index("ix_desk_serial_res_expires_status", "expires_at", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    serial_no: Mapped[str] = mapped_column(String(64), index=True)
+    sku: Mapped[str] = mapped_column(String(64), index=True)
+    conversation_id: Mapped[str] = mapped_column(String(64), index=True)
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    order_draft_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(24), default="ACTIVE", index=True)
+    ttl_minutes: Mapped[int] = mapped_column(Integer, default=30)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    release_reason: Mapped[str] = mapped_column(String(240), default="")
+    note: Mapped[str] = mapped_column(Text, default="")
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    reserved_by_user_id: Mapped[str] = mapped_column(String(64), default="")
+    reserved_by_display_name: Mapped[str] = mapped_column(String(80), default="")
+    released_by_user_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    released_by_display_name: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class DepositReconciliation(DeskSyncBase):
+    """P1.2: VietQR / bank deposit webhook reconciliation & accounting review queue.
+
+    Invariant: NEVER auto-notifies or auto-confirms deposit to customers.
+    Ambiguous, duplicate, missing-memo, or wrong-amount transfers always go to `ACCOUNTING_QUEUE`.
+    """
+
+    __tablename__ = "desk_deposit_reconciliations"
+    __table_args__ = (
+        Index("ix_desk_deposit_rec_tx", "external_tx_id"),
+        Index("ix_desk_deposit_rec_status_created", "status", "created_at"),
+        Index("ix_desk_deposit_rec_conv_created", "conversation_id", "created_at"),
+        Index("ix_desk_deposit_rec_account_status", "account_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    external_tx_id: Mapped[str] = mapped_column(String(128), index=True)
+    bank_code: Mapped[str] = mapped_column(String(32), default="")
+    bank_account_no: Mapped[str] = mapped_column(String(64), default="")
+    amount_vnd: Mapped[int] = mapped_column(Integer)
+    memo_raw: Mapped[str] = mapped_column(Text, default="")
+    parsed_sku: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    matched_order_draft_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    matched_reservation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    conversation_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    account_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(32), default="ACCOUNTING_QUEUE", index=True)
+    queue_reason: Mapped[str] = mapped_column(String(64), default="")
+    expected_amount_vnd: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    candidate_draft_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    auto_notified_customer: Mapped[bool] = mapped_column(Boolean, default=False)
+    reviewed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    review_note: Mapped[str] = mapped_column(Text, default="")
+    raw_payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SalesShipment(DeskSyncBase):
+    """P1.3: Local shipment & COD reconciliation tied to an order draft & confirmed deposit.
+
+    Invariants:
+    - COD = max(0, declared_value_vnd - confirmed_deposit_vnd) (only CONFIRMED deposits count).
+    - NEVER labels/tags/blacklists customers on FAILED_DELIVERY or RETURNED.
+    - NEVER auto-messages customers (`auto_notified_customer` is always False).
+    """
+
+    __tablename__ = "desk_sales_shipments"
+    __table_args__ = (
+        Index("ix_desk_sales_ship_conv_created", "conversation_id", "created_at"),
+        Index("ix_desk_sales_ship_draft_status", "order_draft_id", "status"),
+        Index("ix_desk_sales_ship_tracking", "tracking_code"),
+        Index("ix_desk_sales_ship_account_status", "account_id", "status"),
+        Index("ix_desk_sales_ship_cod_updated", "cod_status", "updated_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(String(64), index=True)
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    order_draft_id: Mapped[str] = mapped_column(String(64), index=True)
+    serial_reservation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sku: Mapped[str] = mapped_column(String(64), index=True)
+    carrier: Mapped[str] = mapped_column(String(32), default="GHTK")
+    tracking_code: Mapped[str] = mapped_column(String(96), default="", index=True)
+    recipient_name: Mapped[str] = mapped_column(String(200), default="")
+    recipient_phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    delivery_address: Mapped[str] = mapped_column(Text, default="")
+    declared_value_vnd: Mapped[int] = mapped_column(Integer, default=0)
+    confirmed_deposit_vnd: Mapped[int] = mapped_column(Integer, default=0)
+    cod_amount_vnd: Mapped[int] = mapped_column(Integer, default=0)
+    shipping_fee_vnd: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(32), default="CREATED_LOCAL", index=True)
+    cod_status: Mapped[str] = mapped_column(String(32), default="UNCOLLECTED", index=True)
+    remote_sync_status: Mapped[str] = mapped_column(String(48), default=LOCAL_ONLY_REMOTE_STATUS)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True, index=True)
+    auto_notified_customer: Mapped[bool] = mapped_column(Boolean, default=False)
+    delivery_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_carrier_event: Mapped[str] = mapped_column(String(240), default="")
+    note: Mapped[str] = mapped_column(Text, default="")
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_by_user_id: Mapped[str] = mapped_column(String(64), default="")
+    created_by_display_name: Mapped[str] = mapped_column(String(80), default="")
+    cod_reconciled_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cod_reconciled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
@@ -1344,6 +1485,17 @@ def cancel_sales_order_draft(
     draft.updated_by_user_id = principal.user_id
     draft.updated_by_display_name = principal.display_name
     draft.updated_at = utcnow()
+    # P1.1: Automatically release any active serial soft reservation linked to this cancelled draft.
+    released_serial_ids = _release_active_reservations_for_draft(
+        db,
+        draft_id=draft.id,
+        conversation_id=conv.id,
+        account_id=conv.account_id,
+        actor_user_id=principal.user_id,
+        actor_display_name=principal.display_name,
+        actor_username=principal.username,
+        reason="ORDER_DRAFT_CANCELLED",
+    )
     _audit_sales_action(
         db,
         actor=principal.username,
@@ -1355,6 +1507,7 @@ def cancel_sales_order_draft(
             "conversation_id": conv.id,
             "reason": (reason or "").strip()[:240],
             "version": int(draft.version),
+            "released_serial_reservation_ids": released_serial_ids,
             "actor_user_id": principal.user_id,
         },
     )
@@ -1733,6 +1886,57 @@ def get_authorized_sales_context(
     catalog_stale = snap is None or catalog_adapter.is_stale()
     assign = db.get(ConversationAssignment, conv.id)
 
+    # P1.1: Expire stale serial reservations before listing
+    expire_stale_serial_reservations(db, conversation_ids=authorized_conv_ids)
+    res_rows = (
+        db.query(SalesSerialReservation)
+        .filter(SalesSerialReservation.conversation_id.in_(authorized_conv_ids))
+        .order_by(SalesSerialReservation.updated_at.desc())
+        .limit(30)
+        .all()
+    )
+    serial_reservations = [
+        serialize_serial_reservation(r)
+        for r in res_rows
+        if allowed_accounts is None or r.account_id in allowed_accounts
+    ]
+
+    # P1.2: Scoped deposit reconciliations for authorized linked conversations
+    dep_rows = (
+        db.query(DepositReconciliation)
+        .filter(DepositReconciliation.conversation_id.in_(authorized_conv_ids))
+        .order_by(DepositReconciliation.created_at.desc())
+        .limit(30)
+        .all()
+    )
+    deposit_reconciliations = [
+        serialize_deposit_reconciliation(d, can_view_phone=can_view_phone)
+        for d in dep_rows
+        if allowed_accounts is None or (d.account_id is not None and d.account_id in allowed_accounts)
+    ]
+
+    # P1.3: Scoped shipments for authorized linked conversations
+    ship_rows = (
+        db.query(SalesShipment)
+        .filter(SalesShipment.conversation_id.in_(authorized_conv_ids))
+        .order_by(SalesShipment.created_at.desc())
+        .limit(30)
+        .all()
+    )
+    shipments = [
+        serialize_shipment(s, can_view_phone=can_view_phone)
+        for s in ship_rows
+        if allowed_accounts is None or s.account_id in allowed_accounts
+    ]
+
+    # P2.1: Honest channel reply policy window & capabilities matrix
+    channel_policy = compute_channel_reply_policy(db, conv)
+
+    # P2.2: Original post context card for comment/post-sourced threads
+    from app.autosale.comment_tools import build_comment_origin_card
+
+    comment_origin_card = build_comment_origin_card(db, conv, can_view_phone=can_view_phone)
+
     return {
         "conversation_id": conv.id,
         "account_id": conv.account_id,
@@ -1744,10 +1948,1286 @@ def get_authorized_sales_context(
         "catalog_snapshot_version": snap.snapshot_version if snap else "",
         "remote_order_connector": LOCAL_ONLY_REMOTE_STATUS,
         "order_drafts": drafts,
+        "serial_reservations": serial_reservations,
+        "deposit_reconciliations": deposit_reconciliations,
+        "shipments": shipments,
+        "channel_policy": channel_policy,
+        "comment_origin_card": comment_origin_card,
         "has_verified_warranty_records": bool(warranty_records or care_schedules),
         "warranty_records": warranty_records,
         "post_purchase_care": care_schedules,
         "shop_warranty_policy": CITILAP_BRAND["warranty"],
         "showrooms": CITILAP_BRAND.get("stores") or [],
         "appointments": appointments,
+    }
+
+
+# ==================== P1.1: Serial-Level Soft Reservation ====================
+
+
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def normalize_serial_no(raw: str) -> str:
+    clean = re.sub(r"\s+", "", str(raw or "").strip().upper())
+    if not clean or not _SAFE_SERIAL_NO_RE.fullmatch(clean):
+        raise SalesToolError(
+            status_code=422,
+            code="INVALID_SERIAL_NO",
+            detail="Số Serial không hợp lệ (3-64 ký tự chữ hoa, số, ., _, -, /).",
+        )
+    return clean
+
+
+def serialize_serial_reservation(row: SalesSerialReservation) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "serial_no": row.serial_no,
+        "sku": row.sku,
+        "conversation_id": row.conversation_id,
+        "account_id": row.account_id,
+        "order_draft_id": row.order_draft_id,
+        "status": row.status,
+        "ttl_minutes": int(row.ttl_minutes or 30),
+        "expires_at": format_utc_iso_timestamp(_as_utc(row.expires_at)),
+        "released_at": format_utc_iso_timestamp(_as_utc(row.released_at)) if row.released_at else None,
+        "release_reason": row.release_reason or "",
+        "note": row.note or "",
+        "version": int(row.version or 1),
+        "reserved_by_user_id": row.reserved_by_user_id,
+        "reserved_by_display_name": row.reserved_by_display_name,
+        "released_by_user_id": row.released_by_user_id,
+        "released_by_display_name": row.released_by_display_name,
+        "created_at": format_utc_iso_timestamp(_as_utc(row.created_at)),
+        "updated_at": format_utc_iso_timestamp(_as_utc(row.updated_at)),
+    }
+
+
+def expire_stale_serial_reservations(
+    db: Session,
+    *,
+    serial_no: str | None = None,
+    conversation_ids: list[str] | None = None,
+    now: datetime | None = None,
+) -> int:
+    """Transition expired ACTIVE serial reservations to EXPIRED cleanly."""
+    ensure_desk_sync_tables(db)
+    now_utc = _as_utc(now) or utcnow()
+    q = db.query(SalesSerialReservation).filter(SalesSerialReservation.status == "ACTIVE")
+    if serial_no:
+        q = q.filter(SalesSerialReservation.serial_no == serial_no)
+    if conversation_ids:
+        q = q.filter(SalesSerialReservation.conversation_id.in_(conversation_ids))
+    rows = q.all()
+    expired_count = 0
+    for row in rows:
+        exp_utc = _as_utc(row.expires_at)
+        if exp_utc is not None and exp_utc <= now_utc:
+            row.status = "EXPIRED"
+            row.released_at = now_utc
+            row.release_reason = "TTL_EXPIRED"
+            row.version = int(row.version or 1) + 1
+            row.updated_at = now_utc
+            _audit_sales_action(
+                db,
+                actor="system",
+                action="SERIAL_RESERVATION_EXPIRED",
+                account_id=row.account_id,
+                entity_type="serial_reservation",
+                entity_id=row.id,
+                detail={
+                    "conversation_id": row.conversation_id,
+                    "serial_no": row.serial_no,
+                    "sku": row.sku,
+                    "order_draft_id": row.order_draft_id,
+                },
+            )
+            record_desk_sync_event(
+                db,
+                event_type="serial_reservation_updated",
+                conversation_id=row.conversation_id,
+                account_id=row.account_id,
+                payload={
+                    "reservation_id": row.id,
+                    "serial_no": row.serial_no,
+                    "status": row.status,
+                    "version": row.version,
+                },
+            )
+            expired_count += 1
+    if expired_count > 0:
+        db.commit()
+    return expired_count
+
+
+def _release_active_reservations_for_draft(
+    db: Session,
+    *,
+    draft_id: str,
+    conversation_id: str,
+    account_id: str,
+    actor_user_id: str,
+    actor_display_name: str,
+    actor_username: str,
+    reason: str,
+) -> list[str]:
+    """Release any active serial reservations linked to a cancelled draft (caller commits)."""
+    now_utc = utcnow()
+    rows = (
+        db.query(SalesSerialReservation)
+        .filter(
+            SalesSerialReservation.order_draft_id == draft_id,
+            SalesSerialReservation.conversation_id == conversation_id,
+            SalesSerialReservation.account_id == account_id,
+            SalesSerialReservation.status == "ACTIVE",
+        )
+        .with_for_update()
+        .all()
+    )
+    released_ids: list[str] = []
+    for row in rows:
+        row.status = "RELEASED"
+        row.released_at = now_utc
+        row.release_reason = (reason or "ORDER_DRAFT_CANCELLED")[:240]
+        row.released_by_user_id = actor_user_id
+        row.released_by_display_name = actor_display_name
+        row.version = int(row.version or 1) + 1
+        row.updated_at = now_utc
+        _audit_sales_action(
+            db,
+            actor=actor_username,
+            action="SERIAL_RELEASED",
+            account_id=account_id,
+            entity_type="serial_reservation",
+            entity_id=row.id,
+            detail={
+                "conversation_id": conversation_id,
+                "serial_no": row.serial_no,
+                "order_draft_id": draft_id,
+                "reason": row.release_reason,
+                "actor_user_id": actor_user_id,
+            },
+        )
+        record_desk_sync_event(
+            db,
+            event_type="serial_reservation_updated",
+            conversation_id=conversation_id,
+            account_id=account_id,
+            payload={
+                "reservation_id": row.id,
+                "serial_no": row.serial_no,
+                "status": row.status,
+                "version": row.version,
+            },
+        )
+        released_ids.append(row.id)
+    return released_ids
+
+
+def reserve_serial_for_conversation(
+    db: Session,
+    *,
+    conv: Conversation,
+    principal: DeskPrincipal,
+    catalog_adapter: CatalogAdapter,
+    serial_no: str,
+    sku: str,
+    order_draft_id: str | None = None,
+    ttl_minutes: int = 30,
+    note: str = "",
+    expected_account_id: str | None = None,
+    expected_assignment_version: int | None = None,
+) -> dict[str, Any]:
+    """Soft-reserve a specific laptop serial for a conversation/draft with TTL exclusivity."""
+    ensure_desk_sync_tables(db)
+    if principal.account_scope_restricted and not principal.can_access_account(conv.account_id):
+        raise SalesToolError(
+            status_code=403,
+            code="ACCOUNT_FORBIDDEN",
+            detail="Không có quyền giữ Serial trên tài khoản nguồn này.",
+        )
+    _ensure_source_and_lock(
+        db,
+        conv,
+        principal,
+        expected_account_id=expected_account_id,
+        expected_assignment_version=expected_assignment_version,
+        require_stop_all_clear=True,
+    )
+    clean_serial = normalize_serial_no(serial_no)
+    clean_ttl = int(ttl_minutes)
+    if clean_ttl < 5 or clean_ttl > 1440:
+        raise SalesToolError(
+            status_code=422,
+            code="INVALID_TTL_MINUTES",
+            detail="Thời gian giữ máy (TTL) phải từ 5 đến 1440 phút.",
+        )
+
+    item, _snap = revalidate_catalog_item(catalog_adapter, sku=sku)
+
+    clean_draft_id = (order_draft_id or "").strip() or None
+    if clean_draft_id:
+        draft = db.get(SalesOrderDraft, clean_draft_id)
+        if draft is None:
+            raise SalesToolError(
+                status_code=404,
+                code="DRAFT_NOT_FOUND",
+                detail="Không tìm thấy đơn nháp để gắn giữ Serial.",
+            )
+        if draft.conversation_id != conv.id or draft.account_id != conv.account_id:
+            raise SalesToolError(
+                status_code=409,
+                code="WRONG_SOURCE_THREAD",
+                detail="Đơn nháp không thuộc hội thoại hoặc tài khoản nguồn này.",
+            )
+        if draft.status == "CANCELLED":
+            raise SalesToolError(
+                status_code=409,
+                code="DRAFT_CANCELLED",
+                detail="Không thể giữ Serial cho đơn nháp đã hủy.",
+            )
+        if draft.sku.strip().upper() != item.sku.strip().upper():
+            raise SalesToolError(
+                status_code=409,
+                code="DRAFT_SKU_MISMATCH",
+                detail=f"SKU đơn nháp ({draft.sku}) không khớp SKU giữ máy ({item.sku}).",
+            )
+
+    # Auto-expire any stale reservation for this serial before enforcing exclusivity.
+    expire_stale_serial_reservations(db, serial_no=clean_serial)
+
+    existing = (
+        db.query(SalesSerialReservation)
+        .filter(
+            SalesSerialReservation.serial_no == clean_serial,
+            SalesSerialReservation.status == "ACTIVE",
+        )
+        .with_for_update()
+        .first()
+    )
+    if existing is not None:
+        raise SalesToolError(
+            status_code=409,
+            code="SERIAL_ALREADY_RESERVED",
+            detail=f"Serial {clean_serial} đang được giữ bởi giao dịch khác ({existing.id}).",
+            extra={
+                "reservation_id": existing.id,
+                "expires_at": format_utc_iso_timestamp(_as_utc(existing.expires_at)),
+                "sku": existing.sku,
+            },
+        )
+
+    now_utc = utcnow()
+    expires_at = now_utc + timedelta(minutes=clean_ttl)
+    row = SalesSerialReservation(
+        id=f"sres_{uuid.uuid4().hex[:16]}",
+        serial_no=clean_serial,
+        sku=item.sku,
+        conversation_id=conv.id,
+        account_id=conv.account_id,
+        order_draft_id=clean_draft_id,
+        status="ACTIVE",
+        ttl_minutes=clean_ttl,
+        expires_at=expires_at,
+        note=(note or "").strip()[:500],
+        version=1,
+        reserved_by_user_id=principal.user_id,
+        reserved_by_display_name=principal.display_name,
+        created_at=now_utc,
+        updated_at=now_utc,
+    )
+    db.add(row)
+    _audit_sales_action(
+        db,
+        actor=principal.username,
+        action="SERIAL_RESERVED",
+        account_id=conv.account_id,
+        entity_type="serial_reservation",
+        entity_id=row.id,
+        detail={
+            "conversation_id": conv.id,
+            "serial_no": row.serial_no,
+            "sku": row.sku,
+            "order_draft_id": row.order_draft_id,
+            "ttl_minutes": clean_ttl,
+            "expires_at": format_utc_iso_timestamp(expires_at),
+            "actor_user_id": principal.user_id,
+        },
+    )
+    record_desk_sync_event(
+        db,
+        event_type="serial_reservation_updated",
+        conversation_id=conv.id,
+        account_id=conv.account_id,
+        payload={
+            "reservation_id": row.id,
+            "serial_no": row.serial_no,
+            "status": row.status,
+            "version": row.version,
+        },
+    )
+    db.commit()
+    return serialize_serial_reservation(row)
+
+
+def release_serial_reservation(
+    db: Session,
+    *,
+    conv: Conversation,
+    reservation_id: str,
+    principal: DeskPrincipal,
+    reason: str = "MANUAL_RELEASE",
+    expected_account_id: str | None = None,
+    expected_assignment_version: int | None = None,
+) -> dict[str, Any]:
+    """Explicitly release an active serial soft reservation (idempotent if already released/expired)."""
+    ensure_desk_sync_tables(db)
+    if principal.account_scope_restricted and not principal.can_access_account(conv.account_id):
+        raise SalesToolError(
+            status_code=403,
+            code="ACCOUNT_FORBIDDEN",
+            detail="Không có quyền nhả Serial trên tài khoản nguồn này.",
+        )
+    _ensure_source_and_lock(
+        db,
+        conv,
+        principal,
+        expected_account_id=expected_account_id,
+        expected_assignment_version=expected_assignment_version,
+        require_stop_all_clear=False,
+    )
+    row = db.get(SalesSerialReservation, reservation_id, with_for_update=True)
+    if row is None:
+        raise SalesToolError(
+            status_code=404,
+            code="RESERVATION_NOT_FOUND",
+            detail="Không tìm thấy phiếu giữ Serial.",
+        )
+    if row.conversation_id != conv.id or row.account_id != conv.account_id:
+        raise SalesToolError(
+            status_code=409,
+            code="WRONG_SOURCE_THREAD",
+            detail="Phiếu giữ Serial không thuộc hội thoại hoặc tài khoản nguồn này.",
+        )
+    if row.status != "ACTIVE":
+        return serialize_serial_reservation(row)
+
+    now_utc = utcnow()
+    row.status = "RELEASED"
+    row.released_at = now_utc
+    row.release_reason = ((reason or "").strip() or "MANUAL_RELEASE")[:240]
+    row.released_by_user_id = principal.user_id
+    row.released_by_display_name = principal.display_name
+    row.version = int(row.version or 1) + 1
+    row.updated_at = now_utc
+    _audit_sales_action(
+        db,
+        actor=principal.username,
+        action="SERIAL_RELEASED",
+        account_id=conv.account_id,
+        entity_type="serial_reservation",
+        entity_id=row.id,
+        detail={
+            "conversation_id": conv.id,
+            "serial_no": row.serial_no,
+            "reason": row.release_reason,
+            "version": int(row.version),
+            "actor_user_id": principal.user_id,
+        },
+    )
+    record_desk_sync_event(
+        db,
+        event_type="serial_reservation_updated",
+        conversation_id=conv.id,
+        account_id=conv.account_id,
+        payload={
+            "reservation_id": row.id,
+            "serial_no": row.serial_no,
+            "status": row.status,
+            "version": row.version,
+        },
+    )
+    db.commit()
+    return serialize_serial_reservation(row)
+
+
+# ==================== P1.2: VietQR Bank Deposit Reconciliation ====================
+
+
+def parse_deposit_memo_sku(memo: str) -> str | None:
+    """Extract normalized SKU from bank transfer memo pattern `COC <SKU>`."""
+    match = _DEPOSIT_MEMO_SKU_RE.search(str(memo or ""))
+    if not match:
+        return None
+    return match.group(1).strip().upper()
+
+
+def serialize_deposit_reconciliation(
+    row: DepositReconciliation,
+    *,
+    can_view_phone: bool = True,
+) -> dict[str, Any]:
+    try:
+        candidates = json.loads(row.candidate_draft_ids_json or "[]")
+        if not isinstance(candidates, list):
+            candidates = []
+    except (TypeError, ValueError):
+        candidates = []
+
+    memo_display = row.memo_raw or ""
+    note_display = row.review_note or ""
+    if not can_view_phone:
+        memo_display = mask_phone_numbers(memo_display)
+        note_display = mask_phone_numbers(note_display)
+
+    return {
+        "id": row.id,
+        "external_tx_id": row.external_tx_id,
+        "bank_code": row.bank_code or "",
+        "bank_account_no": row.bank_account_no or "",
+        "amount_vnd": int(row.amount_vnd or 0),
+        "expected_amount_vnd": int(row.expected_amount_vnd) if row.expected_amount_vnd is not None else None,
+        "memo_raw": memo_display,
+        "parsed_sku": row.parsed_sku,
+        "matched_order_draft_id": row.matched_order_draft_id,
+        "matched_reservation_id": row.matched_reservation_id,
+        "conversation_id": row.conversation_id,
+        "account_id": row.account_id,
+        "status": row.status,
+        "queue_reason": row.queue_reason or "",
+        "candidate_draft_ids": candidates,
+        "auto_notified_customer": bool(row.auto_notified_customer),
+        "reviewed_by": row.reviewed_by,
+        "reviewed_at": format_utc_iso_timestamp(_as_utc(row.reviewed_at)) if row.reviewed_at else None,
+        "review_note": note_display,
+        "created_at": format_utc_iso_timestamp(_as_utc(row.created_at)),
+        "updated_at": format_utc_iso_timestamp(_as_utc(row.updated_at)),
+    }
+
+
+def ingest_bank_deposit_event(
+    db: Session,
+    *,
+    external_tx_id: str,
+    amount_vnd: int,
+    memo: str,
+    bank_code: str = "",
+    bank_account_no: str = "",
+    raw_payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Ingest a signed VietQR bank deposit event for reconciliation.
+
+    Hard safety invariants:
+    - NEVER creates outbound messages or Tasks.
+    - NEVER auto-confirms deposit to customer (`auto_notified_customer` is ALWAYS False).
+    - Duplicate tx, missing `COC <SKU>` memo, no match, wrong amount, or multiple candidates
+      are strictly routed to `ACCOUNTING_QUEUE`.
+    """
+    ensure_desk_sync_tables(db)
+    clean_tx_id = str(external_tx_id or "").strip()[:128]
+    if not clean_tx_id:
+        raise SalesToolError(
+            status_code=422,
+            code="MISSING_EXTERNAL_TX_ID",
+            detail="Thiếu mã giao dịch ngân hàng (external_tx_id).",
+        )
+    try:
+        clean_amount = int(amount_vnd)
+    except (TypeError, ValueError) as exc:
+        raise SalesToolError(
+            status_code=422,
+            code="INVALID_AMOUNT_VND",
+            detail="Số tiền giao dịch (amount_vnd) không hợp lệ.",
+        ) from exc
+    if clean_amount <= 0:
+        raise SalesToolError(
+            status_code=422,
+            code="INVALID_AMOUNT_VND",
+            detail="Số tiền giao dịch (amount_vnd) phải > 0.",
+        )
+
+    clean_memo = str(memo or "").strip()[:1000]
+    clean_bank_code = str(bank_code or "").strip().upper()[:32]
+    clean_bank_acc = str(bank_account_no or "").strip()[:64]
+    parsed_sku = parse_deposit_memo_sku(clean_memo)
+    raw_json = json.dumps(raw_payload or {}, ensure_ascii=False)[:4000]
+    now_utc = utcnow()
+
+    # 1. Duplicate external_tx_id check -> always route to ACCOUNTING_QUEUE
+    existing_tx = (
+        db.query(DepositReconciliation)
+        .filter(DepositReconciliation.external_tx_id == clean_tx_id)
+        .order_by(DepositReconciliation.created_at.asc())
+        .first()
+    )
+    if existing_tx is not None:
+        dup_row = DepositReconciliation(
+            id=f"dep_{uuid.uuid4().hex[:16]}",
+            external_tx_id=clean_tx_id,
+            bank_code=clean_bank_code,
+            bank_account_no=clean_bank_acc,
+            amount_vnd=clean_amount,
+            memo_raw=clean_memo,
+            parsed_sku=parsed_sku,
+            conversation_id=existing_tx.conversation_id,
+            account_id=existing_tx.account_id,
+            status="ACCOUNTING_QUEUE",
+            queue_reason="DUPLICATE_TX",
+            auto_notified_customer=False,
+            review_note=f"Trùng mã giao dịch với {existing_tx.id}",
+            raw_payload_json=raw_json,
+            created_at=now_utc,
+            updated_at=now_utc,
+        )
+        db.add(dup_row)
+        _audit_sales_action(
+            db,
+            actor="vietqr_webhook",
+            action="DEPOSIT_DUPLICATE_QUEUED",
+            account_id=existing_tx.account_id or "system",
+            entity_type="deposit_reconciliation",
+            entity_id=dup_row.id,
+            detail={
+                "external_tx_id": clean_tx_id,
+                "duplicate_of": existing_tx.id,
+                "amount_vnd": clean_amount,
+                "auto_notified_customer": False,
+            },
+        )
+        if dup_row.conversation_id and dup_row.account_id:
+            record_desk_sync_event(
+                db,
+                event_type="deposit_reconciliation_updated",
+                conversation_id=dup_row.conversation_id,
+                account_id=dup_row.account_id,
+                payload={"reconciliation_id": dup_row.id, "status": dup_row.status, "queue_reason": dup_row.queue_reason},
+            )
+        db.commit()
+        return serialize_deposit_reconciliation(dup_row, can_view_phone=True)
+
+    # 2. Match against active SalesOrderDraft rows by `COC <SKU>`
+    status = "ACCOUNTING_QUEUE"
+    queue_reason = ""
+    matched_draft_id: str | None = None
+    matched_reservation_id: str | None = None
+    conv_id: str | None = None
+    account_id: str | None = None
+    expected_amount: int | None = None
+    candidate_ids: list[str] = []
+
+    if not parsed_sku:
+        queue_reason = "MISSING_MEMO_CODE"
+    else:
+        candidates = (
+            db.query(SalesOrderDraft)
+            .filter(
+                SalesOrderDraft.sku == parsed_sku,
+                SalesOrderDraft.status.in_(("DRAFT", "CONFIRMED_LOCAL")),
+                SalesOrderDraft.deposit_vnd > 0,
+            )
+            .order_by(SalesOrderDraft.updated_at.desc())
+            .all()
+        )
+        if not candidates:
+            queue_reason = "NO_MATCHING_DRAFT"
+        elif len(candidates) > 1:
+            queue_reason = "MULTIPLE_CANDIDATES"
+            candidate_ids = [c.id for c in candidates]
+        else:
+            cand = candidates[0]
+            matched_draft_id = cand.id
+            conv_id = cand.conversation_id
+            account_id = cand.account_id
+            expected_amount = int(cand.deposit_vnd or 0)
+            if clean_amount != expected_amount:
+                queue_reason = "WRONG_AMOUNT"
+            else:
+                status = "MATCHED_PENDING_REVIEW"
+                active_res = (
+                    db.query(SalesSerialReservation)
+                    .filter(
+                        SalesSerialReservation.order_draft_id == cand.id,
+                        SalesSerialReservation.status == "ACTIVE",
+                    )
+                    .order_by(SalesSerialReservation.created_at.desc())
+                    .first()
+                )
+                if active_res is not None:
+                    matched_reservation_id = active_res.id
+
+    row = DepositReconciliation(
+        id=f"dep_{uuid.uuid4().hex[:16]}",
+        external_tx_id=clean_tx_id,
+        bank_code=clean_bank_code,
+        bank_account_no=clean_bank_acc,
+        amount_vnd=clean_amount,
+        memo_raw=clean_memo,
+        parsed_sku=parsed_sku,
+        matched_order_draft_id=matched_draft_id,
+        matched_reservation_id=matched_reservation_id,
+        conversation_id=conv_id,
+        account_id=account_id,
+        status=status,
+        queue_reason=queue_reason,
+        expected_amount_vnd=expected_amount,
+        candidate_draft_ids_json=json.dumps(candidate_ids, ensure_ascii=False),
+        auto_notified_customer=False,
+        raw_payload_json=raw_json,
+        created_at=now_utc,
+        updated_at=now_utc,
+    )
+    db.add(row)
+    _audit_sales_action(
+        db,
+        actor="vietqr_webhook",
+        action="DEPOSIT_WEBHOOK_INGESTED",
+        account_id=account_id or "system",
+        entity_type="deposit_reconciliation",
+        entity_id=row.id,
+        detail={
+            "external_tx_id": clean_tx_id,
+            "amount_vnd": clean_amount,
+            "expected_amount_vnd": expected_amount,
+            "parsed_sku": parsed_sku,
+            "status": status,
+            "queue_reason": queue_reason,
+            "matched_order_draft_id": matched_draft_id,
+            "auto_notified_customer": False,
+        },
+    )
+    if conv_id and account_id:
+        record_desk_sync_event(
+            db,
+            event_type="deposit_reconciliation_updated",
+            conversation_id=conv_id,
+            account_id=account_id,
+            payload={
+                "reconciliation_id": row.id,
+                "status": row.status,
+                "queue_reason": row.queue_reason,
+            },
+        )
+    db.commit()
+    return serialize_deposit_reconciliation(row, can_view_phone=True)
+
+
+def list_deposit_reconciliations(
+    db: Session,
+    *,
+    status: str | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    ensure_desk_sync_tables(db)
+    q = db.query(DepositReconciliation)
+    clean_status = str(status or "").strip().upper()
+    if clean_status:
+        if clean_status not in VALID_DEPOSIT_STATUSES:
+            raise SalesToolError(
+                status_code=422,
+                code="INVALID_DEPOSIT_STATUS",
+                detail=f"Trạng thái đối soát cọc không hợp lệ: {clean_status}.",
+            )
+        q = q.filter(DepositReconciliation.status == clean_status)
+    rows = q.order_by(DepositReconciliation.created_at.desc()).limit(max(1, min(int(limit), 500))).all()
+    return [serialize_deposit_reconciliation(r, can_view_phone=True) for r in rows]
+
+
+def review_deposit_reconciliation(
+    db: Session,
+    *,
+    reconciliation_id: str,
+    decision: str,
+    actor: str,
+    note: str = "",
+) -> dict[str, Any]:
+    """Explicit Owner/Accounting decision (`CONFIRMED` or `REJECTED`). Never auto-messages customer."""
+    ensure_desk_sync_tables(db)
+    clean_decision = str(decision or "").strip().upper()
+    if clean_decision not in {"CONFIRMED", "REJECTED"}:
+        raise SalesToolError(
+            status_code=422,
+            code="INVALID_REVIEW_DECISION",
+            detail="Quyết định đối soát chỉ chấp nhận CONFIRMED hoặc REJECTED.",
+        )
+    row = db.get(DepositReconciliation, reconciliation_id, with_for_update=True)
+    if row is None:
+        raise SalesToolError(
+            status_code=404,
+            code="DEPOSIT_RECORD_NOT_FOUND",
+            detail="Không tìm thấy bản ghi đối soát cọc.",
+        )
+    if row.status not in {"MATCHED_PENDING_REVIEW", "ACCOUNTING_QUEUE"}:
+        raise SalesToolError(
+            status_code=409,
+            code="DEPOSIT_ALREADY_REVIEWED",
+            detail=f"Bản ghi đối soát đã ở trạng thái cuối ({row.status}).",
+        )
+    now_utc = utcnow()
+    row.status = clean_decision
+    row.reviewed_by = (actor or "owner")[:64]
+    row.reviewed_at = now_utc
+    row.review_note = (note or "").strip()[:1000]
+    row.updated_at = now_utc
+    _audit_sales_action(
+        db,
+        actor=row.reviewed_by,
+        action="DEPOSIT_REVIEWED",
+        account_id=row.account_id or "system",
+        entity_type="deposit_reconciliation",
+        entity_id=row.id,
+        detail={
+            "external_tx_id": row.external_tx_id,
+            "decision": clean_decision,
+            "review_note": row.review_note,
+            "auto_notified_customer": False,
+        },
+    )
+    if row.conversation_id and row.account_id:
+        record_desk_sync_event(
+            db,
+            event_type="deposit_reconciliation_updated",
+            conversation_id=row.conversation_id,
+            account_id=row.account_id,
+            payload={"reconciliation_id": row.id, "status": row.status},
+        )
+    db.commit()
+    return serialize_deposit_reconciliation(row, can_view_phone=True)
+
+
+# ==================== P1.3: Shipments & COD Reconciliation ====================
+
+
+def serialize_shipment(
+    row: SalesShipment,
+    *,
+    can_view_phone: bool = True,
+) -> dict[str, Any]:
+    phone_val = row.recipient_phone
+    addr_val = row.delivery_address or ""
+    note_val = row.note or ""
+    event_val = row.last_carrier_event or ""
+    if not can_view_phone:
+        phone_val = mask_phone_numbers(phone_val) if phone_val else None
+        addr_val = mask_phone_numbers(addr_val)
+        note_val = mask_phone_numbers(note_val)
+        event_val = mask_phone_numbers(event_val)
+    return {
+        "id": row.id,
+        "conversation_id": row.conversation_id,
+        "account_id": row.account_id,
+        "order_draft_id": row.order_draft_id,
+        "serial_reservation_id": row.serial_reservation_id,
+        "sku": row.sku,
+        "carrier": row.carrier,
+        "tracking_code": row.tracking_code or "",
+        "recipient_name": row.recipient_name or "",
+        "recipient_phone": phone_val,
+        "delivery_address": addr_val,
+        "declared_value_vnd": int(row.declared_value_vnd or 0),
+        "confirmed_deposit_vnd": int(row.confirmed_deposit_vnd or 0),
+        "cod_amount_vnd": int(row.cod_amount_vnd or 0),
+        "shipping_fee_vnd": int(row.shipping_fee_vnd or 0),
+        "status": row.status,
+        "cod_status": row.cod_status,
+        "remote_sync_status": row.remote_sync_status or LOCAL_ONLY_REMOTE_STATUS,
+        "auto_notified_customer": bool(row.auto_notified_customer),
+        "delivery_attempts": int(row.delivery_attempts or 0),
+        "last_carrier_event": event_val,
+        "note": note_val,
+        "version": int(row.version or 1),
+        "created_by_user_id": row.created_by_user_id,
+        "created_by_display_name": row.created_by_display_name,
+        "cod_reconciled_by": row.cod_reconciled_by,
+        "cod_reconciled_at": format_utc_iso_timestamp(_as_utc(row.cod_reconciled_at)) if row.cod_reconciled_at else None,
+        "created_at": format_utc_iso_timestamp(_as_utc(row.created_at)),
+        "updated_at": format_utc_iso_timestamp(_as_utc(row.updated_at)),
+    }
+
+
+def create_sales_shipment(
+    db: Session,
+    *,
+    conv: Conversation,
+    principal: DeskPrincipal,
+    order_draft_id: str,
+    carrier: str,
+    tracking_code: str = "",
+    shipping_fee_vnd: int = 0,
+    note: str = "",
+    idempotency_key: str = "",
+    expected_account_id: str | None = None,
+    expected_assignment_version: int | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Create a local shipment with deterministic COD = declared - CONFIRMED deposits."""
+    ensure_desk_sync_tables(db)
+    if principal.account_scope_restricted and not principal.can_access_account(conv.account_id):
+        raise SalesToolError(
+            status_code=403,
+            code="ACCOUNT_FORBIDDEN",
+            detail="Không có quyền tạo vận đơn trên tài khoản nguồn này.",
+        )
+    _ensure_source_and_lock(
+        db,
+        conv,
+        principal,
+        expected_account_id=expected_account_id,
+        expected_assignment_version=expected_assignment_version,
+        require_stop_all_clear=True,
+    )
+
+    clean_carrier = str(carrier or "").strip().upper()
+    if clean_carrier not in VALID_SHIPMENT_CARRIERS:
+        raise SalesToolError(
+            status_code=422,
+            code="INVALID_CARRIER",
+            detail=f"Đơn vị vận chuyển không hợp lệ: {clean_carrier}.",
+        )
+    clean_draft_id = str(order_draft_id or "").strip()
+    if not clean_draft_id:
+        raise SalesToolError(
+            status_code=422,
+            code="MISSING_ORDER_DRAFT_ID",
+            detail="Thiếu mã đơn nháp (order_draft_id).",
+        )
+    try:
+        clean_fee = int(shipping_fee_vnd or 0)
+    except (TypeError, ValueError) as exc:
+        raise SalesToolError(
+            status_code=422,
+            code="INVALID_SHIPPING_FEE",
+            detail="Phí vận chuyển không hợp lệ.",
+        ) from exc
+    if clean_fee < 0:
+        raise SalesToolError(
+            status_code=422,
+            code="INVALID_SHIPPING_FEE",
+            detail="Phí vận chuyển phải >= 0.",
+        )
+
+    clean_idem = (idempotency_key or "").strip() or None
+    if clean_idem:
+        if not _SAFE_IDEM_KEY_RE.fullmatch(clean_idem):
+            raise SalesToolError(
+                status_code=422,
+                code="INVALID_IDEMPOTENCY_KEY",
+                detail="Sai định dạng mã chống trùng (idempotency_key).",
+            )
+        existing = db.scalar(select(SalesShipment).where(SalesShipment.idempotency_key == clean_idem))
+        if existing is not None:
+            if existing.conversation_id == conv.id and existing.order_draft_id == clean_draft_id:
+                return serialize_shipment(existing, can_view_phone=principal.has_permission("view_phone")), True
+            raise SalesToolError(
+                status_code=409,
+                code="IDEMPOTENCY_CONFLICT",
+                detail="Mã chống trùng vận đơn đã dùng cho hội thoại hoặc đơn nháp khác.",
+            )
+
+    draft = db.get(SalesOrderDraft, clean_draft_id)
+    if draft is None:
+        raise SalesToolError(status_code=404, code="DRAFT_NOT_FOUND", detail="Không tìm thấy đơn nháp.")
+    if draft.conversation_id != conv.id or draft.account_id != conv.account_id:
+        raise SalesToolError(
+            status_code=409,
+            code="WRONG_SOURCE_THREAD",
+            detail="Đơn nháp không thuộc hội thoại hoặc tài khoản nguồn này.",
+        )
+    if draft.status == "CANCELLED":
+        raise SalesToolError(
+            status_code=409,
+            code="DRAFT_CANCELLED",
+            detail="Không thể tạo vận đơn cho đơn nháp đã hủy.",
+        )
+
+    addr = (draft.delivery_address or "").strip()
+    if clean_carrier != "SHOWROOM_PICKUP" and not addr:
+        raise SalesToolError(
+            status_code=422,
+            code="DELIVERY_ADDRESS_REQUIRED",
+            detail="Cần địa chỉ nhận hàng trong đơn nháp trước khi tạo vận đơn giao hàng.",
+        )
+
+    confirmed_rows = (
+        db.query(DepositReconciliation)
+        .filter(
+            DepositReconciliation.matched_order_draft_id == draft.id,
+            DepositReconciliation.status == "CONFIRMED",
+        )
+        .all()
+    )
+    confirmed_deposit_vnd = sum(int(d.amount_vnd or 0) for d in confirmed_rows)
+    declared_value_vnd = int(draft.quoted_price_vnd or 0) * int(draft.quantity or 1)
+    cod_amount_vnd = max(0, declared_value_vnd - confirmed_deposit_vnd)
+    cod_status = "WAIVED" if cod_amount_vnd == 0 else "UNCOLLECTED"
+
+    active_res = (
+        db.query(SalesSerialReservation)
+        .filter(
+            SalesSerialReservation.order_draft_id == draft.id,
+            SalesSerialReservation.status == "ACTIVE",
+        )
+        .order_by(SalesSerialReservation.created_at.desc())
+        .first()
+    )
+
+    now_utc = utcnow()
+    row = SalesShipment(
+        id=f"shp_{uuid.uuid4().hex[:16]}",
+        conversation_id=conv.id,
+        account_id=conv.account_id,
+        order_draft_id=draft.id,
+        serial_reservation_id=active_res.id if active_res else None,
+        sku=draft.sku,
+        carrier=clean_carrier,
+        tracking_code=(tracking_code or "").strip()[:96],
+        recipient_name=draft.customer_name or conv.customer_name or "",
+        recipient_phone=draft.customer_phone,
+        delivery_address=addr,
+        declared_value_vnd=declared_value_vnd,
+        confirmed_deposit_vnd=confirmed_deposit_vnd,
+        cod_amount_vnd=cod_amount_vnd,
+        shipping_fee_vnd=clean_fee,
+        status="CREATED_LOCAL",
+        cod_status=cod_status,
+        remote_sync_status=LOCAL_ONLY_REMOTE_STATUS,
+        idempotency_key=clean_idem,
+        auto_notified_customer=False,
+        delivery_attempts=0,
+        last_carrier_event="",
+        note=(note or "").strip()[:1000],
+        version=1,
+        created_by_user_id=principal.user_id,
+        created_by_display_name=principal.display_name,
+        created_at=now_utc,
+        updated_at=now_utc,
+    )
+    db.add(row)
+    try:
+        db.flush()
+        _audit_sales_action(
+            db,
+            actor=principal.username,
+            action="SHIPMENT_CREATED_LOCAL",
+            account_id=conv.account_id,
+            entity_type="sales_shipment",
+            entity_id=row.id,
+            detail={
+                "conversation_id": conv.id,
+                "order_draft_id": draft.id,
+                "carrier": clean_carrier,
+                "declared_value_vnd": declared_value_vnd,
+                "confirmed_deposit_vnd": confirmed_deposit_vnd,
+                "cod_amount_vnd": cod_amount_vnd,
+                "serial_reservation_id": row.serial_reservation_id,
+                "auto_notified_customer": False,
+                "actor_user_id": principal.user_id,
+            },
+        )
+        record_desk_sync_event(
+            db,
+            event_type="shipment_updated",
+            conversation_id=conv.id,
+            account_id=conv.account_id,
+            payload={"shipment_id": row.id, "status": row.status, "cod_status": row.cod_status},
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if clean_idem:
+            reloaded = db.scalar(select(SalesShipment).where(SalesShipment.idempotency_key == clean_idem))
+            if reloaded is not None and reloaded.conversation_id == conv.id and reloaded.order_draft_id == clean_draft_id:
+                return serialize_shipment(reloaded, can_view_phone=principal.has_permission("view_phone")), True
+        raise SalesToolError(
+            status_code=409,
+            code="IDEMPOTENCY_CONFLICT",
+            detail="Xung đột mã chống trùng khi tạo vận đơn.",
+        )
+
+    return serialize_shipment(row, can_view_phone=principal.has_permission("view_phone")), False
+
+
+def ingest_carrier_shipment_event(
+    db: Session,
+    *,
+    tracking_code: str,
+    status: str,
+    carrier_event: str = "",
+    cod_collected: bool = False,
+) -> dict[str, Any]:
+    """Ingest a signed carrier webhook event.
+
+    Hard docs/68 invariants:
+    - NEVER labels/tags/blacklists customers on FAILED_DELIVERY or RETURNED.
+    - NEVER auto-notifies customers (`auto_notified_customer` remains False).
+    - COD collection transitions to `COLLECTED_PENDING_RECONCILE`, requiring Owner reconciliation.
+    """
+    ensure_desk_sync_tables(db)
+    clean_tracking = str(tracking_code or "").strip()[:96]
+    if not clean_tracking:
+        raise SalesToolError(
+            status_code=422,
+            code="MISSING_TRACKING_CODE",
+            detail="Thiếu mã vận đơn (tracking_code).",
+        )
+    clean_status = str(status or "").strip().upper()
+    if clean_status not in VALID_SHIPMENT_STATUSES:
+        raise SalesToolError(
+            status_code=422,
+            code="INVALID_SHIPMENT_STATUS",
+            detail=f"Trạng thái vận đơn không hợp lệ: {clean_status}.",
+        )
+    row = (
+        db.query(SalesShipment)
+        .filter(SalesShipment.tracking_code == clean_tracking)
+        .with_for_update()
+        .first()
+    )
+    if row is None:
+        raise SalesToolError(
+            status_code=404,
+            code="SHIPMENT_NOT_FOUND",
+            detail=f"Không tìm thấy vận đơn với mã tracking {clean_tracking}.",
+        )
+    now_utc = utcnow()
+    row.status = clean_status
+    if clean_status == "FAILED_DELIVERY":
+        row.delivery_attempts = int(row.delivery_attempts or 0) + 1
+    row.last_carrier_event = (carrier_event or clean_status).strip()[:240]
+    if (
+        clean_status == "DELIVERED"
+        and cod_collected
+        and int(row.cod_amount_vnd or 0) > 0
+        and row.cod_status == "UNCOLLECTED"
+    ):
+        row.cod_status = "COLLECTED_PENDING_RECONCILE"
+    row.version = int(row.version or 1) + 1
+    row.updated_at = now_utc
+
+    _audit_sales_action(
+        db,
+        actor="carrier_webhook",
+        action="CARRIER_SHIPMENT_EVENT_INGESTED",
+        account_id=row.account_id,
+        entity_type="sales_shipment",
+        entity_id=row.id,
+        detail={
+            "tracking_code": clean_tracking,
+            "status": clean_status,
+            "cod_status": row.cod_status,
+            "delivery_attempts": int(row.delivery_attempts or 0),
+            "auto_notified_customer": False,
+        },
+    )
+    record_desk_sync_event(
+        db,
+        event_type="shipment_updated",
+        conversation_id=row.conversation_id,
+        account_id=row.account_id,
+        payload={"shipment_id": row.id, "status": row.status, "cod_status": row.cod_status},
+    )
+    db.commit()
+    return serialize_shipment(row, can_view_phone=True)
+
+
+def list_sales_shipments(
+    db: Session,
+    *,
+    status: str | None = None,
+    cod_status: str | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    ensure_desk_sync_tables(db)
+    q = db.query(SalesShipment)
+    clean_st = str(status or "").strip().upper()
+    if clean_st:
+        if clean_st not in VALID_SHIPMENT_STATUSES:
+            raise SalesToolError(
+                status_code=422,
+                code="INVALID_SHIPMENT_STATUS",
+                detail=f"Trạng thái vận đơn không hợp lệ: {clean_st}.",
+            )
+        q = q.filter(SalesShipment.status == clean_st)
+    clean_cod = str(cod_status or "").strip().upper()
+    if clean_cod:
+        if clean_cod not in VALID_COD_STATUSES:
+            raise SalesToolError(
+                status_code=422,
+                code="INVALID_COD_STATUS",
+                detail=f"Trạng thái COD không hợp lệ: {clean_cod}.",
+            )
+        q = q.filter(SalesShipment.cod_status == clean_cod)
+    rows = q.order_by(SalesShipment.updated_at.desc()).limit(max(1, min(int(limit), 500))).all()
+    return [serialize_shipment(r, can_view_phone=True) for r in rows]
+
+
+def reconcile_shipment_cod(
+    db: Session,
+    *,
+    shipment_id: str,
+    actor: str,
+    note: str = "",
+) -> dict[str, Any]:
+    """Master/Owner explicitly reconciles collected COD into shop ledger."""
+    ensure_desk_sync_tables(db)
+    row = db.get(SalesShipment, shipment_id, with_for_update=True)
+    if row is None:
+        raise SalesToolError(
+            status_code=404,
+            code="SHIPMENT_NOT_FOUND",
+            detail="Không tìm thấy vận đơn.",
+        )
+    if row.cod_status != "COLLECTED_PENDING_RECONCILE":
+        raise SalesToolError(
+            status_code=409,
+            code="COD_NOT_PENDING_RECONCILE",
+            detail=f"COD của vận đơn đang ở trạng thái {row.cod_status}, không thể đối soát.",
+        )
+    now_utc = utcnow()
+    row.cod_status = "RECONCILED"
+    row.cod_reconciled_by = (actor or "owner")[:64]
+    row.cod_reconciled_at = now_utc
+    if (note or "").strip():
+        row.note = (f"{row.note} | Đối soát COD: {note.strip()}" if row.note else f"Đối soát COD: {note.strip()}")[:1000]
+    row.version = int(row.version or 1) + 1
+    row.updated_at = now_utc
+
+    _audit_sales_action(
+        db,
+        actor=row.cod_reconciled_by,
+        action="SHIPMENT_COD_RECONCILED",
+        account_id=row.account_id,
+        entity_type="sales_shipment",
+        entity_id=row.id,
+        detail={
+            "tracking_code": row.tracking_code,
+            "cod_amount_vnd": int(row.cod_amount_vnd or 0),
+            "cod_status": row.cod_status,
+            "auto_notified_customer": False,
+        },
+    )
+    record_desk_sync_event(
+        db,
+        event_type="shipment_updated",
+        conversation_id=row.conversation_id,
+        account_id=row.account_id,
+        payload={"shipment_id": row.id, "status": row.status, "cod_status": row.cod_status},
+    )
+    db.commit()
+    return serialize_shipment(row, can_view_phone=True)
+
+
+# ==================== P2.1: Channel Reply Policy Window & Capabilities ====================
+
+
+def compute_channel_reply_policy(
+    db: Session,
+    conv: Conversation,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Compute honest outbound reply window & verified capabilities for a conversation's channel."""
+    now_utc = _as_utc(now) or utcnow()
+    channel = str(conv.channel_type or "").strip().upper()
+    last_inbound = (
+        db.query(Message)
+        .filter(
+            Message.conversation_id == conv.id,
+            Message.sender_origin == SenderOrigin.CUSTOMER.value,
+        )
+        .order_by(Message.created_at.desc())
+        .first()
+    )
+    last_inbound_utc = _as_utc(last_inbound.created_at) if last_inbound is not None else None
+
+    if channel == "TIKTOK":
+        return {
+            "channel_type": channel,
+            "can_send_outbound": False,
+            "reply_window_status": "READ_ONLY_UNTIL_APPROVED",
+            "window_expires_at": None,
+            "remaining_seconds": None,
+            "policy_label": "TikTok: chỉ nhận (chưa mở quyền gửi)",
+            "capabilities": {
+                "send_text": False,
+                "send_image": False,
+                "send_video": False,
+                "max_video_mb": 0,
+                "quote_reply": False,
+                "reaction": False,
+                "recall": False,
+            },
+        }
+
+    if channel == "FANPAGE":
+        caps = {
+            "send_text": True,
+            "send_image": True,
+            "send_video": True,
+            "max_video_mb": 25,
+            "quote_reply": False,
+            "reaction": False,
+            "recall": False,
+        }
+        if last_inbound_utc is None:
+            return {
+                "channel_type": channel,
+                "can_send_outbound": False,
+                "reply_window_status": "NO_INBOUND_YET",
+                "window_expires_at": None,
+                "remaining_seconds": 0,
+                "policy_label": "Fanpage: chưa có tin nhắn khách (ngoài cửa sổ 24h)",
+                "capabilities": caps,
+            }
+        expires_at = last_inbound_utc + timedelta(hours=24)
+        remaining = int((expires_at - now_utc).total_seconds())
+        if remaining <= 0:
+            return {
+                "channel_type": channel,
+                "can_send_outbound": False,
+                "reply_window_status": "EXPIRED_24H_WINDOW",
+                "window_expires_at": format_utc_iso_timestamp(expires_at),
+                "remaining_seconds": 0,
+                "policy_label": "Fanpage: đã hết cửa sổ phản hồi 24h",
+                "capabilities": caps,
+            }
+        if remaining <= 7200:
+            return {
+                "channel_type": channel,
+                "can_send_outbound": True,
+                "reply_window_status": "CLOSING_SOON",
+                "window_expires_at": format_utc_iso_timestamp(expires_at),
+                "remaining_seconds": remaining,
+                "policy_label": f"Fanpage: sắp hết hạn 24h (còn {max(1, remaining // 60)} phút)",
+                "capabilities": caps,
+            }
+        return {
+            "channel_type": channel,
+            "can_send_outbound": True,
+            "reply_window_status": "OPEN_24H",
+            "window_expires_at": format_utc_iso_timestamp(expires_at),
+            "remaining_seconds": remaining,
+            "policy_label": f"Fanpage: trong cửa sổ 24h (còn {max(1, remaining // 3600)} giờ)",
+            "capabilities": caps,
+        }
+
+    return {
+        "channel_type": channel or "UNKNOWN",
+        "can_send_outbound": True,
+        "reply_window_status": "OPEN_SESSION",
+        "window_expires_at": None,
+        "remaining_seconds": None,
+        "policy_label": f"{channel or 'Kênh'}: mở phản hồi phiên hiện tại",
+        "capabilities": {
+            "send_text": True,
+            "send_image": True,
+            "send_video": False,
+            "max_video_mb": 0,
+            "quote_reply": False,
+            "reaction": False,
+            "recall": False,
+        },
     }

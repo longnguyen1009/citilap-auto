@@ -82,7 +82,7 @@ def second_brain_page(
     folder: str = "",
     db: Session = Depends(get_db),
 ) -> Response:
-    redir = _authorize_html_or_redirect(request)
+    redir = _authorize_html_or_redirect(request, db=db)
     if redir is not None:
         return redir
 

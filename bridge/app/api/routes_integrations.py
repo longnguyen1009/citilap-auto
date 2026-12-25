@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -905,3 +906,101 @@ def extension_save_custom_op_endpoint(
     )
     db.commit()
     return {"ok": True, "id": op_id}
+
+
+@router.post("/api/webhooks/vietqr-bank")
+async def vietqr_bank_webhook_endpoint(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Fail-closed HMAC-SHA256 webhook for bank/VietQR deposit reconciliation (P1.2).
+
+    Never auto-confirms or auto-messages customers.
+    """
+    from app.autosale.sales_tools import SalesToolError, ingest_bank_deposit_event
+
+    secret = (settings.vietqr_bank_webhook_secret or "").strip()
+    if not secret:
+        raise HTTPException(status_code=503, detail="VIETQR_BANK_WEBHOOK_SECRET_NOT_CONFIGURED")
+
+    raw_body = await request.body()
+    sig_header = (request.headers.get("X-VietQR-Signature") or "").strip()
+    if not sig_header:
+        raise HTTPException(status_code=401, detail="MISSING_VIETQR_SIGNATURE")
+    provided_sig = sig_header[7:].strip().lower() if sig_header.lower().startswith("sha256=") else sig_header.lower()
+    expected_sig = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest().lower()
+    if not hmac.compare_digest(provided_sig, expected_sig):
+        raise HTTPException(status_code=401, detail="INVALID_VIETQR_SIGNATURE")
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("Payload must be a JSON object")
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"INVALID_JSON_PAYLOAD:{exc}") from exc
+
+    raw_amount = payload.get("amount_vnd") if "amount_vnd" in payload else payload.get("amount", 0)
+    try:
+        parsed_amount = int(raw_amount) if raw_amount is not None else 0
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="INVALID_AMOUNT_VND") from exc
+
+    try:
+        record = ingest_bank_deposit_event(
+            db,
+            external_tx_id=str(payload.get("external_tx_id") or payload.get("transaction_id") or ""),
+            amount_vnd=parsed_amount,
+            memo=str(payload.get("memo") or payload.get("description") or payload.get("content") or ""),
+            bank_code=str(payload.get("bank_code") or ""),
+            bank_account_no=str(payload.get("bank_account_no") or ""),
+            raw_payload=payload,
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "reconciliation": record}
+
+
+@router.post("/api/webhooks/carrier-shipment")
+async def carrier_shipment_webhook_endpoint(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Fail-closed HMAC-SHA256 webhook for carrier delivery/COD updates (P1.3).
+
+    Never blacklists customers and never auto-messages customers.
+    """
+    from app.autosale.sales_tools import SalesToolError, ingest_carrier_shipment_event
+
+    secret = (settings.carrier_webhook_secret or "").strip()
+    if not secret:
+        raise HTTPException(status_code=503, detail="CARRIER_WEBHOOK_SECRET_NOT_CONFIGURED")
+
+    raw_body = await request.body()
+    sig_header = (request.headers.get("X-Carrier-Signature") or "").strip()
+    if not sig_header:
+        raise HTTPException(status_code=401, detail="MISSING_CARRIER_SIGNATURE")
+    provided_sig = sig_header[7:].strip().lower() if sig_header.lower().startswith("sha256=") else sig_header.lower()
+    expected_sig = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest().lower()
+    if not hmac.compare_digest(provided_sig, expected_sig):
+        raise HTTPException(status_code=401, detail="INVALID_CARRIER_SIGNATURE")
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("Payload must be a JSON object")
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"INVALID_JSON_PAYLOAD:{exc}") from exc
+
+    try:
+        shipment = ingest_carrier_shipment_event(
+            db,
+            tracking_code=str(payload.get("tracking_code") or ""),
+            status=str(payload.get("status") or ""),
+            carrier_event=str(payload.get("carrier_event") or payload.get("event") or ""),
+            cod_collected=bool(payload.get("cod_collected", False)),
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "shipment": shipment}

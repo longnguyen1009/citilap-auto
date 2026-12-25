@@ -4,6 +4,115 @@
 {% block page_subtitle %}Quản lý nguồn kho máy, AI, hàng đợi tác vụ, an toàn vận hành và khu vực mô phỏng tách biệt{% endblock %}
 
 {% block content %}
+  <!-- P1.2 & P1.3 · Hàng đợi kế toán: Cọc VietQR & Đối soát COD (Chỉ Chủ shop) -->
+  <section id="accounting-queue-section" class="card" aria-labelledby="accounting-queue-heading" style="margin-block-end: 16px;">
+    <div class="card-header">
+      <div>
+        <h2 id="accounting-queue-heading" class="card-title">Hàng đợi kế toán: Cọc VietQR &amp; COD</h2>
+        <p class="card-desc">
+          Giao dịch cọc trùng/sai tiền/thiếu mã <code>COC &lt;SKU&gt;</code> và tiền COD chờ đối soát. Không tự báo khách khi chưa có xác nhận thủ công của chủ shop.
+        </p>
+      </div>
+      <div class="inline-row" style="gap: 8px; flex-wrap: wrap;">
+        <span class="badge {{ 'badge-warn' if accounting_deposits else 'badge-ok' }}">Cọc chờ duyệt: {{ (accounting_deposits or [])|length }}</span>
+        <span class="badge {{ 'badge-warn' if pending_cod_shipments else 'badge-ok' }}">COD chờ đối soát: {{ (pending_cod_shipments or [])|length }}</span>
+      </div>
+    </div>
+
+    <div style="display: grid; gap: 12px;">
+      <div>
+        <h3 style="font-size: 13px; margin: 0 0 8px 0;">Giao dịch cọc VietQR chờ duyệt</h3>
+        {% if accounting_deposits %}
+          <div style="overflow-x: auto;">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Mã GD</th>
+                  <th>Số tiền</th>
+                  <th>Nội dung</th>
+                  <th>Trạng thái / Lý do</th>
+                  <th>Thao tác</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for dep in accounting_deposits %}
+                <tr>
+                  <td><code>{{ dep.external_tx_id }}</code></td>
+                  <td>{{ "{:,}".format(dep.amount_vnd or 0).replace(",", ".") }}đ</td>
+                  <td>{{ dep.memo_raw or "—" }}</td>
+                  <td>
+                    <span class="badge {{ 'badge-warn' if dep.status == 'ACCOUNTING_QUEUE' else 'badge-info' }}">{{ dep.status }}</span>
+                    {% if dep.queue_reason %}<small style="display: block; color: var(--muted);">{{ dep.queue_reason }}</small>{% endif %}
+                  </td>
+                  <td>
+                    <div class="inline-row" style="gap: 6px;">
+                      <form method="post" action="/api/system/deposits/{{ dep.id }}/review">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <input type="hidden" name="decision" value="CONFIRMED">
+                        <input type="hidden" name="note" value="Xác nhận từ /system">
+                        <input type="hidden" name="redirect_to" value="/system">
+                        <button type="submit" class="btn btn-sm btn-primary">Xác nhận</button>
+                      </form>
+                      <form method="post" action="/api/system/deposits/{{ dep.id }}/review">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <input type="hidden" name="decision" value="REJECTED">
+                        <input type="hidden" name="note" value="Từ chối từ /system">
+                        <input type="hidden" name="redirect_to" value="/system">
+                        <button type="submit" class="btn btn-sm">Từ chối</button>
+                      </form>
+                    </div>
+                  </td>
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <small style="color: var(--muted);">Không có giao dịch cọc VietQR nào đang chờ xử lý.</small>
+        {% endif %}
+      </div>
+
+      <div>
+        <h3 style="font-size: 13px; margin: 0 0 8px 0;">COD đã giao hàng chờ đối soát</h3>
+        {% if pending_cod_shipments %}
+          <div style="overflow-x: auto;">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Mã vận đơn</th>
+                  <th>Đơn vị</th>
+                  <th>SKU</th>
+                  <th>COD thu hộ</th>
+                  <th>Thao tác</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for shp in pending_cod_shipments %}
+                <tr>
+                  <td><code>{{ shp.tracking_code or shp.id }}</code></td>
+                  <td>{{ shp.carrier }}</td>
+                  <td>{{ shp.sku }}</td>
+                  <td>{{ "{:,}".format(shp.cod_amount_vnd or 0).replace(",", ".") }}đ</td>
+                  <td>
+                    <form method="post" action="/api/system/shipments/{{ shp.id }}/reconcile-cod">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                      <input type="hidden" name="note" value="Đối soát COD từ /system">
+                      <input type="hidden" name="redirect_to" value="/system">
+                      <button type="submit" class="btn btn-sm btn-primary">Đối soát COD</button>
+                    </form>
+                  </td>
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <small style="color: var(--muted);">Không có vận đơn COD nào đang chờ đối soát.</small>
+        {% endif %}
+      </div>
+    </div>
+  </section>
+
   <!-- Phase 16 · Giám sát Vận hành & Rollout (2 → 5 → 10 → 20 nick) -->
   {% if observability %}
   {% set obs = observability %}

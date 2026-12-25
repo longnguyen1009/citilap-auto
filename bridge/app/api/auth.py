@@ -14,6 +14,7 @@ from app.config import settings
 
 CSRF_COOKIE_NAME = "bridge_csrf"
 SESSION_COOKIE_NAME = "bridge_session"
+SALE_SESSION_COOKIE_NAME = "bridge_sale_session"
 SESSION_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
 
 
@@ -81,6 +82,46 @@ def is_valid_session_cookie(cookie_value: str | None, secret: str) -> bool:
         secret.encode("utf-8"), f"sess:{payload}".encode("utf-8"), hashlib.sha256
     ).hexdigest()
     return hmac.compare_digest(expected_mac, provided_mac)
+
+
+def issue_sale_session_cookie_value(
+    session_id: str,
+    secret: str,
+    ttl_seconds: int = SESSION_TTL_SECONDS,
+) -> str:
+    clean_sid = (session_id or "").strip()
+    if not clean_sid or ":" in clean_sid or "." in clean_sid:
+        raise ValueError("Invalid DeskSession id for sale cookie")
+    exp = int(time.time()) + max(60, int(ttl_seconds))
+    payload = f"ds:{clean_sid}:{exp}"
+    mac = hmac.new(secret.encode("utf-8"), f"sale_sess:{payload}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}.{mac}"
+
+
+def parse_sale_session_cookie(cookie_value: str | None, secret: str) -> str | None:
+    if not cookie_value or "." not in cookie_value or not secret:
+        return None
+    payload, provided_mac = cookie_value.rsplit(".", 1)
+    if not payload.startswith("ds:") or not provided_mac:
+        return None
+    parts = payload.split(":", 2)
+    if len(parts) != 3:
+        return None
+    _prefix, session_id, exp_str = parts
+    if not session_id or not exp_str:
+        return None
+    try:
+        exp = int(exp_str)
+    except ValueError:
+        return None
+    if exp < int(time.time()):
+        return None
+    expected_mac = hmac.new(
+        secret.encode("utf-8"), f"sale_sess:{payload}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(expected_mac, provided_mac):
+        return None
+    return session_id
 
 
 def require_admin_secret() -> str:

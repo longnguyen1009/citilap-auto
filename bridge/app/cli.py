@@ -133,6 +133,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_doc.add_argument("--database-url", default=None, help="Explicit target DATABASE_URL")
 
+    # Command 11: canary-17b-preflight
+    p_c17b = subparsers.add_parser(
+        "canary-17b-preflight",
+        help="Read-only preflight and marker receipt audit for Phase 17B live canary (never sends messages)",
+    )
+    p_c17b.add_argument("--marker", default="", help="Optional canary marker code to verify inbound/outbound receipts")
+    p_c17b.add_argument(
+        "--expected-channels",
+        default="",
+        help="Optional comma-separated channel names expected for the marker (e.g. ZALO,FANPAGE)",
+    )
+    p_c17b.add_argument("--database-url", default=None, help="Explicit target DATABASE_URL")
+
     args = parser.parse_args(argv)
 
     if args.command == "post-restore-quarantine":
@@ -253,6 +266,35 @@ def main(argv: list[str] | None = None) -> int:
             }
             print(json.dumps(report, indent=2, ensure_ascii=False))
             return 0 if report["ok"] else 1
+
+    if args.command == "canary-17b-preflight":
+        import json
+        from app.core.observability_rollout import (
+            build_canary_17b_preflight,
+            verify_canary_17b_marker_receipt,
+        )
+
+        with _open_cli_session(args.database_url) as session:
+            preflight = build_canary_17b_preflight(session)
+            c17b_payload: dict[str, object] = {"preflight": preflight}
+            marker = str(args.marker or "").strip()
+            expected_channels = [
+                ch.strip() for ch in str(args.expected_channels or "").split(",") if ch.strip()
+            ]
+            exit_code = 0
+            if marker:
+                try:
+                    receipt = verify_canary_17b_marker_receipt(
+                        session, marker, expected_channels=expected_channels
+                    )
+                except ValueError as exc:
+                    print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+                    return 2
+                c17b_payload["marker_receipt"] = receipt
+                if not receipt["passed"]:
+                    exit_code = 1
+            print(json.dumps(c17b_payload, indent=2, ensure_ascii=False))
+            return exit_code
 
     if args.command == "sales-shadow":
         import json

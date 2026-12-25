@@ -1289,3 +1289,273 @@ def record_soak_log(
     )
     db.commit()
     return {"ok": True, "soak_log": _serialize_soak_log(entry)}
+
+
+def build_canary_17b_preflight(
+    db: Session,
+    *,
+    system_probe: Callable[[], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Read-only preflight snapshot for Phase 17B live canary on real Zalo/Fanpage accounts.
+
+    Never sends messages, never creates tasks, and never bypasses STOP_ALL.
+    """
+    ensure_desk_sync_tables(db)
+    probe_fn = system_probe or _default_system_probe
+    host_resources = probe_fn()
+    health = desk_health(db)
+    stop_all = is_stop_all_enabled(db)
+
+    zalo_conns = (
+        db.query(ExternalConnection)
+        .filter(
+            ExternalConnection.connector_type.in_(sorted(_ZALO_LOCAL_CONNECTOR_TYPES)),
+            ExternalConnection.enabled.is_(True),
+        )
+        .all()
+    )
+    meta_conns = (
+        db.query(ExternalConnection)
+        .filter(
+            ExternalConnection.connector_type == "meta_page",
+            ExternalConnection.enabled.is_(True),
+        )
+        .all()
+    )
+    unhealthy_conns: list[dict[str, str]] = []
+    ready_zalo_count = 0
+    ready_meta_count = 0
+
+    for conn in zalo_conns:
+        st = str(conn.status or "").strip().upper()
+        if st in {"CONNECTED", "READY", "ONLINE", "OK"}:
+            ready_zalo_count += 1
+        elif st in {"NEEDS_QR", "WRONG_UIN", "ERROR", "DISCONNECTED"}:
+            unhealthy_conns.append(
+                {
+                    "connection_id": conn.id,
+                    "connector_type": conn.connector_type,
+                    "status": st,
+                }
+            )
+
+    for conn in meta_conns:
+        st = str(conn.status or "").strip().upper()
+        if st in {"CONNECTED", "READY", "ONLINE", "OK"}:
+            ready_meta_count += 1
+        elif st in {"ERROR", "DISCONNECTED", "TOKEN_EXPIRED"}:
+            unhealthy_conns.append(
+                {
+                    "connection_id": conn.id,
+                    "connector_type": conn.connector_type,
+                    "status": st,
+                }
+            )
+
+    active_sale_users = (
+        db.query(DeskUser).filter(DeskUser.is_active.is_(True)).count()
+        if _has_table(db, DeskUser.__tablename__)
+        else 0
+    )
+    uncertain_task_count = (
+        db.query(func.count(Task.id))
+        .filter(Task.status.in_(_UNCERTAIN_TASK_STATUSES))
+        .scalar()
+        or 0
+    )
+
+    blockers: list[dict[str, str]] = []
+    if stop_all:
+        blockers.append(
+            {
+                "code": "STOP_ALL_ACTIVE",
+                "label": _BLOCKER_LABELS["STOP_ALL_ACTIVE"],
+            }
+        )
+    if int(uncertain_task_count) > 0:
+        blockers.append(
+            {
+                "code": "UNCERTAIN_TASKS_PRESENT",
+                "label": f"{_BLOCKER_LABELS['UNCERTAIN_TASKS_PRESENT']} ({int(uncertain_task_count)})",
+            }
+        )
+    if ready_zalo_count == 0 and ready_meta_count == 0:
+        blockers.append(
+            {
+                "code": "NO_READY_ZALO_OR_FANPAGE_CONNECTION",
+                "label": "Chưa có kết nối Zalo hoặc Fanpage đang bật ở trạng thái sẵn sàng.",
+            }
+        )
+    if unhealthy_conns:
+        blockers.append(
+            {
+                "code": "UNHEALTHY_ACTIVE_NICKS",
+                "label": f"{_BLOCKER_LABELS['UNHEALTHY_ACTIVE_NICKS']} ({len(unhealthy_conns)})",
+            }
+        )
+
+    retention_info = {
+        "row_cap": int(settings.desk_sync_event_retention),
+        "target_hours": int(settings.desk_sync_retention_target_hours),
+        "desk_sync_events_count": (
+            int(db.query(func.count(DeskSyncEvent.cursor)).scalar() or 0)
+            if _has_table(db, DeskSyncEvent.__tablename__)
+            else 0
+        ),
+        "health_sync": health.get("sync") if isinstance(health, dict) else {},
+    }
+
+    return {
+        "ok": True,
+        "ready_for_live_canary": len(blockers) == 0,
+        "blockers": blockers,
+        "stop_all": stop_all,
+        "bridge_process_role": settings.bridge_process_role,
+        "active_sale_users": int(active_sale_users),
+        "uncertain_task_count": int(uncertain_task_count),
+        "channels_summary": {
+            "zalo_enabled_count": len(zalo_conns),
+            "zalo_ready_count": ready_zalo_count,
+            "meta_page_enabled_count": len(meta_conns),
+            "meta_page_ready_count": ready_meta_count,
+            "unhealthy_connections": unhealthy_conns,
+        },
+        "retention": retention_info,
+        "host_resources": host_resources,
+        "suggested_marker": f"CANARY17B-{uuid.uuid4().hex[:8].upper()}",
+        "checked_at": utcnow().isoformat(),
+        "honesty_notice": (
+            "Kết quả preflight này chỉ kiểm tra trạng thái cục bộ/DB ở chế độ chỉ đọc; "
+            "KHÔNG chứng minh giao nhận tin nhắn thực tế Zalo/Fanpage hoặc soak 72 giờ trên Mini PC."
+        ),
+    }
+
+
+def verify_canary_17b_marker_receipt(
+    db: Session,
+    marker: str,
+    *,
+    expected_channels: list[str] | None = None,
+) -> dict[str, Any]:
+    """Audit inbound/outbound receipt and deduplication for a canary marker (read-only).
+
+    Never sends messages, never creates tasks, and never modifies STOP_ALL or conversation state.
+    """
+    clean_marker = (marker or "").strip()
+    if len(clean_marker) < 6:
+        raise ValueError("Mã marker canary phải có ít nhất 6 ký tự.")
+
+    matched_messages = (
+        db.query(Message)
+        .filter(Message.content_text.contains(clean_marker))
+        .order_by(Message.created_at.asc())
+        .all()
+    )
+    matched_tasks = (
+        db.query(Task)
+        .filter(Task.payload_json.contains(clean_marker))
+        .order_by(Task.created_at.asc())
+        .all()
+    )
+
+    conv_ids: set[str] = set()
+    inbound_count = 0
+    outbound_count = 0
+    outbound_by_conv: dict[str, int] = {}
+    inbound_by_conv: dict[str, int] = {}
+    conv_summaries: dict[str, dict[str, Any]] = {}
+
+    for msg in matched_messages:
+        cid = str(msg.conversation_id or "")
+        if cid:
+            conv_ids.add(cid)
+        origin = str(msg.sender_origin or "").strip().upper()
+        if origin == "CUSTOMER":
+            inbound_count += 1
+            inbound_by_conv[cid] = inbound_by_conv.get(cid, 0) + 1
+        else:
+            outbound_count += 1
+            outbound_by_conv[cid] = outbound_by_conv.get(cid, 0) + 1
+
+    sent_tasks_by_conv: dict[str, int] = {}
+    uncertain_task_ids: list[str] = []
+    for task in matched_tasks:
+        payload = _safe_json_dict(task.payload_json)
+        t_conv_id = str(payload.get("conversation_id") or "")
+        if t_conv_id:
+            conv_ids.add(t_conv_id)
+        if task.status in _UNCERTAIN_TASK_STATUSES:
+            uncertain_task_ids.append(task.id)
+        if task.status == TaskStatus.SUCCEEDED.value:
+            sent_tasks_by_conv[t_conv_id] = sent_tasks_by_conv.get(t_conv_id, 0) + 1
+
+    duplicate_outbound_msgs = sum(max(0, c - 1) for c in outbound_by_conv.values())
+    duplicate_sent_tasks = sum(max(0, c - 1) for c in sent_tasks_by_conv.values())
+    duplicate_outbound_count = duplicate_outbound_msgs + duplicate_sent_tasks
+
+    channels_seen: set[str] = set()
+    if conv_ids:
+        convs = db.query(Conversation).filter(Conversation.id.in_(sorted(conv_ids))).all()
+        for conv in convs:
+            ch = str(conv.channel_type or "").strip().upper()
+            if ch:
+                channels_seen.add(ch)
+            conv_summaries[conv.id] = {
+                "conversation_id": conv.id,
+                "account_id": conv.account_id,
+                "channel": ch,
+                "inbound_count": inbound_by_conv.get(conv.id, 0),
+                "outbound_count": outbound_by_conv.get(conv.id, 0),
+                "sent_task_count": sent_tasks_by_conv.get(conv.id, 0),
+            }
+
+    normalized_expected = [
+        str(c or "").strip().upper() for c in (expected_channels or []) if str(c or "").strip()
+    ]
+    missing_expected_channels = [ch for ch in normalized_expected if ch not in channels_seen]
+
+    sync_events_count = 0
+    if conv_ids and _has_table(db, DeskSyncEvent.__tablename__):
+        sync_events_count = int(
+            db.query(func.count(DeskSyncEvent.cursor))
+            .filter(DeskSyncEvent.conversation_id.in_(sorted(conv_ids)))
+            .scalar()
+            or 0
+        )
+
+    failure_reasons: list[str] = []
+    if inbound_count < 1:
+        failure_reasons.append("MISSING_INBOUND_RECEIPT")
+    if outbound_count < 1:
+        failure_reasons.append("MISSING_OUTBOUND_RECEIPT")
+    if duplicate_outbound_count > 0:
+        failure_reasons.append("DUPLICATE_OUTBOUND_DETECTED")
+    if uncertain_task_ids:
+        failure_reasons.append("UNCERTAIN_TASK_DETECTED")
+    if missing_expected_channels:
+        failure_reasons.append("MISSING_EXPECTED_CHANNELS")
+
+    passed = len(failure_reasons) == 0
+    return {
+        "ok": True,
+        "marker": clean_marker,
+        "passed": passed,
+        "failure_reasons": failure_reasons,
+        "inbound_count": inbound_count,
+        "outbound_count": outbound_count,
+        "duplicate_outbound_count": duplicate_outbound_count,
+        "duplicate_outbound_messages": duplicate_outbound_msgs,
+        "duplicate_sent_tasks": duplicate_sent_tasks,
+        "uncertain_task_count": len(uncertain_task_ids),
+        "uncertain_task_ids": uncertain_task_ids,
+        "channels_seen": sorted(channels_seen),
+        "expected_channels": normalized_expected,
+        "missing_expected_channels": missing_expected_channels,
+        "sync_events_count": sync_events_count,
+        "conversations": list(conv_summaries.values()),
+        "checked_at": utcnow().isoformat(),
+        "honesty_notice": (
+            "Đối soát marker chỉ đọc dữ liệu DB cục bộ; cần xác nhận trực tiếp trên thiết bị Zalo/Fanpage "
+            "khi nghiệm thu Phase 17B thực tế."
+        ),
+    }

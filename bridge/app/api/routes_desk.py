@@ -4696,6 +4696,126 @@ def desk_cancel_order_draft_endpoint(
     return {"ok": True, "draft": draft}
 
 
+class DeskSerialReservationCreateRequest(BaseModel):
+    serial_no: str = Field(..., min_length=3, max_length=64)
+    sku: str = Field(..., min_length=1, max_length=64)
+    order_draft_id: str | None = Field(default=None, max_length=64)
+    ttl_minutes: int = Field(default=30, ge=5, le=1440)
+    note: str = Field(default="", max_length=500)
+    expected_account_id: str | None = Field(default=None, max_length=64)
+    expected_assignment_version: int | None = None
+
+
+class DeskSerialReservationReleaseRequest(BaseModel):
+    reason: str = Field(default="MANUAL_RELEASE", max_length=240)
+    expected_account_id: str | None = Field(default=None, max_length=64)
+    expected_assignment_version: int | None = None
+
+
+@router.post("/threads/{conversation_id}/serial-reservations")
+def desk_reserve_serial_endpoint(
+    conversation_id: str,
+    payload: DeskSerialReservationCreateRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Soft-reserve a laptop serial with TTL exclusivity (P1.1)."""
+    from app.autosale.sales_tools import SalesToolError, reserve_serial_for_conversation
+
+    ensure_principal_permission(principal, "send")
+    conv = _get_authorized_conversation(db, principal, conversation_id, populate_existing=True)
+    try:
+        res = reserve_serial_for_conversation(
+            db,
+            conv=conv,
+            principal=principal,
+            catalog_adapter=catalog_adapter,
+            serial_no=payload.serial_no,
+            sku=payload.sku,
+            order_draft_id=payload.order_draft_id,
+            ttl_minutes=payload.ttl_minutes,
+            note=payload.note,
+            expected_account_id=payload.expected_account_id,
+            expected_assignment_version=payload.expected_assignment_version,
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "reservation": res}
+
+
+@router.post("/threads/{conversation_id}/serial-reservations/{reservation_id}/release")
+def desk_release_serial_endpoint(
+    conversation_id: str,
+    reservation_id: str,
+    payload: DeskSerialReservationReleaseRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Release an active serial soft reservation (P1.1)."""
+    from app.autosale.sales_tools import SalesToolError, release_serial_reservation
+
+    ensure_principal_permission(principal, "send")
+    conv = _get_authorized_conversation(db, principal, conversation_id, populate_existing=True)
+    try:
+        res = release_serial_reservation(
+            db,
+            conv=conv,
+            reservation_id=reservation_id,
+            principal=principal,
+            reason=payload.reason,
+            expected_account_id=payload.expected_account_id,
+            expected_assignment_version=payload.expected_assignment_version,
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "reservation": res}
+
+
+class DeskShipmentCreateRequest(BaseModel):
+    order_draft_id: str = Field(..., min_length=1, max_length=64)
+    carrier: str = Field(default="GHTK", max_length=32)
+    tracking_code: str = Field(default="", max_length=96)
+    shipping_fee_vnd: int = Field(default=0, ge=0)
+    note: str = Field(default="", max_length=1000)
+    idempotency_key: str = Field(default="", max_length=128)
+    expected_account_id: str | None = Field(default=None, max_length=64)
+    expected_assignment_version: int | None = None
+
+
+@router.post("/threads/{conversation_id}/shipments")
+def desk_create_shipment_endpoint(
+    conversation_id: str,
+    payload: DeskShipmentCreateRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Create a local shipment with deterministic COD = declared - CONFIRMED deposits (P1.3)."""
+    from app.autosale.sales_tools import SalesToolError, create_sales_shipment
+
+    ensure_principal_permission(principal, "send")
+    conv = _get_authorized_conversation(db, principal, conversation_id, populate_existing=True)
+    try:
+        shipment, replayed = create_sales_shipment(
+            db,
+            conv=conv,
+            principal=principal,
+            order_draft_id=payload.order_draft_id,
+            carrier=payload.carrier,
+            tracking_code=payload.tracking_code,
+            shipping_fee_vnd=payload.shipping_fee_vnd,
+            note=payload.note,
+            idempotency_key=payload.idempotency_key,
+            expected_account_id=payload.expected_account_id,
+            expected_assignment_version=payload.expected_assignment_version,
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "idempotent_replay": replayed, "shipment": shipment}
+
+
 @router.post("/threads/{conversation_id}/appointments")
 def desk_create_appointment_endpoint(
     conversation_id: str,

@@ -611,6 +611,45 @@ def authenticate_desk_principal(
             verify_admin_form_csrf(request, None)
         return _master_principal("session_cookie")
 
+    from app.api.auth import SALE_SESSION_COOKIE_NAME, parse_sale_session_cookie
+
+    sale_cookie = request.cookies.get(SALE_SESSION_COOKIE_NAME)
+    sale_session_id = parse_sale_session_cookie(sale_cookie, secret)
+    if sale_session_id:
+        from app.core.desk_sync import ensure_desk_sync_tables
+
+        ensure_desk_sync_tables(db)
+        row = db.execute(
+            select(DeskSession, DeskUser)
+            .join(DeskUser, DeskUser.id == DeskSession.user_id)
+            .where(
+                DeskSession.id == sale_session_id,
+                DeskSession.revoked_at.is_(None),
+                DeskUser.is_active.is_(True),
+            )
+            .execution_options(populate_existing=True)
+        ).first()
+        if row is not None:
+            if is_mutation:
+                verify_same_origin(request)
+                verify_admin_form_csrf(request, None)
+            sess_row, user_row = row
+            now = utcnow()
+            last_seen = _as_utc(sess_row.last_seen_at)
+            if last_seen is None or (now - last_seen).total_seconds() >= 30:
+                sess_row.last_seen_at = now
+                try:
+                    db.commit()
+                except Exception:
+                    db.rollback()
+            policy_row = db.get(DeskUserPolicy, user_row.id, populate_existing=True)
+            return build_principal_from_user(
+                user_row,
+                policy_row,
+                auth_kind="desk_sale_cookie",
+                session_id=sess_row.id,
+            )
+
     candidate_tok, tok_kind = _extract_candidate_token(request)
     if candidate_tok:
         from app.core.desk_sync import ensure_desk_sync_tables
@@ -695,6 +734,69 @@ def ensure_principal_permission(principal: DeskPrincipal, permission: str) -> No
 def ensure_principal_account_access(principal: DeskPrincipal, account_id: str | None) -> None:
     if not principal.can_access_account(account_id):
         raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
+
+
+def resolve_web_inbox_principal(request: Request, db: Session) -> DeskPrincipal:
+    """Authenticate Master Admin or Desk Sale session for Web `/inbox` and verify `view` permission."""
+    principal = authenticate_desk_principal(request, db, is_mutation=False)
+    ensure_principal_permission(principal, "view")
+    return principal
+
+
+def get_authorized_conversation_for_principal(
+    db: Session,
+    principal: DeskPrincipal,
+    conversation_id: str,
+    *,
+    with_for_update: bool = False,
+    populate_existing: bool = False,
+) -> Conversation:
+    """Load a conversation and enforce account scope without leaking existence (403 vs 404)."""
+    conv = db.get(
+        Conversation,
+        conversation_id,
+        with_for_update=with_for_update,
+        populate_existing=populate_existing,
+    )
+    if conv is None:
+        if principal.account_scope_restricted:
+            raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    ensure_principal_account_access(principal, conv.account_id)
+    return conv
+
+
+_SEND_CAPABILITY_KEYS = (
+    "send_text",
+    "send_media",
+    "send_image",
+    "send_file",
+    "spec_card",
+    "private_reply",
+    "approve_draft",
+    "quote",
+)
+
+
+def apply_principal_capabilities_to_contract(
+    contract: dict[str, Any],
+    principal: DeskPrincipal,
+) -> dict[str, Any]:
+    """Gate displayed thread capabilities strictly by principal's explicit permissions."""
+    caps = dict(contract.get("capabilities") or {})
+    updated = dict(contract)
+    if not principal.has_permission("send"):
+        for key in _SEND_CAPABILITY_KEYS:
+            caps[key] = False
+        if not str(updated.get("send_block_reason") or "").strip():
+            updated["send_block_reason"] = "Tài khoản không có quyền gửi tin."
+    if not principal.has_permission("ai"):
+        caps["approve_draft"] = False
+    if not principal.has_permission("read_attachments"):
+        for key in ("send_media", "send_image", "send_file"):
+            caps[key] = False
+    updated["capabilities"] = caps
+    return updated
 
 
 def require_desk_owner_or_admin(principal: DeskPrincipal) -> None:
