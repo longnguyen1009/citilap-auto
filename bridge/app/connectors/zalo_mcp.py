@@ -46,6 +46,7 @@ from app.core.models import (
     GroupMode,
     HandoffState,
     Message,
+    MessageContent,
     MessengerMode,
     SenderOrigin,
     SyncState,
@@ -1734,13 +1735,9 @@ def _first_present(item: dict[str, Any], *keys: str) -> Any:
 
 
 def _extract_reply_to_id(item: dict[str, Any]) -> str | None:
-    cand = _first_present(item, "replyToId", "reply_to_id", "reply_to")
-    if isinstance(cand, dict):
-        cand = _first_present(cand, "msgId", "msg_id", "id")
-    if isinstance(cand, bool) or not isinstance(cand, (str, int)):
-        return None
-    cleaned = str(cand).strip()
-    return cleaned[:128] if cleaned else None
+    from app.core.message_parity import extract_reply_ref_from_payload
+
+    return extract_reply_ref_from_payload(item)
 
 
 def _is_numeric_msg_id_gt(candidate: str, baseline: str) -> bool:
@@ -2089,12 +2086,27 @@ def _format_zalo_item_content(item: dict[str, Any]) -> tuple[str, str, bool]:
     return "\n".join(parts).strip(), raw_caption, bool(att_lines)
 
 
-def _item_has_late_enrichment_payload(item: dict[str, Any]) -> bool:
-    """Return True only when an inbound Zalo message item carries attachment/media/call fields worth merging."""
+def _item_has_late_enrichment_payload(
+    item: dict[str, Any],
+    *,
+    known_sender: tuple[str, str] | None = None,
+) -> bool:
+    """Return True when an inbound Zalo message item carries alias/media/call/P1 or missing sender fields."""
+    from app.core.message_parity import (
+        extract_cli_msg_id,
+        extract_p1_message_metadata,
+        extract_reply_preview_from_payload,
+    )
+
+    if _extract_reply_to_id(item) or extract_cli_msg_id(item) or extract_reply_preview_from_payload(item):
+        return True
+    if extract_p1_message_metadata(item):
+        return True
     for key in (
         "attachments",
         "imageUrl",
         "image_url",
+        "thumbnailUrl",
         "mediaAssetIds",
         "media_asset_ids",
         "callMetadata",
@@ -2104,12 +2116,27 @@ def _item_has_late_enrichment_payload(item: dict[str, Any]) -> bool:
         val = item.get(key)
         if val not in (None, "", [], {}):
             return True
+    if known_sender is not None:
+        cur_sid, cur_sname = known_sender
+        in_sid = str(item.get("senderId") or item.get("sender_id") or "").strip()
+        if in_sid and not cur_sid:
+            return True
+        in_sname = str(item.get("senderName") or item.get("sender_name") or "").strip()
+        _placeholders = ("", "thanh vien nhom", "thành viên nhóm", "khách", "khach")
+        if in_sname and in_sname.lower() not in _placeholders and cur_sname.lower() in _placeholders:
+            return True
     raw_json = item.get("raw_json")
+    if isinstance(raw_json, dict) and raw_json:
+        return True
     if isinstance(raw_json, str) and raw_json.strip() and raw_json.strip() != "{}":
         low = raw_json.lower()
         if any(
             tok in low
-            for tok in ("photo", "image", "file", "attachment", "link_url", "call", "duration", "reply_to")
+            for tok in (
+                "photo", "image", "file", "attachment", "link_url", "call",
+                "duration", "reply_to", "climsgid", "cli_msg_id", "quote",
+                "reaction", "vanished", "recalled", "edited", "pinned",
+            )
         ):
             return True
     return False
@@ -2117,20 +2144,33 @@ def _item_has_late_enrichment_payload(item: dict[str, Any]) -> bool:
 
 def _extract_zalo_enrichment_args(db: Session, item: dict[str, Any]) -> dict[str, Any]:
     """Build keyword arguments for `merge_late_message_metadata` from a Zalo message item."""
+    from app.connectors.ctdozlite import _extract_native_message_fields
     from app.core.desk_media import build_attachment_descriptor
+    from app.core.message_parity import (
+        extract_cli_msg_id,
+        extract_p1_message_metadata,
+        extract_reply_preview_from_payload,
+    )
     from app.core.models import MediaAsset
 
-    raw_atts = item.get("attachments")
+    working = dict(item)
+    if working.get("raw_json"):
+        extracted = _extract_native_message_fields(working)
+        for ek, ev in extracted.items():
+            if ev not in (None, "", [], {}) and working.get(ek) in (None, "", [], {}):
+                working[ek] = ev
+
+    raw_atts = working.get("attachments")
     att_list: list[dict[str, Any]] = [
         dict(a) for a in (raw_atts if isinstance(raw_atts, list) else []) if isinstance(a, dict)
     ]
     media_urls: list[str] = []
     for k in ("imageUrl", "image_url"):
-        val = item.get(k)
+        val = working.get(k)
         if isinstance(val, str) and val.strip():
             media_urls.append(val.strip())
 
-    raw_asset_ids = item.get("mediaAssetIds") or item.get("media_asset_ids")
+    raw_asset_ids = working.get("mediaAssetIds") or working.get("media_asset_ids")
     if isinstance(raw_asset_ids, list):
         for aid in raw_asset_ids[:8]:
             if isinstance(aid, str) and aid.strip():
@@ -2140,11 +2180,18 @@ def _extract_zalo_enrichment_args(db: Session, item: dict[str, Any]) -> dict[str
                     att_list.append(desc)
                     media_urls.append(desc["url"])
 
-    call_meta = _first_present(item, "callMetadata", "call_metadata", "call")
+    call_meta = _first_present(working, "callMetadata", "call_metadata", "call")
     call_dict = dict(call_meta) if isinstance(call_meta, dict) else None
-    reply_id = _extract_reply_to_id(item)
+    reply_id = _extract_reply_to_id(working)
+    cli_mid = extract_cli_msg_id(working)
+    p1_meta = extract_p1_message_metadata(working)
+    reply_preview = (
+        None
+        if p1_meta.get("is_recalled") is True
+        else extract_reply_preview_from_payload(working)
+    )
 
-    classification = classify_message_content(item, str(item.get("text") or ""))
+    classification = classify_message_content(working, str(working.get("text") or ""))
     for u in classification.get("media_urls") or []:
         if isinstance(u, str) and u not in media_urls:
             media_urls.append(u)
@@ -2161,15 +2208,21 @@ def _extract_zalo_enrichment_args(db: Session, item: dict[str, Any]) -> dict[str
         elif kinds:
             c_kind = next(iter(kinds))
 
+    edited_text = str(working.get("text") or "").strip() if p1_meta.get("is_edited") is True else None
+
     return {
         "content_kind": c_kind or None,
         "media_urls": media_urls or None,
         "attachments": att_list or None,
         "call_metadata": call_dict,
         "caption_text": None,
-        "sender_id": str(item.get("senderId") or item.get("sender_id") or "").strip() or None,
-        "sender_name": str(item.get("senderName") or item.get("sender_name") or "").strip() or None,
+        "sender_id": str(working.get("senderId") or working.get("sender_id") or "").strip() or None,
+        "sender_name": str(working.get("senderName") or working.get("sender_name") or "").strip() or None,
         "reply_to_id": reply_id or None,
+        "cli_msg_id": cli_mid or None,
+        "p1_metadata": p1_meta or None,
+        "edited_text": edited_text or None,
+        "extra_metadata": {"reply_to_preview": reply_preview} if reply_preview else None,
     }
 
 
@@ -2324,20 +2377,30 @@ def sync_zalo_messages_to_inbox(
         valid_items.append((raw_item, tid_s, mid_s))
 
     unique_mids = list(dict.fromkeys(mid_s for _, _, mid_s in valid_items))
-    known_ids: set[str] = set()
+    known_ids: dict[str, tuple[str, bool]] = {}
+    known_senders: dict[str, tuple[str, str]] = {}
     prior_max_any_mid_by_conv: dict[str, str] = {}
     prior_max_self_mid_by_conv: dict[str, str] = {}
     prior_max_any_ts_by_conv: dict[str, Any] = {}
     prior_max_self_ts_by_conv: dict[str, Any] = {}
     for i in range(0, len(unique_mids), 500):
-        for m_ext_id, m_cid, m_origin in db.query(
-            Message.external_msg_id, Message.conversation_id, Message.sender_origin
-        ).filter(
-            Message.account_id == acc_id,
-            Message.channel_type == ChannelType.ZALO.value,
-            Message.external_msg_id.in_(unique_mids[i:i + 500]),
+        for m_ext_id, m_cid, m_origin, mc_sid, mc_sname in (
+            db.query(
+                Message.external_msg_id,
+                Message.conversation_id,
+                Message.sender_origin,
+                MessageContent.sender_id,
+                MessageContent.sender_name,
+            )
+            .outerjoin(MessageContent, MessageContent.message_id == Message.id)
+            .filter(
+                Message.account_id == acc_id,
+                Message.channel_type == ChannelType.ZALO.value,
+                Message.external_msg_id.in_(unique_mids[i:i + 500]),
+            )
         ):
-            known_ids.add(m_ext_id)
+            known_ids[m_ext_id] = (m_cid, m_origin != SenderOrigin.CUSTOMER.value)
+            known_senders[m_ext_id] = (str(mc_sid or "").strip(), str(mc_sname or "").strip())
             if unread_watermarks and m_cid:
                 best_any = _max_numeric_msg_id(prior_max_any_mid_by_conv.get(m_cid), m_ext_id)
                 if best_any is not None:
@@ -2373,7 +2436,11 @@ def sync_zalo_messages_to_inbox(
         )
         for entry in valid_items:
             raw_item, tid_s, mid_s = entry
-            if mid_s in known_ids and tid_s in confirmed_tids and not _item_has_late_enrichment_payload(raw_item):
+            if (
+                mid_s in known_ids
+                and tid_s in confirmed_tids
+                and not _item_has_late_enrichment_payload(raw_item, known_sender=known_senders.get(mid_s))
+            ):
                 deduped += 1
             else:
                 work_items.append(entry)
@@ -2452,15 +2519,24 @@ def sync_zalo_messages_to_inbox(
 
     for item, tid, mid in work_items:
         is_self = bool(_first_present(item, "isSelf", "is_self", "is_outgoing"))
-        if native and mid in known_ids and tid in confirmed_tids and not _item_has_late_enrichment_payload(item):
+        if (
+            native
+            and mid in known_ids
+            and tid in confirmed_tids
+            and not _item_has_late_enrichment_payload(item, known_sender=known_senders.get(mid))
+        ):
+            deduped += 1
+            continue
+        ext_thread = f"zalo:{conn.id}:{tid}"
+        conv = conv_by_ext_thread.get(ext_thread)
+        owner = known_ids.get(mid)
+        if owner is not None and (conv is None or owner != (conv.id, is_self)):
+            # Reject misrouted replays before they can rename a peer or attach media.
             deduped += 1
             continue
         text, raw_caption, has_attachments = _format_zalo_item_content(item)
-        if not text:
+        if not text and not (owner and _item_has_late_enrichment_payload(item, known_sender=known_senders.get(mid))):
             continue
-
-        ext_thread = f"zalo:{conn.id}:{tid}"
-        conv = conv_by_ext_thread.get(ext_thread)
         existing_ctx = ctx_by_conv_id.get(conv.id) if conv is not None else None
 
         raw_thread_type = _first_present(item, "threadType", "thread_type", "chatType", "chat_type")
@@ -2476,7 +2552,27 @@ def sync_zalo_messages_to_inbox(
         thread_type_str = str(raw_thread_type) if raw_thread_type is not None else ("1" if is_group else "0")
 
         sent_at = _parse_zalo_item_timestamp(item)
-        msg_ts = sent_at or utcnow()
+        if sent_at is not None:
+            msg_ts = sent_at
+        elif history:
+            from datetime import UTC, timedelta
+
+            # Never stamp a timestamp-less historical backfill message with utcnow(),
+            # which would falsely displace newer messages as the latest message.
+            earliest_existing = (
+                db.query(func.min(Message.created_at))
+                .filter(Message.conversation_id == conv.id)
+                .scalar()
+                if conv is not None
+                else None
+            )
+            earliest_norm = _normalize_utc_dt(earliest_existing)
+            if earliest_norm is not None:
+                msg_ts = earliest_norm - timedelta(seconds=1)
+            else:
+                msg_ts = datetime(2000, 1, 1, tzinfo=UTC)
+        else:
+            msg_ts = utcnow()
         thread_name = str(item.get("threadName") or item.get("thread_name") or "").strip()
         sender_name = str(item.get("senderName") or item.get("sender_name") or item.get("dName") or "").strip()
         if is_group:
@@ -2552,12 +2648,13 @@ def sync_zalo_messages_to_inbox(
         already_known = mid in known_ids
         if already_known:
             deduped += 1
-            if _item_has_late_enrichment_payload(item):
+            if _item_has_late_enrichment_payload(item, known_sender=known_senders.get(mid)):
                 existing_msg_row = (
                     db.query(Message)
                     .filter(
                         Message.channel_type == ChannelType.ZALO.value,
                         Message.account_id == acc_id,
+                        Message.conversation_id == conv.id,
                         Message.external_msg_id == mid,
                     )
                     .first()
@@ -2589,10 +2686,37 @@ def sync_zalo_messages_to_inbox(
                 remote_msg_id=mid,
             )
             if matched_own_echo is not None:
+                ext_id_updated = False
                 if str(matched_own_echo.external_msg_id or "").startswith(("m_hum_ui_", "m_desk_", "m_ai_", "zalo_sent_")):
                     matched_own_echo.external_msg_id = mid[:128]
-                    from app.core.desk_sync import record_desk_sync_event
+                    ext_id_updated = True
+                enrich_updated = False
+                if _item_has_late_enrichment_payload(item, known_sender=known_senders.get(mid)):
+                    from app.core.desk_sync import merge_late_message_metadata
 
+                    enrich_args = _extract_zalo_enrichment_args(db, item)
+                    enrich_res = merge_late_message_metadata(
+                        db,
+                        message=matched_own_echo,
+                        source="zalo_echo_reconcile",
+                        commit=False,
+                        **enrich_args,
+                    )
+                    enrich_updated = bool(enrich_res.get("updated"))
+                if ext_id_updated and not enrich_updated:
+                    from app.core.desk_sync import record_desk_sync_event
+                    from app.core.message_parity import build_message_sync_payload
+
+                    echo_mc = db.get(MessageContent, matched_own_echo.id, populate_existing=True)
+                    echo_payload = build_message_sync_payload(
+                        db,
+                        msg=matched_own_echo,
+                        meta=echo_mc,
+                        conv=conv,
+                        context=existing_ctx,
+                        account_name=(acc_obj.name if acc_obj and acc_obj.name else ""),
+                        is_historical=bool(history),
+                    )
                     record_desk_sync_event(
                         db,
                         event_type="message.updated",
@@ -2600,14 +2724,11 @@ def sync_zalo_messages_to_inbox(
                         account_id=acc_id,
                         entity_id=matched_own_echo.id,
                         source="zalo_echo_reconcile",
-                        payload={
-                            "message_id": matched_own_echo.id,
-                            "external_msg_id": matched_own_echo.external_msg_id,
-                        },
+                        payload=echo_payload,
                         commit=False,
                         defer_broadcast=True,
                     )
-                known_ids.add(mid)
+                known_ids[mid] = (conv.id, True)
                 deduped += 1
                 latest_customer_text_by_conv.pop(conv.id, None)
                 continue
@@ -2660,6 +2781,27 @@ def sync_zalo_messages_to_inbox(
             )
         else:
             own_origin = SenderOrigin.HUMAN_CHATWOOT.value
+        from app.core.message_parity import (
+            build_message_sync_payload,
+            extract_cli_msg_id,
+            extract_p1_message_metadata,
+            extract_reply_preview_from_payload,
+        )
+
+        working_item = dict(item)
+        if working_item.get("raw_json"):
+            from app.connectors.ctdozlite import _extract_native_message_fields
+
+            extracted_native = _extract_native_message_fields(working_item)
+            for ek, ev in extracted_native.items():
+                if ev not in (None, "", [], {}) and working_item.get(ek) in (None, "", [], {}):
+                    working_item[ek] = ev
+        cli_msg_id = extract_cli_msg_id(working_item)
+        p1_meta = extract_p1_message_metadata(working_item)
+        is_recalled_new = p1_meta.get("is_recalled") is True
+        final_content_text = "[Tin nhắn đã thu hồi]" if is_recalled_new else text
+        effective_caption = "" if is_recalled_new else raw_caption
+
         stored_message = Message(
             id=f"msg_zalo_{uuid.uuid4().hex[:10]}",
             conversation_id=conv.id,
@@ -2668,43 +2810,78 @@ def sync_zalo_messages_to_inbox(
             external_msg_id=mid,
             sender_origin=own_origin if is_self else SenderOrigin.CUSTOMER.value,
             source_id="zalo_ledger_echo" if ledger_hit is not None else None,
-            content_text=text,
+            content_text=final_content_text,
             created_at=msg_ts,
         )
         db.add(stored_message)
-        known_ids.add(mid)
-        classification = classify_message_content(item, text)
+        known_ids[mid] = (conv.id, is_self)
+        classification = classify_message_content({} if is_recalled_new else working_item, final_content_text)
         classification.update({
-            "caption_text": raw_caption, "is_historical": history,
+            "caption_text": effective_caption, "is_historical": history,
             "source_provider": conn.connector_type, "connection_id": conn.id,
         })
-        reply_to_id = _extract_reply_to_id(item)
+        if is_recalled_new:
+            classification["media_urls"] = []
+        reply_to_id = _extract_reply_to_id(working_item)
         if reply_to_id:
             classification["reply_to_id"] = reply_to_id
-        thumb_url = item.get("thumbnailUrl")
-        if isinstance(thumb_url, str) and thumb_url.strip():
-            classification["thumbnail_url"] = thumb_url.strip()[:1024]
-        upsert_message_content(
+            if not is_recalled_new:
+                reply_preview = extract_reply_preview_from_payload(working_item)
+                if reply_preview:
+                    classification["reply_to_preview"] = reply_preview
+        if cli_msg_id:
+            classification["cli_msg_id"] = cli_msg_id
+            classification["cli_msg_ids"] = [cli_msg_id]
+        if p1_meta:
+            for pk, pv in p1_meta.items():
+                if is_recalled_new and pk == "media_metadata":
+                    continue
+                classification[pk] = pv
+        if not is_recalled_new:
+            thumb_url = working_item.get("thumbnailUrl")
+            if isinstance(thumb_url, str) and thumb_url.strip():
+                classification["thumbnail_url"] = thumb_url.strip()[:1024]
+            raw_atts_in = working_item.get("attachments")
+            if isinstance(raw_atts_in, list) and raw_atts_in:
+                from app.core.desk_sync import _sanitize_attachment_entry
+
+                sanitized_atts = [
+                    sa for a in raw_atts_in[:50]
+                    if isinstance(a, dict) and (sa := _sanitize_attachment_entry(a)) is not None
+                ]
+                if sanitized_atts:
+                    classification["attachments"] = sanitized_atts
+        stored_mc = upsert_message_content(
             db,
             message_id=stored_message.id,
             classification=classification,
-            sender_id=str(item.get("senderId") or item.get("sender_id") or ""),
+            sender_id=str(working_item.get("senderId") or working_item.get("sender_id") or ""),
             sender_name=sender_name,
         )
         conv.context_version = (conv.context_version or 1) + 1
         db.flush()
         from app.core.desk_sync import merge_late_message_metadata, record_desk_sync_event
 
-        enrich_extra_ids = item.get("mediaAssetIds") or item.get("media_asset_ids")
-        enrich_call = _first_present(item, "callMetadata", "call_metadata", "call")
+        enrich_extra_ids = working_item.get("mediaAssetIds") or working_item.get("media_asset_ids")
+        enrich_call = _first_present(working_item, "callMetadata", "call_metadata", "call")
         if (isinstance(enrich_extra_ids, list) and enrich_extra_ids) or isinstance(enrich_call, dict):
             merge_late_message_metadata(
                 db,
                 message=stored_message,
                 source="zalo_personal",
                 commit=False,
-                **_extract_zalo_enrichment_args(db, item),
+                **_extract_zalo_enrichment_args(db, working_item),
             )
+            stored_mc = db.get(MessageContent, stored_message.id, populate_existing=True) or stored_mc
+        created_payload = build_message_sync_payload(
+            db,
+            msg=stored_message,
+            meta=stored_mc,
+            conv=conv,
+            context=existing_ctx,
+            account_name=(acc_obj.name if acc_obj and acc_obj.name else ""),
+            is_historical=bool(history),
+        )
         record_desk_sync_event(
             db,
             event_type="message.created",
@@ -2712,15 +2889,7 @@ def sync_zalo_messages_to_inbox(
             account_id=acc_id,
             entity_id=stored_message.id,
             source="zalo_personal",
-            payload={
-                "message_id": stored_message.id,
-                "external_msg_id": stored_message.external_msg_id,
-                "sender_origin": stored_message.sender_origin,
-                "content_kind": classification.get("content_kind") or "TEXT",
-                "content_text": stored_message.content_text,
-                "is_historical": bool(history),
-                "context_version": conv.context_version,
-            },
+            payload=created_payload,
             commit=False,
             defer_broadcast=True,
         )
@@ -2810,14 +2979,26 @@ def sync_zalo_messages_to_inbox(
             defer_broadcast=True,
         )
 
-    for conv_id in touched_convs:
-        refresh_customer_profile(db, conversation_id=conv_id, on_sync=True)
-
     if not poll_res.get("partial_read"):
         conn.last_synced_at = utcnow()
     db.commit()
     if poll_res.get("acknowledge"):
         poll_res["acknowledge"]()
+
+    # Run local-only deterministic profile refresh strictly after the sync transaction
+    # commits (ExternalConnection lock released) and ack completes; historical imports
+    # skip profile generation altogether so backfills never trigger model/network I/O.
+    if not history and touched_convs:
+        for conv_id in sorted(touched_convs):
+            try:
+                refresh_customer_profile(
+                    db,
+                    conversation_id=conv_id,
+                    on_sync=True,
+                    local_only=True,
+                )
+            except Exception:
+                db.rollback()
 
     # Desktop REST exposes a history window, not a live inbound event.
     if native or history:

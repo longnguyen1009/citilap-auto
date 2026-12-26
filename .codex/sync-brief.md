@@ -1,0 +1,3 @@
+﻿Target: CitiLap local-server synchronization architecture for multi-sale CitiLap Desk.
+Inspect current Bridge/Desk connectors, routes_desk, models, sync and docs. Implement smallest safe backend/data contract needed for accurate fast multi-client sync, prioritizing server-authoritative event cursor, idempotency/dedup identity, attachment metadata, read/unread watermark and outbound delivery state. Prefer existing tables/models and additive code, no baseline migration edits. Allowed files: bridge/app, bridge/tests, docs, desk/src only if protocol contract requires. Add focused offline regression test. State clearly what remains unverified. Preserve unrelated dirty work.
+Placement: this machine (local), user named local mini PC deployment target.

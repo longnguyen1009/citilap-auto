@@ -921,7 +921,9 @@ def inbox_chatwoot_hub_page(
     outcome: str = "",
     who: str = "",
     bucket: str = "",
+    tag: str = "",
     focus: str = "",
+    order: str = "",
     db: Session = Depends(get_db),
 ) -> Response:
     principal, redir = _authorize_inbox_html_or_redirect(request, db)
@@ -967,7 +969,6 @@ def inbox_chatwoot_hub_page(
         inbox_window_metadata,
         list_active_inbox_accounts,
         list_media_library,
-        summarize_who_counts,
     )
     from app.core.desk_collab import list_saved_views, normalize_server_origin
     from app.core.engine import is_stop_all_enabled
@@ -975,6 +976,7 @@ def inbox_chatwoot_hub_page(
     from app.core.message_semantics import conversation_context_map
 
     search_q = q.strip()
+    from app.autosale.inbox_media import restricted_text
     clean_account_id = account_id.strip()
     # Older overview links carry only the conversation ID.
     legacy_id = request.query_params.get("conv")
@@ -985,9 +987,14 @@ def inbox_chatwoot_hub_page(
         if not clean_account_id:
             clean_account_id = db.query(Conversation.account_id).filter_by(id=focus).scalar() or ""
     page_limit = 60
+    clean_who = "" if focus else who.strip().lower()
+    if clean_who not in ("you", "ai", "owner", "log"):
+        clean_who = ""
+    who_counts = dict.fromkeys(("all", "you", "ai", "owner", "log", "unread"), 0)
     clean_bucket = (bucket or "").strip().lower()
     if clean_bucket not in VALID_INBOX_BUCKETS:
         clean_bucket = ""
+    clean_tag = (tag or "").strip()[:64]
     blocked_filter = (
         (bool(clean_account_id) and not principal.can_access_account(clean_account_id))
         or (not can_view_phone and bool(search_q) and is_phone_like_query(search_q))
@@ -1020,7 +1027,7 @@ def inbox_chatwoot_hub_page(
         }
         account_counts: dict[str, int] = {}
     else:
-        raw_conversations, _who_c_unused, _total_unused, next_c = inbox_conversation_page(
+        raw_conversations, who_counts, _total_unused, next_c = inbox_conversation_page(
             db,
             channel=channel or "",
             peer=request.query_params.get("peer", "") if request.query_params.get("view") != "classic" else "",
@@ -1032,10 +1039,10 @@ def inbox_chatwoot_hub_page(
             offset=0,
             cursor="",
             stop_all=is_stop_all_enabled(db),
-            who="",
-            tag="",
+            who=clean_who,
+            tag=clean_tag,
             unread_only=False,
-            unread_first=True,
+            unread_first=order == "unread",
             bucket=clean_bucket,
             viewer_user_id=principal.user_id,
             allowed_account_ids=scoped_allowed,
@@ -1120,12 +1127,7 @@ def inbox_chatwoot_hub_page(
             if (c.chatwoot_conversation_id and principal.is_master_token)
             else ""
         )
-        from app.autosale.inbox_pro import format_inbox_vn_timestamp, normalize_utc_datetime
-
-        sort_dt = normalize_utc_datetime(last_m.created_at if (last_m and last_m.created_at) else c.created_at)
-        sort_ts = sort_dt.timestamp() if sort_dt is not None else 0.0
-        conv_created_dt = normalize_utc_datetime(c.created_at)
-        conv_created_ts = conv_created_dt.timestamp() if conv_created_dt is not None else 0.0
+        from app.autosale.inbox_pro import format_inbox_vn_timestamp
         who_info = compute_conversation_who_state(
             c,
             account=accounts_obj_map.get(c.account_id),
@@ -1150,7 +1152,7 @@ def inbox_chatwoot_hub_page(
                 "display_customer_name": disp_cust_name,
                 "display_order_code": disp_order_code,
                 "account_name": accounts_map.get(c.account_id, c.account_id or ""),
-                "last_message_text": disp_last_text,
+                "last_message_text": restricted_text(disp_last_text, can_read_attachments),
                 "last_sender_origin": last_m.sender_origin if last_m else "",
                 "last_message_at": format_inbox_vn_timestamp(last_m.created_at) if last_m else "",
                 "messages_count": msg_count_by_conv.get(c.id, 0),
@@ -1168,28 +1170,11 @@ def inbox_chatwoot_hub_page(
                 "assignment": assignments_map.get(c.id),
                 "presence": presence_map.get(c.id, []),
                 **who_info,
-                "_sort_ts": sort_ts,
-                "_conv_created_ts": conv_created_ts,
             }
         )
-    conv_cards.sort(
-        key=lambda item: (
-            1 if item["is_unread"] else 0,
-            item["_sort_ts"],
-            item["_conv_created_ts"],
-            item["conv"].id,
-        ),
-        reverse=True,
-    )
     if focus:
         conv_cards.sort(key=lambda item: item["conv"].id != focus)
     conv_cards = conv_cards[:page_limit]
-    who_counts = summarize_who_counts(conv_cards)
-    clean_who = "" if focus else who.strip().lower()
-    if clean_who in ("you", "ai", "owner", "log"):
-        conv_cards = [item for item in conv_cards if item.get("who") == clean_who]
-    else:
-        clean_who = ""
     personal_sale_names = [
         (a.name or a.id)
         for a in accounts
@@ -1206,10 +1191,45 @@ def inbox_chatwoot_hub_page(
     catalog_stale = catalog_adapter.is_stale()
     catalog_error = catalog_adapter.last_refresh_error
 
+    desk_profiles = []
+    if principal.is_master_token:
+        from app.connectors import ctdozlite
+
+        for conn in db.query(ExternalConnection).filter_by(
+            connector_type="zalo_ctdozlite", enabled=True
+        ).order_by(ExternalConnection.label, ExternalConnection.id):
+            try:
+                port = ctdozlite._port(conn)
+            except ctdozlite.NativeError:
+                continue
+            desk_profiles.append({"id": conn.id, "label": conn.label, "port": port,
+                                  "selected": conn.account_id == clean_account_id})
+
+    from app.config import normalize_safe_admin_base_url
+
+    admin_base_url = (
+        normalize_safe_admin_base_url(settings.citilap_admin_base_url)
+        if (not is_sale_web_session and principal.has_permission("admin"))
+        else ""
+    )
+    citilap_admin_links = (
+        [
+            {"key": "customers", "label": "Khách hàng", "url": f"{admin_base_url}/customers"},
+            {"key": "inventory", "label": "Tồn kho", "url": f"{admin_base_url}/inventory"},
+            {"key": "orders", "label": "Đơn hàng", "url": f"{admin_base_url}/orders"},
+            {"key": "reservations", "label": "Giữ máy", "url": f"{admin_base_url}/reservations"},
+        ]
+        if admin_base_url
+        else []
+    )
+
     resp = render_html(
         request,
         "inbox.html",
         {
+            "desk_profiles": desk_profiles,
+            "citilap_admin_links": citilap_admin_links,
+            "tag_filter": clean_tag,
             "conversations": [item["conv"] for item in conv_cards],
             "conv_cards": conv_cards,
             "selected_conv_id": conv_cards[0]["conv"].id if conv_cards else "",

@@ -239,7 +239,7 @@ def classify_message_content(raw: Mapping[str, Any] | None, text: str = "") -> d
             )
         safe_url = sanitize_message_media_url(value if isinstance(value, str) else None)
         if safe_url and safe_url not in urls:
-            urls.append(safe_url[:1024])
+            urls.append(safe_url)
     if (
         not attachments
         and kind in {"TEXT", "UNKNOWN"}
@@ -249,7 +249,7 @@ def classify_message_content(raw: Mapping[str, Any] | None, text: str = "") -> d
         kind = "IMAGE_LIST" if len(urls) > 1 else "IMAGE"
     return {
         "content_kind": kind,
-        "media_urls": urls[:20],
+        "media_urls": urls[:50],
         "caption_text": clean_text,
         "raw_type": raw_type[:80],
         "attachment_count": len(attachments),
@@ -289,18 +289,46 @@ def upsert_message_content(
     sender_name: str = "",
 ) -> MessageContent:
     row = db.get(MessageContent, message_id)
+    existing_meta: dict[str, Any] = {}
+    existing_urls: list[str] = []
     if row is None:
         row = MessageContent(message_id=message_id)
         db.add(row)
-    row.content_kind = str(classification.get("content_kind") or "UNKNOWN")[:32]
-    row.media_urls_json = json.dumps(classification.get("media_urls") or [], ensure_ascii=False)
-    row.caption_text = str(classification.get("caption_text") or "")[:8000]
-    row.sender_id = str(sender_id or "")[:128] or None
-    row.sender_name = str(sender_name or "")[:256] or None
-    row.metadata_json = json.dumps(
-        {k: v for k, v in classification.items() if k not in {"media_urls", "caption_text"}},
-        ensure_ascii=False,
-    )[:4000]
+    else:
+        try:
+            parsed_meta = json.loads(row.metadata_json or "{}")
+            if isinstance(parsed_meta, dict):
+                existing_meta = parsed_meta
+        except (TypeError, ValueError):
+            existing_meta = {}
+        try:
+            parsed_urls = json.loads(row.media_urls_json or "[]")
+            if isinstance(parsed_urls, list):
+                existing_urls = [u for u in parsed_urls if isinstance(u, str)]
+        except (TypeError, ValueError):
+            existing_urls = []
+    row.content_kind = str(classification.get("content_kind") or row.content_kind or "UNKNOWN")[:32]
+    merged_urls = list(existing_urls)
+    for u in classification.get("media_urls") or []:
+        if isinstance(u, str) and u not in merged_urls and len(merged_urls) < 50:
+            merged_urls.append(u)
+    row.media_urls_json = json.dumps(merged_urls, ensure_ascii=False)
+    new_caption = str(classification.get("caption_text") or "")[:8000]
+    if new_caption or not (row.caption_text or "").strip():
+        row.caption_text = new_caption
+    clean_sid = str(sender_id or "")[:128]
+    if clean_sid or not (row.sender_id or "").strip():
+        row.sender_id = clean_sid or None
+    clean_sname = str(sender_name or "")[:256]
+    if clean_sname or not (row.sender_name or "").strip():
+        row.sender_name = clean_sname or None
+    merged_meta = dict(existing_meta)
+    for k, v in classification.items():
+        if k in {"media_urls", "caption_text"}:
+            continue
+        if v not in (None, "", [], {}) or k not in merged_meta:
+            merged_meta[k] = v
+    row.metadata_json = json.dumps(merged_meta, ensure_ascii=False)
     return row
 
 

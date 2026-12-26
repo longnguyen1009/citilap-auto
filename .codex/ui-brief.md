@@ -1,0 +1,3 @@
+﻿Target: CitiLap Desk native Zalo chat UI.
+Implement Zalo-like chat surface in desk only. Inspect existing desk/src UI and tests first. Add practical features requested: grouped image messages, call/video call cards, attachment menu for file/image, clear message composer actions, while preserving existing routing/state and Vietnamese UI. Allowed files: desk/src, desk/tests, desk/docs only. Do not edit Bridge or migrations. Add/update focused offline regression test. Run relevant cargo test or invariant checks. Preserve unrelated dirty work.
+Placement: this machine (local), user named local mini PC deployment target.

@@ -41,6 +41,7 @@ services:
     image: chatwoot/chatwoot:v3.14.0
     container_name: citilap-chatwoot-web
     restart: unless-stopped
+    profiles: ["legacy-chatwoot"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -70,6 +71,7 @@ services:
     image: chatwoot/chatwoot:v3.14.0
     container_name: citilap-chatwoot-worker
     restart: unless-stopped
+    profiles: ["legacy-chatwoot"]
     depends_on:
       postgres:
         condition: service_healthy

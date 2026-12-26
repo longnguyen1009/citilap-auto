@@ -7,6 +7,7 @@
   <meta name="color-scheme" content="dark">
   <title>{% block title %}CitiLap Auto{% endblock %}</title>
   <script>(function(){try{var t=localStorage.getItem('citilap.theme');if(t==='light'||t==='studio-dark'){document.documentElement.setAttribute('data-theme',t);var m=document.querySelector('meta[name="color-scheme"]');if(m)m.setAttribute('content',t==='light'?'light':'dark');}}catch(e){}})();</script>
+  <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/static/app.css?v={{ static_version or '2' }}">
 </head>
 
@@ -233,6 +234,7 @@
           <span id="stop-all-state" role="status" class="badge {{ 'badge-danger' if stop_all else 'badge-ok' }}">{{ 'STOP_ALL' if stop_all else 'Cho phép gửi' }}</span>
           {% else %}
           <form method="post" action="/api/connections/open-desk" style="display: inline-flex; margin: 0;">
+            {% include "desk_profile_select.html" %}
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="redirect_to" value="{{ request.url.path }}">
             <button

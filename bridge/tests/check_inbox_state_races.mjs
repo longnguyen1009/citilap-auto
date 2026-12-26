@@ -374,6 +374,12 @@ await check('Message stream renders safe HTTPS images and blocks unsafe attachme
     messages: [
       {
         id: 'm_img_safe',
+        attachments: [
+          {kind: 'IMAGE', url: 'https://cdn.example.com/lap.png'},
+          {kind: 'IMAGE', url: '/api/media/inbound/inb_0123456789abcdef.jpg'},
+          {kind: 'IMAGE', url: 'https://127.0.0.1/hidden.png'},
+          {kind: 'IMAGE', access_denied: true, url: 'https://cdn.example.com/private.png'},
+        ],
         sender_origin: 'CUSTOMER',
         content_text: 'May nay con khong?\n[Ảnh đính kèm: Ảnh Messenger](https://cdn.example.com/lap.png)',
       },
@@ -396,9 +402,10 @@ await check('Message stream renders safe HTTPS images and blocks unsafe attachme
   const nodes = walk(h.byId['#pk-live-messages']);
   const imgs = nodes.filter((n) => n.tagName === 'IMG');
   const links = nodes.filter((n) => n.tagName === 'A');
-  assert.equal(imgs.length, 1);
+  assert.equal(imgs.length, 2);
+  assert.equal(imgs[1].src, '/api/media/inbound/inb_0123456789abcdef.jpg');
   assert.equal(imgs[0].src, 'https://cdn.example.com/lap.png');
-  assert.equal(links.length, 1);
+  assert.equal(links.length, 2);
   assert.equal(links[0].href, 'https://cdn.example.com/lap.png');
   assert(collectText(h.byId['#pk-live-messages']).includes('May nay con khong?'));
   assert(collectText(h.byId['#pk-live-messages']).includes('URL không an toàn'));

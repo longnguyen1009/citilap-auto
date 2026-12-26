@@ -30,6 +30,7 @@
   data-outcome-filter="{{ outcome_filter or '' }}"
   data-who-filter="{{ who_filter or '' }}"
   data-bucket-filter="{{ bucket_filter or '' }}"
+  data-tag-filter="{{ tag_filter or '' }}"
   data-actor-id="{{ current_actor_id or 'usr_master_owner' }}"
   data-actor-name="{{ current_principal.display_name if current_principal else '' }}"
   data-is-sale="{{ '1' if is_sale_web else '0' }}"
@@ -111,6 +112,29 @@
       {% endif %}
     </div>
 
+    {% if preset_tags %}
+    <div class="pk-rail-section" role="navigation" aria-label="Lọc theo nhãn màu">
+      <div class="pk-rail-label">Nhãn màu</div>
+      <div class="pk-rail-tags-wrap">
+        <button
+          type="button"
+          class="pk-tag-filter-chip {{ 'is-active' if not tag_filter else '' }}"
+          data-pk-filter-tag=""
+          aria-pressed="{{ 'true' if not tag_filter else 'false' }}"
+        >Mọi nhãn</button>
+        {% for pt in preset_tags %}
+        <button
+          type="button"
+          class="pk-tag-filter-chip {{ 'is-active' if tag_filter == pt.key else '' }}"
+          data-pk-filter-tag="{{ pt.key }}"
+          style="--tag-color: {{ pt.color }};"
+          aria-pressed="{{ 'true' if tag_filter == pt.key else 'false' }}"
+        >{{ pt.label }}</button>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
+
     <div class="pk-rail-section" aria-label="Bộ lọc đã lưu">
       <div class="pk-rail-label">Bộ lọc đã lưu</div>
       <div id="pk-saved-views-list" class="pk-saved-views-list">
@@ -142,11 +166,13 @@
         <a class="chat-switch" href="/inbox?{{ request.url.remove_query_params('peer').include_query_params(view='classic' if lite else 'lite').query }}">{{ 'Bản cũ' if lite else 'Chat Lite' }}</a>
         <div class="pk-dock-icons">
           {% if not is_sale_web %}
+          {% if not desk_profiles %}
           <form method="post" action="/api/connections/open-desk" style="display: inline-flex; margin: 0;">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="redirect_to" value="/inbox">
             <button type="submit" class="btn btn-primary btn-sm" title="Mở ứng dụng CitiLap Desk (Zalo + Fanpage native)">Desk ↗</button>
           </form>
+          {% endif %}
           <button type="button" id="pk-sync-now-btn" class="btn btn-sm pk-icon-btn" title="Đồng bộ nhanh tin nhắn mới (Zalo, Meta, Pancake)">↻</button>
           <a href="/connections" class="btn btn-sm pk-icon-btn" title="Mở trung tâm Kết nối Page / Zalo / Pancake">⇄</a>
           <button type="button" class="btn btn-sm pk-icon-btn" data-open-dialog="inbox-tech-config-dialog" title="Cấu hình kênh, ánh xạ Chatwoot &amp; Webhook">⚙</button>
@@ -154,59 +180,83 @@
         </div>
       </div>
 
+      {% if desk_profiles and not is_sale_web %}
+      <form method="post" action="/api/connections/open-desk" class="pk-dock-row">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect_to" value="/inbox">
+        {% include "desk_profile_select.html" %}
+        <button type="submit" class="btn btn-primary btn-sm">Mở Desk ↗</button>
+      </form>
+      {% endif %}
       <details id="pk-channel-health">
         <summary aria-live="polite">Đang kiểm tra đồng bộ…</summary>
         <div style="max-height: 9rem; overflow: auto; overflow-wrap: anywhere"></div>
       </details>
-      <div class="pk-dock-row">
-        <nav class="pk-channel-tabs" aria-label="Lọc theo kênh chat">
-          <a href="/inbox" data-pk-channel-tab="" class="pk-filter-chip {{ 'is-active' if not channel_filter and not who_filter else '' }}">
-            Tất cả (<span id="pk-total-conv-count">{{ conversations|length }}</span>)
+
+      <details class="chat-scope" id="pk-collapsible-filters" {% if channel_filter or account_filter or who_filter or tag_filter %}open{% endif %}>
+        <summary>Bộ lọc kênh, tài khoản, vai trực &amp; nhãn</summary>
+        <div class="pk-dock-row">
+          <nav class="pk-channel-tabs" aria-label="Lọc theo kênh chat">
+            <a href="/inbox" data-pk-channel-tab="" class="pk-filter-chip {{ 'is-active' if not channel_filter and not who_filter else '' }}">
+              Tất cả (<span id="pk-total-conv-count">{{ conversations|length }}</span>)
+            </a>
+            <a href="/inbox?channel=FANPAGE" data-pk-channel-tab="FANPAGE" class="pk-filter-chip {{ 'is-active' if channel_filter == 'FANPAGE' else '' }}">Fanpage</a>
+            <a href="/inbox?channel=ZALO" data-pk-channel-tab="ZALO" class="pk-filter-chip {{ 'is-active' if channel_filter == 'ZALO' else '' }}">Zalo</a>
+            <a href="/inbox?channel=PANCAKE" data-pk-channel-tab="PANCAKE" class="pk-filter-chip {{ 'is-active' if channel_filter == 'PANCAKE' else '' }}">Pancake</a>
+            <a href="/inbox?channel=PERSONAL" data-pk-channel-tab="PERSONAL" title="Messenger · FB cá nhân" class="pk-filter-chip {{ 'is-active' if channel_filter == 'PERSONAL' else '' }}">FB cá nhân</a>
+            {% if lite %}
+            {% for key, label in [('TIKTOK','TikTok'), ('WEBSITE','Website')] %}
+            <a href="/inbox?channel={{ key }}" data-pk-channel-tab="{{ key }}" class="pk-filter-chip {{ 'is-active' if channel_filter == key else '' }}">{{ label }}</a>
+            {% endfor %}
+            {% endif %}
+          </nav>
+        </div>
+
+        <div class="pk-account-filter-row">
+          <label for="pk-filter-account" class="visually-hidden">Lọc theo Page hoặc tài khoản</label>
+          <select id="pk-filter-account" class="pk-account-select" aria-label="Lọc theo Page hoặc tài khoản">
+            <option value="">Tất cả Page / tài khoản đang bật ({{ (active_inbox_accounts or [])|length }})</option>
+            {% for acc_opt in active_inbox_accounts or [] %}
+            <option value="{{ acc_opt.id }}" data-channel="{{ acc_opt.channel_type }}" {% if account_filter == acc_opt.id %}selected{% endif %}>
+              {{ acc_opt.channel_label }} · {{ acc_opt.name }}
+            </option>
+            {% endfor %}
+          </select>
+        </div>
+
+        <div class="pk-who-tabs" role="navigation" aria-label="Phân vai xử lý hội thoại">
+          <a href="/inbox?who=you" data-pk-who-tab="you" class="pk-filter-chip {{ 'is-active' if who_filter == 'you' else ('is-urgent' if (who_counts or {}).get('you', waiting_human_count or 0) > 0 else '') }}" title="Khách đang đợi Sale hoặc có bản nháp A.I. chờ duyệt">
+            Cần bạn (<span id="pk-who-you-count">{{ (who_counts or {}).get('you', waiting_human_count or 0) }}</span>)
           </a>
-          <a href="/inbox?channel=FANPAGE" data-pk-channel-tab="FANPAGE" class="pk-filter-chip {{ 'is-active' if channel_filter == 'FANPAGE' else '' }}">Fanpage</a>
-          <a href="/inbox?channel=ZALO" data-pk-channel-tab="ZALO" class="pk-filter-chip {{ 'is-active' if channel_filter == 'ZALO' else '' }}">Zalo</a>
-          <a href="/inbox?channel=PANCAKE" data-pk-channel-tab="PANCAKE" class="pk-filter-chip {{ 'is-active' if channel_filter == 'PANCAKE' else '' }}">Pancake</a>
-          <a href="/inbox?channel=PERSONAL" data-pk-channel-tab="PERSONAL" title="Messenger · FB cá nhân" class="pk-filter-chip {{ 'is-active' if channel_filter == 'PERSONAL' else '' }}">FB cá nhân</a>
-          {% if lite %}
-          {% for key, label in [('TIKTOK','TikTok'), ('WEBSITE','Website')] %}
-          <a href="/inbox?channel={{ key }}" data-pk-channel-tab="{{ key }}" class="pk-filter-chip {{ 'is-active' if channel_filter == key else '' }}">{{ label }}</a>
+          <a href="/inbox?who=ai" data-pk-who-tab="ai" class="pk-filter-chip {{ 'is-active' if who_filter == 'ai' else '' }}" title="Hội thoại đang do A.I. tự động trực">
+            A.I. trực (<span id="pk-who-ai-count">{{ (who_counts or {}).get('ai', 0) }}</span>)
+          </a>
+          <a href="/inbox?who=owner" data-pk-who-tab="owner" class="pk-filter-chip {{ 'is-active' if who_filter == 'owner' else '' }}" title="Hội thoại Sale đang trực hoặc A.I. đang tạm nhường">
+            Sale trực (<span id="pk-who-owner-count">{{ (who_counts or {}).get('owner', 0) }}</span>)
+          </a>
+        </div>
+
+        {% if preset_tags %}
+        <div id="pk-tag-filter-bar" class="pk-tag-filter-bar" role="navigation" aria-label="Lọc nhanh theo nhãn màu">
+          {% for pt in preset_tags %}
+          <button
+            type="button"
+            class="pk-tag-filter-chip {{ 'is-active' if tag_filter == pt.key else '' }}"
+            data-pk-filter-tag="{{ pt.key }}"
+            style="--tag-color: {{ pt.color }};"
+            aria-pressed="{{ 'true' if tag_filter == pt.key else 'false' }}"
+          >{{ pt.label }}</button>
           {% endfor %}
-          {% endif %}
-        </nav>
-      </div>
-
-      {% if lite %}<details class="chat-scope" {% if account_filter or who_filter %}open{% endif %}>
-        <summary>Tài khoản và người trực</summary>{% endif %}
-      <div class="pk-account-filter-row">
-        <label for="pk-filter-account" class="visually-hidden">Lọc theo Page hoặc tài khoản</label>
-        <select id="pk-filter-account" class="pk-account-select" aria-label="Lọc theo Page hoặc tài khoản">
-          <option value="">Tất cả Page / tài khoản đang bật ({{ (active_inbox_accounts or [])|length }})</option>
-          {% for acc_opt in active_inbox_accounts or [] %}
-          <option value="{{ acc_opt.id }}" data-channel="{{ acc_opt.channel_type }}" {% if account_filter == acc_opt.id %}selected{% endif %}>
-            {{ acc_opt.channel_label }} · {{ acc_opt.name }}
-          </option>
-          {% endfor %}
-        </select>
-      </div>
-
-      <div class="pk-who-tabs" role="navigation" aria-label="Phân vai xử lý hội thoại">
-        <a href="/inbox?who=you" data-pk-who-tab="you" class="pk-filter-chip {{ 'is-active' if who_filter == 'you' else ('is-urgent' if (who_counts or {}).get('you', waiting_human_count or 0) > 0 else '') }}" title="Khách đang đợi Sale hoặc có bản nháp A.I. chờ duyệt">
-          Cần bạn (<span id="pk-who-you-count">{{ (who_counts or {}).get('you', waiting_human_count or 0) }}</span>)
-        </a>
-        <a href="/inbox?who=ai" data-pk-who-tab="ai" class="pk-filter-chip {{ 'is-active' if who_filter == 'ai' else '' }}" title="Hội thoại đang do A.I. tự động trực">
-          A.I. trực (<span id="pk-who-ai-count">{{ (who_counts or {}).get('ai', 0) }}</span>)
-        </a>
-        <a href="/inbox?who=owner" data-pk-who-tab="owner" class="pk-filter-chip {{ 'is-active' if who_filter == 'owner' else '' }}" title="Hội thoại Sale đang trực hoặc A.I. đang tạm nhường">
-          Sale trực (<span id="pk-who-owner-count">{{ (who_counts or {}).get('owner', 0) }}</span>)
-        </a>
-      </div>
-
-      {% if lite %}</details>{% endif %}
+        </div>
+        {% endif %}
+      </details>
       <search>
         <form method="get" action="/inbox" id="pk-search-form" class="pk-search-row">
           {% if channel_filter %}<input type="hidden" name="channel" value="{{ channel_filter }}">{% endif %}
           {% if account_filter %}<input type="hidden" name="account_id" value="{{ account_filter }}">{% endif %}
           {% if who_filter %}<input type="hidden" name="who" value="{{ who_filter }}">{% endif %}
+          {% if tag_filter %}<input type="hidden" name="tag" value="{{ tag_filter }}">{% endif %}
+          {% if request.query_params.get('order') %}<input type="hidden" name="order" value="{{ request.query_params.get('order') }}">{% endif %}
           <label for="pk-conv-search" class="visually-hidden">Tìm hội thoại</label>
           <input
             type="search"
@@ -290,10 +340,10 @@
         <strong>Hội thoại <span id="pk-queue-total"></span></strong>
       </label>
       <select id="pk-queue-order" aria-label="Thứ tự hội thoại đã tải">
-        <option value="recent">Mặc định</option>
+        <option value="latest"{% if request.query_params.get('order') != 'unread' %} selected{% endif %}>Mới nhất</option>
         <option value="buy">Muốn mua trước</option>
         <option value="priority">Ưu tiên xử lý</option>
-        <option value="unread">Chưa đọc trước</option>
+        <option value="unread"{% if request.query_params.get('order') == 'unread' %} selected{% endif %}>Chưa đọc trước</option>
       </select>
     </div>
 
@@ -516,6 +566,7 @@
       <button type="button" class="btn btn-sm" id="pk-find-close" aria-label="Đóng tìm kiếm">×</button>
     </div>
     <div class="pk-stream-stage">
+      <div id="pk-pinned-bar" class="pk-pinned-bar" role="region" aria-label="Tin nhắn đã ghim" hidden></div>
       <div id="pk-live-messages" class="pk-messages-stream" role="log" aria-live="polite">
         {% if conv_cards %}
           <p style="color: var(--muted); text-align: center; margin: auto;">Đang tải tin nhắn...</p>
@@ -602,6 +653,14 @@
         <div id="pk-composer-source-badge" class="pk-composer-source-badge" role="status" hidden></div>
       </div>
 
+      <div id="pk-reply-preview-bar" class="pk-reply-preview-bar" role="status" aria-live="polite" hidden>
+        <div class="pk-reply-preview-body">
+          <strong id="pk-reply-preview-author" class="pk-reply-preview-author"></strong>
+          <span id="pk-reply-preview-excerpt" class="pk-reply-preview-excerpt"></span>
+        </div>
+        <button type="button" id="pk-reply-preview-cancel" class="btn btn-sm" aria-label="Hủy trích dẫn">×</button>
+      </div>
+
       <form
         id="pk-live-reply-form"
         class="pk-composer"
@@ -610,6 +669,7 @@
       >
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" id="pk-reply-media-ids" name="media_asset_ids_csv" value="">
+        <input type="hidden" id="pk-reply-to-id" name="reply_to_id" value="">
         <input type="file" id="pk-inline-image-input" accept="image/png,image/jpeg,image/webp" multiple class="visually-hidden">
 
         <div id="pk-slash-menu" class="pk-slash-popup" role="listbox" aria-label="Gợi ý trả lời nhanh bằng dấu gạch chéo" hidden></div>
@@ -734,6 +794,23 @@
       </form>
       {% endif %}
     </div>
+    {% if citilap_admin_links and not is_sale_web %}
+    <div class="pk-crm-block" id="pk-admin-quick-links">
+      <div class="pk-crm-label">CitiLap Admin (Mở tab riêng)</div>
+      <div class="pk-admin-links-grid">
+        {% for al in citilap_admin_links %}
+        <a
+          href="{{ al.url }}"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="btn btn-sm pk-admin-link-btn"
+          data-admin-link-key="{{ al.key }}"
+        >{{ al.label }} ↗</a>
+        {% endfor %}
+      </div>
+      <small style="color: var(--muted); font-size: 11px;">Tra tồn, đơn nháp, giữ Serial &amp; đối soát cọc vẫn dùng trực tiếp tại các tab Kho máy / Chốt đơn.</small>
+    </div>
+    {% endif %}
     <div id="pk-customer-facts" hidden>
       <strong>Khách đã nhắc</strong>
       <div id="pk-fact-values"></div>
@@ -1557,6 +1634,24 @@
     <div class="pk-lightbox-stage">
       <img id="pk-lightbox-img" src="" alt="Ảnh phóng to" loading="lazy">
     </div>
+  </div>
+</dialog>
+
+<!-- P3.1: Bảng phím tắt thao tác nhanh an toàn (KHÔNG bao giờ tự gửi tin) -->
+<dialog id="pk-shortcuts-dialog" closedby="any" aria-labelledby="pk-shortcuts-title">
+  <div class="modal-body" style="min-inline-size: 300px; max-inline-size: 420px; display: flex; flex-direction: column; gap: 10px;">
+    <div class="inline-row" style="justify-content: space-between; align-items: center;">
+      <strong id="pk-shortcuts-title">Phím tắt hộp chat (an toàn)</strong>
+      <form method="dialog"><button type="submit" class="btn btn-sm">Đóng</button></form>
+    </div>
+    <small style="color: var(--muted);">Phím tắt không bao giờ tự động gửi tin nhắn.</small>
+    <ul style="margin: 0; padding-inline-start: 18px; display: grid; gap: 6px; font-size: 13px;">
+      <li><kbd>Alt</kbd>+<kbd>K</kbd> hoặc <kbd>/</kbd>: Tìm hội thoại</li>
+      <li><kbd>Alt</kbd>+<kbd>R</kbd>: Trỏ vào ô trả lời</li>
+      <li><kbd>Alt</kbd>+<kbd>↑</kbd> / <kbd>↓</kbd>: Chuyển hội thoại</li>
+      <li><kbd>Alt</kbd>+<kbd>/</kbd>: Mở / đóng bảng phím tắt</li>
+      <li><kbd>Esc</kbd>: Đóng hộp thoại</li>
+    </ul>
   </div>
 </dialog>
 {% endblock %}

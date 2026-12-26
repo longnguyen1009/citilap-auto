@@ -306,7 +306,14 @@ def _summarize_profile_via_9router(
         return None
 
 
-def refresh_customer_profile(db: Session, *, conversation_id: str, on_sync: bool = False) -> dict[str, Any]:
+def refresh_customer_profile(
+    db: Session,
+    *,
+    conversation_id: str,
+    on_sync: bool = False,
+    local_only: bool = False,
+    commit: bool = True,
+) -> dict[str, Any]:
     """Update one conversation's distilled CustomerProfile from its message history."""
     conv = db.get(Conversation, conversation_id)
     if conv is None:
@@ -341,25 +348,30 @@ def refresh_customer_profile(db: Session, *, conversation_id: str, on_sync: bool
             "profile_text": existing.profile_text,
         }
 
-    new_auto = _summarize_profile_via_9router(conv, messages, base_profile_for_ai)
-    if new_auto is None and settings.ai_provider_mode in ("direct_9router", "cloud_ai"):
-        return {"ok": True, "status": "unchanged", "conversation_id": conv.id, "profile_text": existing_text}
-    if new_auto is None:
+    if local_only:
         new_auto = _extract_deterministic_profile(conv, messages, base_profile_for_ai)
+    else:
+        new_auto = _summarize_profile_via_9router(conv, messages, base_profile_for_ai)
+        if new_auto is None and settings.ai_provider_mode in ("direct_9router", "cloud_ai"):
+            return {"ok": True, "status": "unchanged", "conversation_id": conv.id, "profile_text": existing_text}
+        if new_auto is None:
+            new_auto = _extract_deterministic_profile(conv, messages, base_profile_for_ai)
     new_text = _merge_owner_note_with_auto_summary(owner_pinned, new_auto or "", existing_thoughts)
 
     # A reset or a Sale edit during the model request supersedes its entire input.
     db.refresh(conv, with_for_update=True)
     existing = db.get(CustomerProfile, conv.id, populate_existing=True)
     if conv.context_version != context_version or (existing.version if existing else 0) != profile_version:
-        db.rollback()
+        if commit:
+            db.rollback()
         return {"ok": False, "error": "VERSION_CONFLICT"}
 
     if not new_text or new_text.strip() == existing_text.strip():
         if existing is not None and existing_text:
             existing.last_message_id = last_msg_id
             existing.updated_at = utcnow()
-            db.commit()
+            if commit:
+                db.commit()
         return {
             "ok": True,
             "status": "unchanged",
@@ -389,7 +401,8 @@ def refresh_customer_profile(db: Session, *, conversation_id: str, on_sync: bool
         existing.version = (existing.version or 1) + 1
         existing.updated_by = next_updated_by
         existing.updated_at = now
-    db.commit()
+    if commit:
+        db.commit()
     return {
         "ok": True,
         "status": "updated",

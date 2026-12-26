@@ -276,7 +276,9 @@ def _has_system_flags_table(db: Session) -> bool:
 
 def ensure_desk_sync_tables(bind_or_session: Engine | Connection | Session) -> None:
     """Idempotently create auxiliary DeskSyncBase tables on write paths or `init_db()`."""
+    import app.autosale.ads_capi  # noqa: F401
     import app.autosale.comment_tools  # noqa: F401
+    import app.autosale.pwa_push  # noqa: F401
     import app.autosale.sales_tools  # noqa: F401
     import app.core.desk_collab  # noqa: F401
     import app.core.observability_rollout  # noqa: F401
@@ -295,6 +297,8 @@ def ensure_desk_sync_tables(bind_or_session: Engine | Connection | Session) -> N
         "desk_sales_shipments",
         "desk_comment_post_rules",
         "desk_comment_rule_events",
+        "desk_capi_purchase_events",
+        "desk_push_subscriptions",
         "rollout_stage_state",
         "rollout_soak_logs",
         "rollout_connection_rollbacks",
@@ -309,7 +313,16 @@ def ensure_desk_sync_tables(bind_or_session: Engine | Connection | Session) -> N
 
 
 def _on_session_after_commit(session: Session) -> None:
-    pending = session.info.pop(_PENDING_BROADCASTS_KEY, None)
+    queues = session.info.get(_PENDING_BROADCASTS_KEY, {})
+    nested = session.get_nested_transaction()
+    if nested is not None:
+        # RELEASE SAVEPOINT is not a durable commit.
+        events = queues.pop(nested, [])
+        if events:
+            queues.setdefault(nested.parent, []).extend(events)
+        return
+    pending = queues.get(session.get_transaction())
+    session.info.pop(_PENDING_BROADCASTS_KEY, None)
     if _is_postgresql_session(session):
         engine = _session_engine(session)
         if engine is not None:
@@ -336,11 +349,22 @@ def _on_session_after_commit(session: Session) -> None:
 
 
 def _on_session_after_rollback(session: Session) -> None:
+    nested = session.get_nested_transaction()
+    if nested is not None:
+        session.info.get(_PENDING_BROADCASTS_KEY, {}).pop(nested, None)
+        return
     session.info.pop(_PENDING_BROADCASTS_KEY, None)
     if _is_postgresql_session(session):
         engine = _session_engine(session)
         if engine is not None:
             _flush_pg_safe_broadcasts(engine)
+
+
+@event.listens_for(Session, "after_transaction_end")
+def _discard_closed_queue(session: Session, transaction: Any) -> None:
+    # Session.close() also ends transactions, without running after_rollback.
+    if transaction.parent is None:
+        session.info.pop(_PENDING_BROADCASTS_KEY, None)
 
 
 if not event.contains(Session, "after_commit", _on_session_after_commit):
@@ -522,13 +546,22 @@ def record_desk_sync_event(
     """Persist a monotonic sync event and optionally schedule post-commit SSE broadcast."""
     ensure_desk_sync_tables(db)
     now = utcnow()
+    data = dict(payload or {})
+    encoded = json.dumps(data, ensure_ascii=False, default=str, separators=(",", ":"))
+    if len(encoded) > 16000:
+        # Large albums stay in MessageContent. A partial JSON string is not a replayable event.
+        summary = {k: v for k, v in data.items()
+                   if isinstance(v, (str, int, bool)) and len(str(v)) <= 256}
+        encoded = json.dumps({**summary, "refresh_required": True}, ensure_ascii=False)
+        if len(encoded) > 16000:
+            encoded = '{"refresh_required":true}'
     row = DeskSyncEvent(
         event_type=str(event_type or "thread.updated")[:48],
         conversation_id=(str(conversation_id).strip()[:64] or None) if conversation_id else None,
         account_id=(str(account_id).strip()[:64] or None) if account_id else None,
         entity_id=(str(entity_id).strip()[:128] or None) if entity_id else None,
         source=str(source or "")[:64],
-        payload_json=json.dumps(dict(payload or {}), ensure_ascii=False, default=str)[:16000],
+        payload_json=encoded,
         created_at=now,
     )
     db.add(row)
@@ -539,7 +572,8 @@ def record_desk_sync_event(
 
     serialized = _serialize_event_row(row)
     if defer_broadcast:
-        db.info.setdefault(_PENDING_BROADCASTS_KEY, []).append(serialized)
+        transaction = db.get_nested_transaction() or db.get_transaction()
+        db.info.setdefault(_PENDING_BROADCASTS_KEY, {}).setdefault(transaction, []).append(serialized)
     if commit:
         db.commit()
     return serialized
@@ -896,11 +930,20 @@ def merge_late_message_metadata(
     sender_id: str | None = None,
     sender_name: str | None = None,
     reply_to_id: str | None = None,
+    cli_msg_id: str | None = None,
+    p1_metadata: dict[str, Any] | None = None,
+    edited_text: str | None = None,
     extra_metadata: dict[str, Any] | None = None,
     source: str = "late_metadata_enrichment",
     commit: bool = False,
 ) -> dict[str, Any]:
     """Deterministically enrich existing MessageContent without duplicating messages or regressing state."""
+    from app.core.message_parity import (
+        build_message_sync_payload,
+        merge_cli_msg_ids,
+        merge_p1_metadata,
+    )
+
     mc = db.get(MessageContent, message.id, populate_existing=True)
     created_mc = False
     if mc is None:
@@ -931,7 +974,7 @@ def merge_late_message_metadata(
     # 1. Merge media_urls (preserve order, deduplicate, reject unsafe URLs)
     for raw_u in media_urls or []:
         safe_u = _sanitize_desk_attachment_url(raw_u)
-        if safe_u and safe_u not in cur_urls:
+        if safe_u and safe_u not in cur_urls and len(cur_urls) < 50:
             cur_urls.append(safe_u)
             changed = True
 
@@ -953,7 +996,7 @@ def merge_late_message_metadata(
         if not sanitized:
             continue
         att_url = sanitized.get("url")
-        if isinstance(att_url, str) and att_url not in cur_urls:
+        if isinstance(att_url, str) and att_url not in cur_urls and len(cur_urls) < 50:
             cur_urls.append(att_url)
             changed = True
         mk = _attachment_merge_key(sanitized)
@@ -963,14 +1006,14 @@ def merge_late_message_metadata(
                 if v not in (None, "", 0) and target.get(k) in (None, "", 0):
                     target[k] = v
                     changed = True
-        else:
+        elif len(merged_atts) < 50 and (mk or sanitized not in merged_atts):
             merged_atts.append(sanitized)
             if mk:
                 index_by_key[mk] = len(merged_atts) - 1
             changed = True
 
     if attachments:
-        cur_meta["attachments"] = merged_atts[:20]
+        cur_meta["attachments"] = merged_atts[:50]
 
     # 3. Merge call metadata monotonically
     merged_call, call_changed = _merge_call_metadata(
@@ -990,8 +1033,14 @@ def merge_late_message_metadata(
     if clean_sid and not (mc.sender_id or "").strip():
         mc.sender_id = clean_sid
         changed = True
+    _placeholder_senders = frozenset({"", "thanh vien nhom", "thành viên nhóm", "khách", "khach"})
     clean_sname = str(sender_name or "").strip()[:256]
-    if clean_sname and not (mc.sender_name or "").strip():
+    cur_sname = (mc.sender_name or "").strip()
+    if (
+        clean_sname
+        and clean_sname.lower() not in _placeholder_senders
+        and (not cur_sname or cur_sname.lower() in _placeholder_senders)
+    ):
         mc.sender_name = clean_sname
         changed = True
     clean_reply = str(reply_to_id or "").strip()[:128]
@@ -999,9 +1048,49 @@ def merge_late_message_metadata(
         cur_meta["reply_to_id"] = clean_reply
         changed = True
 
+    # 4b. Persist native cli_msg_id aliases without losing existing ones
+    if cli_msg_id and merge_cli_msg_ids(cur_meta, cli_msg_id):
+        changed = True
+
+    # 4c. Merge explicit P1 metadata (reactions, edit, recall, pin, media_metadata)
+    prev_is_edited = cur_meta.get("is_edited") is True
+    prev_edited_at = cur_meta.get("edited_at")
+    if p1_metadata and merge_p1_metadata(cur_meta, p1_metadata):
+        changed = True
+    if cur_meta.get("is_recalled") is True:
+        if message.content_text != "[Tin nhắn đã thu hồi]":
+            message.content_text = "[Tin nhắn đã thu hồi]"
+            changed = True
+        if mc.caption_text:
+            mc.caption_text = ""
+            changed = True
+        if cur_urls:
+            cur_urls.clear()
+            changed = True
+        for scrub_key in ("attachments", "thumbnail_url", "media_metadata"):
+            if scrub_key in cur_meta:
+                cur_meta.pop(scrub_key, None)
+                changed = True
+    elif (
+        isinstance(p1_metadata, dict)
+        and p1_metadata.get("is_edited") is True
+        and isinstance(edited_text, str)
+        and edited_text.strip()
+        and edited_text.strip()[:16000] != (message.content_text or "")
+    ):
+        in_edited_at = p1_metadata.get("edited_at")
+        can_apply_edit = (
+            not prev_is_edited
+            or prev_edited_at is None
+            or (isinstance(in_edited_at, int) and isinstance(prev_edited_at, int) and in_edited_at > prev_edited_at)
+        )
+        if can_apply_edit:
+            message.content_text = edited_text.strip()[:16000]
+            changed = True
+
     # 5. Merge optional extra non-empty metadata fields
     for k, v in (extra_metadata or {}).items():
-        if k in ("attachments", "call") or not isinstance(k, str):
+        if k in ("attachments", "call", "cli_msg_id", "cli_msg_ids") or not isinstance(k, str):
             continue
         if v not in (None, "", [], {}) and cur_meta.get(k) in (None, "", [], {}):
             cur_meta[k] = v
@@ -1023,14 +1112,27 @@ def merge_late_message_metadata(
             db.expunge(mc)
         return {"ok": True, "updated": False, "message_id": message.id}
 
-    mc.media_urls_json = json.dumps(cur_urls[:20], ensure_ascii=False)
-    mc.metadata_json = json.dumps(cur_meta, ensure_ascii=False)[:8000]
+    mc.media_urls_json = json.dumps(cur_urls[:50], ensure_ascii=False)
+    mc.metadata_json = json.dumps(cur_meta, ensure_ascii=False, separators=(",", ":"))
 
     conv = db.get(Conversation, message.conversation_id, populate_existing=True)
     if conv is not None:
         conv.context_version = (conv.context_version or 0) + 1
     db.flush()
 
+    from app.core.models import Account, ConversationContext
+
+    ctx = db.get(ConversationContext, message.conversation_id)
+    acc = db.get(Account, message.account_id)
+    ev_payload = build_message_sync_payload(
+        db,
+        msg=message,
+        meta=mc,
+        conv=conv,
+        context=ctx,
+        account_name=(acc.name if acc and acc.name else ""),
+        is_historical=bool(cur_meta.get("is_historical")),
+    )
     ev = record_desk_sync_event(
         db,
         event_type="message.updated",
@@ -1038,14 +1140,7 @@ def merge_late_message_metadata(
         account_id=message.account_id,
         entity_id=message.id,
         source=source,
-        payload={
-            "message_id": message.id,
-            "external_msg_id": message.external_msg_id,
-            "content_kind": mc.content_kind,
-            "media_urls": cur_urls[:20],
-            "attachments": cur_meta.get("attachments") or [],
-            "call_metadata": cur_meta.get("call"),
-        },
+        payload=ev_payload,
         commit=commit,
         defer_broadcast=True,
     )
@@ -1062,7 +1157,7 @@ def apply_late_read_watermark(
     commit: bool = False,
 ) -> dict[str, Any]:
     """Converge a late read watermark without clearing newer unread messages or manual unread."""
-    conv = db.get(Conversation, conversation_id, populate_existing=True)
+    conv = db.get(Conversation, conversation_id, populate_existing=True, with_for_update=True)
     if conv is None:
         return {"ok": False, "updated": False, "reason": "CONVERSATION_NOT_FOUND"}
 
@@ -1076,17 +1171,17 @@ def apply_late_read_watermark(
             .order_by(Message.created_at.desc(), Message.id.desc())
             .limit(1)
         )
-        if latest_msg_id is not None and latest_msg_id != clean_seen:
+        if latest_msg_id != clean_seen:
             return {"ok": True, "updated": False, "reason": "STALE_LAST_SEEN_MESSAGE"}
 
-    row = db.get(ConversationInboxState, conv.id, populate_existing=True)
+    row = db.get(ConversationInboxState, conv.id, populate_existing=True, with_for_update=True)
     if row is not None:
         prev_read = _normalize_utc(row.last_read_at)
         prev_cust = _normalize_utc(row.last_customer_message_at)
         prev_upd = _normalize_utc(row.updated_at)
         if prev_read is not None and prev_read >= target_read_at:
             return {"ok": True, "updated": False, "reason": "STALE_READ_TIMESTAMP"}
-        if row.marked_unread_manually and prev_upd is not None and prev_upd >= target_read_at:
+        if row.marked_unread_manually and (not clean_seen or prev_upd is None or prev_upd >= target_read_at):
             return {"ok": True, "updated": False, "reason": "PRESERVED_MANUAL_UNREAD"}
         if prev_cust is not None and prev_cust > target_read_at:
             return {"ok": True, "updated": False, "reason": "NEWER_CUSTOMER_MESSAGE"}

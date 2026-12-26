@@ -729,11 +729,16 @@ def test_n1_real_port_probe_semantics_and_gui_start_lock_release(tmp_path, monke
 
     # 1) Actual _is_loopback_port_listening outcomes:
     # - ConnectionRefusedError -> False (ONLY proof port is free)
-    def _refused(*_a: Any, **_kw: Any) -> Any:
+    captured_timeouts: list[float | None] = []
+
+    def _refused(*_a: Any, **kw: Any) -> Any:
+        captured_timeouts.append(kw.get("timeout"))
         raise ConnectionRefusedError("refused")
 
+    monkeypatch.setattr(sup_mod.sys, "platform", "win32")
     monkeypatch.setattr(sup_mod.socket, "create_connection", _refused)
     assert sup_mod._is_loopback_port_listening(17899) is False
+    assert captured_timeouts and captured_timeouts[-1] is not None and captured_timeouts[-1] >= 2.5
 
     # - Connected socket -> True (occupied)
     monkeypatch.setattr(sup_mod.socket, "create_connection", lambda *_a, **_kw: nullcontext())

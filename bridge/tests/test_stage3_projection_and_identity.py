@@ -79,6 +79,48 @@ def _seed_multichannel_contract_fixtures(db_session):
     return c_fp, c_zl, c_tt
 
 
+def test_desk_web_history_and_delivery_parity(api_client, admin_headers, db_session):
+    from app.core.models import MessageContent
+
+    _, conv, _ = _seed_multichannel_contract_fixtures(db_session)
+    for i in range(5):
+        db_session.add(Message(
+            id=f"same_stamp_{i}", account_id=conv.account_id, conversation_id=conv.id,
+            channel_type=conv.channel_type, sender_origin="CUSTOMER", external_msg_id=str(8000 + i),
+            content_text="Album", created_at=datetime(2026, 12, 10, tzinfo=UTC),
+        ))
+    db_session.flush()
+    db_session.add(MessageContent(
+        message_id="same_stamp_4", content_kind="IMAGE_LIST",
+        media_urls_json='["https://cdn.example.org/a.jpg","javascript:bad","https://cdn.example.org/b.jpg"]',
+        metadata_json="broken",
+    ))
+    db_session.add(Task(
+        id="parity_unknown", account_id=conv.account_id, conversation_id=conv.id, origin="HUMAN",
+        type="MESSENGER_SEND", status="UNCERTAIN", idempotency_key="parity_unknown",
+    ))
+    db_session.commit()
+    paths = [f"/api/chat/{conv.id}/messages", f"/api/desk/v1/threads/{conv.id}/messages"]
+    params = {"limit": 2}
+    ids = []
+    for _ in range(3):
+        web, desk = [api_client.get(p, headers=admin_headers, params=params).json() for p in paths]
+        for key in ("next_cursor", "has_more", "latest_cursor", "delivery_updates"):
+            assert web[key] == desk[key]
+        for key in ("last_message_id", "is_unread", "unread_version", "capabilities", "previous_send_uncertain"):
+            assert web["conversation"][key] == desk["conversation"][key]
+        assert web["conversation"]["previous_send_uncertain"]
+        assert not web["conversation"]["capabilities"]["send_text"]
+        for a, b in zip(web["messages"], desk["messages"], strict=True):
+            for k in ("id", "created_at", "content_kind", "media_urls", "delivery_status", "delivery_error"):
+                assert a[k] == b[k]
+            if a["id"] == "same_stamp_4":
+                assert len(a["attachments"]) == 2 and a["attachments"] == b["attachments"]
+            ids.append(a["id"])
+        params["before"] = web["next_cursor"]
+    assert sorted(ids) == [f"same_stamp_{i}" for i in range(5)]
+
+
 def test_inbox_live_unread_first_cursor_no_underfill_and_parity(
     api_client, admin_headers, db_session
 ):
@@ -125,7 +167,7 @@ def test_inbox_live_unread_first_cursor_no_underfill_and_parity(
     cursor = ""
     page_count = 0
     while True:
-        params = {"limit": 25}
+        params = {"limit": 25, "order": "unread"}
         if cursor:
             params["cursor"] = cursor
         res = api_client.get("/api/inbox/live", params=params, headers=admin_headers)
@@ -155,7 +197,7 @@ def test_inbox_live_unread_first_cursor_no_underfill_and_parity(
     assert not any(seen_unread_flags[2:])
 
     # 2. Filter who=you beyond row 60 (fixes post-slice underfill bug!).
-    r_you = api_client.get("/api/inbox/live", params={"who": "you", "limit": 60}, headers=admin_headers)
+    r_you = api_client.get("/api/inbox/live", params={"who": "you", "limit": 60, "order": "unread"}, headers=admin_headers)
     assert r_you.status_code == 200
     you_body = r_you.json()
     assert you_body["total"] == 4
@@ -184,6 +226,7 @@ def test_inbox_live_unread_first_cursor_no_underfill_and_parity(
         r["id"]: r
         for r in api_client.get("/api/desk/v1/threads", params={"limit": 100}, headers=admin_headers).json()["threads"]
     }
+    assert list(live_rows) == list(desk_rows)
     for cid in (c_fp.id, c_zl.id, c_tt.id):
         for field in ("capabilities", "source_refs", "send_block_reason", "thread_type", "peer_kind"):
             assert live_rows[cid][field] == desk_rows[cid][field], f"Mismatch on {cid}.{field}"
@@ -207,7 +250,7 @@ def test_inbox_live_malformed_cursor_returns_400(
     api_client, admin_headers, db_session, bad_cursor
 ):
     _seed_multichannel_contract_fixtures(db_session)
-    res = api_client.get("/api/inbox/live", params={"cursor": bad_cursor}, headers=admin_headers)
+    res = api_client.get("/api/inbox/live", params={"cursor": bad_cursor, "order": "unread"}, headers=admin_headers)
     assert res.status_code == 400
 
 

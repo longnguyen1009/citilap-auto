@@ -452,13 +452,10 @@ def _focus_window_for_pid(target_pid: int) -> bool:
                 return True
             if user32.GetWindow(hwnd, _GW_OWNER):
                 return True
-            ex_style = int(get_window_long(hwnd, _GWL_EXSTYLE) or 0)
-            if ex_style & _WS_EX_TOOLWINDOW:
-                return True
             cls_buf = ctypes.create_unicode_buffer(256)
             cls_len = user32.GetClassNameW(hwnd, cls_buf, 256)
             cls_low = cls_buf.value[:cls_len].strip().lower() if cls_len > 0 else ""
-            if cls_low in _EXCLUDED_WINDOW_CLASSES or "ime" in cls_low:
+            if cls_low in _EXCLUDED_WINDOW_CLASSES or "ime" in cls_low or "notificationarea" in cls_low:
                 return True
             title_len = user32.GetWindowTextLengthW(hwnd)
             if title_len <= 0:
@@ -468,9 +465,13 @@ def _focus_window_for_pid(target_pid: int) -> bool:
             low_title = title_buf.value.strip().lower()
             if not low_title or low_title in _EXCLUDED_WINDOW_TITLES:
                 return True
+            has_app_title = ("ctdozlite" in low_title) or ("citilap desk" in low_title)
+            ex_style = int(get_window_long(hwnd, _GWL_EXSTYLE) or 0)
+            # The native Winit main window also uses WS_EX_TOOLWINDOW on Windows.
+            if (ex_style & _WS_EX_TOOLWINDOW) and not (cls_low == "window class" and has_app_title):
+                return True
             is_visible = bool(user32.IsWindowVisible(hwnd))
             is_iconic = bool(user32.IsIconic(hwnd))
-            has_app_title = ("ctdozlite" in low_title) or ("citilap desk" in low_title)
             if not is_visible and not is_iconic and not has_app_title:
                 return True
             if has_app_title and (is_visible or is_iconic):
@@ -999,8 +1000,14 @@ def ensure_local_port_available(db: Session, port: Any, row: ExternalConnection 
 
 
 def _extract_native_message_fields(msg: dict[str, Any]) -> dict[str, Any]:
-    """Extract safe normalized media, attachment, location, quote, type, and text fields from Desk payloads."""
+    """Extract safe normalized media, attachment, location, quote, alias, P1, type, and text fields."""
     from app.connectors.meta_graph import sanitize_safe_https_attachment_url
+    from app.core.message_parity import (
+        extract_cli_msg_id,
+        extract_p1_message_metadata,
+        extract_reply_preview_from_payload,
+        extract_reply_ref_from_payload,
+    )
 
     raw_json_val = msg.get("raw_json")
     raw: dict[str, Any] = {}
@@ -1015,21 +1022,16 @@ def _extract_native_message_fields(msg: dict[str, Any]) -> dict[str, Any]:
             raw = {}
 
     vanished = raw.get("vanished") is True
-
-    reply_to_id: str | None = None
-    for source in (msg, raw):
-        for key in ("replyToId", "reply_to_id", "reply_to"):
-            cand = source.get(key)
-            if isinstance(cand, dict):
-                cand = cand.get("msgId") or cand.get("msg_id") or cand.get("id")
-            if isinstance(cand, bool) or not isinstance(cand, (str, int)):
-                continue
-            cleaned_reply = str(cand).strip()
-            if cleaned_reply:
-                reply_to_id = cleaned_reply[:128]
-                break
-        if reply_to_id is not None:
-            break
+    cli_msg_id = extract_cli_msg_id(msg, raw)
+    reply_to_id = extract_reply_ref_from_payload(msg, raw)
+    p1_meta = extract_p1_message_metadata(msg, raw)
+    if vanished:
+        p1_meta["is_recalled"] = True
+    reply_to_preview = (
+        None
+        if (vanished or p1_meta.get("is_recalled") is True)
+        else extract_reply_preview_from_payload(msg, raw)
+    )
 
     raw_msg_type = str(msg.get("msgType") or msg.get("msg_type") or "").strip()[:64]
     raw_type_low = raw_msg_type.lower()
@@ -1247,6 +1249,10 @@ def _extract_native_message_fields(msg: dict[str, Any]) -> dict[str, Any]:
         "replyToId": reply_to_id,
         "text": final_text,
     }
+    if reply_to_preview:
+        out["reply_to_preview"] = reply_to_preview
+    if cli_msg_id:
+        out["cliMsgId"] = cli_msg_id
     if attachments:
         out["attachments"] = attachments
     if location_content is not None:
@@ -1257,6 +1263,9 @@ def _extract_native_message_fields(msg: dict[str, Any]) -> dict[str, Any]:
             out["linkTitle"] = text_link_title
     if thumbnail_url:
         out["thumbnailUrl"] = thumbnail_url
+    if p1_meta:
+        for pk, pv in p1_meta.items():
+            out[pk] = pv
     return out
 
 
@@ -1407,7 +1416,7 @@ def ensure_thread_conversation(
     imported = 0
     if messages:
         normalized: list[dict[str, Any]] = []
-        for raw_msg in list(messages)[-60:]:
+        for raw_msg in list(messages)[-500:]:
             if not isinstance(raw_msg, dict):
                 continue
             item_tid = str(raw_msg.get("threadId") or raw_msg.get("thread_id") or "").strip()
@@ -1434,6 +1443,9 @@ def ensure_thread_conversation(
                 "senderName": str(raw_msg.get("senderName") or raw_msg.get("sender_name") or "")[:256],
                 **extracted,
             }
+            for passthrough in ("mediaAssetIds", "media_asset_ids", "callMetadata", "call_metadata"):
+                if raw_msg.get(passthrough) is not None and passthrough not in norm_item:
+                    norm_item[passthrough] = raw_msg[passthrough]
             normalized.append(norm_item)
 
         if normalized:
@@ -1478,10 +1490,13 @@ def poll_messages(conn: ExternalConnection, *, history: bool = False) -> dict[st
         status = _identity(client, str(conn.external_id))
         ver_meta = _status_version_meta(status)
         cur_meta = _safe_meta_dict(conn.meta_json)
-        threads = _json(client.get("threads?limit=500")).get("threads")
+        first_page = _json(client.get("threads?limit=500"))
+        threads = first_page.get("threads")
         if not isinstance(threads, list) or (not threads and status.get("threads_in_db")):
             raise NativeError("Không đọc được danh sách hội thoại.")
-        partial = len(threads) >= 500
+        total = first_page.get("total")
+        paged = type(total) is int and total > len(threads) == 500 and first_page.get("offset") == 0
+        partial = len(threads) >= 500 and total != len(threads)
         threads_by_id: dict[str, dict[str, Any]] = {
             t["id"]: t for t in threads if isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"]
         }
@@ -1524,9 +1539,19 @@ def poll_messages(conn: ExternalConnection, *, history: bool = False) -> dict[st
         next_offset: int | None = None
         if not history and len(threads) > 12:
             top_newest = threads[:6]
-            offset = int(cur_meta.get("offset", 0)) % len(threads)
-            rotated = (threads + threads)[offset:offset + 12]
-            next_offset = (offset + 12) % len(threads)
+            # Older Desk builds ignore offset. Only page when the server advertises it.
+            count = total if paged else len(threads)
+            offset = int(cur_meta.get("offset", 0)) % count
+            if paged and offset >= len(threads):
+                page = _json(client.get(f"threads?limit=12&offset={offset}"))
+                rotated = page.get("threads")
+                if page.get("offset") != offset or not isinstance(rotated, list) or len(rotated) > 12:
+                    raise NativeError("Sai trang hội thoại ctdozlite.")
+            elif paged:
+                rotated = threads[offset:offset + 12]
+            else:
+                rotated = (threads + threads)[offset:offset + 12]
+            next_offset = (offset + len(rotated)) % count if rotated else 0
             candidates = (*top_newest, *unread_threads, *rotated)
         else:
             candidates = (*threads, *unread_threads)
@@ -1686,7 +1711,7 @@ def dispatch_text(db: Session, conn: ExternalConnection, conv: Conversation, tex
             db.refresh(conn)
             acc = db.get(Account, conv.account_id, populate_existing=True)
             if (port != _port(conn) or uid != conn.external_id or not acc or acc.stop_flag or acc.status != AccountStatus.ACTIVE.value or is_stop_all_enabled(db)
-                    or not conn.enabled or conn.connector_type != "zalo_ctdozlite"):
+                    or not conn.enabled or conn.status != "CONNECTED" or conn.connector_type != "zalo_ctdozlite"):
                 return {"ok": False, "error": "CTDOZLITE_SEND_BLOCKED"}
             tid = ctx.native_thread_id
             entry = zalo_sent_ledger.note(conn.id, tid, text=text, origin=origin)
@@ -1699,9 +1724,11 @@ def dispatch_text(db: Session, conn: ExternalConnection, conv: Conversation, tex
                     if _MSG_ID_RE.fullmatch(mid):
                         zalo_sent_ledger.confirm(entry, mid)
                         return {"ok": True, "message_id": mid}
-            except (httpx.HTTPError, ValueError, NativeError):
+            except (httpx.HTTPError, OSError, ValueError, NativeError):
                 pass
             return {"ok": False, "uncertain": True, "error": "CTDOZLITE_UNCONFIRMED"}
+    except SessionProblem as exc:
+        return {"ok": False, "error": f"CTDOZLITE_{exc}"}
     except (NativeError, httpx.HTTPError, OSError, ValueError):
         return {"ok": False, "error": "CTDOZLITE_NOT_READY"}
 
@@ -1769,6 +1796,7 @@ def dispatch_file(
                 or acc.status != AccountStatus.ACTIVE.value
                 or is_stop_all_enabled(db)
                 or not conn.enabled
+                or conn.status != "CONNECTED"
                 or conn.connector_type != "zalo_ctdozlite"
                 or not supports_v2_api(conn)
             ):
@@ -1819,6 +1847,8 @@ def dispatch_file(
                         zalo_sent_ledger.confirm(entry, mid)
                         return {"ok": True, "message_id": mid}
             return {"ok": False, "uncertain": True, "error": "CTDOZLITE_FILE_UNCONFIRMED"}
+    except SessionProblem as exc:
+        return {"ok": False, "error": f"CTDOZLITE_{exc}"}
     except (NativeError, httpx.HTTPError, OSError, ValueError):
         return {"ok": False, "error": "CTDOZLITE_NOT_READY"}
 
@@ -2035,3 +2065,182 @@ def list_unread(conn: ExternalConnection, *, limit: int = 50) -> dict[str, Any]:
         return {"ok": True, "total_unread": total_unread, "threads": threads}
     except (NativeError, httpx.HTTPError, OSError, ValueError, TypeError):
         return {"ok": False, "error": "CTDOZLITE_LIST_UNREAD_FAILED"}
+
+
+def audit_thread_history_gaps(
+    db: Session,
+    conn: ExternalConnection,
+    *,
+    thread_id: str,
+    provider_messages: list[dict[str, Any]],
+    is_group: bool = False,
+    max_messages: int = 500,
+) -> dict[str, Any]:
+    """Strictly read-only gap audit comparing provider history against Bridge DB (external_msg_id + cli_msg_id)."""
+    from sqlalchemy import select as sa_select
+
+    from app.core.message_parity import (
+        extract_cli_msg_id,
+        extract_p1_message_metadata,
+        extract_reply_preview_from_payload,
+        extract_reply_ref_from_payload,
+        merge_p1_metadata,
+    )
+    from app.core.models import Message, MessageContent
+
+    clean_tid = (thread_id or "").strip()
+    if not conn or conn.connector_type != "zalo_ctdozlite" or not conn.account_id:
+        raise NativeError("Kết nối ctdozlite chưa bật hoặc sai tài khoản.")
+    if not _is_valid_native_thread_id(clean_tid, is_group=bool(is_group)):
+        raise NativeError("Mã hội thoại Zalo không hợp lệ.")
+
+    canonical = f"zalo:{conn.id}:{clean_tid}"
+    conv = (
+        db.query(Conversation)
+        .filter(
+            Conversation.channel_type == ChannelType.ZALO.value,
+            Conversation.account_id == conn.account_id,
+            Conversation.external_thread_id == canonical,
+        )
+        .first()
+    )
+
+    existing_by_ext: dict[str, tuple[str, MessageContent | None]] = {}
+    existing_by_cli: dict[str, set[str]] = {}
+    if conv is not None:
+        rows = db.execute(
+            sa_select(Message.id, Message.external_msg_id, MessageContent)
+            .outerjoin(MessageContent, MessageContent.message_id == Message.id)
+            .where(
+                Message.conversation_id == conv.id,
+                Message.account_id == conn.account_id,
+            )
+        ).all()
+        for mid, ext_id, mc in rows:
+            if ext_id:
+                existing_by_ext[ext_id] = (mid, mc)
+            if mc is not None and mc.metadata_json:
+                try:
+                    info = json.loads(mc.metadata_json)
+                except (TypeError, ValueError):
+                    info = {}
+                if isinstance(info, dict):
+                    c_primary = str(info.get("cli_msg_id") or "").strip()
+                    if c_primary:
+                        existing_by_cli.setdefault(c_primary, set()).add(ext_id or mid)
+                    c_list = info.get("cli_msg_ids")
+                    if isinstance(c_list, list):
+                        for alias in c_list:
+                            a_str = str(alias or "").strip()
+                            if a_str:
+                                existing_by_cli.setdefault(a_str, set()).add(ext_id or mid)
+
+    bounded = max(1, min(500, int(max_messages)))
+    matched_ext = 0
+    matched_cli = 0
+    ambiguous_cli_count = 0
+    missing_count = 0
+    enrichable_count = 0
+    missing_ids: list[str] = []
+    enrichable_ids: list[str] = []
+    total_valid = 0
+
+    for raw_msg in list(provider_messages or [])[-bounded:]:
+        if not isinstance(raw_msg, dict):
+            continue
+        item_tid = str(raw_msg.get("threadId") or raw_msg.get("thread_id") or "").strip()
+        if item_tid and item_tid != clean_tid:
+            continue
+        ext_id = str(raw_msg.get("msgId") or raw_msg.get("msg_id") or "").strip()[:128]
+        if not ext_id:
+            continue
+        total_valid += 1
+        extracted = _extract_native_message_fields(raw_msg)
+        cli_id = extract_cli_msg_id(raw_msg) or extracted.get("cliMsgId")
+        if ext_id in existing_by_ext:
+            matched_ext += 1
+            _, mc_opt = existing_by_ext[ext_id]
+            cur_meta = _safe_meta_dict(mc_opt.metadata_json if mc_opt is not None else None)
+            needs_enrich = False
+            if cli_id and not str(cur_meta.get("cli_msg_id") or "").strip():
+                needs_enrich = True
+            cur_sname = (mc_opt.sender_name or "").strip().lower() if mc_opt else ""
+            if (raw_msg.get("senderName") or raw_msg.get("sender_name")) and cur_sname in (
+                "",
+                "thanh vien nhom",
+                "thành viên nhóm",
+                "khách",
+                "khach",
+            ):
+                needs_enrich = True
+            if (raw_msg.get("senderId") or raw_msg.get("sender_id")) and not (mc_opt and mc_opt.sender_id):
+                needs_enrich = True
+            if (extract_reply_ref_from_payload(raw_msg) or extracted.get("replyToId")) and not str(
+                cur_meta.get("reply_to_id") or ""
+            ).strip():
+                needs_enrich = True
+            if (extract_reply_preview_from_payload(raw_msg) or extracted.get("reply_to_preview")) and not cur_meta.get(
+                "reply_to_preview"
+            ):
+                needs_enrich = True
+            p1_in = extract_p1_message_metadata(raw_msg)
+            if p1_in and merge_p1_metadata(dict(cur_meta), p1_in):
+                needs_enrich = True
+            if needs_enrich:
+                enrichable_count += 1
+                if len(enrichable_ids) < 200:
+                    enrichable_ids.append(ext_id)
+        elif cli_id and cli_id in existing_by_cli:
+            cli_targets = existing_by_cli[cli_id]
+            if len(cli_targets) == 1:
+                matched_cli += 1
+            else:
+                ambiguous_cli_count += 1
+        else:
+            missing_count += 1
+            if len(missing_ids) < 200:
+                missing_ids.append(ext_id)
+
+    return {
+        "ok": True,
+        "conversation_id": conv.id if conv is not None else None,
+        "thread_id": clean_tid,
+        "total_provider": total_valid,
+        "matched_by_external_id": matched_ext,
+        "matched_by_cli_msg_id": matched_cli,
+        "ambiguous_cli_count": ambiguous_cli_count,
+        "missing_count": missing_count,
+        "missing_external_ids": missing_ids,
+        "enrichable_count": enrichable_count,
+        "enrichable_external_ids": enrichable_ids,
+    }
+
+
+def backfill_thread_history(
+    db: Session,
+    conn: ExternalConnection,
+    *,
+    thread_id: str,
+    provider_messages: list[dict[str, Any]],
+    thread_name: str = "",
+    is_group: bool = False,
+    max_messages: int = 500,
+) -> dict[str, Any]:
+    """Bounded, safe historical backfill + duplicate enrichment with history=True (no unread inflation or AI)."""
+    bounded = max(1, min(500, int(max_messages)))
+    slice_msgs = list(provider_messages or [])[-bounded:]
+    conv, imported = ensure_thread_conversation(
+        db,
+        conn,
+        thread_id=thread_id,
+        thread_name=thread_name,
+        is_group=is_group,
+        messages=slice_msgs,
+    )
+    return {
+        "ok": True,
+        "conversation_id": conv.id,
+        "thread_id": thread_id,
+        "processed_messages": len(slice_msgs),
+        "imported_messages": imported,
+    }

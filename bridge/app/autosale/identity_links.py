@@ -944,6 +944,7 @@ def build_authorized_customer_360(
     *,
     allowed_account_ids: set[str] | list[str] | tuple[str, ...] | None = None,
     can_view_phone: bool = True,
+    can_read_attachments: bool = True,
     include_group_posts: bool = True,
 ) -> dict[str, Any]:
     """Build strictly read-only, permission-scoped Customer 360 projection.
@@ -1153,6 +1154,10 @@ def build_authorized_customer_360(
         peer_prof = profiles_by_conv.get(peer.id)
         raw_prof_txt = (peer_prof.profile_text or "").strip() if peer_prof is not None else ""
         safe_prof_txt = _mask_text_if_needed(raw_prof_txt, can_view_phone=can_view_phone)
+        if not can_read_attachments and safe_prof_txt:
+            from app.autosale.inbox_media import restricted_text
+
+            safe_prof_txt = restricted_text(safe_prof_txt, False)
         source_badge = f"{ch_short} · {acc_name}"
         hop = hop_distance.get(peer.id, 1)
 
@@ -1226,6 +1231,10 @@ def build_authorized_customer_360(
         if not raw_txt:
             continue
         safe_txt = raw_txt if can_view_phone else mask_phone_numbers(raw_txt)
+        if not can_read_attachments:
+            from app.autosale.inbox_media import restricted_text
+
+            safe_txt = restricted_text(safe_txt, False)
         visible_history.append(
             {
                 "message_id": m.id,
@@ -1360,12 +1369,16 @@ def build_authorized_customer_360(
             if allowed is not None and not _is_account_allowed(p_obj.assigned_account_id, allowed):
                 continue
             seen_post_ids.add(p_obj.id)
-            raw_snippet = (p_obj.content_text or "")[:110]
+            safe_snippet = _mask_text_if_needed(p_obj.content_text or "", can_view_phone=can_view_phone)
+            if not can_read_attachments and safe_snippet:
+                from app.autosale.inbox_media import restricted_text
+
+                safe_snippet = restricted_text(safe_snippet, False)
             linked_group_posts.append(
                 {
                     "post_id": p_obj.id,
                     "group_id": p_obj.group_id,
-                    "snippet": _mask_text_if_needed(raw_snippet, can_view_phone=can_view_phone),
+                    "snippet": safe_snippet[:110],
                     "post_url": p_obj.post_url or "",
                     "phone": "",
                 }
@@ -1456,12 +1469,16 @@ def build_authorized_customer_360(
                 if allowed is not None and not _is_account_allowed(p_obj.assigned_account_id, allowed):
                     continue
                 seen_post_ids.add(p_obj.id)
-                raw_snippet = (p_obj.content_text or "")[:110]
+                safe_snippet = _mask_text_if_needed(p_obj.content_text or "", can_view_phone=can_view_phone)
+                if not can_read_attachments and safe_snippet:
+                    from app.autosale.inbox_media import restricted_text
+
+                    safe_snippet = restricted_text(safe_snippet, False)
                 linked_group_posts.append(
                     {
                         "post_id": p_obj.id,
                         "group_id": p_obj.group_id,
-                        "snippet": _mask_text_if_needed(raw_snippet, can_view_phone=can_view_phone),
+                        "snippet": safe_snippet[:110],
                         "post_url": p_obj.post_url or "",
                         "phone": pr.phone_norm if can_view_phone else mask_phone_for_evidence(pr.phone_norm),
                     }
@@ -1470,6 +1487,7 @@ def build_authorized_customer_360(
     fp_parts = [
         root.id,
         str(can_view_phone),
+        str(can_read_attachments),
         ",".join(sorted(allowed)) if allowed is not None else "*",
         ",".join(f"{c.id}:{c.context_version}:{c.handoff_version}" for c in all_convs),
         ",".join(f"{lnk['id']}:{lnk['status']}:{lnk['updated_at']}" for lnk in direct_links),

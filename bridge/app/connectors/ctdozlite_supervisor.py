@@ -770,8 +770,10 @@ def _is_desk_instance_lock_held(home: Path) -> bool:
 
 def _is_loopback_port_listening(port: int) -> bool:
     """Loopback TCP probe: only ConnectionRefusedError proves free; unknown errors fail closed."""
+    # Windows loopback SYN retries take ~2s before returning WSAECONNREFUSED (10061).
+    timeout = 3.0 if sys.platform == "win32" else 0.5
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
             return True
     except ConnectionRefusedError:
         return False

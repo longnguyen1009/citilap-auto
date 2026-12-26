@@ -92,8 +92,8 @@ def test_inbox_window_enforces_limit_unread_priority_and_ssr_live_parity(
     mark_conversation_unread(db_session, old_unread.id, manual=True, commit=False)
     db_session.commit()
 
-    live_res = api_client.get("/api/inbox/live", headers=admin_headers)
-    ssr_res = api_client.get("/inbox", headers=admin_headers)
+    live_res = api_client.get("/api/inbox/live?order=unread", headers=admin_headers)
+    ssr_res = api_client.get("/inbox?order=unread", headers=admin_headers)
     assert live_res.status_code == 200
     assert ssr_res.status_code == 200
 
@@ -105,6 +105,17 @@ def test_inbox_window_enforces_limit_unread_priority_and_ssr_live_parity(
     # Unread beats read even with older fallback created_at; old read with latest message is #2
     assert live_ids[0] == old_unread.id
     assert live_ids[1] == old_read.id
+
+    latest = api_client.get("/api/inbox/live", headers=admin_headers).json()
+    latest_ids = [row["id"] for row in latest["conversations"]]
+    assert latest_ids[0] == old_read.id
+    assert old_unread.id not in latest_ids
+    html = api_client.get("/inbox", headers=admin_headers).text
+    assert _extract_ssr_conv_ids(html) == latest_ids
+    assert 'value="latest" selected' in html
+    page = api_client.get("/api/inbox/live", headers=admin_headers,
+                          params={"order": "latest", "cursor": latest["next_cursor"]}).json()
+    assert old_unread.id in {row["id"] for row in page["conversations"]}
 
 
 def test_inbox_window_filters_and_deterministic_tie_break(
@@ -186,7 +197,7 @@ def test_inbox_window_filters_and_deterministic_tie_break(
     ))
     db_session.commit()
 
-    query_str = "?channel=FANPAGE&handoff=WAITING_HUMAN&outcome=QUALIFIED&q=VIP"
+    query_str = "?channel=FANPAGE&handoff=WAITING_HUMAN&outcome=QUALIFIED&q=VIP&order=unread"
     live_res = api_client.get(f"/api/inbox/live{query_str}", headers=admin_headers)
     ssr_res = api_client.get(f"/inbox{query_str}", headers=admin_headers)
     assert live_res.status_code == 200

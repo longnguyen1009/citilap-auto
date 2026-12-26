@@ -1937,6 +1937,11 @@ def get_authorized_sales_context(
 
     comment_origin_card = build_comment_origin_card(db, conv, can_view_phone=can_view_phone)
 
+    # P2.3: Verified ad context (never fabricated)
+    from app.autosale.ads_capi import extract_verified_ad_context
+
+    verified_ad_context = extract_verified_ad_context(db, conv)
+
     return {
         "conversation_id": conv.id,
         "account_id": conv.account_id,
@@ -1953,6 +1958,7 @@ def get_authorized_sales_context(
         "shipments": shipments,
         "channel_policy": channel_policy,
         "comment_origin_card": comment_origin_card,
+        "verified_ad_context": verified_ad_context,
         "has_verified_warranty_records": bool(warranty_records or care_schedules),
         "warranty_records": warranty_records,
         "post_purchase_care": care_schedules,

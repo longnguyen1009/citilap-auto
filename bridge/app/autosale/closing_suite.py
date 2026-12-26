@@ -321,6 +321,7 @@ def get_customer_360_by_conversation(
     *,
     allowed_account_ids: set[str] | list[str] | tuple[str, ...] | None = None,
     can_view_phone: bool = True,
+    can_read_attachments: bool = True,
 ) -> dict[str, Any]:
     """
     Build strictly read-only, authorized Customer 360 view for a conversation.
@@ -336,6 +337,7 @@ def get_customer_360_by_conversation(
         conversation_id,
         allowed_account_ids=allowed_account_ids,
         can_view_phone=can_view_phone,
+        can_read_attachments=can_read_attachments,
     )
 
 

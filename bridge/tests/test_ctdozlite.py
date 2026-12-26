@@ -23,7 +23,7 @@ def native(monkeypatch, db_session):
         assert req.headers["Authorization"] == "Bearer test-only"
         path = req.url.path
         if path == "/api/v1/status":
-            return httpx.Response(200, json={"ok": True, "app": "ctdozlite", "logged_in": True,
+            return httpx.Response(200, json={"ok": True, "app": "ctdozlite", "logged_in": bool(state["uid"]),
                                              "uin": state["uid"], "display_name": "Test"})
         if path == "/api/v1/threads":
             return httpx.Response(200, json={"threads": [
@@ -41,7 +41,7 @@ def native(monkeypatch, db_session):
         state["sent"].append(json.loads(req.content))
         if state["receipt"] == "timeout":
             raise httpx.ReadTimeout("lost response")
-        return httpx.Response(200, json={"ok": True, "to_id": "222",
+        return httpx.Response(200, json={"ok": True, "to_id": state["sent"][-1]["to_id"],
                                         "response": {"error_code": 0, "data": {"msgId": state["receipt"]}}})
 
     monkeypatch.setattr(ctdozlite, "_client", lambda port: httpx.Client(
@@ -113,6 +113,19 @@ def test_worker_one_attempt(native, db_session, receipt, status):
     db_session.refresh(task)
     assert task.status == status, task.error_message
     assert native["sent"] == [{"to_id": "222", "is_group": True, "text": "Chào An"}]
+
+
+def test_person_session_recovery(native, db_session):
+    conn = db_session.get(ExternalConnection, native["id"])
+    assert zalo_mcp.sync_zalo_messages_to_inbox(db_session, connection_id=conn.id)["ok"]
+    conv = db_session.query(Conversation).filter_by(external_thread_id=f"zalo:{conn.id}:333").one()
+    for uid, reason in [("", "NEEDS_QR"), ("999", "WRONG_UIN")]:
+        native["uid"] = uid
+        assert ctdozlite.dispatch_text(db_session, conn, conv, "test")["error"] == f"CTDOZLITE_{reason}"
+    assert not native["sent"]
+    native.update(uid="111", receipt="1234567")
+    assert ctdozlite.dispatch_text(db_session, conn, conv, "test")["ok"]
+    assert native["sent"] == [{"to_id": "333", "is_group": False, "text": "test"}]
 
 
 def test_identity_and_stop(native, db_session):
@@ -318,6 +331,11 @@ def native_v2(monkeypatch, db_session, tmp_path):
                 status_body["version"] = state["version"]
             return httpx.Response(200, json=status_body)
         if path == "/api/v1/threads":
+            if state.get("paged"):
+                start = int(req.url.params.get("offset", 0))
+                end = start + int(req.url.params["limit"])
+                return httpx.Response(200, json={"threads": state["threads"][start:end],
+                                                 "offset": start, "total": len(state["threads"])})
             return httpx.Response(200, json={"threads": state["threads"]})
         if path.endswith("/messages"):
             tid = path.split("/")[-2]
@@ -373,6 +391,18 @@ def native_v2(monkeypatch, db_session, tmp_path):
         yield state
     finally:
         zalo_sent_ledger.clear()
+
+
+def test_poll_rotates_beyond_first_page(native_v2, db_session):
+    conn = db_session.get(ExternalConnection, native_v2["id"])
+    native_v2.update(paged=True, threads=[{"id": str(1000 + n), "is_group": False} for n in range(507)])
+    conn.meta_json = json.dumps(dict(json.loads(conn.meta_json), offset=492))
+    first = ctdozlite.poll_messages(conn)
+    assert json.loads(conn.meta_json)["offset"] == 500
+    assert "1499" in {m["threadId"] for m in first["messages"]}
+    second = ctdozlite.poll_messages(conn)
+    assert {"1000", "1500", "1506"} <= {m["threadId"] for m in second["messages"]}
+    assert json.loads(conn.meta_json)["offset"] == 0
 
 
 def test_v2_version_parsing_and_poll_updates_meta(native_v2, db_session):
@@ -770,7 +800,7 @@ def test_v2_dispatch_file_safety_blocks(native_v2, db_session):
     set_stop_all(db_session, enabled=False, actor="test")
 
     native_v2["uid"] = "999"
-    assert ctdozlite.dispatch_file(db_session, conn, conv, img)["error"] == "CTDOZLITE_NOT_READY"
+    assert ctdozlite.dispatch_file(db_session, conn, conv, img)["error"] == "CTDOZLITE_WRONG_UIN"
     assert native_v2["sent_files"] == []
 
 
@@ -1356,6 +1386,15 @@ def test_focus_existing_ctdozlite_window_win32_safety(monkeypatch, tmp_path):
     focus_ops.clear()
     assert ctdozlite._focus_existing_ctdozlite_window(17890) is True
     assert ("show", 36, 9) in focus_ops and ("top", 36) in focus_ops and ("fg", 36) in focus_ops
+    state["windows"] = [
+        {"hwnd": 37, "pid": 301, "owner": 0, "ex_style": 0x80, "cls": "ctdozlite.NotificationArea",
+         "title": "ctdozlite", "visible": False, "iconic": False},
+        {"hwnd": 38, "pid": 301, "owner": 0, "ex_style": 0x190, "cls": "Window Class",
+         "title": "(1292) ctdozlite", "visible": True, "iconic": False},
+    ]
+    focus_ops.clear()
+    assert ctdozlite._focus_existing_ctdozlite_window(17890)
+    assert ("fg", 38) in focus_ops
     assert "iphlpapi" in loaded_dlls and "kernel32" in loaded_dlls and "user32" in loaded_dlls
     assert getattr(ctypes, "windll", None) is original_windll
     assert wintypes.HANDLE is not None

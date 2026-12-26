@@ -138,7 +138,7 @@ def test_inbox_unread_jump_to_top_and_mark_unread_toggle(
     db_session.commit()
 
     # Initially c_new is newer -> first
-    r0 = api_client.get("/api/inbox/live", headers=admin_headers)
+    r0 = api_client.get("/api/inbox/live?order=unread", headers=admin_headers)
     assert r0.status_code == 200
     ids0 = [x["id"] for x in r0.json()["conversations"]]
     assert ids0[:2] == [c_new.id, c_old.id]
@@ -153,7 +153,7 @@ def test_inbox_unread_jump_to_top_and_mark_unread_toggle(
     assert r_un.status_code == 200
     assert r_un.json()["is_unread"] is True
 
-    r1 = api_client.get("/api/inbox/live", headers=admin_headers)
+    r1 = api_client.get("/api/inbox/live?order=unread", headers=admin_headers)
     convs1 = r1.json()["conversations"]
     assert convs1[0]["id"] == c_old.id
     assert convs1[0]["is_unread"] is True
@@ -166,7 +166,7 @@ def test_inbox_unread_jump_to_top_and_mark_unread_toggle(
     )
     assert r_rd.status_code == 200
     assert r_rd.json()["is_unread"] is False
-    r2 = api_client.get("/api/inbox/live", headers=admin_headers)
+    r2 = api_client.get("/api/inbox/live?order=unread", headers=admin_headers)
     assert r2.json()["conversations"][0]["id"] == c_new.id
 
 

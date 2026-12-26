@@ -1,0 +1,8 @@
+{% if desk_profiles %}
+<select name="desk_connection_id" aria-label="Chọn tài khoản Zalo để mở Desk"
+        title="Đăng nhập đúng tài khoản Zalo của cửa sổ này" style="max-width: 12rem">
+  {% for profile in desk_profiles %}
+  <option value="{{ profile.id }}"{% if profile.selected %} selected{% endif %}>{{ profile.label }} · {{ profile.port }}</option>
+  {% endfor %}
+</select>
+{% endif %}

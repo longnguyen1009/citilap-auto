@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -12,6 +13,35 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 COMMENT_HOURLY_CAP = 150
 COMMENT_DAILY_CAP = 500
+
+
+def normalize_safe_admin_base_url(raw: str | None) -> str:
+    """Validate optional CITILAP_ADMIN_BASE_URL: HTTPS only, no credentials/query/fragment/unsafe chars.
+
+    Returns normalized base URL without trailing slash, or empty string (disabled) when unset/invalid.
+    """
+    if not isinstance(raw, str):
+        return ""
+    candidate = raw.strip()
+    if not candidate or len(candidate) > 512:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in ' \t\r\n<>"\'`\\' for ch in candidate):
+        return ""
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() != "https":
+        return ""
+    if not parsed.hostname or parsed.username or parsed.password:
+        return ""
+    if parsed.query or parsed.fragment:
+        return ""
+    path = parsed.path or ""
+    if any(seg in (".", "..") for seg in path.split("/")):
+        return ""
+    clean_path = path.rstrip("/")
+    return f"https://{parsed.netloc}{clean_path}"
 
 
 class Settings(BaseSettings):
@@ -80,6 +110,8 @@ class Settings(BaseSettings):
     # Admin UI / API Authentication (fail closed when admin_api_token is empty)
     admin_username: str = "admin"
     admin_api_token: str = ""
+    # Optional CitiLap Admin dashboard HTTPS base URL (disabled when unset/invalid)
+    citilap_admin_base_url: str = ""
 
     # Meta Pages API
     meta_graph_api_version: str = "v19.0"
@@ -201,6 +233,7 @@ class Settings(BaseSettings):
                 repo_candidate = REPO_ROOT / p
                 if repo_candidate.exists() or raw.replace("\\", "/").lstrip("./").startswith("data/"):
                     setattr(self, attr, str(repo_candidate.resolve()))
+        self.citilap_admin_base_url = normalize_safe_admin_base_url(self.citilap_admin_base_url)
         return self
 
 

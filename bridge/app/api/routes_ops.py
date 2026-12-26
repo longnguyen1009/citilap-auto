@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
@@ -69,6 +69,7 @@ from app.core.models import (
     GroupMode,
     HandoffState,
     Message,
+    MessageContent,
     MessengerMode,
     OutboundDispatch,
     PublishPlanStatus,
@@ -3521,6 +3522,7 @@ def sync_omnichannel_to_chatwoot_endpoint(
 @router.get("/api/inbox/live")
 def list_inbox_conversations_live_endpoint(
     response: Response,
+    order: str = "",
     peer: str = "",
     channel: str = "",
     account_id: str = "",
@@ -3621,7 +3623,7 @@ def list_inbox_conversations_live_endpoint(
             allowed_account_ids=scoped_allowed,
             tag=tag,
             unread_only=unread_only,
-            unread_first=True,
+            unread_first=order == "unread" or (not order and cursor.count("|") == 2),
         )
     except (ValueError, OverflowError) as exc:
         raise HTTPException(400, "Con trỏ hoặc bộ lọc danh sách hội thoại không hợp lệ.") from exc
@@ -3659,19 +3661,22 @@ def list_inbox_conversations_live_endpoint(
     else:
         scoped_health = raw_health
 
+    from app.api.routes_desk import _apply_unresolved_send_capabilities, _desk_send_states_batch
+    from app.autosale.inbox_media import restricted_text
+
+    send_states = _desk_send_states_batch(db, convs)
+    can_read_attachments = principal.has_permission("read_attachments")
     cw_base = settings.chatwoot_base_url.rstrip("/")
     items: list[dict[str, Any]] = []
     for c in convs:
         last_m = last_msg_by_conv.get(c.id)
         ist = inbox_states_map.get(c.id) or {}
         ch_short, is_pancake = channel_short_label(c)
+        unresolved, previous, reason, _, n_pending = send_states[c.id]
         contract = apply_principal_capabilities_to_contract(
-            build_thread_contract(
-                c,
-                accounts_obj_map.get(c.account_id),
-                contexts.get(c.id),
-                connections,
-                stop_all_now,
+            _apply_unresolved_send_capabilities(
+                build_thread_contract(c, accounts_obj_map.get(c.account_id), contexts.get(c.id), connections, stop_all_now),
+                has_unresolved_send=unresolved, unresolved_reason=reason,
             ),
             principal,
         )
@@ -3722,12 +3727,32 @@ def list_inbox_conversations_live_endpoint(
                 "source_tag": c.source_tag or "",
                 "chatwoot_conversation_id": c.chatwoot_conversation_id if principal.is_master_token else None,
                 "chatwoot_thread_url": cw_url,
-                "last_message_text": disp_last,
+                "last_message_text": restricted_text(disp_last, can_read_attachments),
+                "last_message_id": last_m.id if last_m else "",
+                "unread_version": ist.get("unread_version"),
+                "has_unresolved_send": unresolved,
+                "previous_send_uncertain": previous,
+                "unresolved_send_count": n_pending,
                 "last_sender_origin": last_m.sender_origin if last_m else "",
                 "last_message_at": format_inbox_vn_timestamp(last_m.created_at) if last_m else "",
                 "messages_count": msg_count_by_conv.get(c.id, 0),
                 "sla": sla_map.get(c.id),
-                "tags": tags_by_conv.get(c.id, [])[:2],
+                "tags": (
+                    tags_by_conv.get(c.id, [])[:2]
+                    if can_view_phone
+                    else [
+                        {
+                            **t,
+                            **{
+                                k: mask_phone_numbers(t[k])
+                                for k in ("tag_label", "tag_key", "label", "key")
+                                if isinstance(t.get(k), str)
+                            },
+                        }
+                        for t in tags_by_conv.get(c.id, [])[:2]
+                        if isinstance(t, dict)
+                    ]
+                ),
                 "is_unread": bool(ist.get("is_unread")),
                 "unread_count": int(ist.get("unread_count") or 0),
                 "marked_unread_manually": bool(ist.get("marked_unread_manually")),
@@ -5637,19 +5662,16 @@ def get_conversation_messages_endpoint(
     cust_display = raw_cust_display if can_view_phone else mask_phone_numbers(raw_cust_display)
     conv_acc_name = accounts_map.get(conv.account_id, conv.account_id)
     ist = get_inbox_states_map(db, [conv.id]).get(conv.id) or {}
+    from app.core.models import ConversationInboxState
+
+    ist_row = db.get(ConversationInboxState, conv.id)
+    last_read_at_iso = format_utc_iso_timestamp(ist_row.last_read_at) if ist_row and ist_row.last_read_at else None
     context = conversation_context_map(db, [conv.id]).get(conv.id)
     content_meta = message_content_map(db, [m.id for m in msgs])
 
-    unresolved_send = db.scalar(
-        select(Task.id)
-        .where(
-            Task.conversation_id == conv.id,
-            Task.account_id == conv.account_id,
-            Task.type == TaskType.MESSENGER_SEND.value,
-            Task.status.in_([TaskStatus.SENDING.value, TaskStatus.UNCERTAIN.value, TaskStatus.QUARANTINED_RESTORE.value]),
-        )
-        .limit(1)
-    )
+    from app.api.routes_desk import _apply_unresolved_send_capabilities, _desk_send_state
+
+    unresolved, previous, reason, _, n_pending = _desk_send_state(db, conv)
     disp_ai_draft = str(ist.get("ai_draft_text") or "") if can_use_ai else ""
     if not can_view_phone:
         disp_ai_draft = mask_phone_numbers(disp_ai_draft)
@@ -5680,8 +5702,13 @@ def get_conversation_messages_endpoint(
 
     def _resolve_msg_sender_name(m: Message) -> str:
         meta = content_meta.get(m.id)
-        if context is not None and context.peer_kind in ("GROUP", "COMMENT") and meta is not None and meta.sender_name:
-            return meta.sender_name if can_view_phone else mask_phone_numbers(meta.sender_name)
+        if context is not None and context.peer_kind in ("GROUP", "COMMENT"):
+            if meta is not None and meta.sender_name:
+                clean_sn = meta.sender_name.strip()
+                if clean_sn.lower() not in ("thanh vien nhom", "thành viên nhóm"):
+                    return clean_sn if can_view_phone else mask_phone_numbers(clean_sn)
+            if m.sender_origin == SenderOrigin.CUSTOMER.value:
+                return ""
         if m.sender_origin == SenderOrigin.CUSTOMER.value:
             return cust_display
         if m.sender_origin == SenderOrigin.AI.value:
@@ -5702,7 +5729,10 @@ def get_conversation_messages_endpoint(
 
     all_conns = db.query(ExternalConnection).all()
     contract = apply_principal_capabilities_to_contract(
-        build_thread_contract(conv, conv_acc_obj, context, all_conns, stop_all_now),
+        _apply_unresolved_send_capabilities(
+            build_thread_contract(conv, conv_acc_obj, context, all_conns, stop_all_now),
+            has_unresolved_send=unresolved, unresolved_reason=reason,
+        ),
         principal,
     )
     ch_short, _is_pancake = channel_short_label(conv)
@@ -5715,39 +5745,65 @@ def get_conversation_messages_endpoint(
             native_v2 = bool(ctdozlite.supports_v2_api(linked))
             native_mode = "text" if linked.enabled else "disabled"
 
-    def _msg_media_fields(m: Message) -> tuple[list[str], list[dict[str, Any]]]:
-        meta = content_meta.get(m.id)
-        try:
-            raw_urls = json.loads(meta.media_urls_json or "[]") if meta else []
-        except Exception:
-            raw_urls = []
-        if not isinstance(raw_urls, list):
-            raw_urls = []
-        if can_read_attachments:
-            return raw_urls, []
-        if not raw_urls and (meta is None or meta.content_kind in ("TEXT", "LINK", "UNKNOWN")):
-            return [], []
-        return [], [
-            {
-                "kind": meta.content_kind if meta else "FILE",
-                "access_denied": True,
-                "title": "Tệp đính kèm bị giới hạn quyền",
-            }
-        ]
+    from app.autosale.inbox_media import message_media, restricted_text
+    from app.core.message_parity import (
+        build_resolved_reply_to,
+        extract_p1_public_fields,
+        extract_reply_preview_from_info,
+        extract_reply_ref_from_info,
+        resolve_reply_targets_for_messages,
+    )
+
+    resolved_replies = resolve_reply_targets_for_messages(
+        db,
+        conversation_id=conv.id,
+        account_id=conv.account_id,
+        msgs=msgs,
+        meta_by_msg=content_meta,
+    )
+
+    def _resolve_reply_sender_name(pm: Message, pmc: MessageContent | None) -> str:
+        if pmc is not None and pmc.sender_name:
+            return pmc.sender_name
+        return _resolve_msg_sender_name(pm)
 
     rendered_messages: list[dict[str, Any]] = []
     for m in msgs:
         meta = content_meta.get(m.id)
-        m_urls, m_atts = _msg_media_fields(m)
+        m_urls, m_atts, m_info = message_media(meta, can_read_attachments)
         raw_content = m.content_text or ""
         raw_caption = meta.caption_text if meta else raw_content
         if not can_view_phone:
             raw_content = mask_phone_numbers(raw_content)
             raw_caption = mask_phone_numbers(raw_caption)
-        if not can_read_attachments and m_atts:
-            raw_content = re.sub(r"\[(?:Ảnh|Tệp) đính kèm:[^\]]*\]\([^)]*\)", "[Tệp đính kèm bị giới hạn quyền]", raw_content)
+        raw_content = restricted_text(raw_content, can_read_attachments)
+        raw_caption = restricted_text(raw_caption, can_read_attachments)
+        raw_meta_dict: dict[str, Any] = {}
+        if meta is not None and meta.metadata_json:
+            try:
+                parsed_md = json.loads(meta.metadata_json)
+                if isinstance(parsed_md, dict):
+                    raw_meta_dict = parsed_md
+            except (TypeError, ValueError):
+                raw_meta_dict = {}
+        reply_ref = extract_reply_ref_from_info(raw_meta_dict)
+        is_zalo_conv = conv.channel_type == ChannelType.ZALO.value
+        reply_to_val = build_resolved_reply_to(
+            reply_ref,
+            resolved_replies.get(reply_ref) if reply_ref else None,
+            sender_name_resolver=_resolve_reply_sender_name,
+            can_view_phone=can_view_phone,
+            can_read_attachments=can_read_attachments,
+            reply_preview=extract_reply_preview_from_info(raw_meta_dict) if is_zalo_conv else None,
+        )
+        call_meta = (
+            m_info.get("call")
+            if (can_read_attachments and isinstance(m_info.get("call"), dict))
+            else None
+        )
         row_out: dict[str, Any] = {
             "id": m.id,
+            "external_msg_id": m.external_msg_id,
             "sender_origin": m.sender_origin,
             "sender_name": _resolve_msg_sender_name(m),
             "can_quote": bool(
@@ -5761,14 +5817,25 @@ def get_conversation_messages_endpoint(
             "content_text": raw_content,
             "content_kind": meta.content_kind if meta else "TEXT",
             "media_urls": m_urls,
+            "attachments": m_atts,
+            "call_metadata": call_meta,
+            "reply_to": reply_to_val,
             "caption_text": raw_caption,
             "sender_id": meta.sender_id if meta else None,
             "created_at": format_utc_iso_timestamp(m.created_at),
             "delivery_status": msg_delivery_map[m.id][0] if m.id in msg_delivery_map else None,
             "delivery_error": msg_delivery_map[m.id][1] if m.id in msg_delivery_map else None,
         }
-        if m_atts:
-            row_out["attachments"] = m_atts
+        cli_mid = raw_meta_dict.get("cli_msg_id")
+        if isinstance(cli_mid, str) and cli_mid.strip():
+            row_out["cli_msg_id"] = cli_mid.strip()
+        row_out.update(
+            extract_p1_public_fields(
+                raw_meta_dict,
+                can_view_phone=can_view_phone,
+                can_read_attachments=can_read_attachments,
+            )
+        )
         rendered_messages.append(row_out)
 
     return {
@@ -5788,7 +5855,10 @@ def get_conversation_messages_endpoint(
             "capabilities": contract["capabilities"],
             "handoff_state": conv.handoff_state,
             "handoff_version": conv.handoff_version,
-            "has_unresolved_send": unresolved_send is not None,
+            "has_unresolved_send": unresolved,
+            "previous_send_uncertain": previous,
+            "unresolved_send_count": n_pending,
+            "last_message_id": msgs[-1].id if msgs and before is None and not (after and page["has_more"]) else None,
             "context_version": int(conv.context_version or 0),
             "source_tag": conv.source_tag,
             "lead_outcome": conv.lead_outcome,
@@ -5798,6 +5868,7 @@ def get_conversation_messages_endpoint(
             "is_unread": bool(ist.get("is_unread")),
             "unread_count": int(ist.get("unread_count") or 0),
             "marked_unread_manually": bool(ist.get("marked_unread_manually")),
+            "last_read_at": last_read_at_iso,
             "unread_version": ist.get("unread_version"),
             "ai_draft_text": disp_ai_draft,
             "ai_draft_updated_at": str(ist.get("ai_draft_updated_at") or "") if can_use_ai else "",
@@ -6911,6 +6982,7 @@ def get_conversation_crm_extras_endpoint(
             viewer_tab_id=tab_id,
             allowed_account_ids=scoped_allowed,
             can_view_phone=principal.has_permission("view_phone"),
+            can_read_attachments=principal.has_permission("read_attachments"),
         ),
     }
 
@@ -6981,7 +7053,11 @@ def web_propose_identity_links_endpoint(
         entity_id=str((res.get("link") or {}).get("id") or conversation_id),
     )
     res["customer_360"] = build_authorized_customer_360(
-        db, conversation_id, allowed_account_ids=scoped_allowed, can_view_phone=can_view_phone
+        db,
+        conversation_id,
+        allowed_account_ids=scoped_allowed,
+        can_view_phone=can_view_phone,
+        can_read_attachments=principal.has_permission("read_attachments"),
     )
     return res
 
@@ -7045,7 +7121,11 @@ def web_update_identity_link_status_endpoint(
     )
     view_cid = conversation_id.strip() or res["link"]["source_conversation_id"]
     res["customer_360"] = build_authorized_customer_360(
-        db, view_cid, allowed_account_ids=scoped_allowed, can_view_phone=can_view_phone
+        db,
+        view_cid,
+        allowed_account_ids=scoped_allowed,
+        can_view_phone=can_view_phone,
+        can_read_attachments=principal.has_permission("read_attachments"),
     )
     return res
 
@@ -7383,6 +7463,8 @@ def toggle_conversation_tag_endpoint(
             tag_label=tag_label,
             tag_color=tag_color,
             action=action,
+            can_view_phone=principal.has_permission("view_phone"),
+            can_read_attachments=principal.has_permission("read_attachments"),
         )
     except ValueError as exc:
         status = 404 if str(exc) == "Conversation not found" else 400
@@ -7405,6 +7487,7 @@ def add_conversation_note_endpoint(
     verify_admin_form_csrf(request, csrf_token)
     ensure_principal_permission(principal, "send")
     get_authorized_conversation_for_principal(db, principal, conversation_id)
+    scoped_allowed = set(principal.allowed_account_ids) if principal.account_scope_restricted else None
     eff_author = resolve_effective_sender_name(principal, author)
     try:
         extras = add_conversation_internal_note(
@@ -7412,6 +7495,9 @@ def add_conversation_note_endpoint(
             conversation_id=conversation_id,
             note_text=note_text,
             author=eff_author,
+            allowed_account_ids=scoped_allowed,
+            can_view_phone=principal.has_permission("view_phone"),
+            can_read_attachments=principal.has_permission("read_attachments"),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -8376,6 +8462,124 @@ async def system_simulate_comment_rule_endpoint(
         db.rollback()
         raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
     return {"ok": True, "idempotent_replay": replayed, "simulation": ev}
+
+
+@router.get("/api/system/capi/events")
+def system_list_capi_events_endpoint(
+    account_id: str = "",
+    limit: int = 100,
+    _auth: str = Depends(verify_admin_auth),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Master-only list of staged test-mode CAPI Purchase events (P2.3)."""
+    from app.autosale.ads_capi import list_capi_purchase_events
+
+    items = list_capi_purchase_events(db, account_id=account_id or None, limit=limit)
+    return {"ok": True, "items": items}
+
+
+@router.post("/api/system/capi/test-purchase")
+async def system_stage_capi_test_purchase_endpoint(
+    request: Request,
+    _auth: str = Depends(verify_admin_auth),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Master-only staging of test-mode CAPI Purchase backed by real settled revenue (P2.3)."""
+    from app.autosale.ads_capi import stage_capi_test_purchase_event
+    from app.autosale.sales_tools import SalesToolError
+
+    data, _wants_json = await _read_rollout_body(request)
+    verify_admin_form_csrf(request, str(data.get("csrf_token") or "") or None)
+    raw_approved = data.get("policy_approved", False)
+    policy_approved = (
+        raw_approved is True
+        if isinstance(raw_approved, bool)
+        else str(raw_approved).strip().lower() in ("1", "true", "yes", "on")
+    )
+    try:
+        ev, replayed = stage_capi_test_purchase_event(
+            db,
+            conversation_id=str(data.get("conversation_id") or ""),
+            source_type=str(data.get("source_type") or ""),
+            source_id=str(data.get("source_id") or ""),
+            policy_approved=policy_approved,
+            test_event_code=str(data.get("test_event_code") or ""),
+            event_id=str(data.get("event_id") or ""),
+            actor="owner_admin",
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "idempotent_replay": replayed, "capi_event": ev}
+
+
+@router.get("/manifest.webmanifest")
+def pwa_manifest_endpoint() -> JSONResponse:
+    """P3.2: Minimal installable PWA manifest targeting /inbox."""
+    return JSONResponse(
+        content={
+            "name": "CitiLap Auto Inbox",
+            "short_name": "CitiLap",
+            "start_url": "/inbox",
+            "display": "standalone",
+            "background_color": "#0f172a",
+            "theme_color": "#0f172a",
+        },
+        media_type="application/manifest+json",
+    )
+
+
+@router.post("/api/inbox/push/subscribe")
+async def inbox_push_subscribe_endpoint(
+    request: Request,
+    principal: DeskPrincipal = Depends(require_web_inbox_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """P3.2: Explicit opt-in HTTPS Web Push subscription bound to current user/session."""
+    from app.autosale.pwa_push import register_push_subscription
+    from app.autosale.sales_tools import SalesToolError
+
+    data, _wants_json = await _read_rollout_body(request)
+    verify_admin_form_csrf(request, str(data.get("csrf_token") or "") or None)
+    raw_opt_in = data.get("opt_in", False)
+    opt_in = (
+        raw_opt_in is True
+        if isinstance(raw_opt_in, bool)
+        else str(raw_opt_in).strip().lower() in ("1", "true", "yes", "on")
+    )
+    try:
+        sub = register_push_subscription(
+            db,
+            principal=principal,
+            endpoint=str(data.get("endpoint") or ""),
+            p256dh=str(data.get("p256dh") or ""),
+            auth_secret=str(data.get("auth_secret") or ""),
+            opt_in=opt_in,
+        )
+    except SalesToolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_http_detail()) from exc
+    return {"ok": True, "subscription": sub}
+
+
+@router.post("/api/inbox/push/revoke")
+async def inbox_push_revoke_endpoint(
+    request: Request,
+    principal: DeskPrincipal = Depends(require_web_inbox_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """P3.2: Revoke active Web Push subscriptions for the current user immediately."""
+    from app.autosale.pwa_push import revoke_push_subscriptions
+
+    data, _wants_json = await _read_rollout_body(request)
+    verify_admin_form_csrf(request, str(data.get("csrf_token") or "") or None)
+    revoked = revoke_push_subscriptions(
+        db,
+        user_id=principal.user_id,
+        endpoint=str(data.get("endpoint") or "") or None,
+        actor=principal.username,
+    )
+    return {"ok": True, "revoked_count": revoked}
 
 
 @router.post("/api/system/rollout/stage", response_model=None)

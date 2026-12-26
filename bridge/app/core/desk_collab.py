@@ -432,12 +432,35 @@ def _strip_sensitive_sync_fields(data: dict[str, Any], principal: DeskPrincipal)
             if k in out:
                 out[k] = "" if k == "ai_draft_text" else None
     if not principal.has_permission("read_attachments"):
+        from app.autosale.inbox_media import restricted_text
+
+        for key in ("content_text", "caption_text", "last_message_text"):
+            if isinstance(out.get(key), str):
+                out[key] = restricted_text(out[key], False)
         for k in ("media_urls", "attachments"):
             if k in out:
                 out[k] = []
-        for k in ("asset_id", "desk_url", "thumb_url", "url"):
+        for k in ("asset_id", "desk_url", "thumb_url", "thumbnail_url", "url", "call_metadata"):
             if k in out:
                 out[k] = None
+        if isinstance(out.get("media_metadata"), dict):
+            safe_mm = {
+                mk: mv
+                for mk, mv in out["media_metadata"].items()
+                if mk in ("duration_seconds", "width", "height", "size_bytes", "album_count", "mime_type")
+            }
+            out["media_metadata"] = safe_mm or None
+        if isinstance(out.get("reply_to"), dict):
+            safe_rt: dict[str, Any] = {}
+            for rk in ("id", "external_msg_id", "sender_name", "content_kind", "is_recalled"):
+                if rk in out["reply_to"]:
+                    safe_rt[rk] = out["reply_to"][rk]
+            if isinstance(out["reply_to"].get("content_text"), str):
+                safe_rt["content_text"] = restricted_text(out["reply_to"]["content_text"], False)
+            out["reply_to"] = safe_rt if safe_rt else None
+        elif "reply_to" in out and out["reply_to"] is not None:
+            if not isinstance(out["reply_to"], str):
+                out["reply_to"] = None
     if not principal.has_permission("view_phone"):
         out = _redact_phone_in_payload(out)
     return out

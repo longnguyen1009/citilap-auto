@@ -139,7 +139,8 @@ from app.core.engine import (
     release_account_lock,
 )
 from app.core.kpi import tag_conversation_sales_outcome
-from app.core.message_semantics import message_content_map, sanitize_message_media_url
+from app.core.message_semantics import message_content_map
+from app.autosale.inbox_media import message_media, restricted_text
 from app.core.models import (
     Account,
     AccountStatus,
@@ -397,6 +398,8 @@ class DeskZaloPushMessage(BaseModel):
     threadName: str | None = None
     threadType: int = 0  # 0 = PERSON, 1 = GROUP
     msgId: str = Field(..., min_length=1, max_length=128)
+    cliMsgId: str | None = Field(default=None, max_length=128)
+    cli_msg_id: str | None = Field(default=None, max_length=128)
     isSelf: bool = False
     ts: int | float | str | None = None
     senderId: str | None = None
@@ -404,10 +407,27 @@ class DeskZaloPushMessage(BaseModel):
     msgType: str | None = "webchat"
     replyToId: str | None = Field(default=None, max_length=128)
     imageUrl: str | None = Field(default=None, max_length=2048)
-    attachments: list[dict[str, Any]] | None = Field(default=None, max_length=20)
+    attachments: list[dict[str, Any]] | None = Field(default=None, max_length=50)
     mediaAssetIds: list[str] | None = Field(default=None, max_length=8)
     callMetadata: dict[str, Any] | None = None
+    raw_json: str | dict[str, Any] | None = None
+    reactions: Any = None
+    is_edited: bool | None = None
+    edited_at: int | float | str | None = None
+    is_recalled: bool | None = None
+    recalled_at: int | float | str | None = None
+    is_pinned: bool | None = None
+    pinned_at: int | float | str | None = None
+    mediaMetadata: dict[str, Any] | None = None
+    media_metadata: dict[str, Any] | None = None
     text: str = ""
+
+    @field_validator("raw_json")
+    @classmethod
+    def _validate_push_raw_json(cls, v: Any) -> Any:
+        if isinstance(v, str) and len(v) > 65536:
+            raise ValueError("raw_json exceeds maximum length of 65536")
+        return v
 
 
 class DeskZaloPushRequest(BaseModel):
@@ -425,6 +445,8 @@ class DeskZaloEnsureThreadMessage(BaseModel):
     thread_type: int | str | None = None
     msgId: str | None = Field(default=None, max_length=128)
     msg_id: str | None = Field(default=None, max_length=128)
+    cliMsgId: str | None = Field(default=None, max_length=128)
+    cli_msg_id: str | None = Field(default=None, max_length=128)
     isSelf: bool | None = None
     is_self: bool | None = None
     is_outgoing: bool | None = None
@@ -439,7 +461,19 @@ class DeskZaloEnsureThreadMessage(BaseModel):
     reply_to_id: str | None = Field(default=None, max_length=128)
     imageUrl: str | None = Field(default=None, max_length=2048)
     image_url: str | None = Field(default=None, max_length=2048)
-    raw_json: str | None = Field(default=None, max_length=32768)
+    attachments: list[dict[str, Any]] | None = Field(default=None, max_length=50)
+    mediaAssetIds: list[str] | None = Field(default=None, max_length=8)
+    callMetadata: dict[str, Any] | None = None
+    raw_json: str | dict[str, Any] | None = None
+    reactions: Any = None
+    is_edited: bool | None = None
+    edited_at: int | float | str | None = None
+    is_recalled: bool | None = None
+    recalled_at: int | float | str | None = None
+    is_pinned: bool | None = None
+    pinned_at: int | float | str | None = None
+    mediaMetadata: dict[str, Any] | None = None
+    media_metadata: dict[str, Any] | None = None
     text: str = Field(default="", max_length=16000)
 
     @field_validator("threadType", "thread_type", "ts")
@@ -447,6 +481,13 @@ class DeskZaloEnsureThreadMessage(BaseModel):
     def _validate_short_scalar_str(cls, v: Any) -> Any:
         if isinstance(v, str) and len(v) > 64:
             raise ValueError("Field string value exceeds maximum length of 64")
+        return v
+
+    @field_validator("raw_json")
+    @classmethod
+    def _validate_ensure_raw_json(cls, v: Any) -> Any:
+        if isinstance(v, str) and len(v) > 65536:
+            raise ValueError("raw_json exceeds maximum length of 65536")
         return v
 
 
@@ -1079,7 +1120,7 @@ def desk_list_threads_endpoint(
             c,
             account=accounts_obj_map.get(c.account_id),
             is_unread=bool(ist.get("is_unread")),
-            ai_draft_text=str(ist.get("ai_draft_text") or ""),
+            ai_draft_text=str(ist.get("ai_draft_text") or "") if can_use_ai else "",
             stop_all=stop_all_now,
             yield_until=yield_map.get(c.id),
         )
@@ -1125,7 +1166,8 @@ def desk_list_threads_endpoint(
                 "order_code": (
                     mask_phone_numbers(c.order_code or "") if not can_view_phone else (c.order_code or "")
                 ),
-                "last_message_text": raw_last_text,
+                "last_message_text": restricted_text(raw_last_text, principal.has_permission("read_attachments")),
+                "marked_unread_manually": bool(ist.get("marked_unread_manually")),
                 "last_sender_origin": last_m.sender_origin if last_m else "",
                 "last_message_at": format_inbox_vn_timestamp(last_m.created_at) if last_m else "",
                 "last_message_iso": format_utc_iso_timestamp(last_m.created_at) if last_m else None,
@@ -1136,7 +1178,7 @@ def desk_list_threads_endpoint(
                 "ai_draft_text": raw_ai_draft,
                 "ai_activity": ai_activity_map.get(c.id) if can_use_ai else None,
                 "sla": sla_map.get(c.id),
-                "tags": conv_tags,
+                "tags": _mask_tags_for_acl(conv_tags, can_view_phone),
                 "presence": get_conversation_presence(c.id),
                 "assignment": serialize_assignment(assignments_map.get(c.id)),
                 **who_info,
@@ -1160,56 +1202,29 @@ def desk_list_threads_endpoint(
     }
 
 
-_SAFE_MEDIA_FILE_PATH_RE = re.compile(
-    r"\A(?:/api/media/files/[A-Za-z0-9_-]{1,64}|/api/desk/v1/media/[A-Za-z0-9_-]{1,64}/bytes(?:\?variant=(?:thumb|original))?|/api/desk/v1/media/inbound/inb_[0-9a-f]{16}\.(?:jpg|png|gif|webp))\Z"
-)
+def _redact_attachments_in_obj(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return restricted_text(obj, False)
+    if isinstance(obj, list):
+        return [_redact_attachments_in_obj(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _redact_attachments_in_obj(v) for k, v in obj.items()}
+    return obj
 
 
-def _sanitize_desk_media_url(raw_url: Any) -> str | None:
-    """Allow exact same-origin media library files, cached inbound images, or safe public HTTPS URLs."""
-    if not isinstance(raw_url, str):
-        return None
-    if _SAFE_MEDIA_FILE_PATH_RE.fullmatch(raw_url):
-        return raw_url
-    return sanitize_message_media_url(raw_url)
-
-
-def _format_desk_attachments(
-    meta: MessageContent | None,
-    urls: list[str],
-    info: dict[str, Any],
-) -> list[dict[str, Any]]:
-    stored_atts = info.get("attachments")
-    if isinstance(stored_atts, list) and stored_atts:
-        out: list[dict[str, Any]] = []
-        for raw_att in stored_atts:
-            if not isinstance(raw_att, dict):
-                continue
-            item: dict[str, Any] = {}
-            safe_u = _sanitize_desk_media_url(raw_att.get("url"))
-            safe_du = _sanitize_desk_media_url(raw_att.get("desk_url"))
-            safe_tu = _sanitize_desk_media_url(raw_att.get("thumb_url"))
-            if safe_u:
-                item["url"] = safe_u
-            if safe_du:
-                item["desk_url"] = safe_du
-            if safe_tu:
-                item["thumb_url"] = safe_tu
-            if not item and (raw_att.get("url") or raw_att.get("desk_url")):
-                continue
-            for k in ("asset_id", "id", "remote_id", "kind", "mime_type", "file_name", "title", "sha256"):
-                val = raw_att.get(k)
-                if isinstance(val, str) and val.strip():
-                    item[k] = val.strip()[:256]
-            for k in ("size_bytes", "width", "height"):
-                val = raw_att.get(k)
-                if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
-                    item[k] = val
-            if item:
-                out.append(item)
-        if out:
-            return out
-    return [{"url": u, "kind": meta.content_kind if meta else "IMAGE"} for u in urls]
+def _mask_tags_for_acl(tags: list[dict[str, Any]], can_view_phone: bool) -> list[dict[str, Any]]:
+    if can_view_phone or not tags:
+        return tags
+    out: list[dict[str, Any]] = []
+    for tag in tags:
+        if not isinstance(tag, dict):
+            continue
+        item = dict(tag)
+        for k in ("tag_label", "tag_key", "label", "key"):
+            if isinstance(item.get(k), str):
+                item[k] = mask_phone_numbers(item[k])
+        out.append(item)
+    return out
 
 
 def _format_desk_messages(
@@ -1218,44 +1233,80 @@ def _format_desk_messages(
     msg_delivery_map: dict[str, tuple[str, str | None]],
     contract: dict[str, Any],
     *,
+    db: Session | None = None,
+    conv: Conversation | None = None,
+    context: ConversationContext | None = None,
     can_view_phone: bool = True,
     can_read_attachments: bool = True,
 ) -> list[dict[str, Any]]:
+    from app.core.message_parity import (
+        build_resolved_reply_to,
+        extract_p1_public_fields,
+        extract_reply_preview_from_info,
+        extract_reply_ref_from_info,
+        resolve_reply_targets_for_messages,
+    )
+
+    resolved_replies = (
+        resolve_reply_targets_for_messages(
+            db,
+            conversation_id=conv.id,
+            account_id=conv.account_id,
+            msgs=msgs,
+            meta_by_msg=meta_by_msg,
+        )
+        if (db is not None and conv is not None)
+        else {}
+    )
+    is_group_ctx = (
+        (context is not None and context.peer_kind in ("GROUP", "COMMENT"))
+        or contract.get("peer_kind") in ("GROUP", "COMMENT")
+    )
+
+    def _sender_name_for(msg: Message, meta: MessageContent | None) -> str:
+        if meta is not None and meta.sender_name and meta.sender_name.strip():
+            clean_sn = meta.sender_name.strip()
+            if not (is_group_ctx and clean_sn.lower() in ("thanh vien nhom", "thành viên nhóm")):
+                return clean_sn
+        if is_group_ctx and msg.sender_origin == "CUSTOMER":
+            return ""
+        return "Khách" if msg.sender_origin == "CUSTOMER" else "CitiLap"
+
     def message_fields(msg: Message) -> dict[str, Any]:
         meta = meta_by_msg.get(msg.id)
-        try:
-            urls = json.loads(meta.media_urls_json) if meta else []
-            info = json.loads(meta.metadata_json) if meta else {}
-        except (TypeError, ValueError):
-            urls, info = [], {}
-        if not isinstance(info, dict):
-            info = {}
-        urls = [
-            safe_u
-            for u in (urls if isinstance(urls, list) else [])
-            if (safe_u := _sanitize_desk_media_url(u)) is not None
-        ]
-        if can_read_attachments:
-            attachments_out = _format_desk_attachments(meta, urls, info)
-            urls_out = urls
-        else:
-            raw_atts = _format_desk_attachments(meta, urls, info)
-            urls_out = []
-            attachments_out = [
-                {
-                    "kind": att.get("kind", "FILE"),
-                    "access_denied": True,
-                    "title": "Tệp đính kèm bị giới hạn quyền",
-                }
-                for att in raw_atts
-            ]
+        urls_out, attachments_out, info = message_media(meta, can_read_attachments)
         stamp = format_utc_iso_timestamp(msg.created_at)
         stamp_dt = normalize_utc_datetime(msg.created_at)
-        call_meta = info.get("call") if isinstance(info.get("call"), dict) else None
-        raw_caption = meta.caption_text if meta else ""
+        call_meta = (
+            info.get("call")
+            if (can_read_attachments and isinstance(info.get("call"), dict))
+            else None
+        )
+        raw_caption = restricted_text(meta.caption_text if meta else "", can_read_attachments)
         if not can_view_phone:
             raw_caption = mask_phone_numbers(raw_caption)
-        return {
+        raw_info_for_reply: dict[str, Any] = {}
+        if meta is not None and meta.metadata_json:
+            try:
+                parsed_meta = json.loads(meta.metadata_json)
+                if isinstance(parsed_meta, dict):
+                    raw_info_for_reply = parsed_meta
+            except (TypeError, ValueError):
+                raw_info_for_reply = {}
+        reply_ref = extract_reply_ref_from_info(raw_info_for_reply)
+        is_zalo_msg = (
+            (conv is not None and conv.channel_type == ChannelType.ZALO.value)
+            or msg.channel_type == ChannelType.ZALO.value
+        )
+        reply_to_val = build_resolved_reply_to(
+            reply_ref,
+            resolved_replies.get(reply_ref) if reply_ref else None,
+            sender_name_resolver=_sender_name_for,
+            can_view_phone=can_view_phone,
+            can_read_attachments=can_read_attachments,
+            reply_preview=extract_reply_preview_from_info(raw_info_for_reply) if is_zalo_msg else None,
+        )
+        out: dict[str, Any] = {
             "created_at": stamp,
             "created_at_iso": stamp,
             "created_at_ms": int(stamp_dt.timestamp() * 1000) if stamp_dt else 0,
@@ -1264,11 +1315,22 @@ def _format_desk_messages(
             "media_urls": urls_out,
             "attachments": attachments_out,
             "call_metadata": call_meta,
-            "reply_to": info.get("reply_to") or info.get("reply_to_id"),
+            "reply_to": reply_to_val,
             "is_historical": bool(info.get("is_historical")),
             "source_provider": info.get("source_provider") or contract["source_refs"]["provider"],
             "raw_ref": {"message_id": msg.id, "external_msg_id": msg.external_msg_id},
         }
+        cli_mid = raw_info_for_reply.get("cli_msg_id")
+        if isinstance(cli_mid, str) and cli_mid.strip():
+            out["cli_msg_id"] = cli_mid.strip()
+        out.update(
+            extract_p1_public_fields(
+                raw_info_for_reply,
+                can_view_phone=can_view_phone,
+                can_read_attachments=can_read_attachments,
+            )
+        )
+        return out
 
     return [
         {
@@ -1283,17 +1345,13 @@ def _format_desk_messages(
             ),
             "sender_origin": m.sender_origin,
             "sender_name": (
-                mask_phone_numbers(meta_by_msg[m.id].sender_name or "")
-                if (m.id in meta_by_msg and meta_by_msg[m.id].sender_name and not can_view_phone)
-                else (
-                    meta_by_msg[m.id].sender_name
-                    if m.id in meta_by_msg and meta_by_msg[m.id].sender_name
-                    else ("Khách" if m.sender_origin == "CUSTOMER" else "CitiLap")
-                )
+                mask_phone_numbers(_sender_name_for(m, meta_by_msg.get(m.id)))
+                if not can_view_phone
+                else _sender_name_for(m, meta_by_msg.get(m.id))
             ),
             "content_kind": meta_by_msg[m.id].content_kind if m.id in meta_by_msg else "TEXT",
             "content_text": (
-                mask_phone_numbers(m.content_text or "") if not can_view_phone else (m.content_text or "")
+                restricted_text(mask_phone_numbers(m.content_text or "") if not can_view_phone else (m.content_text or ""), can_read_attachments)
             ),
             "created_at_vn": format_inbox_vn_timestamp(m.created_at),
             "delivery_status": msg_delivery_map[m.id][0] if m.id in msg_delivery_map else None,
@@ -1361,6 +1419,8 @@ def desk_thread_messages_endpoint(
     meta_by_msg = message_content_map(db, [m.id for m in msgs])
     inbox_states_map, sla_map, tags_by_conv = inbox_window_metadata(db, [conv.id])
     ist = inbox_states_map.get(conv.id) or {}
+    ist_row = db.get(ConversationInboxState, conv.id)
+    last_read_at_iso = format_utc_iso_timestamp(ist_row.last_read_at) if ist_row and ist_row.last_read_at else None
     notes = (
         db.query(ConversationInternalNote)
         .filter(
@@ -1411,7 +1471,10 @@ def desk_thread_messages_endpoint(
         conv.id,
         allowed_account_ids=scoped_allowed,
         can_view_phone=can_view_phone,
+        can_read_attachments=can_read_attachments,
     )
+    if not can_read_attachments and customer_360 is not None:
+        customer_360 = _redact_attachments_in_obj(customer_360)
     return {
         "ok": True,
         "sync_cursor": get_latest_sync_cursor(db),
@@ -1442,11 +1505,12 @@ def desk_thread_messages_endpoint(
             "ai_draft_text": conv_ai_draft,
             "is_unread": bool(ist.get("is_unread")),
             "unread_count": int(ist.get("unread_count") or 0),
+            "last_read_at": last_read_at_iso,
             "sla": sla_map.get(conv.id),
             "presence": get_conversation_presence(conv.id),
             "assignment": serialize_assignment(db.get(ConversationAssignment, conv.id)),
         },
-        "tags": tags_by_conv.get(conv.id, []),
+        "tags": _mask_tags_for_acl(tags_by_conv.get(conv.id, []), can_view_phone),
         "notes": [
             {
                 "id": n.id,
@@ -1462,8 +1526,9 @@ def desk_thread_messages_endpoint(
                 "customer_name": (
                     mask_phone_numbers(profile.customer_name or "") if not can_view_phone else profile.customer_name
                 ),
-                "profile_text": (
-                    mask_phone_numbers(profile.profile_text or "") if not can_view_phone else profile.profile_text
+                "profile_text": restricted_text(
+                    mask_phone_numbers(profile.profile_text or "") if not can_view_phone else (profile.profile_text or ""),
+                    can_read_attachments,
                 ),
                 "version": profile.version,
                 "updated_by": profile.updated_by,
@@ -1477,6 +1542,9 @@ def desk_thread_messages_endpoint(
             meta_by_msg,
             msg_delivery_map,
             contract,
+            db=db,
+            conv=conv,
+            context=context,
             can_view_phone=can_view_phone,
             can_read_attachments=can_read_attachments,
         ),
@@ -1909,6 +1977,7 @@ def desk_customer_360_endpoint(
             conversation_id,
             allowed_account_ids=scoped_allowed,
             can_view_phone=can_view_phone,
+            can_read_attachments=principal.has_permission("read_attachments"),
         ),
     }
 
@@ -2357,7 +2426,14 @@ def desk_private_reply_endpoint(
             "message_id": note_msg.id,
             "external_msg_id": note_msg.external_msg_id,
             "sender_origin": note_msg.sender_origin,
+            "sender_id": principal.user_id if principal is not None else None,
+            "sender_name": effective_sender,
+            "content_kind": "TEXT",
             "content_text": note_msg.content_text,
+            "caption_text": note_msg.content_text,
+            "media_urls": [],
+            "attachments": [],
+            "reply_to": None,
             "delivery_status": "sent",
             "task_id": res.get("task_id"),
         },
@@ -3245,7 +3321,7 @@ def desk_zalo_ensure_thread_endpoint(
         "handoff_label": hmeta["label"],
         "lead_outcome": conv.lead_outcome or "",
         "order_code": conv.order_code or "",
-        "last_message_text": raw_last_text,
+        "last_message_text": restricted_text(raw_last_text, can_read_attachments),
         "last_sender_origin": last_m.sender_origin if last_m else "",
         "last_message_at": format_inbox_vn_timestamp(last_m.created_at) if last_m else "",
         "last_message_iso": format_utc_iso_timestamp(last_m.created_at) if last_m else None,
@@ -3256,7 +3332,7 @@ def desk_zalo_ensure_thread_endpoint(
         "ai_draft_text": raw_ai_draft,
         "ai_activity": ai_activity_map.get(conv.id) if can_use_ai else None,
         "sla": sla_map.get(conv.id),
-        "tags": conv_tags,
+        "tags": _mask_tags_for_acl(conv_tags, can_view_phone),
         **who_info,
     }
 
@@ -3289,10 +3365,13 @@ def desk_zalo_ensure_thread_endpoint(
             meta_by_msg,
             msg_delivery_map,
             contract,
+            db=db,
+            conv=conv,
+            context=context,
             can_view_phone=can_view_phone,
             can_read_attachments=can_read_attachments,
         ),
-        "tags": conv_tags,
+        "tags": _mask_tags_for_acl(conv_tags, can_view_phone),
         "notes": [
             {
                 "id": n.id,

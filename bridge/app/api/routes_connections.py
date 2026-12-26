@@ -985,6 +985,7 @@ def _launch_ctdozlite_with_bridge_url(port: int, request: Request) -> bool:
 def open_citilap_desk_endpoint(
     request: Request,
     port: int = Form(17890, ge=17890, le=17909),
+    desk_connection_id: str = Form("", max_length=128),
     redirect_to: str = Form("/inbox"),
     csrf_token: str | None = Form(None),
     _auth: str = Depends(require_admin_read),
@@ -997,6 +998,33 @@ def open_citilap_desk_endpoint(
     verify_admin_form_csrf(request, csrf_token)
     target = safe_redirect_path(redirect_to, fallback="/inbox")
     try:
+        if desk_connection_id:
+            profile = db.get(ExternalConnection, desk_connection_id)
+            if profile is None:
+                raise HTTPException(404, "Không tìm thấy kết nối Zalo.")
+            port = ctdozlite._port(profile)
+            ctdozlite.ensure_local_port_available(db, port, profile)
+            launched = _launch_ctdozlite_with_bridge_url(port, request)
+            # Opening a registered profile must never change permissions or resume a paused sale.
+            bound = ""
+            kind = "warn"
+            msg = f"Đã mở Desk cổng {port}. Vui lòng đăng nhập Zalo {profile.label}."
+            try:
+                with ctdozlite._client(port) as client:
+                    ctdozlite._identity(client, profile.external_id)
+                bound = profile.id
+                kind = "ok"
+                msg = f"Desk · {profile.label} đã đăng nhập đúng cổng {port}."
+            except ctdozlite.SessionProblem as exc:
+                if str(exc) == "WRONG_UIN":
+                    kind = "danger"
+                    msg = f"Sai tài khoản ở cổng {port}. Hãy đăng nhập Zalo {profile.label}."
+            except (ctdozlite.NativeError, httpx.HTTPError, OSError, ValueError):
+                msg = f"Đã mở Desk cho {profile.label} (cổng {port}). Chưa xác minh được phiên Zalo."
+            if _wants_json(request):
+                return {"ok": kind != "danger", "launched": launched, "port": port,
+                        "bound_connection_id": bound, "message": msg}
+            return _redirect_flash(target, msg, kind=kind)
         ports = ctdozlite.local_ports(db)
         if ports and port not in ports:
             port = ports[0]

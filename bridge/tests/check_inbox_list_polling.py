@@ -13,6 +13,7 @@ HTML = """<!doctype html><html><body>
   <div data-pk-conv-item="B" data-conv-name="B"><button data-select-conv="B">B</button></div>
  </div>
  <span id="pk-total-conv-count">2</span>
+ <div id="pk-load-more-convs-wrap"><button id="pk-load-more-convs-btn">More</button></div>
  <span id="pk-outside-filter" hidden></span>
  <div id="pk-live-messages"></div>
  <form id="pk-live-reply-form">
@@ -250,6 +251,51 @@ def main():
         page.evaluate("""window.firstBubble = document.querySelector('[data-msg-id="a"]')""")
         page.evaluate(f"async () => await ({POLL_FN_JS})()")
         assert bubbles.count() == 5 and page.evaluate("firstBubble.isConnected")
+        # The Web list can pass 300 without dropping the previous page on failure.
+        page.evaluate("""() => {
+          window.qaLiveHandler = url => {
+            const p = new URL(url, "http://localhost").searchParams;
+            const start = p.has("cursor") ? 300 : 0;
+            if (start && (p.get("cursor") !== "next300" || window.failTail))
+              return new Response("offline", {status:503});
+            const count = Math.min(321 - start, Number(p.get("limit") || 60));
+            return Response.json({ok:true, conversations:Array.from({length:count}, (_,i)=>({id:"row"+(start+i)})),
+              has_more:start + count < 321, next_cursor:"next300"});
+          };
+        }""")
+        page.evaluate(f"async () => await ({POLL_FN_JS})()")
+        for expected in (120, 180, 240, 300, 321):
+            page.locator("#pk-load-more-convs-btn").click(timeout=3000)
+            page.wait_for_function("n => document.querySelectorAll('[data-pk-conv-item]').length === n",
+                                   arg=expected, timeout=3000)
+        page.evaluate("window.failTail=true")
+        page.evaluate(f"async () => await ({POLL_FN_JS})()")
+        assert page.locator("[data-pk-conv-item]").count() == 321
+        assert page.locator("[data-pk-conv-item]").last.get_attribute("data-pk-conv-item") == "row320"
+        # A filter change invalidates an in-flight tail even before the replacement resolves.
+        page.evaluate("""() => {
+          window.qaLiveHandler = url => {
+            const params = new URL(url, "http://localhost").searchParams;
+            if (params.has("cursor")) return new Promise(resolve => {window.finishOld = resolve;});
+            if (params.get("account_id") === "other")
+              return new Promise(resolve => {window.finishNew = resolve;});
+            return Response.json({ok:true, conversations:[{id:"stale"}], has_more:true, next_cursor:"old"});
+          };
+        }""")
+        page.evaluate(f"() => {{window.oldPage = ({POLL_FN_JS})();}}")
+        page.wait_for_function("typeof finishOld === 'function'", timeout=3000)
+        page.evaluate(f"""() => {{
+          document.querySelector("#pancake-inbox-root").dataset.accountFilter = "other";
+          window.newPage = ({POLL_FN_JS})();
+        }}""")
+        page.evaluate("async () => {finishOld(Response.json({ok:true, conversations:[]})); await oldPage;}")
+        assert page.locator("[data-pk-conv-item='stale']").count() == 0
+        page.evaluate("""async () => {
+          finishNew(Response.json({ok:true, conversations:[{id:"other_row"}]}));
+          await newPage;
+        }""")
+        assert page.locator("[data-pk-conv-item]").count() == 1
+        assert page.locator("[data-pk-conv-item='other_row']").count() == 1
         assert not errors, errors
         browser.close()
         print("PASS filtered polling removes absent rows, handles empty/recovery, preserves draft, ignores bad/stale polls")

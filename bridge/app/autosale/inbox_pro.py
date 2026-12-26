@@ -682,8 +682,10 @@ def get_conversation_crm_extras(
     viewer_tab_id: str = "",
     allowed_account_ids: set[str] | list[str] | tuple[str, ...] | None = None,
     can_view_phone: bool = True,
+    can_read_attachments: bool = True,
 ) -> dict[str, Any]:
     from app.autosale.closing_suite import get_active_sale_viewers, get_customer_360_by_conversation
+    from app.autosale.inbox_media import restricted_text
     from app.autosale.retention_and_qa import (
         evaluate_conversation_qa,
         list_post_purchase_care_schedules,
@@ -723,20 +725,90 @@ def get_conversation_crm_extras(
         if conv is not None
         else {"who": "log", "who_code": "no_conv", "who_label": "Chưa chọn", "who_sentence": ""}
     )
+    _crm_preserved_keys = frozenset({
+        "id",
+        "key",
+        "color",
+        "sku",
+        "status",
+        "milestone_type",
+        "due_at",
+        "created_at",
+        "updated_at",
+        "channel_type",
+        "lead_outcome",
+        "handoff_state",
+        "who",
+        "who_code",
+        "yield_until",
+        "mime_type",
+        "kind",
+        "sha256",
+    })
+    _crm_attachment_url_keys = frozenset({
+        "url",
+        "media_url",
+        "attachment_url",
+        "thumb_url",
+        "desk_url",
+        "image_url",
+        "thumbnail_url",
+        "spec_card_url",
+    })
+    _bare_media_path_re = re.compile(r"/api/(?:media|desk/v1/media)/[^\s)\"']+")
+
+    def _sanitize_crm_text(val: str) -> str:
+        safe = val if can_view_phone else mask_phone_numbers(val)
+        if not can_read_attachments:
+            safe = restricted_text(safe, False)
+            safe = _bare_media_path_re.sub("[Tệp đính kèm bị giới hạn quyền]", safe)
+        return safe
+
+    def _sanitize_crm_nested(obj: Any) -> Any:
+        if can_view_phone and can_read_attachments:
+            return obj
+        if isinstance(obj, str):
+            return _sanitize_crm_text(obj)
+        if isinstance(obj, list):
+            return [_sanitize_crm_nested(item) for item in obj]
+        if isinstance(obj, dict):
+            out: dict[str, Any] = {}
+            for k, v in obj.items():
+                key_low = str(k).lower()
+                if key_low in _crm_preserved_keys or key_low.endswith(("_id", "_ids")):
+                    out[k] = v
+                elif not can_read_attachments and key_low in _crm_attachment_url_keys:
+                    out[k] = "" if isinstance(v, str) else v
+                elif not can_read_attachments and key_low in ("media_urls", "attachments"):
+                    out[k] = [] if isinstance(v, list) else v
+                else:
+                    out[k] = _sanitize_crm_nested(v)
+            return out
+        return obj
+
     raw_prof = get_customer_profile_for_inbox(db, conversation_id)
-    if not can_view_phone and isinstance(raw_prof, dict):
-        raw_prof = dict(raw_prof)
-        for pk in ("profile_text", "summary_text", "paused_reason"):
-            if isinstance(raw_prof.get(pk), str):
-                raw_prof[pk] = mask_phone_numbers(raw_prof[pk])
+    if (not can_view_phone or not can_read_attachments) and isinstance(raw_prof, dict):
+        raw_prof = _sanitize_crm_nested(raw_prof)
+    qa_summary = evaluate_conversation_qa(db, conversation_id=conversation_id)
+    if (not can_view_phone or not can_read_attachments) and isinstance(qa_summary, dict):
+        qa_summary = _sanitize_crm_nested(qa_summary)
+    retention_care = list_post_purchase_care_schedules(db, conversation_id=conversation_id)
+    if not can_view_phone or not can_read_attachments:
+        retention_care = _sanitize_crm_nested(retention_care)
+    other_viewers = get_active_sale_viewers(conversation_id, exclude_tab_id=viewer_tab_id)
+    if not can_view_phone or not can_read_attachments:
+        other_viewers = _sanitize_crm_nested(other_viewers)
     return {
         "preset_tags": list(PRESET_CONVERSATION_TAGS),
-        "tags": [{"key": t.tag_key, "label": t.tag_label, "color": t.tag_color} for t in tags],
+        "tags": [
+            {"key": t.tag_key, "label": _sanitize_crm_text(t.tag_label), "color": t.tag_color}
+            for t in tags
+        ],
         "notes": [
             {
                 "id": n.id,
-                "author": n.author,
-                "note_text": n.note_text if can_view_phone else mask_phone_numbers(n.note_text),
+                "author": _sanitize_crm_text(n.author),
+                "note_text": _sanitize_crm_text(n.note_text),
                 "created_at": format_inbox_vn_timestamp(n.created_at),
             }
             for n in notes
@@ -754,11 +826,12 @@ def get_conversation_crm_extras(
             conversation_id,
             allowed_account_ids=allowed_account_ids,
             can_view_phone=can_view_phone,
+            can_read_attachments=can_read_attachments,
         ),
-        "other_viewers": get_active_sale_viewers(conversation_id, exclude_tab_id=viewer_tab_id),
+        "other_viewers": other_viewers,
         "is_fanpage_comment": is_fanpage_comment,
-        "retention_care": list_post_purchase_care_schedules(db, conversation_id=conversation_id),
-        "qa_summary": evaluate_conversation_qa(db, conversation_id=conversation_id),
+        "retention_care": retention_care,
+        "qa_summary": qa_summary,
     }
 
 
@@ -773,6 +846,8 @@ def toggle_conversation_tag(
     tag_label: str = "",
     tag_color: str = "",
     action: str = "toggle",
+    can_view_phone: bool = True,
+    can_read_attachments: bool = True,
 ) -> list[dict[str, str]]:
     conv = db.get(Conversation, conversation_id)
     if conv is None:
@@ -828,7 +903,12 @@ def toggle_conversation_tag(
                 )
             )
     db.commit()
-    return get_conversation_crm_extras(db, conversation_id)["tags"]
+    return get_conversation_crm_extras(
+        db,
+        conversation_id,
+        can_view_phone=can_view_phone,
+        can_read_attachments=can_read_attachments,
+    )["tags"]
 
 
 def add_conversation_internal_note(
@@ -837,6 +917,9 @@ def add_conversation_internal_note(
     conversation_id: str,
     note_text: str,
     author: str = "Sale",
+    allowed_account_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    can_view_phone: bool = True,
+    can_read_attachments: bool = True,
 ) -> dict[str, Any]:
     conv = db.get(Conversation, conversation_id)
     if conv is None:
@@ -853,7 +936,13 @@ def add_conversation_internal_note(
     )
     db.add(note)
     db.commit()
-    return get_conversation_crm_extras(db, conversation_id)
+    return get_conversation_crm_extras(
+        db,
+        conversation_id,
+        allowed_account_ids=allowed_account_ids,
+        can_view_phone=can_view_phone,
+        can_read_attachments=can_read_attachments,
+    )
 
 
 _USE_CASE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -1143,7 +1232,7 @@ def mark_conversation_read(
 
     cur_cv = int(conv.context_version or 0) if conv is not None else 0
     is_stale = False
-    if expected_context_version is not None and conv is not None and cur_cv > int(expected_context_version):
+    if expected_context_version is not None and (conv is None or cur_cv != int(expected_context_version)):
         is_stale = True
     if not is_stale and clean_last_seen:
         latest_msg = (
@@ -1152,7 +1241,7 @@ def mark_conversation_read(
             .order_by(Message.created_at.desc(), Message.id.desc())
             .first()
         )
-        if latest_msg is not None and latest_msg.id != clean_last_seen:
+        if latest_msg is None or latest_msg.id != clean_last_seen:
             is_stale = True
 
     if has_watermark:
@@ -1161,12 +1250,13 @@ def mark_conversation_read(
         row = db.execute(
             _select_state(ConversationInboxState)
             .where(ConversationInboxState.conversation_id == conversation_id)
+            .with_for_update()
             .execution_options(populate_existing=True)
         ).scalar_one_or_none()
     else:
         row = db.get(ConversationInboxState, conversation_id)
-    if has_watermark and row and row.marked_unread_manually:
-        is_stale |= expected_unread_version != format_utc_iso_timestamp(row.updated_at)
+    if expected_unread_version is not None or (has_watermark and row and row.marked_unread_manually):
+        is_stale |= expected_unread_version != conversation_unread_version(row)
     if is_stale:
         return {
             "is_unread": bool(row.is_unread) if row is not None else True,

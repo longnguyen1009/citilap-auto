@@ -53,6 +53,28 @@ def test_zalo_local_ports_and_remote_relays(db_session, monkeypatch):
     monkeypatch.setattr(ctdozlite, "start", lambda port: launched.append(port))
     assert client.post("/api/connections/open-desk", data=form).status_code == 409
     assert launched == [17890]
+    inbox = client.get("/inbox")
+    assert 'name="desk_connection_id"' in inbox.text
+    assert 'value="conn_ctdo_103"' in inbox.text
+    assert 'value="conn_ctdo_101"' not in inbox.text
+    selected = dict(form, desk_connection_id="conn_ctdo_103")
+    headers = {"Accept": "application/json"}
+    url = "/api/connections/open-desk"
+    assert client.post(url, data=dict(selected, desk_connection_id="missing")).status_code == 404
+    assert launched == [17890]
+    with monkeypatch.context() as patch:
+        def check_identity(client, expected):
+            assert expected == "103"
+            raise ctdozlite.SessionProblem("WRONG_UIN")
+
+        patch.setattr(ctdozlite, "_identity", check_identity)
+        result = client.post(url, data=selected, headers=headers).json()
+        assert not result["ok"] and not result["bound_connection_id"]
+        assert launched[-1] == 17891
+        patch.setattr(ctdozlite, "_identity", lambda client, expected: {"uin": expected})
+        result = client.post(url, data=selected, headers=headers).json()
+        assert result["bound_connection_id"] == "conn_ctdo_103"
+        assert result["port"] == 17891
     toggle = "/api/connections/conn_ctdo_102/toggle"
     assert client.post(toggle, follow_redirects=False).status_code == 403
     assert client.post(toggle, data=form, follow_redirects=False).is_redirect
