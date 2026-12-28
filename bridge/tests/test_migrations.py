@@ -337,6 +337,8 @@ def test_alembic_sqlite_upgrade_data_preservation_nullability_and_roundtrip(
         for table in ("messages", "tasks"):
             indexes = {i["name"]: i["column_names"] for i in insp_head.get_indexes(table)}
             assert indexes[f"ix_{table}_thread_time"] == ["conversation_id", "created_at", "id"]
+        scope_ix = {i["name"]: i["column_names"] for i in insp_head.get_indexes("inbox_send_requests")}
+        assert scope_ix["ix_inbox_send_requests_scope"] == ["user_id", "account_id", "conversation_id"]
         cols_0002 = {c["name"]: c for c in insp_head.get_columns("audit_logs")}
         assert cols_0002["tokens_in"]["nullable"] is True
         assert cols_0002["tokens_out"]["nullable"] is True

@@ -99,6 +99,16 @@ def test_p03_phone_to_send_receipt(api_client, admin_headers, db_session, monkey
     assert receipt.status_code == 200 and receipt.json()["created_task_id"] == task_id
     assert receipt.json()["delivery_status"] == "queued"
     assert receipt.json()["request_id"] == "send1"
+    recover_url = f"{V2}/conversations/{cid}/operations"
+    expected = {"operation_id": task_id, "request_id": "send1", "delivery_status": "queued"}
+    assert api_client.get(recover_url, headers=auth).json()["operations"] == [expected]
+    # New employee session, same user: recover the existing operation, not send again.
+    _, reopened = issue_desk_session_token(db_session, user_id=user.id)
+    assert api_client.get(recover_url, headers={"Authorization": f"Bearer {reopened}"},
+                          params={"request_id": "send1"}).json()["operations"] == [expected]
+    unknown = api_client.get(recover_url, headers=auth, params={"request_id": "unknown_request"})
+    assert unknown.status_code == 200 and unknown.json()["reconciliation_required"] is True
+    assert db_session.query(Task).count() == 1
     assert api_client.post(url, headers=auth, json={**body, "text": "Changed"}).status_code == 409
     # Actual Bridge lease and completion path, no channel transport.
     _, _, host_token = create_desk_user(db_session, username="p03_host", display_name="Host",
@@ -115,12 +125,15 @@ def test_p03_phone_to_send_receipt(api_client, admin_headers, db_session, monkey
     assert api_client.post("/api/desk/v1/zalo/outbound-complete", headers=host, json=ack).status_code == 409
     assert api_client.get(f"{V2}/operations/{task_id}", headers=auth).json()["delivery_status"] == "sent"
     assert api_client.get(f"{V2}/operations/{task_id}", headers=host).status_code == 403
+    assert api_client.get(recover_url, headers=host).json()["operations"] == []
+    assert api_client.get(recover_url, headers=auth).json()["operations"] == [{**expected, "delivery_status": "sent"}]
     assert api_client.post(url, headers=auth, json=body).json()["created_task_id"] == task_id
     assert db_session.query(Task).count() == 1
     history = api_client.get(url, headers=auth)
     assert history.status_code == 200
     update_desk_user_policy(db_session, user.id, allowed_account_ids=[B], explicit_account_scope=True)
     assert api_client.get(f"{V2}/operations/{task_id}", headers=auth).status_code == 403
+    assert api_client.get(recover_url, headers=auth).status_code == 403
     assert api_client.get(url, headers=auth).status_code == 403
     assert open_chat(api_client, auth, lid).status_code == 403
 

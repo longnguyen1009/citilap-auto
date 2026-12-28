@@ -56,7 +56,7 @@ def test_p03_shared_browser_real_bridge_routes(api_client, admin_headers, db_ses
         if path in allowed_asset:
             f = ASSETS / allowed_asset[path]
             return route.fulfill(status=200, body=f.read_bytes(), content_type={"/": "text/html", "/inbox.css": "text/css", "/inbox.js": "text/javascript"}[path])
-        if not re.fullmatch(r"/api/inbox/v2/(bootstrap|crm/search|zalo/(phone-lookups|open-conversation)|conversations/[^/]+/messages|operations/[^/]+)", path):
+        if not re.fullmatch(r"/api/inbox/v2/(bootstrap|crm/search|zalo/(phone-lookups|open-conversation)|conversations/[^/]+/(messages|operations)|operations/[^/]+)", path):
             leak.append(path)
             return route.abort()
         data = req.post_data_json if req.method == "POST" else None
@@ -70,7 +70,7 @@ def test_p03_shared_browser_real_bridge_routes(api_client, admin_headers, db_ses
                 headers["X-CSRF-Token"] = req.all_headers().get("x-csrf-token", "")
         else:
             headers["Authorization"] = f"Bearer {host_token if mode[0] == 'host' else token}"
-        response = api_client.request(req.method, path, headers=headers, json=data)
+        response = api_client.request(req.method, path + ("?" + u.query if u.query else ""), headers=headers, json=data)
         if hold[0] and path.endswith("phone-lookups"):
             held.append((route, response))
             return
@@ -184,6 +184,58 @@ def test_p03_shared_browser_real_bridge_routes(api_client, admin_headers, db_ses
                     assert db_session.query(Task).count() == 1
                     if evidence:
                         page.screenshot(path=str(Path(evidence) / "p03-sale-sent.png"))
+                    # A second intentional request commits, but its response is lost.
+                    # Reload and a completely fresh browser context must both recover
+                    # the same server task, not create another message.
+                    lost[0] = True
+                    page.locator("#draft").fill("Tin thử sau khi mở lại")
+                    page.locator("#send").click()
+                    expect(page.locator("#retry")).to_be_visible()
+                    assert db_session.query(Task).count() == 2
+                    posts_before = len([c for c in calls if c[1] == "POST" and c[2].endswith("/messages")])
+                    storage = page.evaluate("sessionStorage.getItem('citilap_p03_receipt_v1')")
+                    assert "Tin thử sau khi mở lại" not in storage and token not in storage
+                    second = db_session.query(Task).filter(Task.id != cmd["task_id"]).one()
+
+                    def reopen(p):
+                        expect(p.locator("#account option")).to_have_count(3)
+                        p.locator("#account").select_option(A)
+                        p.locator('input[value="crm"]').check()
+                        p.locator("#query").fill("Synthetic person")
+                        p.locator("#search").click()
+                        expect(p.locator("#results .result")).to_have_count(1)
+                        p.get_by_role("button", name="Mở hội thoại").click()
+                        expect(p.locator("#info-id")).to_have_text(cid)
+                        expect(p.locator("#send-status")).to_contain_text("Đã xếp hàng")
+                        expect(p.locator("#info-operation")).to_contain_text(second.id)
+                        expect(p.locator("#send")).to_be_disabled()
+                        expect(p.locator("#retry")).not_to_be_visible()
+
+                    page.reload()
+                    reopen(page)
+                    fresh = browser.new_context(viewport={"width": 1440, "height": 850})
+                    fresh_page = fresh.new_page()
+                    fresh_page.on("pageerror", lambda error: page_errors.append(str(error)))
+                    fresh_page.route("**/*", handler)
+                    fresh_page.goto(ORIGIN)
+                    reopen(fresh_page)
+                    assert db_session.query(Task).count() == 2
+                    assert len([c for c in calls if c[1] == "POST" and c[2].endswith("/messages")]) == posts_before
+                    if evidence:
+                        fresh_page.screenshot(path=str(Path(evidence) / "p03-reopened-queued.png"))
+                    api_client.cookies.clear()
+                    lease = api_client.post("/api/desk/v1/zalo/outbound-lease", headers=host_auth, json={"uin": "777001"})
+                    assert lease.status_code == 200 and lease.json()["leased"], lease.text
+                    cmd2 = lease.json()["leased"]
+                    assert cmd2["task_id"] == second.id
+                    ack2 = {**ack, "task_id": cmd2["task_id"], "task_lease_generation": cmd2["task_lease_generation"],
+                            "account_lock_generation": cmd2["account_lock_generation"], "external_msg_id": "9000000457"}
+                    assert api_client.post("/api/desk/v1/zalo/outbound-complete", headers=host_auth, json=ack2).status_code == 200
+                    fresh_page.locator("#check").click()
+                    expect(fresh_page.locator("#send-status")).to_contain_text("Đã gửi · biên nhận xác nhận")
+                    expect(fresh_page.locator("#timeline .message")).to_have_count(2)
+                    assert db_session.query(Task).count() == 2
+                    fresh.close()
                 assert not page_errors, page_errors
                 context.close()
         finally:

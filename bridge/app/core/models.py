@@ -1029,6 +1029,7 @@ class InboxLookupQuota(Base):
 class InboxSendRequest(Base):
     """Bind a v2 request to one user/account, conversation and payload."""
     __tablename__ = "inbox_send_requests"
+    __table_args__ = (Index("ix_inbox_send_requests_scope", "user_id", "account_id", "conversation_id"),)
 
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     user_id: Mapped[str] = mapped_column(String(64))

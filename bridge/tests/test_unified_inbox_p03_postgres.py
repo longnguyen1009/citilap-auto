@@ -105,3 +105,50 @@ def test_pg_p03_send_reservation_returning_is_authoritative(pg_session_factory):
         assert not insert_ignore(db, InboxSendRequest, {**values, "conversation_id": "other"}, ["key"])
         row = db.get(InboxSendRequest, values["key"])
         assert row.conversation_id == "conv_fixture"
+
+
+def test_pg_p03_recover_own_committed_operation_after_new_session(pg_session_factory, monkeypatch):
+    import json
+
+    from fastapi import Response
+
+    from app.api.routes_inbox_v2 import _send_key, recover_operations_endpoint
+    from app.core.desk_collab import issue_desk_session_token
+    from app.core.models import InboxSendRequest, OutboundDispatch
+
+    monkeypatch.setattr(settings, "admin_api_token", "fixture-p03-recovery")
+    _, factory = pg_session_factory
+    aid, cid = "acc_zalo_123000", "p03_recovery_pg"
+    with factory() as db:
+        db.add(Account(id=aid, name="Fixture", channel_type="ZALO", messenger_mode="HUMAN_ONLY"))
+        db.flush()
+        db.add(Conversation(id=cid, account_id=aid, channel_type="ZALO",
+                            external_thread_id="zalo:fixture:123456"))
+        db.flush()
+        user, _, _ = create_desk_user(
+            db, username="p03_pg_recover", display_name="Fixture", role="SALE",
+            allowed_account_ids=[aid], explicit_account_scope=True, permissions={"view": True, "send": True},
+        )
+        key = _send_key(user.id, aid, "fixture-request")
+        db.add(InboxSendRequest(key=key, user_id=user.id, account_id=aid, conversation_id=cid,
+                                request_id="fixture-request", digest="fixture-digest"))
+        db.add(Task(id="p03_recovery_task", account_id=aid, conversation_id=cid, type="MESSENGER_SEND",
+                    origin="HUMAN", status="PENDING", priority=0, idempotency_key=f"desk:{cid}:{key}",
+                    payload_json=json.dumps({"client_request_id": key, "dispatch_id": "p03_recovery_dispatch"})))
+        db.flush()
+        db.add(OutboundDispatch(dispatch_id="p03_recovery_dispatch", task_id="p03_recovery_task",
+                                channel_type="ZALO", account_id=aid, source_id="br:p03_recovery",
+                                delivery_status="queued"))
+        db.commit()
+        session, _ = issue_desk_session_token(db, user_id=user.id)
+        principal = build_principal_from_user(user, db.get(DeskUserPolicy, user.id),
+                                               auth_kind="test", session_id=session.id)
+    with factory() as db:
+        result = recover_operations_endpoint(cid, Response(), request_id=None, principal=principal, db=db)
+        assert result["operations"] == [{"operation_id": "p03_recovery_task", "request_id": "fixture-request",
+                                         "delivery_status": "queued"}]
+        exact = recover_operations_endpoint(cid, Response(), request_id="fixture-request", principal=principal, db=db)
+        assert exact["operations"] == result["operations"]
+        missing = recover_operations_endpoint(cid, Response(), request_id="unknown", principal=principal, db=db)
+        assert missing["reconciliation_required"] and missing["operations"] == []
+        assert db.query(Task).filter_by(account_id=aid).count() == 1

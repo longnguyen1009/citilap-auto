@@ -6,6 +6,7 @@ import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import case, literal, select
 from sqlalchemy.orm import Session
 
 from app.api.routes_desk import (
@@ -17,7 +18,7 @@ from app.core.desk_collab import (
     mask_phone_numbers,
     revalidate_desk_principal,
 )
-from app.core.models import Account, InboxSendRequest, Task, TaskType
+from app.core.models import Account, InboxSendRequest, Task, TaskStatus, TaskType
 from app.core.phone_lookup import (
     PhoneLookupConnector, connection_for_account, insert_ignore, lookup_phone, open_lookup_conversation,
 )
@@ -142,6 +143,49 @@ def history_endpoint(
     )
 
 
+def _send_key(user_id: str, account_id: str, request_id: str) -> str:
+    return "v2_" + hashlib.sha256(json.dumps([user_id, account_id, request_id]).encode()).hexdigest()[:60]
+
+
+@router.get("/conversations/{conversation_id}/operations")
+def recover_operations_endpoint(
+    conversation_id: str, response: Response,
+    request_id: str | None = Query(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$"),
+    principal: DeskPrincipal = Depends(require_desk_read), db: Session = Depends(get_db),
+) -> dict:
+    """Read own durable operations after reload; never issue a dispatch."""
+    _no_store(response)
+    if principal.is_master_token or not principal.session_id:
+        raise HTTPException(403, "EMPLOYEE_SESSION_REQUIRED")
+    ensure_principal_permission(principal, "view")
+    conv = get_authorized_conversation_for_principal(db, principal, conversation_id)
+    pending = (TaskStatus.PENDING.value, TaskStatus.LEASED.value, TaskStatus.SENDING.value,
+               TaskStatus.UNCERTAIN.value, TaskStatus.QUARANTINED_RESTORE.value)
+    query = select(InboxSendRequest, Task).join(
+        Task, Task.idempotency_key == literal(f"desk:{conv.id}:") + InboxSendRequest.key,
+    ).where(
+        InboxSendRequest.user_id == principal.user_id, InboxSendRequest.account_id == conv.account_id,
+        InboxSendRequest.conversation_id == conv.id, Task.account_id == conv.account_id,
+        Task.conversation_id == conv.id, Task.origin == "HUMAN", Task.type == TaskType.MESSENGER_SEND.value,
+    )
+    if request_id:
+        query = query.where(InboxSendRequest.key == _send_key(principal.user_id, conv.account_id, request_id))
+    rows = db.execute(query.order_by(
+        case((Task.status.in_(pending), 0), else_=1), Task.created_at.desc(), Task.id.desc(),
+    ).limit(10).execution_options(populate_existing=True)).all()
+    operations = []
+    for reservation, task in rows:
+        receipt = _desk_receipt(db, conv, reservation.key)
+        status = (receipt["delivery_status"] if receipt is not None and receipt["created_task_id"] == task.id
+                  else "reconciliation_required")
+        operations.append({"operation_id": task.id, "request_id": reservation.request_id,
+                           "delivery_status": status})
+    # A missing exact request is not proof of non-execution: the first submit
+    # might still be committing. The caller must not guess or allocate a new ID.
+    return {"conversation_id": conv.id, "account_id": conv.account_id, "operations": operations,
+            "reconciliation_required": bool(request_id and not operations)}
+
+
 @router.post("/conversations/{conversation_id}/messages")
 def send_endpoint(
     conversation_id: str, payload: SendBody, response: Response,
@@ -155,7 +199,7 @@ def send_endpoint(
     conv = get_authorized_conversation_for_principal(db, principal, conversation_id)
     # Namespace the v1 durable idempotency key by employee and account, and
     # bind it to exactly one conversation/body before entering the old queue.
-    key = "v2_" + hashlib.sha256(json.dumps([principal.user_id, conv.account_id, payload.request_id]).encode()).hexdigest()[:60]
+    key = _send_key(principal.user_id, conv.account_id, payload.request_id)
     digest = hashlib.sha256(payload.model_dump_json().encode()).hexdigest()
     insert_ignore(db, InboxSendRequest, {
         "key": key, "user_id": principal.user_id, "account_id": conv.account_id,

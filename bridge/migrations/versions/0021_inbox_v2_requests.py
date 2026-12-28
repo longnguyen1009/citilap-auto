@@ -55,6 +55,8 @@ def upgrade() -> None:
             sa.Column("digest", sa.String(64), nullable=False),
         )
 
+    op.create_index("ix_inbox_send_requests_scope", "inbox_send_requests", ["user_id", "account_id", "conversation_id"], if_not_exists=True)
+
 
 def downgrade() -> None:
     # Stop v2 and reconcile the dispatch ledger before any operational downgrade.
