@@ -38,12 +38,22 @@ Phiên bản fixture `p0.1-fixture-1` (chỉ thử UI, không phải API sản x
 | Portability của test launcher | Đã sửa chỉ test, không đổi logic vận hành; ca riêng đạt | Windows thật vẫn cần chạy |
 | 5 bộ Bridge + fixture/server | 51/51 đạt, 1 cảnh báo Starlette | Không xác minh production; không tính F07–F10 đạt |
 | JS syntax/Ruff | Đạt trên tệp mới và test sửa | Không suy ra UI thật |
-| Chromium headless | Chưa chạy được: executable hệ thống thiếu, tải browser lock bị HTTP 403, browser cloud khác không thấy loopback | Có test Playwright và workflow CI Linux/Windows để chạy lại |
+| Chromium headless | **CI lần 1 đạt 52/52 trên mỗi Ubuntu/Windows** ([run 52245063708](https://github.com/longnguyen1009/citilap-auto/actions/runs/52245063708), commit 574a3f6). Cloud trực tiếp thiếu browser | 10 ảnh mỗi OS, DPR mô phỏng; kiểm tra lại CI sau bổ sung UI |
 | Rust 6 bộ gốc | Chưa chạy: cloud không có Cargo | Không sửa Rust ở đợt này |
 | Windows WebView2, DPI, IME, clipboard thực, nội bộ/Zalo | Chưa thử | Bắt buộc trước chuyển P0.2 |
 | Gemini Neon Medium độc lập | Chưa có Orca/Gemini trên cloud này | Không tự thay reviewer hoặc đánh dấu đạt |
 
-CI chỉ chạy test offline và xuất ảnh P0.1, không dùng secrets hệ thống, không triển khai. Nếu Chromium CI đạt thì đó là bằng chứng mô phỏng browser; vẫn không thay thế WebView2 Windows, thiết bị và tài khoản thử. Tiếp tục P0.1 cho đến khi kiểm tra đủ điều kiện trong 87–88; không chuyển P0.2 sớm.
+CI chỉ chạy test offline và xuất ảnh P0.1, không dùng secrets hệ thống, không triển khai. Kết quả Chromium là bằng chứng mô phỏng browser; không thay thế WebView2 Windows, thiết bị và tài khoản thử. Tiếp tục P0.1 cho đến khi kiểm tra đủ điều kiện trong 87–88; không chuyển P0.2 sớm.
+
+## Đối chiếu quy trình Pancake (quan sát giao diện, 28/12)
+
+Chỉ ghi cấu trúc UI, không sao chép ảnh, tin nhắn, nội dung mẫu trả lời, số điện thoại, tên người hoặc đơn thật.
+
+- Màn rộng 1363×936: thanh điều hướng dọc ~52 px, danh sách ~320 px, chat ~622 px, panel CRM ~369 px. Danh sách avatar nhóm, thời gian, người gửi + preview và thẻ màu; ghim/tin mới, mention và cảm xúc gọn; toolbar không chiếm timeline.
+- Bộ lọc thẻ có include/exclude, điều kiện VÀ/HOẶC, tìm thẻ và không gắn thẻ; thẻ nhanh đặt phía trên ô soạn. Bản thử P0.1 dùng bộ dữ liệu giả để thử include/exclude, VÀ/HOẶC, chip thao tác tại chỗ; không đổi trạng thái khách thật.
+- Mẫu trả lời nhanh có ký tự tắt, chủ đề và nội dung xem trước. Bản thử chỉ chèn nháp khi chọn, không tự gửi.
+- Panel phải có tab Thông tin/Tạo đơn; ghi chú riêng và danh sách đơn gấp/mở; bố cục tạo đơn theo khách đã xác minh → kho/sản phẩm/SL/giá → thanh toán/phí → giao hàng/phân công/ghi chú → nút xác nhận. Không tự liên kết khách từ số trong chat nhóm. Bản thử mô phỏng bố cục, chặn đơn nhóm và không có thao tác ghi. Logic thật ở P1.2 theo B02–B08 tài liệu 88, giá/tồn lấy từ CatalogAdapter, chống trùng serial/đơn và bảo vệ phân quyền.
+- Giữ tương đồng Zalo của phần chat theo 86; không biến UI Pancake thành nghiệp vụ song song hoặc thay chuẩn Zalo cho album.
 
 ## Quay lui
 

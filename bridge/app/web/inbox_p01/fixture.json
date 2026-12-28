@@ -65,7 +65,11 @@
         }
       ],
       "preview": "Album thử nghiệm",
-      "unread": 3
+      "unread": 3,
+      "tags": [
+        "technical"
+      ],
+      "identity_verified": false
     },
     {
       "id": "a-person",
@@ -75,7 +79,12 @@
       "name": "Nhóm thử nghiệm",
       "phone": "SĐT mẫu A",
       "preview": "Tin mẫu cá nhân",
-      "unread": 0
+      "unread": 0,
+      "tags": [
+        "needs",
+        "visit"
+      ],
+      "identity_verified": true
     },
     {
       "id": "b-group",
@@ -88,7 +97,12 @@
       "member_count": null,
       "members": [],
       "preview": "Tin mẫu B",
-      "unread": 1
+      "unread": 1,
+      "tags": [
+        "needs",
+        "deposit"
+      ],
+      "identity_verified": false
     }
   ],
   "messages": [
@@ -2406,5 +2420,39 @@
         "requires_price_confirmation": true
       }
     }
-  }
+  },
+  "tags": [
+    {
+      "id": "needs",
+      "label": "Quan tâm mẫu",
+      "color": "green"
+    },
+    {
+      "id": "visit",
+      "label": "Hẹn mẫu",
+      "color": "amber"
+    },
+    {
+      "id": "deposit",
+      "label": "Cọc mẫu",
+      "color": "blue"
+    },
+    {
+      "id": "technical",
+      "label": "Kỹ thuật mẫu",
+      "color": "purple"
+    }
+  ],
+  "quick_replies": [
+    {
+      "shortcut": "/chao",
+      "topic": "Mở đầu",
+      "text": "Chào bạn, đây là nội dung thử nghiệm."
+    },
+    {
+      "shortcut": "/kiemtra",
+      "topic": "Hỗ trợ",
+      "text": "Mình đang kiểm tra thông tin mẫu."
+    }
+  ]
 }

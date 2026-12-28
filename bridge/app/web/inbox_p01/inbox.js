@@ -12,7 +12,8 @@ const data = await fetch("./fixture.json", {cache: "no-store", credentials: "omi
 });
 if (data.synthetic !== true || data.schema_version !== "p0.1-fixture-1") throw Error("Chỉ cho phép dữ liệu giả P0.1");
 let principal, account, conversation, offline = false, composing = false, note = false, searchAnchor = null;
-const drafts = new Map(), attachments = new Map(), sent = new Map();
+const drafts = new Map(), attachments = new Map(), sent = new Map(), localTags = new Map();
+const selectedTags = {include: new Set(), exclude: new Set()};
 const key = () => [principal.id, account, conversation].join("|");
 const normal = s => String(s ?? "").normalize("NFD").replace(/\p{Diacritic}/gu,"").replace(/đ/gi,"d").toLowerCase();
 const allowed = () => data.conversations.filter(c => principal.accounts.includes(c.account_id) && c.account_id === account);
@@ -31,7 +32,12 @@ function clearAttachments() {
   attachments.clear();
   $("attachment").value="";
 }
+function closeQuick() {
+  $("quick-panel").hidden=true; $("quick-reply").setAttribute("aria-expanded","false");
+  $("quick-search").value=""; $("quick-results").replaceChildren();
+}
 function clearSelection() {
+  closeQuick(); setPanel("info");
   if ($("viewer").open) $("viewer").close();
   $("viewer-img").removeAttribute("src"); $("viewer-label").textContent="";
   $("message-search").value=""; $("search-results").replaceChildren(); $("search-panel").hidden=true; searchAnchor=null;
@@ -47,7 +53,7 @@ function restoreDraft() {
 function choosePrincipal(id) {
   principal=data.users.find(u=>u.id===id);
   if (!principal) throw Error("Unknown synthetic role");
-  drafts.clear(); sent.clear(); clearAttachments(); clearSelection();
+  drafts.clear(); sent.clear(); localTags.clear(); resetTagFilters(); clearAttachments(); clearSelection();
   $("account").replaceChildren();
   for (const a of data.accounts.filter(a=>principal.accounts.includes(a.id))) option($("account"),a.id,a.name);
   account=$("account").value; conversation=allowed()[0]?.id;
@@ -65,16 +71,67 @@ function chooseConversation(id) {
   document.querySelector(".workspace").classList.remove("list-open");
   render(); restoreDraft();
 }
+function tagsFor(c) {return localTags.get(c.id)??new Set(c.tags??[]);}
+function tagChip(tag) {
+  const chip=el("span",tag.label,"tag-chip"); chip.dataset.color=tag.color; return chip;
+}
+function resetTagFilters() {
+  selectedTags.include.clear(); selectedTags.exclude.clear();
+  $("tag-condition").value="all";
+  for(const input of document.querySelectorAll("#tag-filter input"))input.checked=false;
+}
+function matchesTags(c) {
+  const tags=tagsFor(c), include=[...selectedTags.include], exclude=[...selectedTags.exclude];
+  const has=(id)=>id==="untagged"?tags.size===0:tags.has(id);
+  const mode=$("tag-condition").value;
+  return !exclude.some(has)&&(!include.length||(mode==="all"?include.every(has):include.some(has)));
+}
+function setupTagFilters() {
+  for(const mode of ["include","exclude"]){
+    for(const t of [{id:"untagged",label:"Không gắn thẻ"},...data.tags]){
+      const label=el("label");const input=el("input");input.type="checkbox";input.value=t.id;
+      input.dataset.filterMode=mode; input.addEventListener("change",()=>{if(input.checked)selectedTags[mode].add(t.id);else selectedTags[mode].delete(t.id);renderList();});
+      label.append(input,document.createTextNode(t.label));$(mode+"-tags").append(label);
+    }
+  }
+}
+function renderQuickTags() {
+  const c=current(), box=$("quick-tags"), panel=$("info-tags");box.replaceChildren();panel.replaceChildren();
+  if(!c)return;
+  const active=tagsFor(c);
+  for(const t of data.tags){
+    const button=el("button",t.label,"tag-chip");button.type="button";button.dataset.color=t.color;
+    button.dataset.tagId=t.id;button.setAttribute("aria-pressed",String(active.has(t.id)));
+    button.addEventListener("click",()=>{const saved=new Set(tagsFor(c));if(saved.has(t.id))saved.delete(t.id);else saved.add(t.id);localTags.set(c.id,saved);renderList();renderQuickTags();});
+    box.append(button);if(active.has(t.id))panel.append(tagChip(t));
+  }
+}
+function renderQuickReplies() {
+  const q=normal($("quick-search").value), list=$("quick-results");list.replaceChildren();
+  for(const r of data.quick_replies.filter(r=>normal(r.shortcut+" "+r.topic+" "+r.text).includes(q))){
+    const b=el("button",r.shortcut+" · "+r.topic+" · "+r.text);b.type="button";b.dataset.shortcut=r.shortcut;
+    b.addEventListener("click",()=>{$("draft").value=[$("draft").value.trim(),r.text].filter(Boolean).join(" ");saveDraft();closeQuick();renderComposer();$("draft").focus();});list.append(b);
+  }
+}
+function setPanel(which) {
+  const order=which==="order";
+  $("info-tab").setAttribute("aria-selected",String(!order)); $("order-tab").setAttribute("aria-selected",String(order));
+  $("info-panel").hidden=order; $("order-panel").hidden=!order;
+  const c=current();
+  const verified=Boolean(c?.kind==="PERSON"&&c.identity_verified===true&&principal.view_phone);
+  $("order-policy").textContent=verified?"Danh tính mẫu, chỉ xem bố cục P0.1.":"Cần mở hội thoại cá nhân đã xác minh; không gán số trong nhóm làm khách hàng.";
+  $("order-preview").hidden=!verified; $("order-customer").textContent=verified?c.name:"";
+}
 function renderList() {
   const list=$("conversations"), query=normal($("list-search").value);
   list.replaceChildren();
-  const filtered=allowed().filter(c=>normal([c.name,c.source_name,c.crm_alias,principal.view_phone?c.phone:""].join(" ")).includes(query));
+  const filtered=allowed().filter(c=>matchesTags(c)&&normal([c.name,c.source_name,c.crm_alias,principal.view_phone?c.phone:""].join(" ")).includes(query));
   $("count").textContent=String(filtered.length);
   for(const c of filtered) {
     const b=el("button",undefined,"thread"); b.type="button"; b.dataset.conversationId=c.id;
     b.setAttribute("aria-current",String(c.id===conversation));
     b.append(el("span",c.kind==="GROUP"?"N":"C","avatar"));
-    const t=el("span",undefined,"thread-text"); t.append(el("b",c.source_name||c.name),el("small",c.preview)); b.append(t);
+    const t=el("span",undefined,"thread-text"); t.append(el("b",c.source_name||c.name),el("small",c.preview)); const chips=el("span",undefined,"thread-tags"); for(const tag of data.tags.filter(t=>tagsFor(c).has(t.id)))chips.append(tagChip(tag)); t.append(chips); b.append(t);
     if(c.unread) b.append(el("span",String(c.unread),"unread"));
     b.addEventListener("click",()=>chooseConversation(c.id)); list.append(b);
   }
@@ -167,7 +224,7 @@ function render() {
   const pin=messages().find(m=>m.pinned&&!m.revoked);
   $("pin").replaceChildren(); $("pin").hidden=!pin;
   if(pin){const b=el("button","Ghim · "+pin.text); b.addEventListener("click",()=>jump(pin.id)); $("pin").append(b);}
-  renderTimeline(); renderInfo();
+  renderTimeline(); renderInfo(); renderQuickTags();
 }
 function renderComposer() {
   const parts=attachments.get(key())??[];
@@ -201,6 +258,12 @@ function sendDemo() {
 $("principal").addEventListener("change",()=>choosePrincipal($("principal").value));
 $("account").addEventListener("change",()=>chooseAccount($("account").value));
 $("list-search").addEventListener("input",renderList);
+$("tag-condition").addEventListener("change",renderList);
+$("clear-tags").addEventListener("click",()=>{resetTagFilters();renderList();});
+$("info-tab").addEventListener("click",()=>setPanel("info"));
+$("order-tab").addEventListener("click",()=>setPanel("order"));
+$("quick-reply").addEventListener("click",()=>{const open=$("quick-panel").hidden;if(!open){closeQuick();return;}$("quick-panel").hidden=false;$("quick-reply").setAttribute("aria-expanded","true");renderQuickReplies();$("quick-search").focus();});
+$("quick-search").addEventListener("input",renderQuickReplies);
 $("theme").addEventListener("click",()=>{document.documentElement.dataset.theme=document.documentElement.dataset.theme==="dark"?"light":"dark";});
 $("connection").addEventListener("click",()=>{offline=!offline;$("connection").textContent=offline?"Mô phỏng nối lại":"Mô phỏng mất mạng";renderComposer();});
 $("show-info").addEventListener("click",()=>{const w=document.querySelector(".workspace");let open;if(matchMedia("(max-width:1000px)").matches){open=w.classList.toggle("info-open");}else{open=!w.classList.toggle("info-closed");}$("show-info").setAttribute("aria-expanded",String(open));});
@@ -219,6 +282,7 @@ $("attachment").addEventListener("change",()=>{addFiles($("attachment").files??[
 $("note").addEventListener("click",()=>{note=!note;$("note").setAttribute("aria-pressed",String(note));saveDraft();renderComposer();});
 $("send").addEventListener("click",sendDemo);
 $("close-viewer").addEventListener("click",()=>$("viewer").close());
-document.addEventListener("keydown",ev=>{if(ev.key==="Escape"){document.querySelector(".workspace").classList.remove("list-open","info-open");if(!$("search-panel").hidden)$("close-search").click();}});
+document.addEventListener("keydown",ev=>{if(ev.key==="Escape"){closeQuick();document.querySelector(".workspace").classList.remove("list-open","info-open");if(!$("search-panel").hidden)$("close-search").click();}});
+setupTagFilters();
 for(const u of data.users) option($("principal"),u.id,u.name);
 choosePrincipal($("principal").value);

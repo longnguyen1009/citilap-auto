@@ -116,6 +116,36 @@ def test_browser_shared_ui_offline() -> None:
                 assert page.locator("#media-grid .tile").count() == 0
                 assert page.locator("#conversation-subtitle").inner_text().startswith("Số thành viên chưa đồng bộ")
                 assert page.locator("#send").is_disabled()
+                # Pancake-inspired navigation is a UI mock; no business API.
+                page.locator("#principal").select_option("sale-a")
+                page.locator("#quick-reply").click()
+                page.locator("#quick-search").fill("/chao")
+                assert page.locator("#quick-results button").count() == 1
+                page.locator('[data-shortcut="/chao"]').click()
+                assert page.locator("#draft").input_value() == "Chào bạn, đây là nội dung thử nghiệm."
+                assert page.locator("#timeline").get_by_text("[Mô phỏng, không gửi] Chào bạn, đây là nội dung thử nghiệm.", exact=True).count() == 0
+                page.locator("#draft").fill("")
+                if width >= 1280:
+                    page.locator("#tag-filter summary").click()
+                    page.locator('#include-tags input[value="needs"]').check()
+                    assert page.locator("#conversations button").evaluate_all("(els)=>els.map(e=>e.dataset.conversationId)") == ["a-person"]
+                    page.locator('#include-tags input[value="visit"]').check()
+                    assert page.locator("#count").inner_text() == "1"
+                    page.locator('#exclude-tags input[value="visit"]').check()
+                    assert page.locator("#count").inner_text() == "0"
+                    page.locator("#clear-tags").click()
+                    page.locator("#tag-filter summary").click()
+                    page.locator("#order-tab").click()
+                    assert page.locator("#order-policy").inner_text().startswith("Cần mở hội thoại cá nhân")
+                    assert not page.locator("#order-preview").is_visible()
+                    page.locator('[data-conversation-id="a-person"]').click()
+                    page.locator("#order-tab").click()
+                    assert page.locator("#order-preview").is_visible()
+                    assert page.locator("#order-preview button").is_disabled()
+                    page.locator('[data-conversation-id="a-group"]').click()
+                    page.locator('[data-tag-id="visit"]').click()
+                    assert page.locator('[data-tag-id="visit"]').get_attribute("aria-pressed") == "true"
+                    assert page.locator("#info-tags").get_by_text("Hẹn mẫu").is_visible()
                 assert page.locator("#send").bounding_box()["x"] + page.locator("#send").bounding_box()["width"] <= width
                 assert not errors and not outside
                 if capture_dir:
