@@ -60,3 +60,16 @@ Chỉ ghi cấu trúc UI, không sao chép ảnh, tin nhắn, nội dung mẫu t
 ## Quay lui
 
 Không có migration, API mới, tài khoản thật hoặc thay đổi đường vận hành. Đóng bản thử; bỏ nhánh thử/PR là đủ. Để chuyển thật phải tuân thủ 87 §4: thử khôi phục, xác định chủ phiên, dừng cấp lệnh, theo dõi lease và đối soát. Giữ Desk84/Bridge đang chạy cho đến khi đủ bằng chứng.
+
+## Tiếp tục nghiệm thu trên runner Windows (28/12)
+
+- CI thêm job **native-webview2**: khởi động đúng vỏ pywebview / edgechromium của bản thử, xác minh renderer và URL loopback, kết nối CDP chỉ trong tiến trình test runner. Kiểm thử F01–F06 có chọn mẫu, album, tìm lịch sử, nháp offline, đổi quyền giả và Enter khi có sự kiện composition mô phỏng. Chụp ảnh WebView2 sau khi đổi kích thước cửa sổ thật; lưu kích thước client/DPR quan sát được và báo cáo JSON. Thử dán bitmap tạo riêng trên clipboard của runner Windows, ghi rõ đạt hay chưa xác minh. Không bật cổng debug khi chạy bản thử thông thường.
+- Bật native save dialog cho download album giả (pywebview mặc định chặn tải xuống). Kiểm tra native bước nhận link; vẫn phải thử thực sự chọn thư mục, hủy và tải ZIP.
+- CI thêm job **rust-baseline**: checkout đúng gitlink desk, tải dependency có khóa, rồi chạy offline 6 bộ Rust gốc theo 87 §7, không khởi tạo Zalo. Không đổi gitlink hay nguồn Rust.
+- Các job mới **chờ kết quả**, không đóng cổng A01/A02. Nếu runner không có WebView2, desktop tương tác, SDK Rust hay clipboard, ghi blocker chính xác; không thay native bằng Chromium headless rồi kết luận đạt.
+
+### Brief nghiệm thu độc lập và trên thiết bị
+
+Phạm vi review chỉ diff PR P0.1, các fixture F01–F10, script CI và hợp đồng 86–88; không đọc session, DB, token hoặc tin thật. Gemini Neon Medium ở phiên riêng đọc-only, kiểm tra quyền, CSP/loopback, điều hướng ngoài và khả năng truy cập native từ JS, không có ghi/gửi production, thứ tự album và đích ảnh, nháp/IME, phân biệt F07–F10 contract với backend tests. Chạy lại 5 bộ Bridge kèm fixture/Chromium, 6 bộ Rust và native smoke; báo lệnh, SHA, ảnh, số test và findings có vị trí file/dòng, mức độ và cách tái hiện. Không tự sửa trong phiên review. Sau khi sửa, reviewer khác retest theo AGENTS.md.
+
+Trên Windows/Mini PC thật còn phải mở đúng bản thử `uv run python -m app.inbox_preview`, chụp cùng mẫu ở 1280×800, 1600×900 và 100/125/150% DPI; gõ tiếng Việt bằng IME thực và Enter trong quá trình ghép dấu; dùng ảnh giả để dán, kéo thả, thử chọn/hủy nơi lưu album; so link ngoài mở trình duyệt mặc định và không đọc file/truy cập API native. Xác nhận các nút không bị cắt, đúng nick/ID đích, không mất nháp hoặc gửi sớm. Chỉ sau khi đủ bằng chứng và review độc lập mới chốt WebView2 và tiếp nhận P0.2.

@@ -1,0 +1,146 @@
+"""Exercise the actual Windows WebView2 preview, using only synthetic fixtures.
+
+Run exclusively on an ephemeral Windows CI runner. CDP is enabled only in this
+test process; normal preview launches never expose a debugging port.
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import traceback
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+from app.inbox_preview import run_webview
+
+
+def smoke() -> None:
+    if sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true":
+        raise RuntimeError("Native smoke is restricted to disposable Windows CI runners.")
+    import webview
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    webview.settings["REMOTE_DEBUGGING_PORT"] = port
+    capture = Path(os.environ["CITILAP_P01_NATIVE_CAPTURE_DIR"])
+    capture.mkdir(parents=True, exist_ok=True)
+    checks: list[str] = []
+    report: dict[str, object] = {"renderer": None, "checks": checks, "manual_remaining": [
+        "Physical Windows DPI 100/125/150%, Windows Vietnamese IME",
+        "Native file drag/drop and SaveFileDialog",
+        "External URL boundary and Mini PC/real device comparison",
+        "Independent Gemini Neon Medium review",
+    ]}
+    errors: list[str] = []
+
+    def loaded(window, url: str) -> None:
+        try:
+            assert window.events.loaded.wait(40), "Native page failed to load"
+            assert webview.renderer == "edgechromium", f"Unexpected renderer {webview.renderer!r}"
+            report["renderer"] = webview.renderer
+            with sync_playwright() as p:
+                browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=30_000)
+                pages = [page for context in browser.contexts for page in context.pages if page.url == url]
+                assert len(pages) == 1, "Expected actual native preview target"
+                page = pages[0]
+                page.set_default_timeout(10_000)
+                page.wait_for_function("document.querySelector('#conversation-title').textContent.includes('Nhóm mẫu')")
+                report["user_agent"] = page.evaluate("navigator.userAgent")
+                report["device_pixel_ratio"] = page.evaluate("devicePixelRatio")
+                report["native_initial_viewport"] = page.evaluate("({width:innerWidth,height:innerHeight})")
+                checks.append("Actual pywebview edgechromium host and loopback page")
+                assert page.locator("#conversation-subtitle").inner_text().startswith("25 thành viên")
+                for album, rows, count in (("album4", [2, 2], 4), ("album5", [2, 3], 5), ("album9", [3, 3, 3], 9)):
+                    grid = page.locator(f'.album[data-album-id="{album}"]').filter(
+                        has=page.locator(f'[data-message-id="{album}-0"]'))
+                    assert grid.locator(".album-row").evaluate_all("(r)=>r.map(e=>Number(e.dataset.count))") == rows
+                    assert grid.locator(".tile").evaluate_all("(r)=>r.map(e=>e.dataset.messageId)") == [
+                        f"{album}-{i}" for i in range(count)]
+                page.locator('#timeline [data-message-id="album4-2"]').click()
+                assert page.locator("#viewer-label").inner_text() == "album4-2"
+                page.locator("#close-viewer").click()
+                assert page.locator(".album-download").first.get_attribute("download") == "album4.zip"
+                checks.append("Native engine album layout and exact viewer target; download link only")
+                page.locator("#draft").fill("điện thoại")
+                page.locator("#draft").dispatch_event("compositionstart")
+                page.locator("#draft").press("Enter")
+                assert page.locator("#draft").input_value().startswith("điện thoại")
+                assert page.locator("#timeline").get_by_text("[Mô phỏng, không gửi] điện thoại", exact=True).count() == 0
+                page.locator("#draft").dispatch_event("compositionend")
+                page.locator("#draft").fill("Nháp mẫu")
+                page.locator("#connection").click()
+                assert page.locator("#send").is_disabled()
+                page.locator("#connection").click()
+                assert page.locator("#draft").input_value() == "Nháp mẫu"
+                checks.append("Native engine synthetic composition event and offline draft")
+                page.locator("#show-search").click()
+                page.locator("#message-search").fill("dien thoai")
+                assert page.locator("#search-results button").evaluate_all("(els)=>els.map(e=>e.dataset.resultId)") == [
+                    "a-history-000", "a-history-149"]
+                page.locator("#close-search").click()
+                if page.evaluate("innerWidth") < 640:
+                    page.locator("#show-list").click()
+                page.locator("#principal").select_option("sale-b")
+                assert page.locator("#timeline .tile").count() == 0
+                assert page.locator("#media-grid .tile").count() == 0
+                page.locator("#principal").select_option("sale-a")
+                checks.append("Native engine history search and mock principal switch")
+                # Real window resize, without emulating DPI or replacing the browser viewport.
+                for width, height in ((1280, 800), (1600, 900)):
+                    window.resize(width, height)
+                    page.wait_for_timeout(500)
+                    bounds = page.evaluate("({width:innerWidth,height:innerHeight,dpr:devicePixelRatio})")
+                    send = page.locator("#send").bounding_box()
+                    assert send and send["x"] >= 0 and send["x"] + send["width"] <= bounds["width"]
+                    report[f"native_{width}x{height}"] = bounds
+                    page.locator("#timeline [data-message-id='album4-0']").scroll_into_view_if_needed()
+                    page.screenshot(path=str(capture / f"native-light-{width}x{height}.png"))
+                    page.locator("#theme").click()
+                    page.screenshot(path=str(capture / f"native-dark-{width}x{height}.png"))
+                    page.locator("#theme").click()
+                checks.append("Native WebView2 resize and screenshot at actual runner DPI")
+                # A Windows clipboard bitmap is generated solely for this isolated runner.
+                # CDP keyboard input targets the native WebView2; this is not a physical IME test.
+                ps = (
+                    "Add-Type -AssemblyName System.Windows.Forms; "
+                    "Add-Type -AssemblyName System.Drawing; "
+                    "$b=New-Object System.Drawing.Bitmap(16,16); "
+                    "try { $b.SetPixel(0,0,[System.Drawing.Color]::Red); "
+                    "[System.Windows.Forms.Clipboard]::SetImage($b) } finally { $b.Dispose() }"
+                )
+                try:
+                    subprocess.run(["powershell.exe", "-NoProfile", "-Sta", "-Command", ps], check=True, timeout=15)
+                    page.locator("#draft").click()
+                    page.keyboard.press("Control+v")
+                    page.wait_for_function("document.querySelector('#attachments').textContent.includes('1 ảnh mẫu')",
+                                           timeout=5000)
+                    report["os_clipboard"] = "passed: Windows clipboard bitmap → native engine paste event"
+                except Exception as exc:
+                    report["os_clipboard"] = f"not verified: {type(exc).__name__}"
+                finally:
+                    try:
+                        subprocess.run(["powershell.exe", "-NoProfile", "-Sta", "-Command",
+                                        "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::Clear()"],
+                                       check=False, timeout=15)
+                    except (OSError, subprocess.TimeoutExpired):
+                        report["clipboard_cleanup"] = "runner cleanup unavailable"
+        except Exception:
+            errors.append(traceback.format_exc())
+        finally:
+            window.destroy()
+
+    run_webview(loaded)
+    report["errors"] = errors
+    (capture / "native-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(report, ensure_ascii=True, indent=2), flush=True)
+    if errors or not report["renderer"] or len(checks) != 5:
+        raise RuntimeError("WebView2 native smoke did not complete")
+
+
+if __name__ == "__main__":
+    smoke()

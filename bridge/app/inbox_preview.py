@@ -8,6 +8,7 @@ import io
 import sys
 import threading
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 
 ASSETS = Path(__file__).resolve().parent / "web" / "inbox_p01"
@@ -77,7 +78,7 @@ def serve_preview():
         worker.join(timeout=3)
 
 
-def run_webview() -> None:
+def run_webview(on_started: Callable[..., None] | None = None) -> None:
     if sys.platform != "win32":
         raise RuntimeError("WebView2 must be tested on Windows; use --browser on other systems.")
     import webview  # only load the native dependency on Windows
@@ -85,9 +86,12 @@ def run_webview() -> None:
     with serve_preview() as url:
         # No JS API, credentials, app backend, account or session. Only fixed demo assets.
         webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
-        webview.create_window("CitiLap Inbox · P0.1 (Dữ liệu giả)", url=url, width=1280, height=800,
+        # pywebview disables downloads by default; use its native save dialog.
+        webview.settings["ALLOW_DOWNLOADS"] = True
+        window = webview.create_window("CitiLap Inbox · P0.1 (Dữ liệu giả)", url=url, width=1280, height=800,
                               min_size=(480, 600), js_api=None)
-        webview.start(gui="edgechromium", debug=False, private_mode=True)
+        webview.start(on_started, (window, url) if on_started else None,
+                      gui="edgechromium", debug=False, private_mode=True)
 
 
 def main() -> None:
