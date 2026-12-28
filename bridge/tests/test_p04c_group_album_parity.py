@@ -432,7 +432,12 @@ def test_p04c_f02_f03_f04_web_browser_group_header_albums_quote_middle_and_acl_d
         assert len(set(nine_ys)) == 3
 
         # Load older page -> completes the cross-page 5-photo album into 2+3!
-        page.locator("[data-pk-load-older]").click()
+        # Dispatch the click event directly after asserting visibility so Playwright's
+        # scrollIntoViewIfNeeded() does not race with pkMsgsBox's scrollTop<48 auto-loader
+        # and detach the button mid-click under CPU load.
+        older_btn = page.locator("[data-pk-load-older]")
+        expect(older_btn).to_be_visible()
+        older_btn.dispatch_event("click")
         expect(albums).to_have_count(3)
         five_rows = albums.first.locator("img").evaluate_all("els => els.map(e => e.y)")
         assert five_rows == [five_rows[0]] * 2 + [five_rows[-1]] * 3 and five_rows[0] < five_rows[-1]
