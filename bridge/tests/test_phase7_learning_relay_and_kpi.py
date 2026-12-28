@@ -334,6 +334,23 @@ def test_remote_zalo_outbound_relay_lifecycle_and_no_uncertain_retry(db_session:
         conn.meta_json = original_meta
         db_session.commit()
 
+        # Two enabled connectors for the same account are ambiguous.
+        duplicate_connection = ExternalConnection(
+            id="conn_relay_duplicate", connector_type="zalo_ctdozlite", external_id="777888998",
+            account_id=acc_id, label="Fixture duplicate", enabled=True, meta_json='{"relay_mode":true}',
+        )
+        db_session.add(duplicate_connection)
+        db_session.commit()
+        ambiguous = client.post(
+            "/api/desk/v1/zalo/outbound-lease",
+            headers={"Authorization": f"Bearer {host_tok}"},
+            json={"uin": uin, "lease_seconds": 45},
+        )
+        assert ambiguous.json() == {"ok": True, "leased": None, "reason": "RELAY_ACCOUNT_AMBIGUOUS"}
+        assert db_session.get(Task, "tsk_relay_1").status == "PENDING"
+        db_session.delete(duplicate_connection)
+        db_session.commit()
+
         # A missing file must fail before the Host gets the caption. A mismatched
         # peer on the same connection must never be leased.
         for suffix, extra in (

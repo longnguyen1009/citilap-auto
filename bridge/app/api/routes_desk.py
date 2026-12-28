@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy import select, update
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
@@ -31,6 +31,7 @@ from app.api.routes_ops import (
     ensure_no_unresolved_transport_send,
     private_reply_request_keys,
 )
+from app.core.connector_contract import RelayLeaseCommand, RelayReceipt, relay_worker_prefix
 from app.core.message_history import (
     _map_task_status_to_delivery,
     _sanitize_task_error_text as _safe_desk_task_error,
@@ -554,14 +555,9 @@ class DeskZaloRelayLeaseRequest(BaseModel):
     lease_seconds: int = Field(default=45, ge=15, le=180)
 
 
-class DeskZaloRelayCompleteRequest(BaseModel):
-    uin: str = Field(..., min_length=1, max_length=32)
-    task_id: str = Field(..., min_length=1, max_length=80)
-    task_lease_generation: int = Field(ge=1)
-    account_lock_generation: int = Field(ge=1)
-    outcome: Literal["SUCCEEDED", "FAILED", "UNCERTAIN"]
-    external_msg_id: str = Field(default="", max_length=128)
-    error_message: str = Field(default="", max_length=240)
+class DeskZaloRelayCompleteRequest(RelayReceipt):
+    """Compatibility name for the v1 receipt endpoint."""
+
 
 
 class DeskResolveUncertainRequest(BaseModel):
@@ -4360,13 +4356,6 @@ def _relay_task_has_payload(task: Task) -> bool:
     return isinstance(media_ids, list) and any(str(x).strip() for x in media_ids)
 
 
-def _relay_worker_prefix(principal: DeskPrincipal, uin: str) -> str:
-    # Bind each dispatch to the authenticated device session. The legacy master
-    # principal has no session; keep its compatibility boundary explicit.
-    identity = json.dumps([principal.user_id, principal.session_id, uin], separators=(",", ":"))
-    return f"desk_relay:{hashlib.sha256(identity.encode()).hexdigest()[:32]}:"
-
-
 def _relay_task_matches_connection(
     db: Session, task: Task, conn: ExternalConnection, account_id: str,
 ) -> bool:
@@ -4401,6 +4390,11 @@ def desk_zalo_outbound_lease_endpoint(
     # seize its queue simply because it knows a valid UIN.
     if ctdozlite._safe_meta_dict(_conn.meta_json).get("relay_mode") is not True:
         return {"ok": True, "leased": None, "reason": "RELAY_DISABLED"}
+    account_connections = db.query(ExternalConnection.id).filter_by(
+        connector_type="zalo_ctdozlite", account_id=acc.id, enabled=True,
+    ).limit(2).all()
+    if acc.id != f"acc_zalo_{uin}" or len(account_connections) != 1:
+        return {"ok": True, "leased": None, "reason": "RELAY_ACCOUNT_AMBIGUOUS"}
     if is_stop_all_enabled(db):
         return {"ok": True, "leased": None, "reason": "STOP_ALL"}
     if acc.status != AccountStatus.ACTIVE.value or acc.stop_flag:
@@ -4409,7 +4403,7 @@ def desk_zalo_outbound_lease_endpoint(
     acc_id = acc.id
     # One fresh owner per lease prevents same-device concurrent polling from
     # renewing an active dispatch's fence and issuing another task.
-    worker_id = _relay_worker_prefix(principal, uin) + uuid.uuid4().hex
+    worker_id = relay_worker_prefix(principal.user_id, principal.session_id, uin) + uuid.uuid4().hex
     acc_lock = acquire_account_lock(
         db,
         acc_id,
@@ -4502,22 +4496,34 @@ def desk_zalo_outbound_lease_endpoint(
                     )
                 return {"ok": True, "leased": None, "reason": "RELAY_MEDIA_UNAVAILABLE"}
 
-    return {
-        "ok": True,
-        "leased": {
-            "task_id": task.id,
-            "conversation_id": task.conversation_id or "",
-            "account_id": acc_id,
-            "uin": uin,
-            "raw_thread_id": raw_tid,
-            "is_group": is_group,
-            "text": clean_text,
-            "attachments": attachments,
-            "worker_id": worker_id,
-            "task_lease_generation": leased.lease_generation,
-            "account_lock_generation": acc_lock.lock_generation,
-        },
-    }
+    try:
+        command = RelayLeaseCommand(
+            task_id=task.id,
+            conversation_id=task.conversation_id or "",
+            account_id=acc_id,
+            uin=uin,
+            raw_thread_id=raw_tid,
+            is_group=is_group,
+            text=clean_text,
+            attachments=attachments,
+            worker_id=worker_id,
+            task_lease_generation=leased.lease_generation,
+            account_lock_generation=acc_lock.lock_generation,
+        )
+    except ValidationError:
+        # No command reached the connector. Record deterministic pre-send
+        # failure rather than guessing a destination or sending partial data.
+        complete_task_dispatch(
+            db, task.id, TaskStatus.FAILED, error_message="RELAY_CONTRACT_INVALID",
+            worker_id=worker_id, task_lease_generation=leased.lease_generation,
+            account_lock_generation=acc_lock.lock_generation,
+        )
+        release_account_lock(
+            db, acc_id, worker_id, acc_lock.lock_generation, fence_callback=lambda *_: True
+        )
+        return {"ok": True, "leased": None, "reason": "RELAY_CONTRACT_INVALID"}
+    return {"ok": True, "leased": command.model_dump()}
+
 
 
 @router.post("/zalo/outbound-complete")
@@ -4536,7 +4542,7 @@ def desk_zalo_outbound_complete_endpoint(
         )
 
     task = db.get(Task, payload.task_id.strip(), populate_existing=True)
-    prefix = _relay_worker_prefix(principal, uin)
+    prefix = relay_worker_prefix(principal.user_id, principal.session_id, uin)
     if (
         task is None
         or not _relay_task_matches_connection(db, task, _conn, acc.id)

@@ -5,8 +5,13 @@ on:
       - 'bridge/app/api/routes_desk.py'
       - 'bridge/app/api/routes_ops.py'
       - 'bridge/app/core/message_history.py'
+      - 'bridge/app/core/connector_contract.py'
+      - 'bridge/tests/test_unified_inbox_p02_connector.py'
+      - 'bridge/tests/fixtures/p02_connector_process.py'
       - 'bridge/tests/test_unified_inbox_p02_history.py'
       - 'bridge/tests/test_phase7_learning_relay_and_kpi.py'
+      - 'bridge/tests/test_phase9_2b_zalo_supervisor.py'
+      - 'bridge/tests/test_postgres_concurrency.py'
       - 'bridge/tests/test_desk_zalo_sync.py'
       - '.github/workflows/inbox-p02.yml'
   workflow_dispatch:
@@ -31,5 +36,40 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --locked --group dev
-      - run: uv run --locked ruff check app/core/message_history.py app/api/routes_ops.py app/api/routes_desk.py tests/test_unified_inbox_p02_history.py tests/test_phase7_learning_relay_and_kpi.py tests/test_desk_zalo_sync.py
-      - run: uv run --locked python -B -m pytest -q tests/test_unified_inbox_p02_history.py tests/test_desk_history.py tests/test_desk_durable_sync.py tests/test_desk_zalo_sync.py tests/test_zalo_desk_parity_p0_p1.py tests/test_ci02_zalo_send_uncertainty.py tests/test_phase7_learning_relay_and_kpi.py tests/test_phase8_web_inbox_assign_and_relay.py tests/test_phase11_permissions_and_cache_safety.py tests/test_p3_1_host_client_mode.py tests/test_inbox_r1_status.py tests/test_imp07_lock_fencing.py
+      - run: uv run --locked ruff check app/core/connector_contract.py tests/test_unified_inbox_p02_connector.py tests/fixtures/p02_connector_process.py app/core/message_history.py app/api/routes_ops.py app/api/routes_desk.py tests/test_unified_inbox_p02_history.py tests/test_phase7_learning_relay_and_kpi.py tests/test_phase9_2b_zalo_supervisor.py tests/test_desk_zalo_sync.py
+      - run: uv run --locked python -B -m pytest -q tests/test_unified_inbox_p02_connector.py tests/test_phase9_2b_zalo_supervisor.py tests/test_unified_inbox_p02_history.py tests/test_desk_history.py tests/test_desk_durable_sync.py tests/test_desk_zalo_sync.py tests/test_zalo_desk_parity_p0_p1.py tests/test_ci02_zalo_send_uncertainty.py tests/test_phase7_learning_relay_and_kpi.py tests/test_phase8_web_inbox_assign_and_relay.py tests/test_phase11_permissions_and_cache_safety.py tests/test_p3_1_host_client_mode.py tests/test_inbox_r1_status.py tests/test_imp07_lock_fencing.py
+  postgres-concurrency:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: fixture-only
+          POSTGRES_DB: citilap_test_inbox_p02
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fixture -d citilap_test_inbox_p02"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    defaults:
+      run:
+        working-directory: bridge
+    env:
+      CITILAP_RUN_POSTGRES_TESTS: "1"
+      CITILAP_TEST_POSTGRES_URL: postgresql+psycopg://fixture:fixture-only@127.0.0.1:5432/citilap_test_inbox_p02
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked --group dev
+      - run: uv run --locked python -B -m pytest -q -rs --junitxml=p02-pg.xml tests/test_postgres_concurrency.py -k 'pg_acquire_account_lock_absent_row_race or pg_takeover_and_stop_all_vs_authorize_dispatch or pg_no_deadlock_between_authorize_dispatch_and_sync_account_fk or pg_zalo_local_port_registry_race or pg_desk_sync_commit_inversion_never_loses_lower_cursor or pg_desk_sync_rollback_hole_does_not_stall_or_corrupt_retention or pg_stale_reader_cannot_clear_manual_unread'
+      - name: Require actual PostgreSQL tests, no skipped probes
+        run: uv run --locked python -c "import xml.etree.ElementTree as E; root=E.parse('p02-pg.xml').getroot(); suites=list(root.iter('testsuite')); assert suites and sum(int(x.attrib.get('tests',0)) for x in suites)>=7 and not any(int(x.attrib.get('skipped',0)) for x in suites), 'PostgreSQL evidence incomplete'"
