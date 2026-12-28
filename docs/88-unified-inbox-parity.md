@@ -79,3 +79,7 @@ Mỗi lần kiểm tra ghi một dòng theo mẫu dưới đây cho từng môi 
 - Lệnh native trong `desk/src/gui/worker.rs` gồm PinMessage, Forward, React, DeleteForMe, RecallMessage, TranslateMessage, AddFriend, LookupPhone, FetchGroupMembers. Tách kiểm tra tác vụ chỉ đọc và tác vụ làm thay đổi kênh.
 - Desk ở `desk/src/gui/citilap_desk.rs`, Web ở `bridge/app/web/static/app.js`. Kiểm kê cả nút bị ẩn theo vai trò, cửa sổ hẹp, phím tắt và đường gọi API tương ứng.
 - Dịch vụ ở `bridge/app/api/routes_desk.py`, `routes_ops.py`, `bridge/app/core/desk_collab.py`, `desk_sync.py`, `desk_reads.py` và `engine.py`. So quyền, dữ liệu trả về và thay đổi DB của từng luồng.
+
+## 5. Tiến độ P0.1 trên cloud
+
+Xem [hồ sơ 89](89-p01-cloud-preview.md) để biết baseline và bộ dữ liệu giả F01–F10. Test fixture/server và Bridge offline đạt 51/51, chưa xác nhận A01/A02 trên WebView2/Windows thật. Không thay đổi trạng thái H/S/W hoặc cổng Chặn từ kết quả này.

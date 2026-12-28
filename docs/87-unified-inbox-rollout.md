@@ -31,10 +31,10 @@ Một gói Desk cho Windows và một địa chỉ /inbox. Chọn cùng tài kho
 | --- | --- | --- |
 | 01 | Ghi nhận mã hiện có, cấu hình vai trò, hai API và nhánh native | Đã rà soát. Xem mục 2 của tài liệu 86 và mục 7 dưới đây |
 | 02 | Lập ma trận và chạy bộ hồi quy giới hạn | Đã có mốc đầu ở tài liệu 88. Chưa so đầy đủ từng menu trên ứng dụng chạy thật |
-| 03 | Tạo dữ liệu hoàn toàn giả lập từ các tình huống kiểm thử Desk và Web | Tiếp theo. Một bộ JSON không chứa nội dung khách, kèm ảnh mẫu và đáp án ID trong kiểm thử |
-| 04 | Dựng trang thử của hộp thư dùng chung với bộ mẫu, mở trong trình duyệt và vỏ Desktop thử riêng | Chưa làm. Chạy không có tài khoản thật, không khởi tạo Zalo worker |
-| 05 | Kiểm tra UI, DPI, IME, clipboard, giới hạn điều hướng và tải tệp | Chưa làm. Lưu ảnh so sánh và kết luận trước khi chọn thư viện đóng gói |
-| 06 | Chốt phiên bản hợp đồng, phạm vi quyền và sơ đồ tiến trình | Chưa làm. Đóng băng mẫu phản hồi và lỗi trước khi tách dịch vụ |
+| 03 | Tạo dữ liệu hoàn toàn giả lập từ các tình huống kiểm thử Desk và Web | Đã có fixture F01–F10, ảnh SVG giả và đáp án ID trong [bản thử cloud 89](89-p01-cloud-preview.md). F07–F10 chưa nghiệm thu nghiệp vụ |
+| 04 | Dựng trang thử của hộp thư dùng chung với bộ mẫu, mở trong trình duyệt và vỏ Desktop thử riêng | Đã có một module UI và vỏ WebView2 thử riêng, server loopback; chưa chạy WebView2 Windows |
+| 05 | Kiểm tra UI, DPI, IME, clipboard, giới hạn điều hướng và tải tệp | Có test Chromium/CI; cần chạy lại do cloud thiếu browser, cần Windows thật và ảnh so sánh |
+| 06 | Chốt phiên bản hợp đồng, phạm vi quyền và sơ đồ tiến trình | Có phiên bản fixture thử; chưa chốt hợp đồng API/quyền trước khi đủ cổng P0.1 |
 
 ### P0.1 — Chuẩn giao diện và thử vỏ Desk
 

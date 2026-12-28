@@ -1,0 +1,69 @@
+name: Inbox P0.1 synthetic preview
+on:
+  pull_request:
+    paths:
+      - 'bridge/app/inbox_preview.py'
+      - 'bridge/scripts/inbox_p01_native_smoke.py'
+      - 'bridge/app/web/inbox_p01/**'
+      - 'bridge/tests/test_inbox_p01_preview.py'
+      - 'bridge/tests/test_desk_zalo_sync.py'
+      - '.github/workflows/inbox-p01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: bridge
+    env:
+      CITILAP_P01_CAPTURE_DIR: ${{ github.workspace }}/p01-visual
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked --group dev
+      - if: runner.os == 'Linux'
+        run: uv run --locked python -m playwright install --with-deps chromium
+      - if: runner.os == 'Windows'
+        run: uv run --locked python -m playwright install chromium
+      - run: uv run --locked ruff check app/inbox_preview.py tests/test_inbox_p01_preview.py tests/test_desk_zalo_sync.py
+      - run: node --check app/web/inbox_p01/inbox.js
+      - run: uv run --locked python -B -m pytest -q tests/test_inbox_p01_preview.py tests/test_desk_history.py tests/test_desk_durable_sync.py tests/test_desk_zalo_sync.py tests/test_zalo_desk_parity_p0_p1.py tests/test_ci02_zalo_send_uncertainty.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p01-browser-${{ matrix.os }}
+          path: p01-visual/
+          if-no-files-found: warn
+  native-webview2:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: bridge
+    env:
+      CITILAP_P01_NATIVE_CAPTURE_DIR: ${{ github.workspace }}/p01-native-visual
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked --group dev
+      - run: uv run --locked ruff check scripts/inbox_p01_native_smoke.py app/inbox_preview.py
+      - run: uv run --locked python -m scripts.inbox_p01_native_smoke
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p01-native-webview2
+          path: p01-native-visual/
+          if-no-files-found: warn
