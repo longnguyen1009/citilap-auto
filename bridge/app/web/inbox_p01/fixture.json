@@ -1,0 +1,2410 @@
+{
+  "schema_version": "p0.1-fixture-1",
+  "synthetic": true,
+  "accounts": [
+    {
+      "id": "demo-a",
+      "name": "Nick A · Demo"
+    },
+    {
+      "id": "demo-b",
+      "name": "Nick B · Demo"
+    }
+  ],
+  "users": [
+    {
+      "id": "sale-a",
+      "name": "Sale A (demo)",
+      "accounts": [
+        "demo-a",
+        "demo-b"
+      ],
+      "read_attachments": true,
+      "view_phone": true
+    },
+    {
+      "id": "sale-b",
+      "name": "Sale B (demo)",
+      "accounts": [
+        "demo-b"
+      ],
+      "read_attachments": false,
+      "view_phone": false
+    }
+  ],
+  "conversations": [
+    {
+      "id": "a-group",
+      "account_id": "demo-a",
+      "peer_id": "same-peer",
+      "kind": "GROUP",
+      "name": "Nhóm thử nghiệm",
+      "source_name": "Nhóm mẫu đã đổi tên",
+      "crm_alias": "Biệt danh CRM mẫu",
+      "member_count": 25,
+      "members": [
+        {
+          "id": "member-1",
+          "name": "Thành viên mẫu"
+        },
+        {
+          "id": "member-2",
+          "name": "Thành viên mẫu"
+        },
+        {
+          "id": "member-3",
+          "name": "Thành viên 3"
+        },
+        {
+          "id": "member-4",
+          "name": "Thành viên 4"
+        },
+        {
+          "id": "member-5",
+          "name": "Thành viên 5"
+        }
+      ],
+      "preview": "Album thử nghiệm",
+      "unread": 3
+    },
+    {
+      "id": "a-person",
+      "account_id": "demo-a",
+      "peer_id": "person-a",
+      "kind": "PERSON",
+      "name": "Nhóm thử nghiệm",
+      "phone": "SĐT mẫu A",
+      "preview": "Tin mẫu cá nhân",
+      "unread": 0
+    },
+    {
+      "id": "b-group",
+      "account_id": "demo-b",
+      "peer_id": "same-peer",
+      "kind": "GROUP",
+      "name": "Nhóm thử nghiệm",
+      "source_name": "Nhóm B",
+      "crm_alias": null,
+      "member_count": null,
+      "members": [],
+      "preview": "Tin mẫu B",
+      "unread": 1
+    }
+  ],
+  "messages": [
+    {
+      "id": "a-pin",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Lịch trực nhóm thử nghiệm",
+      "pinned": true,
+      "sequence": 1,
+      "timestamp": "09:00"
+    },
+    {
+      "id": "a-history-000",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 1 · điện thoại",
+      "revoked": false,
+      "sequence": 10,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-001",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 2",
+      "revoked": false,
+      "sequence": 11,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-002",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 3",
+      "revoked": false,
+      "sequence": 12,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-003",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 4",
+      "revoked": false,
+      "sequence": 13,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-004",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 5",
+      "revoked": false,
+      "sequence": 14,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-005",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 6",
+      "revoked": false,
+      "sequence": 15,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-006",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 7",
+      "revoked": false,
+      "sequence": 16,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-007",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 8",
+      "revoked": false,
+      "sequence": 17,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-008",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 9",
+      "revoked": false,
+      "sequence": 18,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-009",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 10",
+      "revoked": false,
+      "sequence": 19,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-010",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 11",
+      "revoked": false,
+      "sequence": 20,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-011",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 12",
+      "revoked": false,
+      "sequence": 21,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-012",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 13",
+      "revoked": false,
+      "sequence": 22,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-013",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 14",
+      "revoked": false,
+      "sequence": 23,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-014",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 15",
+      "revoked": false,
+      "sequence": 24,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-015",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 16",
+      "revoked": false,
+      "sequence": 25,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-016",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 17",
+      "revoked": false,
+      "sequence": 26,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-017",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 18",
+      "revoked": false,
+      "sequence": 27,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-018",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 19",
+      "revoked": false,
+      "sequence": 28,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-019",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 20",
+      "revoked": false,
+      "sequence": 29,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-020",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 21",
+      "revoked": false,
+      "sequence": 30,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-021",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 22",
+      "revoked": false,
+      "sequence": 31,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-022",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 23",
+      "revoked": false,
+      "sequence": 32,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-023",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 24",
+      "revoked": false,
+      "sequence": 33,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-024",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 25",
+      "revoked": false,
+      "sequence": 34,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-025",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 26",
+      "revoked": false,
+      "sequence": 35,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-026",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 27",
+      "revoked": false,
+      "sequence": 36,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-027",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 28",
+      "revoked": false,
+      "sequence": 37,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-028",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 29",
+      "revoked": false,
+      "sequence": 38,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-029",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 30",
+      "revoked": false,
+      "sequence": 39,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-030",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 31",
+      "revoked": false,
+      "sequence": 40,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-031",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 32",
+      "revoked": false,
+      "sequence": 41,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-032",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 33",
+      "revoked": false,
+      "sequence": 42,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-033",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 34",
+      "revoked": false,
+      "sequence": 43,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-034",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 35",
+      "revoked": false,
+      "sequence": 44,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-035",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 36",
+      "revoked": false,
+      "sequence": 45,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-036",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 37",
+      "revoked": false,
+      "sequence": 46,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-037",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 38",
+      "revoked": false,
+      "sequence": 47,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-038",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 39",
+      "revoked": false,
+      "sequence": 48,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-039",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 40",
+      "revoked": false,
+      "sequence": 49,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-040",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 41",
+      "revoked": false,
+      "sequence": 50,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-041",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 42",
+      "revoked": false,
+      "sequence": 51,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-042",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 43",
+      "revoked": false,
+      "sequence": 52,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-043",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 44",
+      "revoked": false,
+      "sequence": 53,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-044",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 45",
+      "revoked": false,
+      "sequence": 54,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-045",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 46",
+      "revoked": false,
+      "sequence": 55,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-046",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 47",
+      "revoked": false,
+      "sequence": 56,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-047",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 48",
+      "revoked": false,
+      "sequence": 57,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-048",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 49",
+      "revoked": false,
+      "sequence": 58,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-049",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 50",
+      "revoked": false,
+      "sequence": 59,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-050",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 51",
+      "revoked": false,
+      "sequence": 60,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-051",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 52",
+      "revoked": false,
+      "sequence": 61,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-052",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 53",
+      "revoked": false,
+      "sequence": 62,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-053",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 54",
+      "revoked": false,
+      "sequence": 63,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-054",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 55",
+      "revoked": false,
+      "sequence": 64,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-055",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 56",
+      "revoked": false,
+      "sequence": 65,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-056",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 57",
+      "revoked": false,
+      "sequence": 66,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-057",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 58",
+      "revoked": false,
+      "sequence": 67,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-058",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 59",
+      "revoked": false,
+      "sequence": 68,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-059",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 60",
+      "revoked": false,
+      "sequence": 69,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-060",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 61",
+      "revoked": false,
+      "sequence": 70,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-061",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 62",
+      "revoked": false,
+      "sequence": 71,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-062",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 63",
+      "revoked": false,
+      "sequence": 72,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-063",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 64",
+      "revoked": false,
+      "sequence": 73,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-064",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 65",
+      "revoked": false,
+      "sequence": 74,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-065",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 66",
+      "revoked": false,
+      "sequence": 75,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-066",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 67",
+      "revoked": false,
+      "sequence": 76,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-067",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 68",
+      "revoked": false,
+      "sequence": 77,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-068",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 69",
+      "revoked": false,
+      "sequence": 78,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-069",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 70",
+      "revoked": false,
+      "sequence": 79,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-070",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 71",
+      "revoked": false,
+      "sequence": 80,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-071",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 72",
+      "revoked": false,
+      "sequence": 81,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-072",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 73",
+      "revoked": false,
+      "sequence": 82,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-073",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 74",
+      "revoked": false,
+      "sequence": 83,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-074",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 75",
+      "revoked": false,
+      "sequence": 84,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-075",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 76 · điện thoại",
+      "revoked": true,
+      "sequence": 85,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-076",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 77",
+      "revoked": false,
+      "sequence": 86,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-077",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 78",
+      "revoked": false,
+      "sequence": 87,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-078",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 79",
+      "revoked": false,
+      "sequence": 88,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-079",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 80",
+      "revoked": false,
+      "sequence": 89,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-080",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 81",
+      "revoked": false,
+      "sequence": 90,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-081",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 82",
+      "revoked": false,
+      "sequence": 91,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-082",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 83",
+      "revoked": false,
+      "sequence": 92,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-083",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 84",
+      "revoked": false,
+      "sequence": 93,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-084",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 85",
+      "revoked": false,
+      "sequence": 94,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-085",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 86",
+      "revoked": false,
+      "sequence": 95,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-086",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 87",
+      "revoked": false,
+      "sequence": 96,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-087",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 88",
+      "revoked": false,
+      "sequence": 97,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-088",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 89",
+      "revoked": false,
+      "sequence": 98,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-089",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 90",
+      "revoked": false,
+      "sequence": 99,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-090",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 91",
+      "revoked": false,
+      "sequence": 100,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-091",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 92",
+      "revoked": false,
+      "sequence": 101,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-092",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 93",
+      "revoked": false,
+      "sequence": 102,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-093",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 94",
+      "revoked": false,
+      "sequence": 103,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-094",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 95",
+      "revoked": false,
+      "sequence": 104,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-095",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 96",
+      "revoked": false,
+      "sequence": 105,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-096",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 97",
+      "revoked": false,
+      "sequence": 106,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-097",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 98",
+      "revoked": false,
+      "sequence": 107,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-098",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 99",
+      "revoked": false,
+      "sequence": 108,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-099",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 100",
+      "revoked": false,
+      "sequence": 109,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-100",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 101",
+      "revoked": false,
+      "sequence": 110,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-101",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 102",
+      "revoked": false,
+      "sequence": 111,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-102",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 103",
+      "revoked": false,
+      "sequence": 112,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-103",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 104",
+      "revoked": false,
+      "sequence": 113,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-104",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 105",
+      "revoked": false,
+      "sequence": 114,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-105",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 106",
+      "revoked": false,
+      "sequence": 115,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-106",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 107",
+      "revoked": false,
+      "sequence": 116,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-107",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 108",
+      "revoked": false,
+      "sequence": 117,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-108",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 109",
+      "revoked": false,
+      "sequence": 118,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-109",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 110",
+      "revoked": false,
+      "sequence": 119,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-110",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 111",
+      "revoked": false,
+      "sequence": 120,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-111",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 112",
+      "revoked": false,
+      "sequence": 121,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-112",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 113",
+      "revoked": false,
+      "sequence": 122,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-113",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 114",
+      "revoked": false,
+      "sequence": 123,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-114",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 115",
+      "revoked": false,
+      "sequence": 124,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-115",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 116",
+      "revoked": false,
+      "sequence": 125,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-116",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 117",
+      "revoked": false,
+      "sequence": 126,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-117",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 118",
+      "revoked": false,
+      "sequence": 127,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-118",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 119",
+      "revoked": false,
+      "sequence": 128,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-119",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 120",
+      "revoked": false,
+      "sequence": 129,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-120",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 121",
+      "revoked": false,
+      "sequence": 130,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-121",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 122",
+      "revoked": false,
+      "sequence": 131,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-122",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 123",
+      "revoked": false,
+      "sequence": 132,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-123",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 124",
+      "revoked": false,
+      "sequence": 133,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-124",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 125",
+      "revoked": false,
+      "sequence": 134,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-125",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 126",
+      "revoked": false,
+      "sequence": 135,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-126",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 127",
+      "revoked": false,
+      "sequence": 136,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-127",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 128",
+      "revoked": false,
+      "sequence": 137,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-128",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 129",
+      "revoked": false,
+      "sequence": 138,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-129",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 130",
+      "revoked": false,
+      "sequence": 139,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-130",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 131",
+      "revoked": false,
+      "sequence": 140,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-131",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 132",
+      "revoked": false,
+      "sequence": 141,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-132",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 133",
+      "revoked": false,
+      "sequence": 142,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-133",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 134",
+      "revoked": false,
+      "sequence": 143,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-134",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 135",
+      "revoked": false,
+      "sequence": 144,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-135",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 136",
+      "revoked": false,
+      "sequence": 145,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-136",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 137",
+      "revoked": false,
+      "sequence": 146,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-137",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 138",
+      "revoked": false,
+      "sequence": 147,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-138",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 139",
+      "revoked": false,
+      "sequence": 148,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-139",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 140",
+      "revoked": false,
+      "sequence": 149,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-140",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 141",
+      "revoked": false,
+      "sequence": 150,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-141",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 142",
+      "revoked": false,
+      "sequence": 151,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-142",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 143",
+      "revoked": false,
+      "sequence": 152,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-143",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 144",
+      "revoked": false,
+      "sequence": 153,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-144",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 145",
+      "revoked": false,
+      "sequence": 154,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-145",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 146",
+      "revoked": false,
+      "sequence": 155,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-146",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 147",
+      "revoked": false,
+      "sequence": 156,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-147",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 148",
+      "revoked": false,
+      "sequence": 157,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-148",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 149",
+      "revoked": false,
+      "sequence": 158,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "a-history-149",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "TEXT",
+      "text": "Tin mẫu 150 · điện thoại",
+      "revoked": false,
+      "sequence": 159,
+      "timestamp": "09:15"
+    },
+    {
+      "id": "album4-3",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 203,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album4",
+        "index": 3,
+        "total": 4
+      },
+      "media": {
+        "id": "album4-media-3",
+        "src": "./media-3.svg",
+        "alt": "Ảnh mẫu 4",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album4-1",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 201,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album4",
+        "index": 1,
+        "total": 4
+      },
+      "media": {
+        "id": "album4-media-1",
+        "src": "./media-1.svg",
+        "alt": "Ảnh mẫu 2",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album4-0",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 200,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album4",
+        "index": 0,
+        "total": 4
+      },
+      "media": {
+        "id": "album4-media-0",
+        "src": "./media-0.svg",
+        "alt": "Ảnh mẫu 1",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album4-2",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 202,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album4",
+        "index": 2,
+        "total": 4
+      },
+      "media": {
+        "id": "album4-media-2",
+        "src": "./media-2.svg",
+        "alt": "Ảnh mẫu 3",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album4-1",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 201,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album4",
+        "index": 1,
+        "total": 4
+      },
+      "media": {
+        "id": "album4-media-1",
+        "src": "./media-1.svg",
+        "alt": "Ảnh mẫu 2",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album5-4",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 224,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album5",
+        "index": 4,
+        "total": 5
+      },
+      "media": {
+        "id": "album5-media-4",
+        "src": "./media-0.svg",
+        "alt": "Ảnh mẫu 5",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album5-1",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 221,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album5",
+        "index": 1,
+        "total": 5
+      },
+      "media": {
+        "id": "album5-media-1",
+        "src": "./media-1.svg",
+        "alt": "Ảnh mẫu 2",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album5-3",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 223,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album5",
+        "index": 3,
+        "total": 5
+      },
+      "media": {
+        "id": "album5-media-3",
+        "src": "./media-3.svg",
+        "alt": "Ảnh mẫu 4",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album5-0",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 220,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album5",
+        "index": 0,
+        "total": 5
+      },
+      "media": {
+        "id": "album5-media-0",
+        "src": "./media-0.svg",
+        "alt": "Ảnh mẫu 1",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album5-2",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 222,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album5",
+        "index": 2,
+        "total": 5
+      },
+      "media": {
+        "id": "album5-media-2",
+        "src": "./media-2.svg",
+        "alt": "Ảnh mẫu 3",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album9-8",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 248,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album9",
+        "index": 8,
+        "total": 9
+      },
+      "media": {
+        "id": "album9-media-8",
+        "src": "./media-0.svg",
+        "alt": "Ảnh mẫu 9",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album9-3",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 243,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album9",
+        "index": 3,
+        "total": 9
+      },
+      "media": {
+        "id": "album9-media-3",
+        "src": "./media-3.svg",
+        "alt": "Ảnh mẫu 4",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album9-0",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 240,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album9",
+        "index": 0,
+        "total": 9
+      },
+      "media": {
+        "id": "album9-media-0",
+        "src": "./media-0.svg",
+        "alt": "Ảnh mẫu 1",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album9-5",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 245,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album9",
+        "index": 5,
+        "total": 9
+      },
+      "media": {
+        "id": "album9-media-5",
+        "src": "./media-1.svg",
+        "alt": "Ảnh mẫu 6",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album9-2",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 242,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album9",
+        "index": 2,
+        "total": 9
+      },
+      "media": {
+        "id": "album9-media-2",
+        "src": "./media-2.svg",
+        "alt": "Ảnh mẫu 3",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album9-1",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 241,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album9",
+        "index": 1,
+        "total": 9
+      },
+      "media": {
+        "id": "album9-media-1",
+        "src": "./media-1.svg",
+        "alt": "Ảnh mẫu 2",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album9-4",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 244,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album9",
+        "index": 4,
+        "total": 9
+      },
+      "media": {
+        "id": "album9-media-4",
+        "src": "./media-0.svg",
+        "alt": "Ảnh mẫu 5",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album9-6",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 246,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album9",
+        "index": 6,
+        "total": 9
+      },
+      "media": {
+        "id": "album9-media-6",
+        "src": "./media-2.svg",
+        "alt": "Ảnh mẫu 7",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "album9-7",
+      "conversation_id": "a-group",
+      "sender_id": "member-1",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "text": "",
+      "sequence": 247,
+      "timestamp": "09:30",
+      "album": {
+        "id": "album9",
+        "index": 7,
+        "total": 9
+      },
+      "media": {
+        "id": "album9-media-7",
+        "src": "./media-3.svg",
+        "alt": "Ảnh mẫu 8",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "a-other-sender",
+      "conversation_id": "a-group",
+      "sender_id": "member-2",
+      "sender_name": "Thành viên mẫu",
+      "kind": "IMAGE",
+      "sequence": 260,
+      "timestamp": "09:31",
+      "album": {
+        "id": "album4",
+        "index": 0,
+        "total": 4
+      },
+      "media": {
+        "id": "other-media",
+        "src": "./media-0.svg",
+        "alt": "Ảnh khác người gửi",
+        "width": 640,
+        "height": 360
+      }
+    },
+    {
+      "id": "a-direct-0",
+      "conversation_id": "a-person",
+      "sender_id": "person-a",
+      "sender_name": "Người mẫu A",
+      "kind": "TEXT",
+      "text": "Nội dung A riêng",
+      "sequence": 1,
+      "timestamp": "09:00"
+    },
+    {
+      "id": "b-message",
+      "conversation_id": "b-group",
+      "sender_id": "member-b",
+      "sender_name": "Người mẫu B",
+      "kind": "TEXT",
+      "text": "Nội dung B riêng",
+      "sequence": 1,
+      "timestamp": "09:00"
+    },
+    {
+      "id": "b-photo",
+      "conversation_id": "b-group",
+      "sender_id": "member-b",
+      "sender_name": "Người mẫu B",
+      "kind": "IMAGE",
+      "sequence": 2,
+      "timestamp": "09:01",
+      "media": {
+        "id": "b-media",
+        "src": "./media-1.svg",
+        "alt": "Ảnh thử B",
+        "width": 640,
+        "height": 360
+      }
+    }
+  ],
+  "cases": {
+    "F01": {
+      "input": {
+        "accounts": [
+          "demo-a",
+          "demo-b"
+        ],
+        "shared_peer_id": "same-peer"
+      },
+      "expected": {
+        "demo-a": [
+          "a-group",
+          "a-person"
+        ],
+        "demo-b": [
+          "b-group"
+        ]
+      }
+    },
+    "F02": {
+      "input": {
+        "source_rename": "Nhóm mẫu đã đổi tên",
+        "member_page_size": 5
+      },
+      "expected": {
+        "member_count": 25,
+        "crm_alias": "Biệt danh CRM mẫu",
+        "unknown_count": null
+      }
+    },
+    "F03": {
+      "input": {
+        "arrival": [
+          3,
+          1,
+          0,
+          2,
+          1
+        ]
+      },
+      "expected": {
+        "album_message_ids": [
+          "album4-0",
+          "album4-1",
+          "album4-2",
+          "album4-3"
+        ],
+        "click_third": "album4-2",
+        "rows": [
+          2,
+          2
+        ]
+      }
+    },
+    "F04": {
+      "input": {
+        "page_split": [
+          2,
+          3
+        ],
+        "nine_split": [
+          4,
+          5
+        ],
+        "same_display_name_different_uid": true
+      },
+      "expected": {
+        "album5_ids": [
+          "album5-0",
+          "album5-1",
+          "album5-2",
+          "album5-3",
+          "album5-4"
+        ],
+        "album9_ids": [
+          "album9-0",
+          "album9-1",
+          "album9-2",
+          "album9-3",
+          "album9-4",
+          "album9-5",
+          "album9-6",
+          "album9-7",
+          "album9-8"
+        ],
+        "rows5": [
+          2,
+          3
+        ],
+        "rows9": [
+          3,
+          3,
+          3
+        ],
+        "excluded_id": "a-other-sender"
+      }
+    },
+    "F05": {
+      "input": {
+        "query": "dien thoai",
+        "revoked": "a-history-075",
+        "history_count": 150
+      },
+      "expected": {
+        "ids": [
+          "a-history-000",
+          "a-history-149"
+        ],
+        "preserve_draft": true,
+        "preserve_scroll": true
+      }
+    },
+    "F06": {
+      "input": {
+        "users": [
+          "sale-a",
+          "sale-b"
+        ],
+        "revoke": "sale-a"
+      },
+      "expected": {
+        "sale_b_media": false,
+        "sale_b_phone": false,
+        "cache_after_revoke": "empty"
+      }
+    },
+    "F07": {
+      "input": {
+        "request_id": "request-demo-01",
+        "duplicate": true,
+        "lost_ack": true
+      },
+      "expected": {
+        "channel_calls": 1,
+        "status": "UNCERTAIN",
+        "auto_retry": false
+      }
+    },
+    "F08": {
+      "input": {
+        "sales": [
+          "sale-a",
+          "sale-b"
+        ],
+        "concurrent_claim": true,
+        "ai_draft": true,
+        "internal_note": true
+      },
+      "expected": {
+        "claim_winners": 1,
+        "outbound_internal_notes": 0,
+        "outdated_ai_sends": 0
+      }
+    },
+    "F09": {
+      "input": {
+        "close_desks": true,
+        "disconnect_api": true,
+        "restart_connector": true
+      },
+      "expected": {
+        "connector_sessions": 1,
+        "duplicate_sends": 0,
+        "recovered_events": "all"
+      }
+    },
+    "F10": {
+      "input": {
+        "serial": "demo-serial-1",
+        "competing_orders": 2,
+        "price_changed": true
+      },
+      "expected": {
+        "reservations": 1,
+        "requires_price_confirmation": true
+      }
+    }
+  }
+}

@@ -1145,7 +1145,14 @@ def test_local_desk_launcher_never_persists_admin_token_and_preserves_user_confi
     monkeypatch.setattr(ctdozlite.settings, "connectors_state_dir", str(tmp_path))
     monkeypatch.setattr(ctdozlite.settings, "offline_test_mode", False)
     monkeypatch.setattr(ctdozlite.settings, "admin_api_token", fake_admin_token)
-    monkeypatch.setattr(ctdozlite.os, "name", "nt")
+    # Simulate the Windows branch without changing pathlib's process-global OS.
+    class _WindowsOs:
+        name = "nt"
+
+        def __getattr__(self, name):
+            return getattr(__import__("os"), name)
+
+    monkeypatch.setattr(ctdozlite, "os", _WindowsOs())
     monkeypatch.setattr(ctdozlite, "_focus_existing_ctdozlite_window", lambda port: False)
     monkeypatch.setattr(ctdozlite, "_allow_set_foreground_window", lambda: None)
 
