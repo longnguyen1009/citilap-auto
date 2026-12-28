@@ -957,7 +957,8 @@ def test_consecutive_same_sale_sends_timed_yield_and_switch_away_back_protection
     monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db_session)
 
     # 1. HUMAN_ACTIVE consecutive sends by same Sale via real Desk send endpoint
-    acc_h = _seed_account(db_session, "acc_p14_consec", name="Zalo Consec")
+    # Production auto-bind uses the canonical account ID for this UIN.
+    acc_h = _seed_account(db_session, "acc_zalo_990001234567", name="Zalo Consec")
     db_session.add(
         ExternalConnection(
             id="conn_p14_consec",
@@ -1044,6 +1045,23 @@ def test_consecutive_same_sale_sends_timed_yield_and_switch_away_back_protection
         claim_conversation_for_principal(db_session, conv_h, p_b, expected_handoff_version=hv_before_switch)
         claim_conversation_for_principal(db_session, conv_h, p_a, expected_handoff_version=hv_before_switch + 1)
         assert conv_h.handoff_version == hv_before_switch + 2
+
+        # A corrupted noncanonical binding must fail before leasing anything.
+        # Restore the canonical binding to exercise the original stale-owner check.
+        conn_h = db_session.get(ExternalConnection, "conn_p14_consec")
+        wrong_acc = _seed_account(db_session, "acc_p14_consec_misbound", name="Wrong binding")
+        conn_h.account_id = wrong_acc.id
+        db_session.commit()
+        blocked = client.post(
+            "/api/desk/v1/zalo/outbound-lease",
+            headers={"Authorization": "Bearer p14_manual_tok"},
+            json={"uin": "990001234567"},
+        )
+        assert blocked.status_code == 200
+        assert blocked.json() == {"ok": True, "leased": None, "reason": "RELAY_ACCOUNT_AMBIGUOUS"}
+        assert db_session.get(Task, t3_id, populate_existing=True).status == TaskStatus.PENDING.value
+        conn_h.account_id = acc_h.id
+        db_session.commit()
 
         # Relay lease endpoint MUST NOT lease stale task t3 even though Sale A is owner again!
         relay_res = client.post(

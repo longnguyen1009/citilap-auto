@@ -12,6 +12,7 @@ on:
       - 'bridge/tests/test_unified_inbox_p02_history.py'
       - 'bridge/tests/test_phase7_learning_relay_and_kpi.py'
       - 'bridge/tests/test_phase9_2b_zalo_supervisor.py'
+      - 'bridge/tests/test_phase14_connector_ai_and_single_owner.py'
       - 'bridge/tests/test_postgres_concurrency.py'
       - 'bridge/tests/test_desk_zalo_sync.py'
       - '.github/workflows/inbox-p02.yml'
@@ -37,8 +38,8 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --locked --group dev
-      - run: uv run --locked ruff check app/core/connector_contract.py tests/test_unified_inbox_p02_connector.py tests/fixtures/p02_connector_process.py app/core/message_history.py app/api/routes_ops.py app/api/routes_desk.py tests/test_unified_inbox_p02_history.py tests/test_phase7_learning_relay_and_kpi.py tests/test_phase9_2b_zalo_supervisor.py tests/test_desk_zalo_sync.py
-      - run: uv run --locked python -B -m pytest -q tests/test_unified_inbox_p02_connector.py tests/test_phase9_2b_zalo_supervisor.py tests/test_unified_inbox_p02_history.py tests/test_desk_history.py tests/test_desk_durable_sync.py tests/test_desk_zalo_sync.py tests/test_zalo_desk_parity_p0_p1.py tests/test_ci02_zalo_send_uncertainty.py tests/test_phase7_learning_relay_and_kpi.py tests/test_phase8_web_inbox_assign_and_relay.py tests/test_phase11_permissions_and_cache_safety.py tests/test_p3_1_host_client_mode.py tests/test_inbox_r1_status.py tests/test_imp07_lock_fencing.py
+      - run: uv run --locked ruff check app/core/connector_contract.py tests/test_unified_inbox_p02_connector.py tests/fixtures/p02_connector_process.py app/core/message_history.py app/api/routes_ops.py app/api/routes_desk.py tests/test_unified_inbox_p02_history.py tests/test_phase7_learning_relay_and_kpi.py tests/test_phase9_2b_zalo_supervisor.py tests/test_phase14_connector_ai_and_single_owner.py tests/test_desk_zalo_sync.py
+      - run: uv run --locked python -B -m pytest -q tests/test_unified_inbox_p02_connector.py tests/test_phase9_2b_zalo_supervisor.py tests/test_unified_inbox_p02_history.py tests/test_desk_history.py tests/test_desk_durable_sync.py tests/test_desk_zalo_sync.py tests/test_zalo_desk_parity_p0_p1.py tests/test_ci02_zalo_send_uncertainty.py tests/test_phase7_learning_relay_and_kpi.py tests/test_phase8_web_inbox_assign_and_relay.py tests/test_phase11_permissions_and_cache_safety.py tests/test_p3_1_host_client_mode.py tests/test_inbox_r1_status.py tests/test_imp07_lock_fencing.py tests/test_phase14_connector_ai_and_single_owner.py
   postgres-concurrency:
     runs-on: ubuntu-latest
     timeout-minutes: 20
