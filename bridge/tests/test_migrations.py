@@ -337,6 +337,8 @@ def test_alembic_sqlite_upgrade_data_preservation_nullability_and_roundtrip(
         for table in ("messages", "tasks"):
             indexes = {i["name"]: i["column_names"] for i in insp_head.get_indexes(table)}
             assert indexes[f"ix_{table}_thread_time"] == ["conversation_id", "created_at", "id"]
+        scope_ix = {i["name"]: i["column_names"] for i in insp_head.get_indexes("inbox_send_requests")}
+        assert scope_ix["ix_inbox_send_requests_scope"] == ["user_id", "account_id", "conversation_id"]
         cols_0002 = {c["name"]: c for c in insp_head.get_columns("audit_logs")}
         assert cols_0002["tokens_in"]["nullable"] is True
         assert cols_0002["tokens_out"]["nullable"] is True
@@ -344,7 +346,7 @@ def test_alembic_sqlite_upgrade_data_preservation_nullability_and_roundtrip(
         with SessionFactory() as sess:
             assert (
                 sess.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0020_customer_identity_links"
+                == "0021_inbox_v2_requests"
             )
             for aux_tbl in (
                 "task_schedules",
@@ -365,6 +367,9 @@ def test_alembic_sqlite_upgrade_data_preservation_nullability_and_roundtrip(
                 "conversation_internal_notes",
                 "customer_phone_identities",
                 "customer_identity_links",
+                "inbox_phone_lookups",
+                "inbox_lookup_quotas",
+                "inbox_send_requests",
                 "post_purchase_care_schedules",
                 "sale_qa_audit_reports",
                 "sync_checkpoints",
@@ -570,7 +575,7 @@ def test_pg_migrations_isolated_schema_opt_in() -> None:
         with SessionFactory() as sess:
             assert (
                 sess.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0020_customer_identity_links"
+                == "0021_inbox_v2_requests"
             )
             row = sess.query(AuditLog).filter(AuditLog.workflow_run_id == "pg_legacy").one()
             assert row.tokens_in is None and row.tokens_out is None

@@ -12,6 +12,7 @@ from app.api.routes_brain import router as brain_router
 from app.api.routes_connections import router as connections_router
 from app.api.routes_desk import alias_router as desk_alias_router, router as desk_router
 from app.api.routes_integrations import router as integrations_router
+from app.api.routes_inbox_v2 import router as inbox_v2_router
 from app.api.routes_ops import router as ops_router
 from app.api.routes_ui import router as ui_router
 from app.api.state import catalog_adapter, seed_initial_demo_data
@@ -96,6 +97,7 @@ app.include_router(brain_router)
 app.include_router(connections_router)
 app.include_router(desk_router)
 app.include_router(desk_alias_router)
+app.include_router(inbox_v2_router)
 app.include_router(integrations_router)
 
 __all__ = [
