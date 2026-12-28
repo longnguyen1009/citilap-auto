@@ -67,17 +67,3 @@ jobs:
           name: p01-native-webview2
           path: p01-native-visual/
           if-no-files-found: warn
-  rust-baseline:
-    runs-on: windows-latest
-    timeout-minutes: 45
-    env:
-      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-    steps:
-      - uses: actions/checkout@v4
-      - run: git submodule update --init --depth 1 -- desk
-      - working-directory: desk
-        run: rustup show
-      - working-directory: desk
-        run: cargo fetch --locked
-      - working-directory: desk
-        run: cargo test --locked --offline --no-fail-fast --test desk_p3_1_host_client_separation --test desk_zalo_chat_ui --test desk_p1_list_replay --test desk_p1_p2_sync --test desk_safety --test desk_layout

@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 import pytest
 from playwright.sync_api import sync_playwright
 
-from app.inbox_preview import ASSETS, serve_preview
+from app.inbox_preview import ASSETS, navigation_destination, serve_preview
 
 
 def test_fixture_contract_and_isolated_server() -> None:
@@ -40,6 +40,22 @@ def test_fixture_contract_and_isolated_server() -> None:
         with urlopen(url + "album4.zip", timeout=5) as response:
             with zipfile.ZipFile(io.BytesIO(response.read())) as archive:
                 assert archive.namelist() == [f"image-{i:02}.svg" for i in range(1, 5)]
+
+
+def test_webview_navigation_boundary() -> None:
+    trusted = "http://127.0.0.1:49152/"
+    for path in ("", "index.html", "album4.zip", "#timeline"):
+        assert navigation_destination(trusted + path, trusted) == "local"
+    for target in ("https://example.invalid/a", "http://example.invalid/a#b"):
+        assert navigation_destination(target, trusted) == "browser"
+    for target in (
+        "file:///C:/synthetic.txt", "ms-settings:", "javascript:alert(1)", "data:text/html,test",
+        "https://user:secret@example.invalid", "http://127.0.0.1:49153/", "http://localhost:49152/",
+        "http://127.1/", "http://0x7f.1/", "https://10.0.0.1/", "http://[::1]/",
+        trusted + "api/inbox/v2/bootstrap", trusted + "?q=x", "http://example.invalid:bad/",
+        "https://example.invalid/\\bad", "https://example.invalid/ bad",
+    ):
+        assert navigation_destination(target, trusted) == "block", target
 
 
 def test_browser_shared_ui_offline() -> None:

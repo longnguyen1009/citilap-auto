@@ -10,7 +10,10 @@ import os
 import socket
 import subprocess
 import sys
+import threading
+import time
 import traceback
+import zipfile
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -33,10 +36,11 @@ def smoke() -> None:
     report: dict[str, object] = {"renderer": None, "checks": checks, "manual_remaining": [
         "Physical Windows DPI 100/125/150%, Windows Vietnamese IME",
         "Native file drag/drop and SaveFileDialog",
-        "External URL boundary and Mini PC/real device comparison",
+        "Default browser launch on real device and Mini PC comparison",
         "Independent Gemini Neon Medium review",
     ]}
     errors: list[str] = []
+    external_urls: list[str] = []
 
     def loaded(window, url: str) -> None:
         try:
@@ -54,6 +58,43 @@ def smoke() -> None:
                 report["device_pixel_ratio"] = page.evaluate("devicePixelRatio")
                 report["native_initial_viewport"] = page.evaluate("({width:innerWidth,height:innerHeight})")
                 checks.append("Actual pywebview edgechromium host and loopback page")
+                external_requests: list[str] = []
+                def restrict_request(route):
+                    if route.request.url.startswith(url):
+                        route.continue_()
+                    else:
+                        external_requests.append(route.request.url)
+                        route.abort()
+                page.context.route("**/*", restrict_request)
+
+                def click_test_link(target, destination):
+                    page.evaluate("""([target, destination])=>{
+                        const old=document.querySelector('#ci-external-link'); old?.remove();
+                        const a=document.createElement('a'); a.id='ci-external-link';
+                        a.href=destination; a.target=target; a.textContent='CI link';
+                        document.querySelector('header.top').prepend(a);
+                    }""", [target, destination])
+                    page.locator("#ci-external-link").click(no_wait_after=True)
+
+                for target, dest in (("_self", "https://example.invalid/same"),
+                                     ("_blank", "https://example.invalid/popup")):
+                    click_test_link(target, dest)
+                    deadline = time.monotonic() + 5
+                    while dest not in external_urls and time.monotonic() < deadline:
+                        page.wait_for_timeout(100)
+                    assert external_urls.count(dest) == 1, (target, external_urls)
+                    assert page.url == url
+                # An outside HTTP(S) link may only be handed off on a gesture.
+                page.wait_for_timeout(6000)  # clear transient user activation
+                page.evaluate("setTimeout(()=>window.open('https://example.invalid/scripted','_blank'),0)")
+                page.wait_for_timeout(300)
+                click_test_link("_blank", "file:///C:/synthetic-ci-not-a-real-file.txt")
+                page.wait_for_timeout(300)
+                assert page.url == url
+                assert external_urls == ["https://example.invalid/same", "https://example.invalid/popup"]
+                assert not external_requests, external_requests
+                page.evaluate("document.querySelector('#ci-external-link')?.remove()")
+                checks.append("Native top-level and popup navigation isolated; mocked external browser handoff")
                 assert page.locator("#conversation-subtitle").inner_text().startswith("25 thành viên")
                 for album, rows, count in (("album4", [2, 2], 4), ("album5", [2, 3], 5), ("album9", [3, 3, 3], 9)):
                     grid = page.locator(f'.album[data-album-id="{album}"]').filter(
@@ -65,7 +106,39 @@ def smoke() -> None:
                 assert page.locator("#viewer-label").inner_text() == "album4-2"
                 page.locator("#close-viewer").click()
                 assert page.locator(".album-download").first.get_attribute("download") == "album4.zip"
-                checks.append("Native engine album layout and exact viewer target; download link only")
+                checks.append("Native engine album layout and exact viewer target")
+                # Test actual WebView2 DownloadStarting + bytes with a runner-local
+                # destination. The manual SaveFileDialog itself remains unverified.
+                from System import Action
+                download_path = (capture / "native-album4.zip").resolve()
+                download_seen = threading.Event()
+                def download_handler(_sender, args):
+                    if str(args.DownloadOperation.Uri) != url + "album4.zip":
+                        args.Cancel = True
+                        return
+                    args.ResultFilePath = str(download_path)
+                    args.Handled = True
+                    download_seen.set()
+                control = window.native.webview
+                def install_download_handler():
+                    control.CoreWebView2.DownloadStarting -= window.native.browser.on_download_starting
+                    control.CoreWebView2.DownloadStarting += download_handler
+                def restore_download_handler():
+                    control.CoreWebView2.DownloadStarting -= download_handler
+                    control.CoreWebView2.DownloadStarting += window.native.browser.on_download_starting
+                control.Invoke(Action(install_download_handler))
+                try:
+                    page.locator('.album[data-album-id="album4"] .album-download').first.click(no_wait_after=True)
+                    deadline = time.monotonic() + 10
+                    while not (download_seen.is_set() and zipfile.is_zipfile(download_path)) and time.monotonic() < deadline:
+                        page.wait_for_timeout(100)
+                    assert download_seen.is_set(), "No native DownloadStarting"
+                    with zipfile.ZipFile(download_path) as archive:
+                        assert archive.namelist() == [f"image-{i:02}.svg" for i in range(1, 5)]
+                        assert archive.testzip() is None
+                    checks.append("Native WebView2 downloaded the 4-image synthetic ZIP to CI-only path")
+                finally:
+                    control.Invoke(Action(restore_download_handler))
                 page.locator("#draft").fill("điện thoại")
                 page.locator("#draft").dispatch_event("compositionstart")
                 page.locator("#draft").press("Enter")
@@ -90,20 +163,26 @@ def smoke() -> None:
                 assert page.locator("#media-grid .tile").count() == 0
                 page.locator("#principal").select_option("sale-a")
                 checks.append("Native engine history search and mock principal switch")
-                # Real window resize, without emulating DPI or replacing the browser viewport.
-                for width, height in ((1280, 800), (1600, 900)):
+                # Actual distinct native sizes, no DPR / viewport emulation. The
+                # hosted desktop may constrain the larger requested window.
+                viewports = []
+                for width, height in ((800, 700), (1024, 768)):
                     window.resize(width, height)
-                    page.wait_for_timeout(500)
+                    page.wait_for_timeout(700)
                     bounds = page.evaluate("({width:innerWidth,height:innerHeight,dpr:devicePixelRatio})")
                     send = page.locator("#send").bounding_box()
                     assert send and send["x"] >= 0 and send["x"] + send["width"] <= bounds["width"]
-                    report[f"native_{width}x{height}"] = bounds
+                    assert send["y"] >= 0 and send["y"] + send["height"] <= bounds["height"]
+                    viewports.append({"requested": [width, height], "actual": bounds})
                     page.locator("#timeline [data-message-id='album4-0']").scroll_into_view_if_needed()
-                    page.screenshot(path=str(capture / f"native-light-{width}x{height}.png"))
+                    actual = f"{bounds['width']}x{bounds['height']}"
+                    page.screenshot(path=str(capture / f"native-light-{actual}.png"))
                     page.locator("#theme").click()
-                    page.screenshot(path=str(capture / f"native-dark-{width}x{height}.png"))
+                    page.screenshot(path=str(capture / f"native-dark-{actual}.png"))
                     page.locator("#theme").click()
-                checks.append("Native WebView2 resize and screenshot at actual runner DPI")
+                report["native_viewports"] = viewports
+                assert viewports[0]["actual"]["width"] + 100 <= viewports[1]["actual"]["width"], viewports
+                checks.append("Distinct actual native window sizes and screenshots at runner DPI")
                 # A Windows clipboard bitmap is generated solely for this isolated runner.
                 # CDP keyboard input targets the native WebView2; this is not a physical IME test.
                 ps = (
@@ -134,11 +213,11 @@ def smoke() -> None:
         finally:
             window.destroy()
 
-    run_webview(loaded)
+    run_webview(loaded, open_external=external_urls.append)
     report["errors"] = errors
     (capture / "native-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=True, indent=2), flush=True)
-    if errors or not report["renderer"] or len(checks) != 5:
+    if errors or not report["renderer"] or len(checks) != 7:
         raise RuntimeError("WebView2 native smoke did not complete")
 
 

@@ -5,11 +5,14 @@ import argparse
 import contextlib
 import http.server
 import io
+import ipaddress
 import sys
 import threading
+import webbrowser
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ASSETS = Path(__file__).resolve().parent / "web" / "inbox_p01"
 FILES = frozenset({"index.html", "inbox.css", "inbox.js", "fixture.json", *(f"media-{i}.svg" for i in range(4))})
@@ -78,20 +81,115 @@ def serve_preview():
         worker.join(timeout=3)
 
 
-def run_webview(on_started: Callable[..., None] | None = None) -> None:
+def navigation_destination(uri: str, trusted_url: str) -> str:
+    """Classify top-level navigation; never hand local/OS schemes to the OS."""
+    if not uri or any(ord(char) <= 32 or ord(char) == 127 for char in uri) or "\\" in uri:
+        return "block"
+    try:
+        target = urlsplit(uri)
+        trusted = urlsplit(trusted_url)
+        hostname = target.hostname
+        _ = target.port  # reject malformed ports
+    except ValueError:
+        return "block"
+    if target.scheme not in {"http", "https"} or not hostname or target.username is not None or target.password is not None:
+        return "block"
+    if (target.scheme, target.netloc) == (trusted.scheme, trusted.netloc):
+        allowed_paths = {"/", *("/" + name for name in FILES | ALBUM_DOWNLOADS.keys())}
+        return "local" if target.path in allowed_paths and not target.query else "block"
+    # Never hand off to another loopback/service URL, including numeric IP aliases.
+    hostname = hostname.rstrip(".").lower()
+    if hostname == "localhost" or hostname.endswith(".localhost") or "." not in hostname:
+        return "block"
+    try:
+        if not ipaddress.ip_address(hostname).is_global:
+            return "block"
+    except ValueError:
+        # Reject alternate numeric IPv4 forms (e.g., 127.1).
+        if all(part.isdigit() or part.startswith("0x") for part in hostname.split(".")):
+            return "block"
+    return "browser"
+
+
+def run_webview(
+    on_started: Callable[..., None] | None = None,
+    *,
+    open_external: Callable[[str], object] = webbrowser.open,
+) -> None:
     if sys.platform != "win32":
         raise RuntimeError("WebView2 must be tested on Windows; use --browser on other systems.")
     import webview  # only load the native dependency on Windows
 
     with serve_preview() as url:
-        # No JS API, credentials, app backend, account or session. Only fixed demo assets.
-        webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
-        # pywebview disables downloads by default; use its native save dialog.
+        # Only the fixed demo assets, no JS API, account, token or session.
+        # Disable pywebview's permissive fallback on popup events. We enforce
+        # the boundary before showing a native window, on the WinForms STA.
+        webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = False
         webview.settings["ALLOW_DOWNLOADS"] = True
         window = webview.create_window("CitiLap Inbox · P0.1 (Dữ liệu giả)", url=url, width=1280, height=800,
-                              min_size=(480, 600), js_api=None)
-        webview.start(on_started, (window, url) if on_started else None,
-                      gui="edgechromium", debug=False, private_mode=True)
+                                      min_size=(480, 600), hidden=True, js_api=None)
+        guard_ready = threading.Event()
+        errors: list[str] = []
+
+        def handoff(uri: str) -> None:
+            threading.Thread(target=open_external, args=(uri,), daemon=True).start()
+
+        def navigation(_sender, args) -> None:
+            uri = str(args.Uri)
+            destination = navigation_destination(uri, url)
+            if destination != "local":
+                args.Cancel = True
+                if destination == "browser" and args.IsUserInitiated:
+                    handoff(uri)
+
+        def popup(_sender, args) -> None:
+            args.Handled = True  # never create another embedded shell
+            uri = str(args.Uri)
+            if navigation_destination(uri, url) == "browser" and args.IsUserInitiated:
+                handoff(uri)
+
+        def install_core(sender, args=None) -> None:
+            try:
+                if args is not None and not args.IsSuccess:
+                    raise RuntimeError("WebView2 initialization failed")
+                core = sender.CoreWebView2
+                # pywebview 6.2.1 registers its handler before initialization.
+                # Remove it so a popup cannot launch a file/custom OS scheme.
+                core.NewWindowRequested -= window.native.browser.on_new_window_request
+                core.NewWindowRequested += popup
+            except Exception as exc:
+                errors.append(f"Cannot install popup boundary: {exc}")
+            finally:
+                guard_ready.set()
+
+        def before_show() -> None:
+            try:
+                if window.gui.renderer != "edgechromium":
+                    raise RuntimeError("Expected WebView2, not fallback renderer")
+                control = window.native.webview
+                control.NavigationStarting += navigation
+                if control.CoreWebView2 is None:
+                    control.CoreWebView2InitializationCompleted += install_core
+                else:
+                    install_core(control)
+            except Exception as exc:
+                errors.append(f"Cannot install navigation boundary: {exc}")
+                guard_ready.set()
+
+        def start_guarded() -> None:
+            if not guard_ready.wait(40) or errors:
+                if not errors:
+                    errors.append("Navigation boundary did not initialize")
+                window.destroy()
+                return
+            window.show()
+            if on_started is not None:
+                on_started(window, url)
+
+        window.events.before_show += before_show
+        webview.start(start_guarded, gui="edgechromium", debug=False, private_mode=True)
+        if errors:
+            raise RuntimeError("; ".join(errors))
 
 
 def main() -> None:
