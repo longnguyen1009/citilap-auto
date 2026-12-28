@@ -136,10 +136,17 @@ def smoke() -> None:
                 cdp = page.context.new_cdp_session(page)
                 try:
                     cdp.send("Page.setBypassCSP", {"enabled": True})
-                    page.evaluate("(target)=>fetch(target,{mode:'no-cors',cache:'no-store',signal:AbortSignal.timeout(5000)}).catch(()=>null)", sentinel_url)
+                    # CSP bypass is established at document load, not retroactive.
+                    page.reload(wait_until="domcontentloaded")
+                    report["sentinel_fetch_result"] = page.evaluate(
+                        "(target)=>fetch(target,{mode:'no-cors',cache:'no-store',signal:AbortSignal.timeout(5000)})"
+                        ".then(r=>r.type).catch(e=>String(e))", sentinel_url
+                    )
                 finally:
                     cdp.send("Page.setBypassCSP", {"enabled": False})
+                    page.reload(wait_until="domcontentloaded")
                     cdp.detach()
+                page.wait_for_function("document.querySelector('#conversation-title').textContent.includes('Nhóm mẫu')")
                 report["native_sentinel_attempts"] = len(sentinel_attempts)
                 report["native_sentinel_hits"] = len(sentinel_hits)
                 assert len(sentinel_attempts) > attempts_before_fetch, "No subresource probe reached the request boundary"
