@@ -41,3 +41,11 @@ Mọi thay đổi đang ở nhánh thử; không migration hay thay schema stora
 Các hạng mục chưa đạt: phối hợp thực Rust/native managed và Bridge URI/credentials dịch vụ tối thiểu, tiến trình nền trên Mini PC với tài khoản được phép, reboot/health thực, kiểm tra P0.1 thiết bị và Gemini độc lập. Không bắt đầu P0.3/merge trước khi nghiệm thu.
 
 **Local P0.2b:** 14 bộ, 107 đạt, 1 skip Windows-only, 1 cảnh báo Starlette; Ruff và diff check đạt.
+
+### Bằng chứng P0.2b và P0.2c (17:18 ICT)
+
+Run [52273386653](https://github.com/longnguyen1009/citilap-auto/actions/runs/52273386653), head 0f770dd: **108/108 Windows, 107 Linux + 1 skip Windows-only, 7/7 PostgreSQL 16 thật** trong service container, không skip. PG job đã chạy opt-in, kiểm tra XML, không dùng SQLite fallback. Không suy ra kết nối Zalo thật.
+
+Tiếp theo dùng **nguyên Desk pinned 2fbeaf4**: CI Windows chạy sáu nhóm Rust managed_headless, durable Zalo push queue, storage isolation, single instance, REST/MCP scoped auth và Host/Client separation. Các test chạy với dữ liệu tạm và kênh giả. Build executable thực, smoke `--mode host --api-only` chỉ trên profile runner hoàn toàn rỗng với UIN/token giả tạo riêng; trạng thái cần QR, không listener/kết nối Zalo; kiểm tra 401 thiếu/sai token, 403 truy cập lịch sử chưa đăng nhập, khóa data-dir chặn tiến trình thứ hai trên cổng **khác**, stop/restart đúng PID. Không chạy lệnh QR hay login/send; không đọc folder/phiên thật. Đây là bằng chứng vỏ tiến trình native chạy độc lập, không phải nghiệm thu profile thử đã đăng nhập/đồng bộ thật trên Mini PC.
+
+Chưa triển khai production, vẫn cần nghiệm thu trên máy thật, credential service tối thiểu và Gemini độc lập; không thay gitlink hoặc nguồn giao thức Rust.

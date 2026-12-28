@@ -6,6 +6,7 @@ on:
       - 'bridge/app/api/routes_ops.py'
       - 'bridge/app/core/message_history.py'
       - 'bridge/app/core/connector_contract.py'
+      - 'bridge/scripts/inbox_p02_managed_smoke.py'
       - 'bridge/tests/test_unified_inbox_p02_connector.py'
       - 'bridge/tests/fixtures/p02_connector_process.py'
       - 'bridge/tests/test_unified_inbox_p02_history.py'
@@ -73,3 +74,27 @@ jobs:
       - run: uv run --locked python -B -m pytest -q -rs --junitxml=p02-pg.xml tests/test_postgres_concurrency.py -k 'pg_acquire_account_lock_absent_row_race or pg_takeover_and_stop_all_vs_authorize_dispatch or pg_no_deadlock_between_authorize_dispatch_and_sync_account_fk or pg_zalo_local_port_registry_race or pg_desk_sync_commit_inversion_never_loses_lower_cursor or pg_desk_sync_rollback_hole_does_not_stall_or_corrupt_retention or pg_stale_reader_cannot_clear_manual_unread'
       - name: Require actual PostgreSQL tests, no skipped probes
         run: uv run --locked python -c "import xml.etree.ElementTree as E; root=E.parse('p02-pg.xml').getroot(); suites=list(root.iter('testsuite')); assert suites and sum(int(x.attrib.get('tests',0)) for x in suites)>=7 and not any(int(x.attrib.get('skipped',0)) for x in suites), 'PostgreSQL evidence incomplete'"
+  rust-managed:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: git submodule update --init --depth 1 -- desk
+      - working-directory: desk
+        run: cargo fetch --locked
+      - working-directory: desk
+        run: cargo test --locked --offline --no-fail-fast --test managed_headless --test zalo_push_queue_regressions --test storage_isolation_regressions --test single_instance_regressions --test api_mcp_regressions --test desk_p3_1_host_client_separation -- --test-threads=1
+      - working-directory: desk
+        run: cargo build --locked --offline --bin citilap-desk
+      - run: python -B bridge/scripts/inbox_p02_managed_smoke.py --exe desk/target/debug/citilap-desk.exe --evidence p02-managed-evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p02-managed-evidence
+          path: p02-managed-evidence/
+          if-no-files-found: warn
