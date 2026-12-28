@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from fastapi.testclient import TestClient
@@ -26,6 +28,14 @@ from app.core.desk_sync import ensure_desk_sync_tables
 from app.core.models import ExternalConnection, Task
 from app.core.worker import BackgroundWorkerManager
 from app.db import get_db
+
+
+class _WindowsOs:
+    """Simulate only the launcher branch without mutating pathlib's platform."""
+    name = "nt"
+
+    def __getattr__(self, name):
+        return getattr(os, name)
 
 
 class FakeClock:
@@ -509,7 +519,7 @@ def test_f1_gui_start_honors_shared_launch_lock_and_occupied_home_or_port(
 
     _setup_local_fork_and_state(tmp_path, monkeypatch)
     monkeypatch.setattr(settings, "offline_test_mode", False)
-    monkeypatch.setattr(ctdozlite.os, "name", "nt")
+    monkeypatch.setattr(ctdozlite, "os", _WindowsOs())
     monkeypatch.setattr(ctdozlite, "_focus_existing_ctdozlite_window", lambda _p: False)
 
     launches: list[Any] = []
@@ -737,7 +747,8 @@ def test_n1_real_port_probe_semantics_and_gui_start_lock_release(tmp_path, monke
         captured_timeouts.append(kw.get("timeout"))
         raise ConnectionRefusedError("refused")
 
-    monkeypatch.setattr(sup_mod.sys, "platform", "win32")
+    actual_sys = sup_mod.sys
+    monkeypatch.setattr(sup_mod, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(sup_mod.socket, "create_connection", _refused)
     assert sup_mod._is_loopback_port_listening(17899) is False
     assert captured_timeouts and captured_timeouts[-1] is not None and captured_timeouts[-1] >= 2.5
@@ -755,11 +766,14 @@ def test_n1_real_port_probe_semantics_and_gui_start_lock_release(tmp_path, monke
         with pytest.raises(sup_mod.PortProbeError):
             sup_mod._is_loopback_port_listening(17899)
 
+    # Restore real OS before exercising cross-process file locks.
+    monkeypatch.setattr(sup_mod, "sys", actual_sys)
+
     # 2) ctdozlite.start() wraps probe errors (and unknown non-bool results) in NativeError
     #    and ALWAYS releases both in-process mutex and cross-process file lock.
     _setup_local_fork_and_state(tmp_path, monkeypatch)
     monkeypatch.setattr(settings, "offline_test_mode", False)
-    monkeypatch.setattr(ctdozlite.os, "name", "nt")
+    monkeypatch.setattr(ctdozlite, "os", _WindowsOs())
     monkeypatch.setattr(ctdozlite, "_focus_existing_ctdozlite_window", lambda _p: False)
     monkeypatch.setattr(sup_mod, "_is_desk_instance_lock_held", lambda _h: False)
     launches: list[Any] = []
