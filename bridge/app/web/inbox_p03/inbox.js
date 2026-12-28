@@ -3,7 +3,7 @@ const byId = (id) => document.getElementById(id);
 const ui = Object.fromEntries(["account","query","search","results","search-status","title","subject","timeline","draft","send","send-status","retry","check","info-account","info-id","info-operation","connection"].map(id => [id, byId(id)]));
 const mode = () => document.querySelector('input[name="mode"]:checked').value;
 let accounts = new Map(), permissions = {}, active = null, generation = 0, controller = null;
-let identity = null;
+let identity = null, refreshSequence = 0;
 const drafts = new Map(), operations = new Map();
 const keyOf = (a, c) => JSON.stringify([identity, a, c]);
 const currentKey = () => active ? keyOf(active.account_id, active.id) : null;
@@ -51,7 +51,7 @@ function messageNode(m){
   const node=document.createElement("article");node.className="message"+(m.sender_origin==="CUSTOMER"?"":" staff");
   const name=document.createElement("strong");name.textContent=m.sender_name||"Tin nhắn";node.append(name);
   const p=document.createElement("div");p.textContent=m.content_text||"";node.append(p);
-  const time=document.createElement("small");time.textContent=m.created_at_vn||"";node.append(time);
+  const time=document.createElement("small");time.textContent=[m.created_at_vn||"",m.delivery_status?opStatus(m.delivery_status):""].filter(Boolean).join(" · ");node.append(time);
   return node;
 }
 function showHistory(data,aid,cid){
@@ -78,7 +78,7 @@ async function openResult(result,gen,aid){
     if(gen!==generation||local.signal.aborted)return;
     const history=await api("/conversations/"+encodeURIComponent(cid)+"/messages",{signal:local.signal});
     if(gen!==generation||local.signal.aborted||aid!==ui.account.value)return;
-    showHistory(history,aid,cid);say(ui["search-status"],"Đã mở hội thoại. Chưa gửi tin.");
+    showHistory(history,aid,cid);say(ui["search-status"],"Đã mở hội thoại.");
   }catch(e){if(gen!==generation||local.signal.aborted)return;if(e.status===401||e.status===403)revoke();else say(ui["search-status"],statusMessage(e));}
 }
 function resultCard(result,gen,aid,label){
@@ -112,13 +112,24 @@ async function search(e){
   finally{if(gen===generation)ui.search.disabled=!ui.account.value;}
 }
 function opStatus(status){return ({sent:"Đã gửi · biên nhận xác nhận",queued:"Đã xếp hàng · chưa xác nhận gửi",sending:"Đang thực thi · chưa xác nhận",uncertain:"Chưa rõ kết quả · không tự gửi lại",failed:"Thất bại · giữ nháp",blocked:"Bị chặn · cần kiểm tra"})[status]||"Chưa rõ kết quả";}
+async function refreshHistory(k,op){
+  if(currentKey()!==k)return;
+  const c=active, gen=generation, seq=++refreshSequence;
+  try{
+    const data=await api("/conversations/"+encodeURIComponent(op.cid)+"/messages");
+    if(currentKey()!==k||generation!==gen||seq!==refreshSequence||active.id!==c.id)return;
+    showHistory(data,c.account_id,c.id);
+  }catch(e){
+    if(currentKey()===k&&(e.status===401||e.status===403))revoke();
+  }
+}
 function applyReceipt(k,op,r){
   op.id=r.operation_id||r.created_task_id||op.id;
   const status=r.delivery_status||"uncertain";
   op.state=["sent","queued","sending","uncertain","failed","blocked"].includes(status)?status:"uncertain";op.label=opStatus(op.state);
   if(op.state==="sent"&&drafts.get(k)===op.body.text)drafts.set(k,"");
   if(op.state==="sent"&&currentKey()===k){ui.draft.value=drafts.get(k)||"";}
-  if(currentKey()===k)paintControls();
+  if(currentKey()===k){paintControls();if(["queued","sending","sent"].includes(op.state))void refreshHistory(k,op);}
 }
 async function submit(k,op){
   if(op.state==="sending")return;

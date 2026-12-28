@@ -11,6 +11,9 @@ on:
       - 'bridge/migrations/versions/0021_inbox_v2_requests.py'
       - 'bridge/app/web/templates/settings.html'
       - 'bridge/app/web/inbox_p03/**'
+      - 'bridge/app/connectors/managed_phone_lookup.py'
+      - 'bridge/scripts/inbox_p03_lookup_smoke.py'
+      - 'desk-candidates/p03-managed-phone-lookup.patch'
       - 'bridge/tests/test_unified_inbox_p03*.py'
       - 'bridge/tests/test_migrations.py'
       - '.github/workflows/inbox-p03.yml'
@@ -35,8 +38,8 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --locked --group dev
-      - run: uv run --locked ruff check app/api/routes_inbox_v2.py app/api/__init__.py app/api/routes_ops.py app/core/phone_lookup.py app/core/models.py app/core/desk_collab.py tests/test_unified_inbox_p03.py tests/test_unified_inbox_p03_postgres.py tests/test_migrations.py migrations/versions/0021_inbox_v2_requests.py
-      - run: uv run --locked python -B -m pytest -q tests/test_unified_inbox_p03.py tests/test_unified_inbox_p02_history.py tests/test_unified_inbox_p02_connector.py tests/test_phase11_permissions_and_cache_safety.py tests/test_desk_history.py tests/test_desk_zalo_sync.py tests/test_phase14_connector_ai_and_single_owner.py tests/test_phase7_learning_relay_and_kpi.py tests/test_migrations.py tests/test_migration_review_contract.py tests/test_phase8_web_inbox_assign_and_relay.py
+      - run: uv run --locked ruff check app/api/routes_inbox_v2.py app/api/__init__.py app/api/routes_ops.py app/core/phone_lookup.py app/core/models.py app/core/desk_collab.py tests/test_unified_inbox_p03.py tests/test_unified_inbox_p03_managed_adapter.py tests/test_unified_inbox_p03_postgres.py tests/test_migrations.py migrations/versions/0021_inbox_v2_requests.py
+      - run: uv run --locked python -B -m pytest -q tests/test_unified_inbox_p03.py tests/test_unified_inbox_p03_managed_adapter.py tests/test_unified_inbox_p02_history.py tests/test_unified_inbox_p02_connector.py tests/test_phase11_permissions_and_cache_safety.py tests/test_desk_history.py tests/test_desk_zalo_sync.py tests/test_phase14_connector_ai_and_single_owner.py tests/test_phase7_learning_relay_and_kpi.py tests/test_migrations.py tests/test_migration_review_contract.py tests/test_phase8_web_inbox_assign_and_relay.py
   postgres:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -101,4 +104,40 @@ jobs:
         with:
           name: p03-browser-${{ matrix.os }}
           path: bridge/p03-browser-evidence/
+          if-no-files-found: warn
+
+  native-lookup-candidate:
+    runs-on: windows-latest
+    timeout-minutes: 55
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: git submodule update --init --depth 1 -- desk
+      - working-directory: desk
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne "2fbeaf42b44a2c209ef2ad68cecb10bc8e6837f5") { throw "Unexpected native source" }
+          git apply --check ../desk-candidates/p03-managed-phone-lookup.patch
+          git apply ../desk-candidates/p03-managed-phone-lookup.patch
+          git diff --check
+      - working-directory: desk
+        run: cargo fetch --locked
+      - working-directory: desk
+        run: python -B scripts/check_invariants.py
+      - working-directory: desk
+        run: python -B tests/check_invariants_rules.py
+      - working-directory: desk
+        run: cargo test --locked --offline --no-fail-fast --test p03_managed_phone_lookup --test managed_headless --test api_mcp_regressions --test storage_isolation_regressions -- --test-threads=1
+      - working-directory: desk
+        run: cargo build --locked --offline --bin citilap-desk
+      - run: python -B bridge/scripts/inbox_p03_lookup_smoke.py --exe desk/target/debug/citilap-desk.exe --evidence p03-native-evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p03-native-lookup-evidence
+          path: p03-native-evidence/
           if-no-files-found: warn

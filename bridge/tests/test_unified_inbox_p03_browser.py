@@ -159,6 +159,8 @@ def test_p03_shared_browser_real_bridge_routes(api_client, admin_headers, db_ses
                     expect(page.locator("#send-status")).to_contain_text("Đã xếp hàng")
                     # The UI must not claim sent merely on successful HTTP.
                     expect(page.locator("#send-status")).not_to_contain_text("Đã gửi")
+                    expect(page.locator("#timeline .message")).to_have_count(1)
+                    expect(page.locator("#timeline .message")).to_contain_text("Tin nhắn thử")
                     evidence = os.environ.get("P03_BROWSER_EVIDENCE")
                     if evidence:
                         Path(evidence).mkdir(parents=True, exist_ok=True)
@@ -177,6 +179,8 @@ def test_p03_shared_browser_real_bridge_routes(api_client, admin_headers, db_ses
                     page.locator("#check").click()
                     expect(page.locator("#send-status")).to_contain_text("Đã gửi · biên nhận xác nhận")
                     expect(page.locator("#draft")).to_have_value("")
+                    expect(page.locator("#timeline .message")).to_have_count(1)
+                    expect(page.locator("#timeline .message")).to_contain_text("Đã gửi · biên nhận xác nhận")
                     assert db_session.query(Task).count() == 1
                     if evidence:
                         page.screenshot(path=str(Path(evidence) / "p03-sale-sent.png"))
