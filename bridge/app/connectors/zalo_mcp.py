@@ -2659,7 +2659,10 @@ def sync_zalo_messages_to_inbox(
             display_name = thread_name or f"Khach Zalo {tid[-6:]}"
         else:
             display_name = sender_name or thread_name or f"Khach Zalo {tid[-6:]}"
-        is_placeholder_display = display_name.startswith(placeholder_prefixes)
+        group_placeholder = f"Nhóm {tid}"
+        is_placeholder_display = display_name.startswith(placeholder_prefixes) or (
+            is_group and display_name in (tid, group_placeholder)
+        )
 
         if conv is None:
             init_ho = HandoffState.HUMAN_ACTIVE.value
@@ -2687,6 +2690,7 @@ def sync_zalo_messages_to_inbox(
         elif display_name and not is_placeholder_display and (
             not conv.customer_name
             or conv.customer_name == tid
+            or (is_group and conv.customer_name == group_placeholder)
             or conv.customer_name.startswith(upgrade_prefixes)
         ):
             conv.customer_name = display_name[:200]

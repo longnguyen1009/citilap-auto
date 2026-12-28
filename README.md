@@ -1,5 +1,9 @@
 # CitiLap Auto — Hệ thống Tìm khách Group, Điều phối 5 Sale & Hộp chat chung
 
+## Hộp thư hợp nhất · kế hoạch 28/12/2026
+
+[Kiến trúc đã chốt](docs/86-unified-inbox-zalo-pancake.md) · [Kế hoạch triển khai](docs/87-unified-inbox-rollout.md) · [Ma trận nghiệm thu](docs/88-unified-inbox-parity.md) · [Vận hành phiên bản hiện tại](docs/85-mini-pc-run-and-chat-review.md)
+
 ## Bản cập nhật ngày 13/12/2026
 
 **[Kế hoạch và tiến độ CitiLap Auto](docs/55-citilap-auto-roadmap.md)** · Nhánh `codex/inbox-upgrade`

@@ -7,7 +7,9 @@ Hoàn thiện gói Desk84 từ điểm kiểm soát đã xác minh mà không th
 - **Truyền và xác thực metadata album chuẩn (`album_layout` / `media_group`):**
   - Desk (`desk/src/chat.rs`, `desk/src/citilap_bridge.rs`, `desk/src/zalo_push_queue.rs`) chỉ gửi và nạp `album_layout` hợp lệ qua `build_zalo_push_message`, `collect_recent_zalo_ensure_messages`, `clamp_zalo_push_message`, ánh xạ luồng native và `hydrate_zalo_push_message_from_native_db`. `DeskZaloPushMessage` chấp nhận cả `mediaMetadata` lẫn `media_metadata`.
   - Bridge (`bridge/app/core/message_parity.py`) chuẩn hóa cả `album_layout` và `media_group` với ràng buộc chặt: `id` ASCII khác `"0"`, độ dài `1..=128` ký tự `[A-Za-z0-9_-]`, `index`/`total` đúng kiểu `int` (loại `bool`), `0 <= index < total <= 1000` và `total >= 2`.
-  - Trong hội thoại, Desk chỉ ghép các tin ảnh rời thành album khi đủ trọn bộ `0..total`, đúng thứ tự, cùng mã `album_layout.id`, cùng người gửi đã xác minh trong nhóm, cùng ngày VN, không trích dẫn, tối đa một chú thích và không ở trạng thái lỗi gửi/`UNCERTAIN`/`blocked`. Metadata album được giữ qua các lượt cập nhật cảm xúc/ghim và bị xóa sạch khi tin nhắn thu hồi (`vanished: true`).
+  - Desk chỉ ghép ảnh liên tiếp khi đủ trọn bộ `0..total`, đúng thứ tự, cùng mã `album_layout.id`, cùng ngày VN, không trích dẫn, tối đa một chú thích và không ở trạng thái lỗi gửi/`UNCERTAIN`/`blocked`. Metadata album được giữ qua các lượt cập nhật cảm xúc/ghim và bị xóa sạch khi tin nhắn thu hồi (`vanished: true`).
+  - Với nhóm, Desk kiểm tra ID thành viên. Riêng album khách gửi bị thiếu ID thành viên trên toàn bộ ảnh, Desk yêu cầu thêm tên hiển thị trùng nhau và có nội dung, ID tin gốc riêng biệt và thời gian từng ảnh cách ảnh đầu tối đa 60 giây. Quy tắc này chỉ áp dụng cho cách vẽ album. Tin thường vẫn cần ID thành viên để gom bong bóng. Thiếu ảnh, thiếu mã album hoặc lẫn ID thì hiển thị riêng.
+  - Album 9 ảnh dùng lưới 3×3. Nút **Tải tất cả** trên Desk Zalo cho phép lưu ảnh đã tải vào thư mục được chọn khi đủ quyền và đủ dữ liệu. Tệp đã có cùng tên được bỏ qua.
 - **Cải tiến bố cục nhóm Zalo (`desk/src/gui/citilap_desk.rs`):**
   - Ở màn rộng (`>= 1360` điểm logic), hai cột bên được điều chỉnh tỷ lệ hợp lý để ưu tiên không gian hội thoại nhóm.
   - Sửa header nhóm inline (`>= 720` điểm) từ `ui.with_layout(Layout::left_to_right(...))` sang `ui.horizontal(...)`, loại bỏ khoảng trống dọc lớn phía trên khung chat ở `2048@1.0`, `2048@1.25`, `2048@1.5` và `1600@1.0`.
@@ -80,3 +82,27 @@ $hash
 - Chưa đo PostgreSQL đồng thời hay đồng bộ hai máy qua LAN/HTTPS (chỉ dùng SQLite ngoại tuyến).
 - Tệp `citilap-desk.exe` chỉ chứa Desk; phần cập nhật Python của Bridge (`message_parity.py`, `desk_collab.py`) chưa được triển khai.
 - Theo `docs/83`, thư mục `data/Desk-Release-*` không được trình khởi chạy Bridge tự chọn.
+
+## 6. Thao tác từng tin trên Desk Host
+
+Đăng nhập Zalo trên Host và mở Desk bằng tài khoản chủ shop (master token). Rê chuột lên tin hoặc từng ô ảnh trong album có mã tin gốc.
+
+| Nút | Xử lý |
+| --- | --- |
+| Tim hoặc ba chấm | Mở menu của đúng tin trong Zalo gốc. Chọn cảm xúc, bỏ cảm xúc hoặc chọn “Xóa chỉ ở phía tôi” tại đây. |
+| Trả lời | Dùng trích dẫn trong Desk khi Bridge cho phép. Nếu không, mở ô trả lời của Zalo gốc. |
+| Chia sẻ | Mở hộp chọn người nhận trong Zalo gốc. Người dùng chọn đích và quyết định gửi. |
+
+Chọn **Quay lại CitiLap Desk** để trở về. Menu chuột phải riêng của ảnh vẫn có thể hiện các lệnh xem, sao chép và lưu ảnh. Dùng nút ba chấm để mở đầy đủ thao tác Zalo.
+
+Desk kiểm tra phiên, tài khoản, kết nối, STOP_ALL, hội thoại ẩn, loại nhóm và mã tin trong lịch sử đã tải. Khi thiếu tin, hãy tải thêm lịch sử trong Zalo gốc rồi thử lại. Desk không tự gửi, thả cảm xúc hay xóa khi mở menu. Xóa phía tôi trong Zalo không đảm bảo xóa bản lưu Bridge.
+
+Desk Sale chỉ hiển thị thao tác cục bộ và trích dẫn theo quyền Bridge. Máy Sale không giữ phiên Zalo. Kiểm thử ngoại tuyến bao phủ thanh thao tác, ô ảnh trong album và chọn đúng mã. Chưa kiểm chứng thay đổi trên máy chủ Zalo.
+
+## 7. Khung Zalo gốc trong Desk Host
+
+- Với quyền chủ shop trên Host, chọn hội thoại rồi bấm **Chat Zalo gốc** ngay cạnh **Tìm tin**. Khung giữa dùng trực tiếp giao diện hội thoại Zalo, giữ danh sách Desk và CRM ở hai bên khi đủ chỗ. **Chat Desk** đưa bạn về ô soạn thảo Bridge. Hai chế độ có bản nháp riêng.
+- Ô soạn thảo gốc dùng phiên Zalo trên Host và gửi trực tiếp. Dùng Chat Desk cho ghi chú nội bộ, AI, mẫu trả lời và luồng gửi có kiểm soát của Bridge. Khi đang ghi chú nội bộ, đang gửi hoặc còn tin chưa rõ kết quả, Desk không cho chuyển sang khung gốc.
+- Chat Desk hỗ trợ **Ctrl+F** hoặc **Tìm tin** trên cả Host và Sale. Tìm theo nội dung, chú thích ảnh, người gửi và tên tệp, có thể gõ không dấu. Dùng ↑ / ↓ để chuyển kết quả. **Tải thêm tin cũ** mở rộng phạm vi khi còn trang lịch sử. Esc đóng tìm kiếm.
+- Tên nhóm và số thành viên trên Host dùng dữ liệu gốc khi khớp tài khoản và nhóm. Album nhóm lấy thứ tự gốc khi đối chiếu được các mã tin liền nhau. Nếu chỉ có dữ liệu Bridge, Desk sắp theo chỉ số ảnh của album đủ bộ. Không suy đoán thành viên từ số người đã nhắn.
+- Bridge nhận lại tên thật cho nhóm từng có tên tạm dạng “Nhóm + mã” khi đồng bộ tiếp theo. Không có bước ghi đè toàn bộ dữ liệu cũ. Sale vẫn phụ thuộc dữ liệu Bridge và không dùng phiên Zalo của Host tại máy Sale.

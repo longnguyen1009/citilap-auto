@@ -1392,7 +1392,11 @@ def ensure_thread_conversation(
             conv = _get_canonical()
             if conv is None:
                 raise
-    elif clean_name and (not conv.customer_name or conv.customer_name == clean_tid):
+    elif clean_name and (
+        not conv.customer_name
+        or conv.customer_name == clean_tid
+        or (is_group and conv.customer_name == f"Nhóm {clean_tid}" and clean_name != clean_tid)
+    ):
         conv.customer_name = clean_name
 
     peer_kind = "GROUP" if is_group else "PERSON"

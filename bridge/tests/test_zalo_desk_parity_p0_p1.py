@@ -1135,3 +1135,17 @@ def test_desk84_authoritative_album_layout_transport_replay_recall_and_acl(clien
     }["8410"]
     assert recalled["is_recalled"] is True
     assert "media_metadata" not in recalled
+
+
+def test_native_group_placeholder_replaced_without_overwriting_custom_name(db_session, monkeypatch):
+    cid = _bind_fake_desk(monkeypatch, db_session, _new_state(uid="4001", version="0.2.0-beta"))
+    for mid, title in enumerate(("Nhóm 12345678", "Nhóm thử nghiệm", "Nhóm 12345678", "Tên mới"), 1):
+        sync_zalo_messages_to_inbox(
+            db_session, connection_id=cid, allow_desk_push=True,
+            raw_messages=[{
+                "threadId": "12345678", "threadType": 1, "threadName": title,
+                "msgId": str(9000 + mid), "text": "test", "isSelf": False,
+            }],
+        )
+        conv = db_session.query(Conversation).filter_by(external_thread_id=f"zalo:{cid}:12345678").one()
+        assert conv.customer_name == ("Nhóm 12345678" if mid == 1 else "Nhóm thử nghiệm")
