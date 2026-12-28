@@ -1,5 +1,6 @@
 """ctdozlite v0.1.8 REST contract, no real sessions or sockets."""
 import json
+import sys
 
 import httpx
 import pytest
@@ -1053,6 +1054,10 @@ def test_bind_activates_paused_account_only_when_enabled_and_not_stopped(native,
     assert acc.status == AccountStatus.ACTIVE.value
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows-only WindowsPath/Win32 ctdozlite desktop window focus test; runs on Windows CI",
+)
 def test_start_focuses_existing_window_and_routes_flash_message(
     monkeypatch, tmp_path, api_client, admin_headers,
 ):
@@ -1190,6 +1195,10 @@ def test_dispatch_connector_human_task_isolated_and_stop_all(native, db_session,
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows-only ctypes.WinDLL Win32 window focus safety test; runs on Windows CI",
+)
 def test_focus_existing_ctdozlite_window_win32_safety(monkeypatch, tmp_path):
     import ctypes
     from ctypes import wintypes

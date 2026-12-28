@@ -216,7 +216,8 @@ def test_p1_avatar_host_push_sale_access_and_refresh(db_session: Session, monkey
         fastapi_app.dependency_overrides.pop(get_db, None)
 
 
-def test_p1_same_scope_three_pages_counts_order_and_group_identity(db_session: Session):
+def test_p1_same_scope_three_pages_counts_order_and_group_identity(db_session: Session, monkeypatch):
+    monkeypatch.setattr(settings, "admin_api_token", "offline-p1-scope")
     acc, conn = _seed_zalo_env(db_session, uin="9010019", account_name="Demo P1")
     hidden, _ = _seed_zalo_env(db_session, uin="9010020", account_name="Hidden P1")
     token, _ = _create_restricted_sale_token(

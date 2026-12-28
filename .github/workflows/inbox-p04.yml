@@ -63,6 +63,7 @@ jobs:
           tests/test_p04_postgres.py
       - run: >-
           uv run --locked python -B -m pytest -q
+          -k "not _web_browser_"
           tests/test_p04_history_search.py
           tests/test_p04c_group_album_parity.py
           tests/test_p04d_inbox_backfill.py
@@ -152,5 +153,5 @@ jobs:
       - run: node tests/check_inbox_state_races.mjs
       - run: node tests/check_inbox_send_races.mjs
       - run: node tests/test_inbox_web_zalo_parity.mjs
-      - run: uv run --locked ruff check tests/test_unified_inbox_p04_browser.py tests/test_p04_search_browser.py tests/test_p04e_acceptance.py
-      - run: uv run --locked python -B -m pytest -q tests/test_unified_inbox_p04_browser.py tests/test_p04_search_browser.py tests/test_p04e_acceptance.py
+      - run: uv run --locked ruff check tests/test_unified_inbox_p04_browser.py tests/test_p04_search_browser.py tests/test_p04e_acceptance.py tests/test_p04c_group_album_parity.py
+      - run: uv run --locked python -B -m pytest -q tests/test_unified_inbox_p04_browser.py tests/test_p04_search_browser.py tests/test_p04e_acceptance.py tests/test_p04c_group_album_parity.py::test_p04c_f02_f03_f04_web_browser_group_header_albums_quote_middle_and_acl_download
