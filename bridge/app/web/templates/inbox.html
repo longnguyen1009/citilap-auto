@@ -269,6 +269,9 @@
             autocapitalize="none"
             spellcheck="false"
           >
+          {% if perms.get('lookup_phone') and perms.get('view_phone') and not current_principal.is_master_token %}
+          <button type="button" class="btn btn-sm" id="pk-phone-start" title="Tra SĐT trên Zalo" aria-haspopup="dialog">Tra SĐT</button>
+          {% endif %}
           <details class="pk-filter-popover" id="pk-adv-filter-popover">
             <summary class="btn btn-sm pk-filter-trigger" title="Lọc trạng thái, đơn hàng & chọn tên Sale">
               Lọc ▾
@@ -322,6 +325,21 @@
           </details>
         </form>
       </search>
+      {% if perms.get('lookup_phone') and perms.get('view_phone') and not current_principal.is_master_token %}
+      <dialog id="pk-phone" aria-labelledby="pk-phone-title">
+        <form id="pk-phone-form" method="dialog">
+          <h3 id="pk-phone-title">Tra SĐT trên Zalo</h3>
+          <label>Nick Zalo<select required id="pk-phone-account"></select></label>
+          <label>Số điện thoại<input type="tel" required maxlength="32" autocomplete="off" id="pk-phone-input" placeholder="Nhập SĐT Việt Nam"></label>
+          <p role="status" id="pk-phone-status"></p>
+          <div>
+            <button type="button" class="btn btn-sm" id="pk-phone-close">Đóng</button>
+            <button type="submit" class="btn btn-primary btn-sm" id="pk-phone-submit">Tra cứu</button>
+            <button type="button" class="btn btn-primary btn-sm" id="pk-phone-open" hidden>Mở hội thoại</button>
+          </div>
+        </form>
+      </dialog>
+      {% endif %}
       {% if lite %}
       <nav class="chat-peers" aria-label="Loại hội thoại">
         {% for key, label in [('', 'Tất cả'), ('PERSON', 'Cá nhân'), ('GROUP', 'Nhóm'), ('COMMENT', 'Bình luận')] %}

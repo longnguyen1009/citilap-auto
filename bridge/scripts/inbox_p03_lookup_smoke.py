@@ -20,14 +20,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--local-empty-profile", action="store_true",
+                        help="Run on Windows with an isolated empty profile and the Bridge adapter")
     args = parser.parse_args()
-    if sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true":
-        raise RuntimeError("Only disposable Windows CI may run this probe")
+    if sys.platform != "win32" or (not args.local_empty_profile and os.environ.get("GITHUB_ACTIONS") != "true"):
+        raise RuntimeError("Use Windows CI or explicitly select --local-empty-profile")
     exe = args.exe.resolve(strict=True)
     output = args.evidence.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    general = "fixture-general-api-only-token-000000"
-    lookup = "fixture-lookup-only-token-0000000000"
+    import secrets
+    general = secrets.token_urlsafe(32)
+    lookup = secrets.token_urlsafe(32)
     uin = "990000001"
     phone = "0912345678"  # Synthetic input; logged-out, never goes to a provider.
     path = "/api/v1/lookup/phone"
@@ -94,6 +97,16 @@ def main():
         first = run("scoped", lookup)
         try:
             wait(first)
+            assert call('/api/v1/status', general)[1]['phone_lookup_v1'] is True
+            if args.local_empty_profile:
+                sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+                from app.connectors import ctdozlite
+                from app.connectors.managed_phone_lookup import ManagedLookupBinding, ManagedPhoneLookupAdapter
+                assert ctdozlite._find_loopback_listener_pid(port) == first.pid
+                binding = ManagedLookupBinding("acc_zalo_" + uin, "fixture", uin, port, lookup)
+                adapter = ManagedPhoneLookupAdapter(lambda *_: binding)
+                assert adapter.lookup(binding.account_id, "fixture", uin, phone).status == "OFFLINE"
+                report["checks"].append("Bridge verified real listener PID and handled logged-out Rust response")
             assert call(path, None, valid)[0] == 401
             assert call(path, general, valid)[0] == 401
             assert call(path, "incorrect", valid)[0] == 401
@@ -118,6 +131,7 @@ def main():
             proc = run(name, value)
             try:
                 wait(proc)
+                assert call('/api/v1/status', general)[1]['phone_lookup_v1'] is False
                 assert call(path, general, valid)[0] == 401
                 assert call(path, lookup, valid)[0] == 401
             finally:

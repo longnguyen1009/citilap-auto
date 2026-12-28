@@ -1674,6 +1674,14 @@ dialog::backdrop {
   flex-wrap: wrap;
 }
 
+#pk-phone { width: min(360px, 90vw); padding: 20px; border-radius: 14px; }
+#pk-phone-form, #pk-phone-form label { display: grid; gap: 8px; }
+#pk-phone-form { gap: 14px; }
+#pk-phone-form :is(h3,p) { margin: 0; overflow-wrap: anywhere; }
+#pk-phone-form :is(input,select) { width: 100%; min-width: 0; }
+#pk-phone-form div { display: flex; gap: 8px; justify-content: flex-end; }
+#pk-phone-open[hidden] { display: none; }
+
 .pk-search-row {
   display: flex;
   align-items: center;

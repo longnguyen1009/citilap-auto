@@ -56,9 +56,14 @@ class SendBody(StrictBody):
     expected_handoff_version: int = Field(ge=0, strict=True)
 
 
-def get_phone_lookup_connector() -> PhoneLookupConnector | None:
-    """Fail closed until the reviewed native lookup-only adapter is installed."""
-    return None
+def get_phone_lookup_connector(db: Session = Depends(get_db)) -> PhoneLookupConnector | None:
+    from app.config import settings
+    from app.connectors.managed_phone_lookup import SupervisedPhoneLookup
+    from app.core.worker import worker_manager
+
+    if settings.bridge_process_role != "all":
+        return None
+    return SupervisedPhoneLookup(db, worker_manager.zalo_supervisor)
 
 
 def _no_store(response: Response) -> None:
@@ -81,8 +86,9 @@ def bootstrap_endpoint(
         lookup_available = False
         if phone_grant and connector is not None and acc.channel_type == "ZALO":
             try:
-                connection_for_account(db, acc.id)
-                lookup_available = True
+                conn = connection_for_account(db, acc.id)
+                available = getattr(connector, "available", None)
+                lookup_available = available is None or available(acc.id, conn.id)
             except HTTPException:
                 pass
         accounts.append({"id": acc.id, "name": acc.name if principal.has_permission("view_phone") else mask_phone_numbers(acc.name),

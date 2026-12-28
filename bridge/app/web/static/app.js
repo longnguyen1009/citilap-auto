@@ -3960,6 +3960,84 @@
     const pkSearchForm = $("#pk-search-form");
     const pkTotalConvCountEl = $("#pk-total-conv-count");
     const pkConvSearch = $("#pk-conv-search");
+    const phoneDialog = $("#pk-phone");
+    if (phoneDialog) {
+      const nick = $("#pk-phone-account"), phone = $("#pk-phone-input");
+      const status = $("#pk-phone-status"), submit = $("#pk-phone-submit"), open = $("#pk-phone-open");
+      let ticket = null, pending = null;
+      function resetPhone() {
+        pending?.abort();
+        pending = ticket = null;
+        status.textContent = "";
+        open.hidden = true;
+        submit.disabled = !nick.value;
+      }
+      async function phoneRequest(path, body, apply) {
+        resetPhone();
+        const controller = pending = new AbortController();
+        submit.disabled = true;
+        status.textContent = "Đang kiểm tra…";
+        try {
+          const r = await fetch("/api/inbox/v2/" + path, {
+            method: body ? "POST" : "GET", credentials: "same-origin", cache: "no-store",
+            signal: controller.signal, redirect: "error",
+            headers: body ? {"Content-Type": "application/json", "X-CSRF-Token": pkCsrf} : {},
+            body: body ? JSON.stringify(body) : undefined
+          });
+          const data = await r.json();
+          if (pending !== controller || !phoneDialog.open) return;
+          if (!r.ok) {
+            status.textContent = ({403:"Không có quyền tra cứu.", 410:"Kết quả đã hết hạn, hãy tra lại.",
+              422:"Kiểm tra lại số điện thoại.", 429:"Đã đạt giới hạn tra cứu, hãy thử lại sau.",
+              503:"Nick đang bận hoặc mất kết nối."})[r.status] || "Tra cứu không thành công.";
+            return;
+          }
+          apply(data);
+        } catch {
+          if (pending === controller) status.textContent = "Không thể kết nối Bridge.";
+        } finally {
+          if (pending === controller) { pending = null; submit.disabled = !nick.value; }
+        }
+      }
+      $("#pk-phone-start").addEventListener("click", () => {
+        nick.replaceChildren(new Option("Chọn nick Zalo", ""));
+        phone.value = "";
+        phone.disabled = true;
+        phoneDialog.showModal();
+        phoneRequest("bootstrap", null, data => {
+          for (const a of data.accounts) if (a.lookup_available) nick.add(new Option(a.name, a.id));
+          if (nick.length === 2) nick.selectedIndex = 1;
+          phone.disabled = nick.length < 2;
+          status.textContent = phone.disabled ? "Chưa có nick quản lý trực tuyến được cấp quyền tra SĐT." : "";
+          if (nick.value) phone.focus();
+        });
+      });
+      nick.addEventListener("change", resetPhone);
+      phone.addEventListener("input", resetPhone);
+      $("#pk-phone-close").addEventListener("click", () => phoneDialog.close());
+      phoneDialog.addEventListener("close", () => { resetPhone(); phone.value = ""; nick.replaceChildren(); });
+      $("#pk-phone-form").addEventListener("submit", e => {
+        e.preventDefault();
+        if (!nick.value || pending) return;
+        const request_id = crypto.getRandomValues(new Uint32Array(4)).join("-");
+        phoneRequest("zalo/phone-lookups", {account_id:nick.value, phone:phone.value.trim(), request_id}, data => {
+          if (data.account_id !== nick.value || data.status !== "FOUND" || !data.lookup_id) {
+            status.textContent = "Không tìm thấy tài khoản Zalo.";
+            return;
+          }
+          ticket = {account_id:nick.value, lookup_id:data.lookup_id};
+          status.textContent = data.display_name || "Người dùng Zalo";
+          open.hidden = false;
+        });
+      });
+      open.addEventListener("click", () => {
+        if (!ticket || pending || ticket.account_id !== nick.value) return;
+        phoneRequest("zalo/open-conversation", ticket, data => {
+          if (data.account_id === nick.value && data.conversation_id)
+            location.assign("/inbox?conv=" + encodeURIComponent(data.conversation_id));
+        });
+      });
+    }
     const handoffBtns = $$("[data-pk-set-handoff]");
     const unresolvedSend = $("#pk-unresolved-send");
 

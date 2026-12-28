@@ -1,17 +1,21 @@
-"""P0.3 candidate loopback-only lookup adapter.
-
-No production binding resolver is installed. The future supervisor must supply
-a validated, current managed enrollment and a separate lookup-only credential.
-This module never reads session files, recovers credentials or chooses a nick.
-"""
+"""Loopback-only lookup for a live, supervisor-owned Desk process."""
 from __future__ import annotations
 
+import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import httpx
+from fastapi import HTTPException
+from sqlalchemy.orm import Session
 
-from app.core.phone_lookup import PhoneLookupResult, normalize_phone
+from app.connectors import ctdozlite
+from app.connectors.ctdozlite_supervisor import (
+    MANAGED_META_KEY, ZaloProcessSupervisor, extract_valid_enrollment, is_restore_quarantine_blocking,
+)
+from app.core.engine import acquire_account_lock, is_stop_all_enabled, release_account_lock
+from app.core.phone_lookup import PhoneLookupResult, connection_for_account, normalize_phone
 
 
 @dataclass(frozen=True)
@@ -74,3 +78,62 @@ class ManagedPhoneLookupAdapter:
             # Provider errors may contain private phone/profile details; return
             # only the typed failure, never log or propagate the raw exception.
             return PhoneLookupResult("OFFLINE")
+
+
+class SupervisedPhoneLookup:
+    """Request-scoped. No credential leaves the owning Bridge process except to its child."""
+
+    def __init__(self, db: Session, supervisor: ZaloProcessSupervisor) -> None:
+        self.db = db
+        self.supervisor = supervisor
+
+    def _resolve(self, account_id: str, connection_id: str) -> ManagedLookupBinding | None:
+        try:
+            conn = connection_for_account(self.db, account_id)
+            binding = extract_valid_enrollment(conn)
+            if not binding or conn.id != connection_id or not binding[4] or is_stop_all_enabled(self.db):
+                return None
+            enrolled_at = ctdozlite._safe_meta_dict(conn.meta_json)[MANAGED_META_KEY].get("enrolled_at")
+            if is_restore_quarantine_blocking(self.db, authorized_at=enrolled_at if type(enrolled_at) is int else None):
+                return None
+            child = self.supervisor.get_owned_child(connection_id)
+            if child is None or child.binding != binding or not child.lookup_token:
+                return None
+            verified = child.lookup_verified_at
+            if verified is None or not 0 <= time.monotonic() - verified <= 60:
+                return None
+            ctdozlite.ensure_local_port_available(self.db, child.port, conn)
+            if child.process.poll() is not None or ctdozlite._find_loopback_listener_pid(child.port) != child.pid:
+                return None
+            return ManagedLookupBinding(account_id, connection_id, child.uin, child.port, child.lookup_token)
+        except (HTTPException, ctdozlite.PortConflict, OSError):
+            return None
+
+    def available(self, account_id: str, connection_id: str) -> bool:
+        return self._resolve(account_id, connection_id) is not None
+
+    def lookup(self, account_id: str, connection_id: str, uin: str, phone: str) -> PhoneLookupResult:
+        # Called only after the request and quota reservation were committed.
+        offline = PhoneLookupResult("OFFLINE")
+        owner = "lookup:" + uuid.uuid4().hex
+        lock = acquire_account_lock(self.db, account_id, owner, ttl_seconds=30)
+        if lock is None:
+            return offline
+        generation = lock.lock_generation
+        try:
+            binding = self._resolve(account_id, connection_id)
+            self.db.rollback()  # no transaction or row locks across the native request
+            if not binding or binding.uin != uin:
+                return offline
+            adapter = ManagedPhoneLookupAdapter(lambda *_: binding)
+            result = adapter.lookup(account_id, connection_id, uin, phone)
+            if self._resolve(account_id, connection_id) != binding:
+                return offline
+        finally:
+            self.db.rollback()
+            # The synchronous adapter has closed its HTTP context, with no queued retry.
+            released = release_account_lock(
+                self.db, account_id, owner, generation,
+                fence_callback=lambda aid, wid, gen: (aid, wid, gen) == (account_id, owner, generation),
+            )
+        return result if released else offline

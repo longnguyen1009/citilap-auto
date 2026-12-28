@@ -238,3 +238,66 @@ def test_lookup_does_not_convert_group_or_orphan(api_client, admin_headers, db_s
     assert open_chat(api_client, auth, lid).status_code == 409
     assert db_session.get(Conversation, cid).external_thread_id == "zalo:old_connector:123456789"
     assert db_session.query(Conversation).count() == 1
+
+def test_supervised_lookup_real_dependency(api_client, admin_headers, db_session, monkeypatch):
+    import json
+    import time
+    from types import SimpleNamespace
+
+    import httpx
+
+    from app.connectors import ctdozlite
+    from app.core.models import AccountLock, SystemFlag
+    from app.core.worker import worker_manager
+
+    _, _, token = setup(db_session)
+    auth = {"Authorization": f"Bearer {token}"}
+    cid, uin, port = f"conn_{A}", "777001", 17890
+    conn = db_session.get(ExternalConnection, cid)
+    conn.meta_json = json.dumps({"api_port": port, "managed_supervisor": {
+        "connection_id": cid, "account_id": A, "uin": uin, "port": port, "generation": "g1",
+        "enrolled": True, "enrolled_at": int(time.time()),
+    }})
+    db_session.commit()
+    child = SimpleNamespace(binding=(cid, A, uin, port, "g1"), pid=44, uin=uin, port=port,
+                            process=SimpleNamespace(poll=lambda: None), lookup_token="k"*42,
+                            lookup_verified_at=time.monotonic())
+    monkeypatch.setattr(worker_manager.zalo_supervisor, "get_owned_child", lambda key: child if key == cid else None)
+    monkeypatch.setattr(ctdozlite, "_find_loopback_listener_pid", lambda _: 44)
+    calls = []
+
+    def handle(self, req):
+        calls.append(req)
+        assert str(req.url) == f"http://127.0.0.1:{port}/api/v1/lookup/phone"
+        assert req.headers["authorization"] == "Bearer " + "k"*42
+        assert json.loads(req.content) == {"uin": uin, "phone": PHONE}
+        if len(calls) == 2:
+            child.lookup_token = "r"*42
+        return httpx.Response(200, json={"status": "FOUND", "uin": uin, "uid": "789", "display_name": "Test"})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
+    boot = api_client.get(f"{V2}/bootstrap", headers=auth).json()
+    assert [a["id"] for a in boot["accounts"] if a["lookup_available"]] == [A]
+    result = lookup(api_client, auth)
+    assert result.status_code == 200, result.text
+    assert lookup(api_client, auth).json() == result.json()
+    assert open_chat(api_client, auth, result.json()["lookup_id"]).status_code == 200
+    assert lookup(api_client, auth, request="rotated").status_code == 503
+    monkeypatch.setattr(ctdozlite, "_find_loopback_listener_pid", lambda _: 99)
+    assert lookup(api_client, auth, request="foreign").status_code == 503
+    monkeypatch.setattr(ctdozlite, "_find_loopback_listener_pid", lambda _: 44)
+    flag = db_session.get(SystemFlag, "STOP_ALL")
+    flag.value = "TRUE"
+    db_session.commit()
+    assert lookup(api_client, auth, request="stopped").status_code == 503
+    flag.value = "FALSE"
+    db_session.commit()
+    child.binding = (*child.binding[:4], "g2")
+    assert lookup(api_client, auth, request="replaced").status_code == 503
+    child.binding = (*child.binding[:4], "g1")
+    child.lookup_verified_at -= 90
+    assert lookup(api_client, auth, request="stale").status_code == 503
+    assert len(calls) == 2
+    db_session.expire_all()
+    assert db_session.get(AccountLock, A).lock_owner is None
+    assert db_session.query(Task).count() == 0

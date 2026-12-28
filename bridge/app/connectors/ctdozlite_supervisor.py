@@ -817,6 +817,8 @@ class ManagedChild:
     started_epoch: int
     binding: tuple[str, str, str, int, str]
     launch_id: str
+    lookup_token: str = field(default="", repr=False)
+    lookup_verified_at: float | None = None
 
 
 @dataclass
@@ -1625,6 +1627,7 @@ class ZaloProcessSupervisor:
         now_mono: float,
     ) -> dict[str, Any]:
         uin = child.uin
+        child.lookup_verified_at = None
         try:
             token = ensure_managed_api_token(child.home)
         except ctdozlite.NativeError:
@@ -1693,6 +1696,8 @@ class ZaloProcessSupervisor:
                         now_mono=now_mono,
                     )
                 if data.get("logged_in") is True and data.get("listener_active") is True:
+                    if data.get("phone_lookup_v1") is True:
+                        child.lookup_verified_at = now_mono
                     st.blocked_reason = None
                     st.last_validated_at = self._wall_clock()
                     cur_boot = self._boot_marker_fn()
@@ -2030,6 +2035,8 @@ class ZaloProcessSupervisor:
                 )
 
             child_env = build_managed_child_env(home, token=token, uin=uin)
+            lookup_token = secrets.token_urlsafe(32)
+            child_env["CTDOZLITE_LOOKUP_TOKEN"] = lookup_token
             argv = [str(binary), "--mode", "host", "--api-only", "--api-port", str(port), "--data-dir", str(home)]
 
             st.attempts.append(now_mono)
@@ -2083,6 +2090,7 @@ class ZaloProcessSupervisor:
                 started_epoch=now_wall,
                 binding=binding,
                 launch_id=uuid.uuid4().hex[:12],
+                lookup_token=lookup_token,
             )
             still_valid = self._revalidate_binding_in_db(
                 session_factory,

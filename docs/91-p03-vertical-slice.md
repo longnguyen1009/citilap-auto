@@ -1,5 +1,32 @@
 # P0.3 — Ứng viên luồng tìm SĐT, hội thoại, gửi, biên nhận
 
+## Cập nhật tích hợp trên Mini PC ngày 28/12/2026
+
+Các mục bên dưới phần này ghi lại trạng thái đề xuất lúc tạo PR #3. Từ bản tích hợp này, mã Rust nằm trong submodule Desk. CI dùng trực tiếp commit Desk mà repo cha trỏ tới. Bản vá cũ đã được đưa vào mã nguồn.
+
+### Phạm vi
+
+- Desk Host và Sale dùng nút **SĐT** cạnh ô tìm kiếm. Web dùng **Tra SĐT** trong `/inbox`. Chọn nick đủ quyền, nhập một số, bấm **Tra cứu**, kiểm tra tên rồi bấm **Mở hội thoại**. Không gửi tin hoặc kết bạn tự động. Sau khi mở, các màn hình tiếp tục dùng trình soạn và hàng đợi gửi hiện tại. Bản thử nghiệm `web/inbox_p03` vẫn là bộ kiểm thử v2 riêng.
+- Bridge dùng vai trò `all` trên Windows. Chỉ supervisor giữ khóa ngẫu nhiên riêng theo vòng đời tiến trình `--mode host --api-only`. Mất tiến trình sẽ mất khóa. Không sao chép khóa vào cấu hình máy Sale, API chung, log hoặc DB. Trong chế độ tách API và worker, tra cứu bị tắt cho đến khi có giao thức chuyển yêu cầu giữa hai tiến trình.
+- Mỗi lần kiểm tra cần đúng tài khoản, kết nối, thế hệ đăng ký, UIN, PID đang lắng nghe loopback, xác nhận CONNECTED kèm `phone_lookup_v1` trong 60 giây gần nhất. Kiểm tra lại sau khi có kết quả. Không nhận tiến trình GUI, Relay, phiên cần QR hoặc sai nick. Khi khóa tài khoản bận, STOP_ALL hoặc có cách ly sau khôi phục, không truy vấn kênh. Thay đổi quyền hoặc hết hạn vé cần tra lại.
+- Tra cứu dùng phiên nhân viên cá nhân được cấp `view`, `view_phone`, `lookup_phone` và phạm vi nick. Mở hội thoại cần thêm `send`. Token quản trị chung không thay thế phiên nhân viên.
+
+### Cách chuyển đổi có kiểm soát
+
+1. Tại thư mục `bridge`, kiểm tra đúng PostgreSQL của cửa hàng bằng `uv run alembic current`. Từ `0020_customer_identity_links`, chạy `uv run alembic upgrade 0021_inbox_v2_requests`, kiểm tra lại bằng `uv run alembic current`. Ba bảng mới phục vụ vé tra cứu, hạn mức và đối soát gửi.
+2. Build trong `desk` bằng `cargo build --release --locked --bin citilap-desk`. Bridge chọn bản có thời gian sửa mới nhất giữa hai tệp release `ctdozlite.exe` và `citilap-desk.exe`. Không thay profile hay xóa phiên. Ghi lại cổng, trạng thái đăng nhập và hàng đợi trước khi chuyển.
+3. Trong cửa sổ bảo trì, chờ các tác vụ gửi kết thúc, dừng Bridge cũ và đóng GUI Zalo đang chiếm cổng của nick được chọn. Không khởi động hai worker. Chạy lại cùng cấu hình và thư mục dữ liệu bằng `uv run python -m app.cli serve --host 127.0.0.1 --port 8080` tại `bridge` nếu dùng loopback. Giữ nguyên cấu hình máy chủ đã được duyệt cho các máy Sale.
+4. Quản trị viên vào **Kết nối → Zalo → Bật giám sát nền** riêng cho nick đã chọn. Chỉ tiếp tục khi đúng nick, trạng thái CONNECTED và listener hoạt động. Cấp quyền tra cứu cho nhân viên cần dùng trong Cài đặt. Không tự bật phục hồi sau reboot, không gỡ STOP_ALL để thử.
+5. Với số thử được phép, kiểm tra Host, Sale và web mở đúng cùng mã hội thoại. Đổi nick phải xóa kết quả cũ. Kiểm tra lịch sử, quyền và trạng thái biên nhận trước khi nghiệm thu. Không gửi khách thật trong kiểm thử.
+6. Nếu không đạt, tắt giám sát nền của nick vừa chuyển, tắt quyền tra cứu, chờ tiến trình sở hữu cổng thoát rồi khôi phục bản trước và cùng hồ sơ. Giữ các bảng 0021 để đối soát. Không gửi lại tự động khi trạng thái chưa rõ.
+
+### Kiểm tra ngoại tuyến
+
+Từ repo cha trên Windows, chạy `bridge/.venv/Scripts/python.exe -B bridge/scripts/inbox_p03_lookup_smoke.py --exe desk/target/release/citilap-desk.exe --evidence "$env:TEMP/p03-evidence" --local-empty-profile`. Chương trình tạo profile tạm chưa đăng nhập, kiểm tra PID và quyền khóa trên HTTP thật. Các ca tìm thấy khách dùng dịch vụ giả. Kết quả này chưa xác nhận Zalo thật.
+
+## Nhật ký trước khi tích hợp
+
+
 **Chưa phải nghiệm thu/rollout.** Long ngày 28/12/2026 19:35 cho tiếp tục P0.3 trên cloud. Stacked draft từ đúng P0.2 `be9da68`; P0.1 và P0.2 chưa qua thiết bị/Gemini. Chuẩn 86–88 không đổi. Không đóng gate trước, không merge, triển khai, kết bạn hoặc gửi kênh thật. Không thay source/gitlink Desk.
 
 ## P0.3a — Hợp đồng server

@@ -243,3 +243,52 @@ def test_p03_shared_browser_real_bridge_routes(api_client, admin_headers, db_ses
     assert len(set(native_ids)) == 1
     assert not leak, leak
     assert fake.calls and all(c[0] == A for c in fake.calls)
+
+
+def test_production_inbox_phone_dialog(api_client, admin_headers, db_session, monkeypatch):
+    _, session, _ = setup(db_session)
+    fake = Fake()
+    monkeypatch.setitem(app.dependency_overrides, get_phone_lookup_connector, lambda: fake)
+    api_client.cookies.clear()
+    api_client.cookies.set(SALE_SESSION_COOKIE_NAME, issue_sale_session_cookie_value(session.id, settings.admin_api_token))
+    api_client.cookies.set(CSRF_COOKIE_NAME, issue_csrf_token(settings.admin_api_token))
+    requests = []
+
+    def handle(route):
+        req = route.request
+        u = urlsplit(req.url)
+        if not req.url.startswith(ORIGIN + "/"):
+            return route.abort()
+        if u.path == "/static/app.js":
+            return route.fulfill(path=ASSETS.parent / "static" / "app.js", content_type="text/javascript")
+        if u.path != "/inbox" and not u.path.startswith("/api/inbox/v2/"):
+            return route.abort()
+        headers = {}
+        if req.method == "POST":
+            headers["X-CSRF-Token"] = req.all_headers().get("x-csrf-token", "")
+        requests.append(req.url)
+        response = api_client.request(req.method, req.url[len(ORIGIN):], headers=headers,
+                                      json=req.post_data_json if req.method == "POST" else None)
+        return route.fulfill(status=response.status_code, body=response.content,
+                             content_type=response.headers["content-type"])
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, executable_path=os.environ.get("P03_CHROMIUM_PATH"))
+        page = browser.new_page()
+        page.route("**/*", handle)
+        page.goto(ORIGIN + "/inbox")
+        page.locator("#pk-phone-start").click(timeout=5000)
+        page.locator("#pk-phone-account").select_option(A, timeout=5000)
+        page.locator("#pk-phone-input").fill(PHONE)
+        page.locator("#pk-phone-submit").click()
+        expect(page.locator("#pk-phone-status")).to_have_text("Synthetic person")
+        page.locator("#pk-phone-account").select_option(B)
+        expect(page.locator("#pk-phone-open")).to_be_hidden()
+        page.locator("#pk-phone-submit").click()
+        expect(page.locator("#pk-phone-open")).to_be_visible()
+        page.locator("#pk-phone-open").click()
+        page.wait_for_url("**/inbox?conv=*", timeout=5000)
+        browser.close()
+    assert all(PHONE not in url for url in requests)
+    assert db_session.query(Conversation).one().account_id == B
+    assert not db_session.query(Task).count()

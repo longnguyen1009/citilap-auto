@@ -221,6 +221,7 @@ def test_worker_tick_integration_local_ab_relay_secrets_and_no_queue_mutation(
                 "managed_mode": True,
                 "managed_state": "CONNECTED",
                 "listener_active": True,
+                "phone_lookup_v1": True,
             },
             None,
         )
@@ -258,6 +259,10 @@ def test_worker_tick_integration_local_ab_relay_secrets_and_no_queue_mutation(
     ]
     assert p.env["CTDOZLITE_MANAGED_UIN"] == "401"
     assert p.env["CTDOZLITE_API_TOKEN"]
+    child = mgr.zalo_supervisor.get_owned_child("conn_ctdo_401")
+    assert child and child.lookup_token == p.env["CTDOZLITE_LOOKUP_TOKEN"]
+    assert len(child.lookup_token) >= 32 and child.lookup_token != p.env["CTDOZLITE_API_TOKEN"]
+    assert child.lookup_token not in repr(child) + " ".join(p.argv)
     # Secret isolation: no admin token, bridge token, or DB secrets in child env or argv!
     for forbidden in ("ADMIN_API_TOKEN", "CITILAP_BRIDGE_TOKEN", "DATABASE_URL"):
         assert forbidden not in p.env
@@ -278,6 +283,8 @@ def test_worker_tick_integration_local_ab_relay_secrets_and_no_queue_mutation(
     assert health_a["local_poll"]["state"] == "OK"
     assert health_a["supervisor"]["state"] == "CONNECTED"
     assert health_a["supervisor"]["reason"] == "OK"
+    assert child.lookup_verified_at == clock.get_mono()
+    assert child.lookup_token not in conn_a.health_json + conn_a.meta_json
     assert p.env["CTDOZLITE_API_TOKEN"] not in conn_a.health_json
     assert "admin-secret-999" not in conn_a.health_json
     assert "supervisor" not in json.loads(conn_b.health_json)

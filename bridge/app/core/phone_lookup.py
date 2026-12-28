@@ -1,7 +1,6 @@
 """P0.3: account-bound, session-bound, expiring phone lookup evidence.
 
-The production connector is deliberately unavailable until the native service
-has a reviewed lookup-only interface. The protocol is injectable in offline tests.
+Production requires a supervisor-owned managed Desk process. The protocol is injectable in offline tests.
 Raw phone is never stored, logged, put in a URL, or published via SSE.
 """
 from __future__ import annotations
@@ -156,6 +155,9 @@ def lookup_phone(db: Session, principal: DeskPrincipal, account_id: str, raw_pho
         raise HTTPException(503, "LOOKUP_CONNECTOR_UNAVAILABLE")
     conn = connection_for_account(db, account_id)
     conn_id, uin = conn.id, conn.external_id
+    available = getattr(connector, "available", None)
+    if available is not None and not available(account_id, conn_id):
+        raise HTTPException(503, "LOOKUP_CONNECTOR_UNAVAILABLE")
     now = int(time.time())
     digest = _digest(f"lookup:{principal.session_id}:{account_id}:{phone}")
     # Retain expired request tombstones for a short grace period only; no UID or

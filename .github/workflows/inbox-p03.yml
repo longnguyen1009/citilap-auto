@@ -13,7 +13,10 @@ on:
       - 'bridge/app/web/inbox_p03/**'
       - 'bridge/app/connectors/managed_phone_lookup.py'
       - 'bridge/scripts/inbox_p03_lookup_smoke.py'
-      - 'desk-candidates/p03-managed-phone-lookup.patch'
+      - 'desk'
+      - 'bridge/app/connectors/ctdozlite_supervisor.py'
+      - 'bridge/app/web/static/app.js'
+      - 'bridge/app/web/templates/inbox.html'
       - 'bridge/tests/test_unified_inbox_p03*.py'
       - 'bridge/tests/test_migrations.py'
       - 'bridge/tests/test_r6_migrations_cli_and_inbox_copilot.py'
@@ -97,6 +100,7 @@ jobs:
         run: uv run --locked python -m playwright install --with-deps chromium
       - if: runner.os == 'Windows'
         run: uv run --locked python -m playwright install chromium
+      - run: node --check app/web/static/app.js
       - run: node --check app/web/inbox_p03/inbox.js
       - run: uv run --locked ruff check tests/test_unified_inbox_p03_browser.py
       - run: uv run --locked python -B -m pytest -q tests/test_unified_inbox_p03_browser.py
@@ -107,7 +111,7 @@ jobs:
           path: bridge/p03-browser-evidence/
           if-no-files-found: warn
 
-  native-lookup-candidate:
+  native-lookup:
     runs-on: windows-latest
     timeout-minutes: 55
     env:
@@ -119,20 +123,13 @@ jobs:
           python-version: "3.12"
       - run: git submodule update --init --depth 1 -- desk
       - working-directory: desk
-        shell: pwsh
-        run: |
-          if ((git rev-parse HEAD) -ne "2fbeaf42b44a2c209ef2ad68cecb10bc8e6837f5") { throw "Unexpected native source" }
-          git apply --check ../desk-candidates/p03-managed-phone-lookup.patch
-          git apply ../desk-candidates/p03-managed-phone-lookup.patch
-          git diff --check
-      - working-directory: desk
         run: cargo fetch --locked
       - working-directory: desk
         run: python -B scripts/check_invariants.py
       - working-directory: desk
         run: python -B tests/check_invariants_rules.py
       - working-directory: desk
-        run: cargo test --locked --offline --no-fail-fast --test p03_managed_phone_lookup --test managed_headless --test api_mcp_regressions --test storage_isolation_regressions -- --test-threads=1
+        run: cargo test --locked --offline --no-fail-fast --test p03_managed_phone_lookup --test desk_p3_1_host_client_separation --test managed_headless --test api_mcp_regressions --test storage_isolation_regressions -- --test-threads=1
       - working-directory: desk
         run: cargo build --locked --offline --bin citilap-desk
       - run: python -B bridge/scripts/inbox_p03_lookup_smoke.py --exe desk/target/debug/citilap-desk.exe --evidence p03-native-evidence
