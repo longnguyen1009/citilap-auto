@@ -339,7 +339,8 @@ def _on_session_after_commit(session: Session) -> None:
                         overflow = len(bucket) - _PG_DEFERRED_MAX_PER_ENGINE
                         for old_cur in sorted(bucket.keys())[:overflow]:
                             bucket.pop(old_cur, None)
-            _flush_pg_safe_broadcasts(engine)
+            # Defer the PG MVCC visibility check until after_transaction_end so
+            # this session has already returned its pooled connection first.
             return
     if not pending:
         return
@@ -357,17 +358,20 @@ def _on_session_after_rollback(session: Session) -> None:
         session.info.get(_PENDING_BROADCASTS_KEY, {}).pop(nested, None)
         return
     session.info.pop(_PENDING_BROADCASTS_KEY, None)
-    if _is_postgresql_session(session):
-        engine = _session_engine(session)
-        if engine is not None:
-            _flush_pg_safe_broadcasts(engine)
 
 
 @event.listens_for(Session, "after_transaction_end")
 def _discard_closed_queue(session: Session, transaction: Any) -> None:
     # Session.close() also ends transactions, without running after_rollback.
+    # For top-level transactions, SQLAlchemy has already returned the session's
+    # connection to the pool before firing after_transaction_end, preventing
+    # nested-checkout QueuePool self-deadlocks when flushing PG broadcasts.
     if transaction.parent is None:
         session.info.pop(_PENDING_BROADCASTS_KEY, None)
+        if _is_postgresql_session(session):
+            engine = _session_engine(session)
+            if engine is not None:
+                _flush_pg_safe_broadcasts(engine)
 
 
 if not event.contains(Session, "after_commit", _on_session_after_commit):
