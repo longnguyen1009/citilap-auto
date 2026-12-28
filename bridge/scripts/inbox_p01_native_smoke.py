@@ -86,12 +86,22 @@ def smoke() -> None:
                     assert page.url == url
                 # An outside HTTP(S) link may only be handed off on a gesture.
                 page.wait_for_timeout(6000)  # clear transient user activation
-                page.evaluate("setTimeout(()=>window.open('https://example.invalid/scripted','_blank'),0)")
+                # Playwright page.evaluate marks evaluation as a user gesture;
+                # use CDP explicitly without one after transient activation expires.
+                cdp = page.context.new_cdp_session(page)
+                try:
+                    cdp.send("Runtime.evaluate", {
+                        "expression": "void window.open('https://example.invalid/scripted','_blank')",
+                        "userGesture": False,
+                    })
+                finally:
+                    cdp.detach()
                 page.wait_for_timeout(300)
                 click_test_link("_blank", "file:///C:/synthetic-ci-not-a-real-file.txt")
                 page.wait_for_timeout(300)
                 assert page.url == url
-                assert external_urls == ["https://example.invalid/same", "https://example.invalid/popup"]
+                report["observed_external_handoffs"] = external_urls.copy()
+                assert external_urls == ["https://example.invalid/same", "https://example.invalid/popup"], external_urls
                 assert not external_requests, external_requests
                 page.evaluate("document.querySelector('#ci-external-link')?.remove()")
                 checks.append("Native top-level and popup navigation isolated; mocked external browser handoff")
