@@ -66,5 +66,5 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --locked --group dev
-      - run: uv run --locked python -B -m pytest -q -rs --junitxml=p03-pg.xml tests/test_unified_inbox_p03_postgres.py
-      - run: uv run --locked python -c "import xml.etree.ElementTree as E; s=list(E.parse('p03-pg.xml').getroot().iter('testsuite')); assert s and sum(int(x.attrib.get('tests',0)) for x in s)==2 and not any(int(x.attrib.get('skipped',0)) for x in s), 'PG evidence incomplete'"
+      - run: uv run --locked python -B -m pytest -q -rs --junitxml=p03-pg.xml tests/test_unified_inbox_p03_postgres.py tests/test_migrations.py::test_pg_migrations_isolated_schema_opt_in
+      - run: uv run --locked python -c "import xml.etree.ElementTree as E; s=list(E.parse('p03-pg.xml').getroot().iter('testsuite')); assert s and sum(int(x.attrib.get('tests',0)) for x in s)==4 and not any(int(x.attrib.get('skipped',0)) for x in s), 'PG evidence incomplete'"

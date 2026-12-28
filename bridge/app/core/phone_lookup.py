@@ -67,8 +67,11 @@ def insert_ignore(db: Session, model, values: dict, keys: list[str]) -> bool:
     if dialect not in ("postgresql", "sqlite"):
         raise HTTPException(503, "UNSUPPORTED_LOOKUP_STORAGE")
     ins = pg_insert if dialect == "postgresql" else sqlite_insert
-    result = db.execute(ins(model).values(**values).on_conflict_do_nothing(index_elements=keys))
-    return result.rowcount == 1
+    # Psycopg/SQLAlchemy may report -1 for DML rowcount; RETURNING is
+    # the actual proof that this transaction inserted the reservation.
+    result = db.execute(ins(model).values(**values).on_conflict_do_nothing(index_elements=keys)
+                        .returning(getattr(model, keys[0])))
+    return result.scalar_one_or_none() is not None
 
 
 def require_lookup_scope(principal: DeskPrincipal, account_id: str) -> None:
@@ -113,8 +116,8 @@ def _reserve_quota(db: Session, principal: DeskPrincipal, account_id: str, now: 
         insert_ignore(db, InboxLookupQuota, {"key": key, "expires_at": (window + 1) * 60, "count": 0}, ["key"])
         result = db.execute(update(InboxLookupQuota).where(
             InboxLookupQuota.key == key, InboxLookupQuota.count < limit,
-        ).values(count=InboxLookupQuota.count + 1))
-        if result.rowcount != 1:
+        ).values(count=InboxLookupQuota.count + 1).returning(InboxLookupQuota.key))
+        if result.scalar_one_or_none() is None:
             db.rollback()
             raise HTTPException(429, "LOOKUP_RATE_LIMITED")
 

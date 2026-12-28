@@ -89,3 +89,19 @@ def test_pg_p03_user_quota_is_shared_by_two_sessions(pg_session_factory, monkeyp
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert set(pool.map(run, callers)) == {"FOUND", 429}
+
+
+def test_pg_p03_send_reservation_returning_is_authoritative(pg_session_factory):
+    from app.core.models import InboxSendRequest
+    from app.core.phone_lookup import insert_ignore
+
+    _, factory = pg_session_factory
+    values = {"key": "v2_fixture", "user_id": "employee", "account_id": "acc_fixture",
+              "conversation_id": "conv_fixture", "request_id": "req", "digest": "digest"}
+    with factory() as db:
+        assert insert_ignore(db, InboxSendRequest, values, ["key"])
+        db.commit()
+    with factory() as db:
+        assert not insert_ignore(db, InboxSendRequest, {**values, "conversation_id": "other"}, ["key"])
+        row = db.get(InboxSendRequest, values["key"])
+        assert row.conversation_id == "conv_fixture"
