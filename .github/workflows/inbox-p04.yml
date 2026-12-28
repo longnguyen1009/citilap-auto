@@ -1,0 +1,156 @@
+name: Inbox P0.4 offline, browser and PostgreSQL 16 verification
+on:
+  pull_request:
+    paths:
+      - 'bridge/app/api/routes_desk.py'
+      - 'bridge/app/api/routes_ops.py'
+      - 'bridge/app/api/routes_ui.py'
+      - 'bridge/app/connectors/ctdozlite.py'
+      - 'bridge/app/connectors/zalo_mcp.py'
+      - 'bridge/app/core/inbox_backfill.py'
+      - 'bridge/app/core/message_history.py'
+      - 'bridge/app/core/message_parity.py'
+      - 'bridge/app/core/message_semantics.py'
+      - 'bridge/app/web/static/app.css'
+      - 'bridge/app/web/static/app.js'
+      - 'bridge/app/web/templates/inbox.html'
+      - 'bridge/tests/check_inbox_state_races.mjs'
+      - 'bridge/tests/check_inbox_send_races.mjs'
+      - 'bridge/tests/test_inbox_web_zalo_parity.mjs'
+      - 'bridge/tests/test_p04*.py'
+      - 'bridge/tests/test_unified_inbox_p04*.py'
+      - 'bridge/tests/test_ctdozlite.py'
+      - 'bridge/tests/test_p01_parity_ack_and_preview.py'
+      - '.github/workflows/inbox-p04.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: bridge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked --group dev
+      - run: >-
+          uv run --locked ruff check
+          app/api/routes_desk.py
+          app/api/routes_ops.py
+          app/api/routes_ui.py
+          app/connectors/ctdozlite.py
+          app/connectors/zalo_mcp.py
+          app/core/inbox_backfill.py
+          app/core/message_history.py
+          app/core/message_parity.py
+          app/core/message_semantics.py
+          tests/test_p04_history_search.py
+          tests/test_p04c_group_album_parity.py
+          tests/test_p04d_inbox_backfill.py
+          tests/test_p04e_acceptance.py
+          tests/test_p04_search_browser.py
+          tests/test_unified_inbox_p04_browser.py
+          tests/test_p04_postgres.py
+      - run: >-
+          uv run --locked python -B -m pytest -q
+          tests/test_p04_history_search.py
+          tests/test_p04c_group_album_parity.py
+          tests/test_p04d_inbox_backfill.py
+          tests/test_ctdozlite.py
+          tests/test_p01_parity_ack_and_preview.py
+          tests/test_unified_inbox_p02_connector.py
+          tests/test_unified_inbox_p02_history.py
+          tests/test_unified_inbox_p03.py
+          tests/test_desk_history.py
+          tests/test_desk_meta_receipts.py
+          tests/test_desk_fanpage_uncertain_reconcile.py
+          tests/test_desk_p3_media_private.py
+          tests/test_phase11_permissions_and_cache_safety.py
+          tests/test_phase17a_web_sale_rbac.py
+          tests/test_phase17b_and_p1_serial_deposit.py
+          tests/test_inbox_qa_unread.py
+          tests/test_inbox_qa_attachments.py
+
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: fixture-only
+          POSTGRES_DB: citilap_test_inbox_p04
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fixture -d citilap_test_inbox_p04"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    defaults:
+      run:
+        working-directory: bridge
+    env:
+      CITILAP_RUN_POSTGRES_TESTS: "1"
+      CITILAP_TEST_POSTGRES_URL: postgresql+psycopg://fixture:fixture-only@127.0.0.1:5432/citilap_test_inbox_p04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked --group dev
+      - run: uv run --locked ruff check tests/test_p04_postgres.py
+      - run: uv run --locked python -B -m pytest -q -rs --junitxml=p04-pg.xml tests/test_p04_postgres.py
+      - run: >-
+          uv run --locked python -c
+          "import xml.etree.ElementTree as E;
+          s=list(E.parse('p04-pg.xml').getroot().iter('testsuite'));
+          assert s
+          and sum(int(x.attrib.get('tests',0)) for x in s)==4
+          and not any(int(x.attrib.get('skipped',0)) for x in s)
+          and not any(int(x.attrib.get('failures',0)) for x in s)
+          and not any(int(x.attrib.get('errors',0)) for x in s),
+          'P0.4 PG16 evidence incomplete'"
+
+  browser-node:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: bridge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked --group dev
+      - if: runner.os == 'Linux'
+        run: uv run --locked python -m playwright install --with-deps chromium
+      - if: runner.os == 'Windows'
+        run: uv run --locked python -m playwright install chromium
+      - run: node --check app/web/static/app.js
+      - run: node tests/check_inbox_state_races.mjs
+      - run: node tests/check_inbox_send_races.mjs
+      - run: node tests/test_inbox_web_zalo_parity.mjs
+      - run: uv run --locked ruff check tests/test_unified_inbox_p04_browser.py tests/test_p04_search_browser.py tests/test_p04e_acceptance.py
+      - run: uv run --locked python -B -m pytest -q tests/test_unified_inbox_p04_browser.py tests/test_p04_search_browser.py tests/test_p04e_acceptance.py
