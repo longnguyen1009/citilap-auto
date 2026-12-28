@@ -1,15 +1,16 @@
-<#
+﻿<#
 .SYNOPSIS
     Stage portable CitiLap Desk release package (citilap-desk.exe + Vietnamese operator guide) for Sale workstations.
 #>
 param(
-    [string]$OutputDir = ""
+    [string]$OutputDir = "", [switch]$FromHostBuild
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $ReleaseExe = Join-Path $RepoRoot "desk\target\release\citilap-desk.exe"
 
+if ($FromHostBuild) { $ReleaseExe = Join-Path $RepoRoot "desk\target\release\ctdozlite.exe" }
 if (-not (Test-Path $ReleaseExe)) {
     throw "Release binary not found at $ReleaseExe. Run 'cargo build --release --locked --bin citilap-desk' in desk/ first."
 }
@@ -31,7 +32,7 @@ $SizeMB = [math]::Round((Get-Item -LiteralPath $DestExe).Length / 1MB, 2)
 $BuiltAt = (Get-Item -LiteralPath $ReleaseExe).LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss")
 
 $Guide = @"
-# Hướng dẫn cài đặt CitiLap Desk cho máy Sale (Phiên bản Phase 1–7)
+# Hướng dẫn cài đặt CitiLap Desk Sale
 
 - **File chạy:** ``citilap-desk.exe`` ($SizeMB MB)
 - **Thời điểm build:** $BuiltAt
@@ -41,12 +42,12 @@ $Guide = @"
 
 1. **Tạo tài khoản Sale trên Mini PC (Chủ shop làm 1 lần):**
    - Mở trình duyệt vào ``http://127.0.0.1:8080/settings`` → mục **6. Đội ngũ Sale CitiLap Desk**.
-   - Tạo tài khoản riêng cho từng bạn Sale (ví dụ ``sale_minh``, ``sale_lan``), chọn quyền ``SALE`` và bấm **Cấp Token**.
-   - Sao chép mã Token bắt đầu bằng ``ctk_...`` (chỉ hiện 1 lần duy nhất).
+   - Tạo tài khoản riêng cho từng bạn Sale (ví dụ ``sale_minh``, ``sale_lan``), chọn quyền ``SALE`` và điền ID tài khoản được phép xem trước khi bấm **Cấp Token**.
+   - Sao chép mã Token bắt đầu bằng ``ctk_...`` và chuyển riêng cho đúng nhân viên.
 
 2. **Chép thư mục này sang máy Sale & mở app:**
    - Chép toàn bộ thư mục chứa ``citilap-desk.exe`` sang máy tính Sale (hoặc mở trực tiếp trên Mini PC).
-   - Chạy ``citilap-desk.exe`` (không cần cài Node.js hay Electron).
+   - Mở ``Mo-Desk-Sale.cmd``. Tệp này chọn chế độ Sale và lưu dữ liệu riêng trong ``%LOCALAPPDATA%\CitiLap\DeskSale``.
 
 3. **Kết nối tới server Mini PC:**
    - Trong giao diện **CitiLap Desk**, mở phần **Cài đặt kết nối Bridge**.
@@ -62,6 +63,10 @@ $Guide = @"
 "@
 
 $GuidePath = Join-Path $OutputDir "HUONG_DAN_CAI_MAY_SALE.md"
+Set-Content -LiteralPath (Join-Path $OutputDir "Mo-Desk-Sale.cmd") -Encoding ASCII -Value @(
+    '@echo off'
+    'start "" "%~dp0citilap-desk.exe" --client --data-dir "%LOCALAPPDATA%\CitiLap\DeskSale"'
+)
 Set-Content -LiteralPath $GuidePath -Value $Guide -Encoding UTF8
 Set-Content -LiteralPath (Join-Path $OutputDir "citilap-desk.exe.sha256") -Value "$Sha  citilap-desk.exe" -Encoding UTF8
 

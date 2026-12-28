@@ -36,6 +36,7 @@
   data-is-sale="{{ '1' if is_sale_web else '0' }}"
   data-server-origin="{{ request.base_url }}"
   data-search-query="{{ search_query or '' }}"
+  data-accounts-loaded="1"
   aria-label="Hộp chat đa kênh CitiLap"
 >
   <!-- CỘT 1: Thanh Kênh, Nick, Hàng đợi & Bộ lọc đã lưu (4-pane Pancake UX) -->
@@ -170,7 +171,7 @@
           <form method="post" action="/api/connections/open-desk" style="display: inline-flex; margin: 0;">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="redirect_to" value="/inbox">
-            <button type="submit" class="btn btn-primary btn-sm" title="Mở ứng dụng CitiLap Desk (Zalo + Fanpage native)">Desk ↗</button>
+            <button type="submit" class="btn btn-primary btn-sm" title="Mở cửa sổ Desk Host trên máy chạy Bridge">Mở Desk Host ↗</button>
           </form>
           {% endif %}
           <button type="button" id="pk-sync-now-btn" class="btn btn-sm pk-icon-btn" title="Đồng bộ nhanh tin nhắn mới (Zalo, Meta, Pancake)">↻</button>
@@ -185,7 +186,7 @@
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="redirect_to" value="/inbox">
         {% include "desk_profile_select.html" %}
-        <button type="submit" class="btn btn-primary btn-sm">Mở Desk ↗</button>
+        <button type="submit" class="btn btn-primary btn-sm" title="Mở cửa sổ Desk Host trên máy chạy Bridge">Mở Desk Host ↗</button>
       </form>
       {% endif %}
       <details id="pk-channel-health">
@@ -511,7 +512,9 @@
         </div>
         <div id="pk-active-sub" class="pk-chat-subline">
           {% if conv_cards %}
-            Phụ trách: {{ accounts_map.get(conv_cards[0].conv.account_id, conv_cards[0].conv.account_id) }} · Nguồn: {{ conv_cards[0].conv.source_tag or 'trực tiếp' }}
+            {% set init_acc = conv_cards[0].account_name or accounts_map.get(conv_cards[0].conv.account_id, conv_cards[0].conv.account_id) %}
+            {% set init_assignee = conv_cards[0].assignment.assigned_display_name if conv_cards[0].assignment and conv_cards[0].assignment.assigned_display_name else 'Chưa gán' %}
+            Tài khoản gửi: {{ init_acc }} · Phụ trách: {{ init_assignee }} · Nguồn: {{ conv_cards[0].conv.source_tag or 'trực tiếp' }}
           {% else %}
             Tất cả tin nhắn đồng bộ 2 chiều với Chatwoot
           {% endif %}
@@ -574,6 +577,9 @@
           <p style="color: var(--muted); text-align: center; margin: auto;">Chưa có hội thoại nào được chọn.</p>
         {% endif %}
       </div>
+      <button type="button" id="pk-quote-return-btn" class="pk-quote-return-btn" hidden>
+        ↩ Quay lại vị trí cũ
+      </button>
       <button type="button" id="pk-jump-latest-btn" class="pk-jump-latest-btn" hidden>
         ↓ Tin nhắn mới nhất
       </button>

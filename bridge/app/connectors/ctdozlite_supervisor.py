@@ -2030,7 +2030,7 @@ class ZaloProcessSupervisor:
                 )
 
             child_env = build_managed_child_env(home, token=token, uin=uin)
-            argv = [str(binary), "--api-only", "--api-port", str(port), "--data-dir", str(home)]
+            argv = [str(binary), "--mode", "host", "--api-only", "--api-port", str(port), "--data-dir", str(home)]
 
             st.attempts.append(now_mono)
             st.attempt_epochs.append(now_wall)

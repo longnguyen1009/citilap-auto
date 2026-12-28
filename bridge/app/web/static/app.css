@@ -1604,6 +1604,7 @@ dialog::backdrop {
 
 .pk-sidebar-header-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
@@ -1786,6 +1787,27 @@ dialog::backdrop {
 .pk-row-more[open] > summary {
   background: var(--surface-subtle);
   color: var(--text);
+}
+
+.pk-row-more > summary:focus-visible {
+  opacity: 1;
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .pk-row-more > summary {
+    opacity: 0.9;
+    min-inline-size: 32px;
+    min-block-size: 32px;
+  }
+}
+
+@media (pointer: coarse) {
+  .pk-row-more > summary {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
 }
 
 .pk-row-more-menu {
@@ -2092,6 +2114,28 @@ dialog::backdrop {
 .pk-jump-latest-btn:hover {
   background: var(--brand);
   color: var(--brand-text);
+}
+
+.pk-quote-return-btn {
+  position: absolute;
+  inset-inline-start: 18px;
+  inset-block-end: 14px;
+  z-index: 15;
+  appearance: none;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
+}
+.pk-quote-return-btn:hover {
+  background: var(--brand);
+  color: var(--brand-text);
+  border-color: var(--brand);
 }
 
 .pk-day-divider {
@@ -4649,8 +4693,23 @@ dialog::backdrop {
   background: color-mix(in srgb, #f59e0b 10%, var(--surface)) !important;
   border-top-color: #f59e0b !important;
 }
-.pk-composer.is-internal-note #pk-live-reply-input {
+.pk-composer.is-internal-note #pk-live-reply-input,
+.pk-composer.is-internal-note #pk-internal-note-composer {
   border-color: #f59e0b;
+}
+.pk-note-safety-hint {
+  color: #fbbf24;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.pk-note-submit-btn {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: #f59e0b;
+  color: #fde68a;
+  font-weight: 600;
+}
+.pk-note-submit-btn:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.32);
 }
 .pk-composer-source-badge:not([hidden]) {
   font-size: 11.5px;
@@ -4668,6 +4727,11 @@ dialog::backdrop {
   background: var(--warn-bg, rgba(245,158,11,.14));
   color: var(--warn-text, #fbbf24);
   border-color: color-mix(in srgb, #f59e0b 40%, var(--border));
+}
+.pk-composer-source-badge.is-internal-note-badge {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fde68a;
+  border-color: #f59e0b;
 }
 
 /* ==================== Phase 15: In-Context Sales Tools ==================== */
@@ -4924,10 +4988,58 @@ dialog::backdrop {
 .pk-quote-block.is-recalled .pk-quote-excerpt {
   font-style: italic;
 }
+.pk-quote-block.is-preview-only {
+  cursor: default;
+  opacity: 0.92;
+  border-inline-start-color: var(--muted);
+}
+.pk-quote-block.is-preview-only:hover,
+.pk-quote-block.is-preview-only:focus-visible {
+  background: color-mix(in srgb, var(--surface) 65%, transparent);
+}
 .pk-bubble.pk-quote-jump-hit {
   outline: 2px solid var(--brand);
   outline-offset: 2px;
   box-shadow: 0 0 0 4px var(--brand-soft);
+}
+.pk-quote-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  inline-size: 100%;
+}
+.pk-quote-thumb {
+  inline-size: 36px;
+  block-size: 36px;
+  border-radius: 6px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+}
+.pk-quote-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-inline-size: 0;
+}
+.pk-mention {
+  color: var(--brand);
+  font-weight: 600;
+  background: color-mix(in srgb, var(--brand-soft) 55%, transparent);
+  border-radius: 4px;
+  padding: 0 3px;
+}
+.pk-link-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+  font-size: 12px;
 }
 
 /* P0/P2: Reply-to composer preview bar */

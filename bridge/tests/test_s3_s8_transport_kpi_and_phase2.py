@@ -349,3 +349,28 @@ def test_s6_s8_kpi_inconclusive_rule_and_phase2_messenger_ai_draft_vs_auto(
     # Since total sample < 50 Qualified Leads, must report INCONCLUSIVE per 08-validation-and-rollout.md §2
     assert kpi_rep.baseline_comparison_status == "INCONCLUSIVE"
     assert kpi_rep.inconclusive_reason is not None
+
+
+def test_fallback_handoff_cannot_overwrite_a_sale_takeover(db_session, catalog_fixture, monkeypatch):
+    conv = Conversation(
+        id="conv_concurrent_takeover", channel_type="PERSONAL", account_id="acc_sale_2",
+        external_thread_id="peer_takeover", handoff_state=HandoffState.AI_AUTO.value,
+        handoff_version=1, context_version=1, sync_state=SyncState.READY.value,
+    )
+    db_session.add(conv)
+    db_session.commit()
+    consultant = MessengerAIConsultant(catalog_adapter=catalog_fixture)
+
+    def takeover_during_generation(session, **kwargs):
+        session.query(Conversation).filter_by(id=conv.id).update(
+            {"handoff_state": HandoffState.HUMAN_ACTIVE.value, "handoff_version": 2},
+            synchronize_session=False,
+        )
+        return True, {"need_handoff": True}, "ok"
+
+    monkeypatch.setattr(consultant.ai, "execute_stateless_workflow", takeover_during_generation)
+    result = consultant.handle_customer_turn(db_session, conversation_id=conv.id, customer_text="Chốt đơn")
+    assert result == {"action": "STALE_CONTEXT", "task_id": None}
+    db_session.refresh(conv)
+    assert conv.handoff_state == HandoffState.HUMAN_ACTIVE.value
+    assert conv.handoff_version == 2

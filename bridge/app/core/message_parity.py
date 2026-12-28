@@ -16,8 +16,7 @@ from typing import Any
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from app.autosale.inbox_media import message_media, restricted_text
-from app.core.message_semantics import sanitize_message_media_url
+from app.autosale.inbox_media import _sanitize_desk_media_url, message_media, public_media_fields, restricted_text
 from app.core.models import ChannelType, Conversation, ConversationContext, Message, MessageContent, SenderOrigin
 
 
@@ -42,6 +41,7 @@ _REPLY_REF_KEYS = ("replyToId", "reply_to_id", "reply_to")
 _RECALL_MSG_TYPES = frozenset({"chat.undo", "undo", "recall", "chat.recall"})
 _MAX_CLI_ALIASES = 8
 _MAX_REACTIONS = 32
+_MAX_MENTIONS = 32
 _MAX_QUOTE_SNIPPET = 500
 _MAX_QUOTE_PREVIEW_SENDER = 120
 _RECALLED_PLACEHOLDER = "[Tin nhắn đã thu hồi]"
@@ -50,6 +50,20 @@ _PREVIEW_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _PREVIEW_MD_LINK_RE = re.compile(r"\[[^\]]*\]\([^)]*\)")
+_PREVIEW_IMAGE_TAG_RE = re.compile(r"\[Ảnh đính kèm:\s*([^\]]+)\]\([^)\s]+\)")
+_PREVIEW_VIDEO_TAG_RE = re.compile(r"\[Video đính kèm(?::[^\]]*)?\]\([^)\s]+\)")
+_PREVIEW_AUDIO_TAG_RE = re.compile(r"\[Âm thanh đính kèm(?::[^\]]*)?\]\([^)\s]+\)")
+_PREVIEW_FILE_TAG_RE = re.compile(r"\[Tệp đính kèm(?::\s*([^\]]+))?\]\([^)\s]+\)")
+_PREVIEW_STICKER_TAG_RE = re.compile(r"\[Sticker(?::[^\]]*)?\]\([^)\s]+\)", re.IGNORECASE)
+_PREVIEW_LINK_TAG_RE = re.compile(r"\[Liên kết(?::\s*([^\]]+))?\]\([^)\s]+\)")
+_PREVIEW_GENERIC_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:/api/(?:media|desk/v1/media)/[^)\s]+|https?://[^)\s]+)\)")
+_PREVIEW_MD_WRAP_RE = re.compile(r"\*\*([^*]+)\*\*|__([^_]+)__|`([^`]+)`")
+_PLACEHOLDER_SENDER_NAMES = frozenset({
+    "thanh vien nhom",
+    "thành viên nhóm",
+    "chưa xác định người gửi",
+    "chua xac dinh nguoi gui",
+})
 
 
 def _safe_json_dict(raw: Any) -> dict[str, Any]:
@@ -244,6 +258,25 @@ def extract_reply_preview_from_payload(
                 raw_sender = prev.get("sender_name")
             if raw_text is None and prev.get("content_text") not in (None, ""):
                 raw_text = prev.get("content_text")
+        quote_obj = src.get("quote")
+        if isinstance(quote_obj, Mapping):
+            if (
+                quote_obj.get("vanished") is True
+                or quote_obj.get("is_recalled") is True
+                or quote_obj.get("isRecalled") is True
+                or quote_obj.get("recalled") is True
+            ):
+                return None
+            if raw_sender is None:
+                for qsk in ("fromD", "fromDisplayName", "sender_name", "senderName", "dName", "fromName"):
+                    if quote_obj.get(qsk) not in (None, ""):
+                        raw_sender = quote_obj.get(qsk)
+                        break
+            if raw_text is None:
+                for qtk in ("msg", "text", "content_text", "content"):
+                    if quote_obj.get(qtk) not in (None, ""):
+                        raw_text = quote_obj.get(qtk)
+                        break
 
     safe_text = _sanitize_reply_preview_text(raw_text)
     if not safe_text:
@@ -340,6 +373,157 @@ def _normalize_reactions(raw_val: Any) -> list[dict[str, Any]] | None:
     return None
 
 
+def _normalize_mentions(raw_val: Any) -> list[dict[str, Any]] | None:
+    """Normalize explicit provider mentions (`uid`, `pos`, `len`, `display_name`) into bounded safe dicts."""
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, str) and raw_val.strip():
+        try:
+            raw_val = json.loads(raw_val)
+        except ValueError:
+            return None
+    if not isinstance(raw_val, list):
+        return None
+    out: list[dict[str, Any]] = []
+    for entry in raw_val[:_MAX_MENTIONS]:
+        if not isinstance(entry, Mapping):
+            continue
+        uid = _clean_id_scalar(
+            entry.get("uid")
+            or entry.get("user_id")
+            or entry.get("userId")
+            or entry.get("id")
+        )
+        raw_pos = entry.get("pos")
+        raw_len = entry.get("len") if entry.get("len") is not None else entry.get("length")
+        pos = int(raw_pos) if isinstance(raw_pos, (int, float)) and not isinstance(raw_pos, bool) and int(raw_pos) >= 0 else 0
+        length = int(raw_len) if isinstance(raw_len, (int, float)) and not isinstance(raw_len, bool) and int(raw_len) >= 0 else 0
+        display_name = " ".join(
+            str(
+                entry.get("display_name")
+                or entry.get("displayName")
+                or entry.get("name")
+                or entry.get("dName")
+                or ""
+            ).split()
+        ).strip()[:120]
+        if not uid and not display_name and length <= 0:
+            continue
+        norm: dict[str, Any] = {
+            "uid": uid or "",
+            "pos": pos,
+            "len": length,
+        }
+        if display_name:
+            norm["display_name"] = display_name
+        out.append(norm)
+    return out
+
+
+def extract_mentions_from_payload(
+    item: Mapping[str, Any] | None,
+    raw: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Extract normalized mentions from wire payload or raw_json."""
+    sources: list[Mapping[str, Any]] = []
+    if isinstance(item, Mapping):
+        sources.append(item)
+    if isinstance(raw, Mapping) and raw:
+        sources.append(raw)
+    elif isinstance(item, Mapping):
+        parsed_raw = _safe_json_dict(item.get("raw_json"))
+        if parsed_raw:
+            sources.append(parsed_raw)
+    for src in sources:
+        for mk in ("mentions", "mention", "mentionOut"):
+            if mk in src and src.get(mk) is not None:
+                norm = _normalize_mentions(src.get(mk))
+                if norm is not None:
+                    return norm
+    return None
+
+
+def _kind_preview_fallback(
+    content_kind: str | None,
+    media_metadata: Mapping[str, Any] | None = None,
+) -> str:
+    kind = str(content_kind or "").strip().upper()
+    if kind in ("IMAGE", "IMAGE_LIST", "PHOTO"):
+        return "📷 Ảnh đính kèm"
+    if kind == "VIDEO":
+        return "🎬 Video đính kèm"
+    if kind in ("AUDIO", "VOICE"):
+        return "🎵 Tin nhắn thoại"
+    if kind == "FILE":
+        fname = ""
+        if isinstance(media_metadata, Mapping):
+            fname = str(media_metadata.get("file_name") or "").strip()[:80]
+        return f"📎 {fname}" if fname else "📎 Tệp đính kèm"
+    if kind == "STICKER":
+        return "😊 Sticker"
+    if kind == "LINK":
+        return "🔗 Liên kết"
+    if kind == "CALL":
+        return "📞 Cuộc gọi"
+    if kind == "LOCATION":
+        return "📍 Vị trí"
+    return ""
+
+
+def format_message_preview_text(
+    raw_text: str | None,
+    *,
+    content_kind: str | None = "TEXT",
+    is_recalled: bool = False,
+    media_metadata: Mapping[str, Any] | None = None,
+    max_len: int = 160,
+) -> str:
+    """Format a thread or quote preview without raw Markdown syntax or raw JSON wire payloads."""
+    if is_recalled:
+        return _RECALLED_PLACEHOLDER
+    text = str(raw_text or "").strip()
+    if text and ((text.startswith("{") and text.endswith("}")) or (text.startswith("[") and text.endswith("]"))):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, (dict, list)):
+                text = ""
+        except ValueError:
+            pass
+    if text:
+        text = _PREVIEW_IMAGE_TAG_RE.sub(lambda m: f"📷 {m.group(1).strip()}", text)
+        text = _PREVIEW_VIDEO_TAG_RE.sub("🎬 Video đính kèm", text)
+        text = _PREVIEW_AUDIO_TAG_RE.sub("🎵 Tin nhắn thoại", text)
+        text = _PREVIEW_FILE_TAG_RE.sub(
+            lambda m: f"📎 {m.group(1).strip()}" if m.group(1) and m.group(1).strip() else "📎 Tệp đính kèm",
+            text,
+        )
+        text = _PREVIEW_STICKER_TAG_RE.sub("😊 Sticker", text)
+        text = _PREVIEW_LINK_TAG_RE.sub(
+            lambda m: f"🔗 {m.group(1).strip()}" if m.group(1) and m.group(1).strip() else "🔗 Liên kết",
+            text,
+        )
+        text = _PREVIEW_GENERIC_MD_LINK_RE.sub(r"\1", text)
+        text = _PREVIEW_MD_WRAP_RE.sub(lambda m: m.group(1) or m.group(2) or m.group(3) or "", text)
+        text = " ".join(text.split()).strip()
+    if not text:
+        text = _kind_preview_fallback(content_kind, media_metadata)
+    if max_len > 0 and len(text) > max_len:
+        text = text[: max_len - 1].rstrip() + "…"
+    return text
+
+
+def format_thread_last_preview(raw_text: str | None, meta: MessageContent | None) -> str:
+    """Format a thread list `last_message_text` snippet safely from raw text + optional MessageContent."""
+    info = _safe_json_dict(meta.metadata_json if meta else None)
+    return format_message_preview_text(
+        raw_text,
+        content_kind=(meta.content_kind if meta else "TEXT"),
+        is_recalled=(info.get("is_recalled") is True),
+        media_metadata=info.get("media_metadata") if isinstance(info.get("media_metadata"), Mapping) else None,
+        max_len=160,
+    )
+
+
 def _normalize_media_metadata(
     item: Mapping[str, Any] | None,
     raw: Mapping[str, Any] | None,
@@ -356,9 +540,18 @@ def _normalize_media_metadata(
         sources.append(src)
 
     for src in sources:
+        layout = src.get("album_layout") if src.get("album_layout") is not None else src.get("media_group")
+        if isinstance(layout, Mapping) and "album_layout" not in out:
+            album_id, index, total = layout.get("id"), layout.get("index"), layout.get("total")
+            if (
+                isinstance(album_id, str) and album_id != "0" and 1 <= len(album_id) <= 128
+                and album_id.isascii() and all(c.isalnum() or c in "_-" for c in album_id)
+                and type(index) is int and type(total) is int and 0 <= index < total <= 1000 and total >= 2
+            ):
+                out["album_layout"] = {"id": album_id, "index": index, "total": total}
         if "thumbnail_url" not in out:
             for tk in ("thumbnail_url", "thumbnailUrl", "link_thumb", "thumb"):
-                safe_t = sanitize_message_media_url(src.get(tk) if isinstance(src.get(tk), str) else None)
+                safe_t = _sanitize_desk_media_url(src.get(tk))
                 if safe_t:
                     out["thumbnail_url"] = safe_t
                     break
@@ -468,6 +661,10 @@ def extract_p1_message_metadata(
     if media_meta:
         p1["media_metadata"] = media_meta
 
+    mentions = extract_mentions_from_payload(item, raw)
+    if mentions is not None:
+        p1["mentions"] = mentions
+
     return p1
 
 
@@ -561,6 +758,11 @@ def merge_p1_metadata(cur_meta: dict[str, Any], incoming_p1: Mapping[str, Any] |
                 mm_changed = True
         if mm_changed:
             cur_meta["media_metadata"] = base_mm
+            changed = True
+
+    if "mentions" in incoming_p1 and isinstance(incoming_p1["mentions"], list):
+        if cur_meta.get("mentions") != incoming_p1["mentions"]:
+            cur_meta["mentions"] = incoming_p1["mentions"]
             changed = True
 
     return changed
@@ -814,6 +1016,7 @@ def build_resolved_reply_to(
     parent_msg, parent_meta = resolved
     parent_info = _safe_json_dict(parent_meta.metadata_json if parent_meta else None)
     is_recalled = parent_info.get("is_recalled") is True
+    p_urls, p_atts, p_info = message_media(parent_meta, can_read_attachments)
 
     raw_sender = sender_name_resolver(parent_msg, parent_meta)
     safe_sender = raw_sender if can_view_phone else _mask_phones(raw_sender)
@@ -821,7 +1024,13 @@ def build_resolved_reply_to(
     if is_recalled:
         raw_text = _RECALLED_PLACEHOLDER
     else:
-        raw_text = parent_msg.content_text or ""
+        raw_text = format_message_preview_text(
+            parent_msg.content_text or "",
+            content_kind=parent_meta.content_kind if parent_meta else "TEXT",
+            is_recalled=False,
+            media_metadata=p_info.get("media_metadata") if isinstance(p_info.get("media_metadata"), Mapping) else None,
+            max_len=_MAX_QUOTE_SNIPPET,
+        )
     if not can_view_phone:
         raw_text = _mask_phones(raw_text)
     safe_text = restricted_text(raw_text, can_read_attachments)
@@ -829,6 +1038,31 @@ def build_resolved_reply_to(
         safe_text = safe_text[: _MAX_QUOTE_SNIPPET - 1].rstrip() + "…"
 
     content_kind = parent_meta.content_kind if parent_meta else "TEXT"
+    thumb_url: str | None = None
+    if not is_recalled and can_read_attachments and parent_meta is not None:
+        mm = p_info.get("media_metadata") if isinstance(p_info.get("media_metadata"), Mapping) else None
+        cand_thumbs: list[Any] = []
+        if isinstance(mm, Mapping):
+            cand_thumbs.append(mm.get("thumbnail_url"))
+        cand_thumbs.append(p_info.get("thumbnail_url"))
+        for att in p_atts:
+            if not isinstance(att, Mapping):
+                continue
+            akind = str(att.get("kind") or "").strip().upper()
+            if att.get("thumb_url"):
+                cand_thumbs.append(att.get("thumb_url"))
+            if akind in ("IMAGE", "IMAGE_LIST", "PHOTO", "STICKER"):
+                cand_thumbs.append(att.get("desk_url") or att.get("url"))
+        if content_kind in ("IMAGE", "IMAGE_LIST", "PHOTO", "STICKER"):
+            cand_thumbs.extend(p_urls[:1])
+        for cand in cand_thumbs:
+            if not isinstance(cand, str) or not cand.strip():
+                continue
+            safe_cand = _sanitize_desk_media_url(cand.strip())
+            if safe_cand:
+                thumb_url = safe_cand
+                break
+
     obj: dict[str, Any] = {
         "id": parent_msg.id,
         "external_msg_id": parent_msg.external_msg_id,
@@ -836,6 +1070,8 @@ def build_resolved_reply_to(
         "content_text": safe_text,
         "content_kind": content_kind,
     }
+    if thumb_url:
+        obj["thumbnail_url"] = thumb_url
     if is_recalled:
         obj["is_recalled"] = True
     return obj
@@ -851,6 +1087,12 @@ def extract_p1_public_fields(
     if not isinstance(info, Mapping):
         return {}
     out: dict[str, Any] = {}
+    if can_read_attachments and not info.get("is_recalled") and info.get("sender_avatar_url"):
+        from app.core.message_semantics import safe_group_avatar
+
+        avatar = safe_group_avatar(info["sender_avatar_url"])
+        if avatar:
+            out["sender_avatar_url"] = avatar
     if isinstance(info.get("reactions"), list):
         if can_view_phone:
             out["reactions"] = info["reactions"]
@@ -875,17 +1117,34 @@ def extract_p1_public_fields(
         out["is_pinned"] = info["is_pinned"]
         if info.get("pinned_at") is not None:
             out["pinned_at"] = info["pinned_at"]
-    if isinstance(info.get("media_metadata"), dict) and info["media_metadata"]:
-        if can_read_attachments:
-            out["media_metadata"] = info["media_metadata"]
+    if info.get("is_recalled") is not True and isinstance(info.get("media_metadata"), dict):
+        # Revalidate older persisted metadata at every REST and sync projection.
+        safe_mm = _normalize_media_metadata(info["media_metadata"], None) or {}
+        if not can_read_attachments:
+            for key in ("thumbnail_url", "file_name", "sticker_id", "album_layout"):
+                safe_mm.pop(key, None)
+        if not can_view_phone:
+            if isinstance(safe_mm.get("file_name"), str):
+                safe_mm["file_name"] = _mask_phones(safe_mm["file_name"])
+            if isinstance(safe_mm.get("album_layout"), dict):
+                aid = str(safe_mm["album_layout"].get("id") or "")
+                if _mask_phones(aid) != aid:
+                    safe_mm.pop("album_layout", None)
+        if safe_mm:
+            out["media_metadata"] = public_media_fields(safe_mm)
+    if info.get("is_recalled") is not True and isinstance(info.get("mentions"), list) and info["mentions"]:
+        if can_view_phone:
+            out["mentions"] = info["mentions"]
         else:
-            safe_mm = {
-                k: v
-                for k, v in info["media_metadata"].items()
-                if k in ("duration_seconds", "width", "height", "size_bytes", "album_count", "mime_type")
-            }
-            if safe_mm:
-                out["media_metadata"] = safe_mm
+            sanitized_m: list[dict[str, Any]] = []
+            for m_entry in info["mentions"]:
+                if isinstance(m_entry, dict):
+                    mc = dict(m_entry)
+                    if isinstance(mc.get("display_name"), str):
+                        mc["display_name"] = _mask_phones(mc["display_name"])
+                    sanitized_m.append(mc)
+            if sanitized_m:
+                out["mentions"] = sanitized_m
     return out
 
 
@@ -896,29 +1155,56 @@ def default_message_sender_name(
     conv: Conversation | None = None,
     context: ConversationContext | None = None,
     account_name: str = "",
+    is_group: bool | None = None,
+    can_view_phone: bool = True,
 ) -> str:
     """Resolve canonical display sender_name for a message."""
-    is_group_ctx = context is not None and context.peer_kind in ("GROUP", "COMMENT")
+    if msg.sender_origin == SenderOrigin.AI.value:
+        return "Trợ lý AI"
+
+    is_group_ctx = (
+        bool(is_group)
+        if is_group is not None
+        else (context is not None and context.peer_kind in ("GROUP", "COMMENT"))
+    )
+    group_names: set[str] = set()
+    if is_group_ctx:
+        if conv is not None and conv.customer_name and conv.customer_name.strip():
+            group_names.add(conv.customer_name.strip().lower())
+        if context is not None and context.display_name and context.display_name.strip():
+            group_names.add(context.display_name.strip().lower())
+
     if meta is not None and meta.sender_name and meta.sender_name.strip():
         clean_sn = meta.sender_name.strip()
-        if not (is_group_ctx and clean_sn.lower() in ("thanh vien nhom", "thành viên nhóm")):
-            return clean_sn
+        low_sn = clean_sn.lower()
+        is_placeholder = low_sn in _PLACEHOLDER_SENDER_NAMES or (
+            is_group_ctx and low_sn in ("khách", "khach")
+        )
+        has_sender_id = bool((meta.sender_id or "").strip())
+        is_group_self_name = is_group_ctx and not has_sender_id and low_sn in group_names
+        if not is_placeholder and not is_group_self_name:
+            return clean_sn if can_view_phone else _mask_phones(clean_sn)
+
     if msg.sender_origin == SenderOrigin.CUSTOMER.value:
         if is_group_ctx:
             return ""
         if conv is not None and conv.customer_name and conv.customer_name.strip():
-            return conv.customer_name.strip()
-        return "Khách"
-    if msg.sender_origin == SenderOrigin.AI.value:
-        return "Trợ lý AI"
+            res = conv.customer_name.strip()
+        else:
+            res = "Khách"
+        return res if can_view_phone else _mask_phones(res)
+
+    clean_acc = (account_name or "").strip()
     src = str(msg.source_id or "")
     for prefix in ("cw:human_ui:", "cw:desk:", "cw:desk_priv:"):
         if src.startswith(prefix):
             parts = src.split(":")
-            if len(parts) >= 4 and parts[2].strip():
-                return parts[2].strip()
-    if account_name and account_name.strip():
-        return account_name.strip()
+            if len(parts) >= 4:
+                sale_label = parts[2].strip()
+                if sale_label and not (sale_label.lower() == "sale" and clean_acc):
+                    return sale_label if can_view_phone else _mask_phones(sale_label)
+    if clean_acc:
+        return clean_acc if can_view_phone else _mask_phones(clean_acc)
     return "CitiLap"
 
 

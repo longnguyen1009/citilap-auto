@@ -1008,21 +1008,28 @@ def open_citilap_desk_endpoint(
             # Opening a registered profile must never change permissions or resume a paused sale.
             bound = ""
             kind = "warn"
+            nick_status = "UNVERIFIED"
             msg = f"Đã mở Desk cổng {port}. Vui lòng đăng nhập Zalo {profile.label}."
             try:
                 with ctdozlite._client(port) as client:
-                    ctdozlite._identity(client, profile.external_id)
+                    ctdozlite._identity(client, profile.external_id or "")
                 bound = profile.id
                 kind = "ok"
+                nick_status = "CONNECTED"
                 msg = f"Desk · {profile.label} đã đăng nhập đúng cổng {port}."
             except ctdozlite.SessionProblem as exc:
                 if str(exc) == "WRONG_UIN":
                     kind = "danger"
+                    nick_status = "WRONG_UIN"
                     msg = f"Sai tài khoản ở cổng {port}. Hãy đăng nhập Zalo {profile.label}."
+                elif str(exc) == "NEEDS_QR":
+                    nick_status = "NEEDS_QR"
             except (ctdozlite.NativeError, httpx.HTTPError, OSError, ValueError):
+                nick_status = "UNVERIFIED"
                 msg = f"Đã mở Desk cho {profile.label} (cổng {port}). Chưa xác minh được phiên Zalo."
             if _wants_json(request):
                 return {"ok": kind != "danger", "launched": launched, "port": port,
+                        "host_mode": "host", "nick_status": nick_status,
                         "bound_connection_id": bound, "message": msg}
             return _redirect_flash(target, msg, kind=kind)
         ports = ctdozlite.local_ports(db)

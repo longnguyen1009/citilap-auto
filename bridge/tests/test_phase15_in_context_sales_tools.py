@@ -920,8 +920,10 @@ def test_phase15_web_inbox_csrf_and_isolated_browser_harness(db_session, tmp_pat
             ro.catalog_adapter.prepare_snapshot(force_refresh=True)
 
             # Try confirming with stale price -> triggers warning & refresh button
-            page.check('#pk-order-drafts-list input[type="checkbox"]')
-            page.click('#pk-order-drafts-list button:has-text("Xác nhận cục bộ")')
+            page.check('#pk-order-drafts-list [data-confirm-draft-chk]')
+            with page.expect_response(lambda r: r.url.endswith("/confirm"), timeout=5000) as confirmation:
+                page.click('#pk-order-drafts-list [data-confirm-draft-btn]')
+            assert confirmation.value.status == 409, confirmation.value.text()
             page.wait_for_selector('#pk-order-drafts-list button:has-text("Cập nhật giá mới từ kho")', timeout=5000)
             page.click('#pk-order-drafts-list button:has-text("Cập nhật giá mới từ kho")')
             page.wait_for_timeout(300)
@@ -990,3 +992,213 @@ def test_phase15_web_inbox_csrf_and_isolated_browser_harness(db_session, tmp_pat
         thread.join(timeout=5.0)
         bridge_app.dependency_overrides.pop(get_db, None)
         browser_engine.dispose()
+
+
+def test_create_draft_replay_is_local_and_rejects_changed_payload(db_session, monkeypatch, tmp_path):
+    from app.autosale.sales_tools import SalesOrderDraft
+
+    world = _seed_phase15_world(db_session)
+    _install_temp_catalog(monkeypatch, tmp_path, _default_catalog_rows())
+    _, token = world["users"]["sale_a"]
+    conv = world["convs"]["a"]
+    client = _make_client(db_session)
+    url = f"/api/desk/v1/threads/{conv.id}/order-drafts"
+    body = {
+        "idempotency_key": "desk_order_test_1",
+        "sku": "CL-T14-G3",
+        "expected_price_vnd": 14_500_000,
+        "deposit_vnd": 100_000,
+    }
+    try:
+        first = client.post(url, headers=_auth_hdr(token), json=body)
+        again = client.post(url, headers=_auth_hdr(token), json=body)
+        assert first.status_code == again.status_code == 200
+        assert first.json()["draft"]["id"] == again.json()["draft"]["id"]
+        changed = client.post(url, headers=_auth_hdr(token), json={**body, "deposit_vnd": 0})
+        assert changed.status_code == 409
+        assert changed.json()["detail"]["code"] == "DRAFT_CREATE_CONFLICT"
+        assert db_session.query(SalesOrderDraft).one().deposit_vnd == 100_000
+        assert db_session.query(Task).count() == 0
+    finally:
+        bridge_app.dependency_overrides.pop(get_db, None)
+
+
+def test_warranty_care_mask_and_reject_wrong_source_even_when_both_allowed(db_session, tmp_path, monkeypatch):
+    world = _seed_phase15_world(db_session)
+    _install_temp_catalog(monkeypatch, tmp_path, _default_catalog_rows())
+    a, b = world["convs"]["a"], world["convs"]["b"]
+    phone = "0912345678"
+    a.order_code = f"CL {phone}"
+    a.lead_outcome = "WON"
+    deal = DealPipelineItem(
+        id="won_mask", conversation_id=a.id, account_id=a.account_id,
+        customer_name="Test", stage_key="WON", sku=f"SKU {phone}",
+    )
+    care = PostPurchaseCareSchedule(
+        id="care_mask", conversation_id=a.id, account_id=a.account_id,
+        order_code=a.order_code, sku=deal.sku, milestone_type="DAY_3_CHECKIN",
+        due_at=datetime(2026, 12, 24, tzinfo=UTC),
+    )
+    db_session.add_all([deal, care])
+    db_session.commit()
+    client = _make_client(db_session)
+    url = f"/api/desk/v1/threads/{a.id}/sales-context"
+
+    def context(role):
+        response = client.get(url, headers=_auth_hdr(world["users"][role][1]))
+        assert response.status_code == 200
+        return response.json()
+
+    try:
+        masked = context("sale_b")
+        assert len(masked["warranty_records"]) >= 2 and masked["post_purchase_care"]
+        assert phone not in json.dumps(masked["warranty_records"] + masked["post_purchase_care"])
+        full = context("sale_a")
+        assert phone in full["post_purchase_care"][0]["order_code"]
+        assert any(phone in row["sku"] for row in full["warranty_records"])
+        deal.account_id = care.account_id = b.account_id
+        db_session.commit()
+        scoped = context("sale_a")
+        assert not scoped["post_purchase_care"]
+        assert all(row["record_id"] != deal.id for row in scoped["warranty_records"])
+    finally:
+        bridge_app.dependency_overrides.pop(get_db, None)
+
+
+def test_p3_open_search_save_offline_five_times_and_revoke(db_session, monkeypatch, tmp_path):
+    from statistics import median
+
+    from app.autosale.sales_tools import SalesOrderDraft
+
+    assert settings.offline_test_mode
+    world = _seed_phase15_world(db_session)
+    _install_temp_catalog(monkeypatch, tmp_path, _default_catalog_rows())
+    user, token = world["users"]["sale_a"]
+    conv = world["convs"]["a"]
+    client = _make_client(db_session)
+    url = f"/api/desk/v1/threads/{conv.id}"
+    headers = _auth_hdr(token)
+    durations = []
+    try:
+        for run in range(5):
+            start = time.perf_counter()
+            opened = client.get(f"{url}/messages?mark_read=false", headers=headers)
+            assert opened.status_code == 200
+            source = opened.json()["conversation"]
+            assert source["id"] == conv.id
+            search = client.get("/api/desk/v1/catalog/search?q=T14", headers=headers)
+            assert search.status_code == 200
+            item, = search.json()["items"]
+            assert item["status"] == "CON_HANG"
+            payload = {
+                "idempotency_key": f"offline_p3_{run}",
+                "sku": item["sku"],
+                "expected_item_version": item["item_version"],
+                "expected_price_vnd": item["price_vnd"],
+                "expected_account_id": source["account_id"],
+                "expected_assignment_version": source["handoff_version"],
+            }
+            created = client.post(f"{url}/order-drafts", headers=headers, json=payload)
+            durations.append(round((time.perf_counter() - start) * 1000, 2))
+            assert created.status_code == 200, created.text
+            draft = created.json()["draft"]
+            assert draft["status"] == "DRAFT" and draft["remote_sync_status"] == LOCAL_ONLY_REMOTE_STATUS
+            assert draft["sku"] == item["sku"] and draft["conversation_id"] == conv.id
+        print(f"P3 TestClient milliseconds {durations}, median {median(durations)}")
+        assert revoke_all_user_sessions(db_session, user.id) >= 1
+        assert client.get(f"{url}/messages", headers=headers).status_code == 401
+        assert client.post(f"{url}/claim", headers=headers, json={"expected_handoff_version": 2}).status_code == 401
+        payload["idempotency_key"] = "revoked_p3"
+        assert client.post(f"{url}/order-drafts", headers=headers, json=payload).status_code == 401
+        assert db_session.query(SalesOrderDraft).count() == 5
+        assert db_session.query(Task).count() == 0
+    finally:
+        bridge_app.dependency_overrides.pop(get_db, None)
+
+
+def _group82(db):
+    from app.core.models import ConversationContext
+
+    world = _seed_phase15_world(db)
+    conv = world["convs"]["a"]
+    conv.customer_name = "CitiGroup 82"
+    db.add(ConversationContext(conversation_id=conv.id, peer_kind="GROUP", thread_type="1"))
+    db.get(Message, "msg_p15_a1").content_text = "Liên hệ 0912345678"
+    db.commit()
+    return world, conv
+
+
+def test_group82_no_phone_or_identity_from_members(db_session):
+    from app.autosale.closing_suite import capture_customer_phones_from_text
+    from app.autosale.identity_links import build_authorized_customer_360, propose_evidence_links_for_conversation
+    from app.core.models import CustomerPhoneIdentity
+
+    world, conv = _group82(db_session)
+    assert build_authorized_customer_360(db_session, conv.id)["phones"] == []
+    assert not capture_customer_phones_from_text(
+        db_session, conversation_id=conv.id, text="Liên hệ 0912345678", account_id=conv.account_id,
+    )
+    assert not db_session.query(CustomerPhoneIdentity).filter_by(conversation_id=conv.id).count()
+    peer = world["convs"]["b"]
+    conv.order_code = peer.order_code
+    db_session.commit()
+    for row in [conv, peer]:
+        assert propose_evidence_links_for_conversation(db_session, row.id)["created_count"] == 0
+
+
+def test_group82_no_group_order_or_outcome(db_session, monkeypatch, tmp_path):
+    from app.autosale.sales_tools import SalesOrderDraft, SalesSerialReservation
+
+    world, conv = _group82(db_session)
+    _install_temp_catalog(monkeypatch, tmp_path, _default_catalog_rows())
+    client = _make_client(db_session)
+    headers = _auth_hdr(world["users"]["sale_a"][1])
+    from app.core.models import CustomerProfile
+
+    db_session.add(CustomerProfile(conversation_id=conv.id, account_id=conv.account_id, profile_text="Legacy group"))
+    db_session.commit()
+    base = f"/api/desk/v1/threads/{conv.id}"
+    try:
+        detail = client.get(f"{base}/messages?mark_read=false", headers=headers)
+        assert detail.status_code == 200
+        assert detail.json()["customer_profile"] is None
+        assert client.get(f"{base}/sales-context", headers=headers).json()["order_drafts"] == []
+        draft = client.post(f"{base}/order-drafts", headers=headers, json={
+            "idempotency_key": "desk_group_test_82", "sku": "CL-T14-G3", "expected_price_vnd": 14_500_000,
+        })
+        assert draft.status_code == 409
+        assert draft.json()["detail"]["code"] == "GROUP_NOT_CUSTOMER"
+        outcome = client.post(f"{base}/outcome", headers=headers, json={"outcome": "WON", "order_code": "TEST82"})
+        assert outcome.status_code == 409
+        reservation = client.post(f"{base}/serial-reservations", headers=headers, json={
+            "sku": "CL-T14-G3", "serial_no": "TEST82SERIAL",
+        })
+        assert reservation.status_code == 409
+        assert reservation.json()["detail"]["code"] == "GROUP_NOT_CUSTOMER"
+        assert not db_session.query(SalesSerialReservation).count()
+        assert not db_session.query(SalesOrderDraft).count()
+        assert not db_session.query(Task).count()
+        assert not db_session.get(Conversation, conv.id).order_code
+    finally:
+        bridge_app.dependency_overrides.pop(get_db, None)
+
+
+def test_group82_pending_context_and_legacy_link(db_session):
+    from app.autosale.closing_suite import capture_customer_phones_from_text
+    from app.autosale.identity_links import build_authorized_customer_360
+    from app.core.models import ConversationContext
+
+    world = _seed_phase15_world(db_session)
+    conv, peer = world["convs"]["a"], world["convs"]["b"]
+    create_manual_identity_link(db_session, conv.id, peer.id, actor="test", evidence_note="fixture", verified=True)
+    assert build_authorized_customer_360(db_session, peer.id)["is_combined"]
+    db_session.add(ConversationContext(conversation_id=conv.id, peer_kind="GROUP"))
+    assert not capture_customer_phones_from_text(
+        db_session, text="0912345678", conversation_id=conv.id, account_id=conv.account_id, auto_create_deal=False,
+    )
+    db_session.commit()
+    for row in [conv, peer]:
+        profile = build_authorized_customer_360(db_session, row.id)
+        assert not profile["is_combined"] and not profile["links"]
+    with pytest.raises(ValueError, match="GROUP_NOT_CUSTOMER"):
+        create_manual_identity_link(db_session, conv.id, peer.id, actor="test", evidence_note="fixture", verified=True)

@@ -304,6 +304,17 @@ def test_disjoint_principals_and_granular_permissions_enforced(
         assert body_a["messages"][0]["attachments"][0]["access_denied"] is True
 
         # 4. Granular operation denials for view-only Sale A
+        tag_a = f"/api/desk/v1/threads/{ids['conv_a']}/tags"
+        tag_b = f"/api/desk/v1/threads/{ids['conv_b']}/tags"
+        preset = boot_a["preset_tags"][0]
+        tag = {"tag_key": preset["key"], "tag_label": preset["label"], "tag_color": preset["color"]}
+        for action in ("add", "remove"):
+            payload = {**tag, "action": action}
+            assert client.post(tag_a, headers=h_a, json=payload).status_code == 403
+            assert client.post(tag_a, headers=h_b, json=payload).status_code == 403
+            result = client.post(tag_b, headers=h_b, json=payload)
+            assert result.status_code == 200
+            assert (preset in result.json()["tags"]) == (action == "add")
         assert client.post(f"/api/desk/v1/threads/{ids['conv_a']}/send", headers=h_a, json={"text": "Hi"}).status_code == 403
         assert client.post(f"/api/desk/v1/threads/{ids['conv_a']}/notes", headers=h_a, json={"note_text": "Note"}).status_code == 403
         assert client.post(f"/api/desk/v1/threads/{ids['conv_a']}/claim", headers=h_a, json={"expected_handoff_version": 1}).status_code == 403
@@ -408,7 +419,11 @@ def test_malformed_and_explicit_empty_acl_never_widen_and_legacy_preserved(
         app.dependency_overrides.clear()
 
 
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("policy_change", [False, True])
 def test_accountless_sync_events_guarded_and_open_sse_revocation_leaks_zero_data(
+    policy_change: bool,
+    replay: bool,
     db_session: Session,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -484,7 +499,9 @@ def test_accountless_sync_events_guarded_and_open_sse_revocation_leaks_zero_data
                 }
             )
             principal = authenticate_desk_principal(req, db_session, is_mutation=False)
-            resp = desk_sse_stream_endpoint(once=False, principal=principal, db=db_session)
+            resp = desk_sse_stream_endpoint(
+                once=False, after_cursor=0 if replay else None, principal=principal, db=db_session,
+            )
             gen = resp.body_iterator
             frames: list[str] = []
             # 1. Read initial connected frame
@@ -492,7 +509,10 @@ def test_accountless_sync_events_guarded_and_open_sse_revocation_leaks_zero_data
             frames.append(first if isinstance(first, str) else first.decode("utf-8"))
 
             # 2. Revoke the session while SSE stream is open, then publish a sensitive acc_a event
-            revoke_desk_session(db_session, sess_a.id)
+            if policy_change:
+                update_desk_user_policy(db_session, user_a.id, allowed_account_ids=[ids["acc_b"]])
+            else:
+                revoke_desk_session(db_session, sess_a.id)
             publish_inbox_event(
                 conv_id=ids["conv_a"],
                 source="zalo",
@@ -513,8 +533,11 @@ def test_accountless_sync_events_guarded_and_open_sse_revocation_leaks_zero_data
 
         sse_frames = asyncio.run(_run_sse_revocation())
         joined = "\n".join(sse_frames)
-        assert "auth_revoked" in joined
+        assert ("PERMISSIONS_CHANGED" if policy_change else "auth_revoked") in joined
+        denied = client.get(f"/api/desk/v1/threads/{ids['conv_a']}/messages", headers=h_a)
+        assert denied.status_code in (401, 403)
         assert "POST_REVOKE_LEAK_FORBIDDEN" not in joined
+        assert "VISIBLE_ACC_A_MSG" not in joined
     finally:
         app.dependency_overrides.clear()
 
@@ -876,11 +899,30 @@ def test_b2_queued_desk_send_reauthorized_before_dispatch_and_relay_and_uncertai
     client = _make_client(db_session)
     h_a = {"Authorization": f"Bearer {tok_a}"}
     try:
-        r_send = client.post(
-            f"/api/desk/v1/threads/{ids['conv_a']}/send",
-            headers=h_a,
-            json={"text": "Tin đang chờ gửi", "client_request_id": "req_b2_1"},
-        )
+        from sqlalchemy import event
+
+        from app.core.desk_collab import ConversationAssignment
+
+        committed_senders = []
+
+        def observe_first_commit(session):
+            queued = session.query(Task).filter_by(idempotency_key=f"desk:{ids['conv_a']}:req_b2_1").first()
+            if queued:
+                body = json.loads(queued.payload_json)
+                assignment = session.get(ConversationAssignment, ids["conv_a"])
+                assert assignment and assignment.assigned_user_id == sale_a.id
+                committed_senders.append((body.get("submitted_by_user_id"), body.get("submitted_by_session_id")))
+
+        event.listen(db_session, "before_commit", observe_first_commit)
+        try:
+            r_send = client.post(
+                f"/api/desk/v1/threads/{ids['conv_a']}/send",
+                headers=h_a,
+                json={"text": "Tin đang chờ gửi", "client_request_id": "req_b2_1"},
+            )
+        finally:
+            event.remove(db_session, "before_commit", observe_first_commit)
+        assert committed_senders and committed_senders[0] == (sale_a.id, sess_a.id)
         assert r_send.status_code == 200, r_send.text
         task_id = r_send.json()["created_task_id"]
         queued_task = db_session.get(Task, task_id)
@@ -950,6 +992,24 @@ def test_b3_b5_b6_zalo_ensure_thread_redacts_uniform_403_existence_and_web_inbox
     monkeypatch.setattr(settings, "admin_api_token", "p11-master-secret")
     ids = _seed_two_accounts_with_media_and_phones(db_session)
 
+    _, _, host_token = create_desk_user(
+        db_session,
+        username="restricted_host",
+        display_name="Restricted Host",
+        role="ADMIN",
+        allowed_account_ids=[ids["acc_a"]],
+        explicit_account_scope=True,
+        permissions={
+            "view": True,
+            "send": True,
+            "view_phone": False,
+            "read_attachments": False,
+            "assign": False,
+            "ai": False,
+            "admin": False,
+            "export": False,
+        },
+    )
     _, _, tok_a = create_desk_user(
         db_session,
         username="sale_b3_a",
@@ -985,6 +1045,13 @@ def test_b3_b5_b6_zalo_ensure_thread_redacts_uniform_403_existence_and_web_inbox
                 "messages": [],
             },
         )
+        assert ens.status_code == 403
+        assert ens.json()["detail"] == "HOST_ROLE_REQUIRED"
+        ens = client.post(
+            "/api/desk/v1/zalo/ensure-thread",
+            headers={"Authorization": f"Bearer {host_token}"},
+            json=json.loads(ens.request.content),
+        )
         assert ens.status_code == 200, ens.text
         ens_body = ens.json()
         assert "0912345678" not in json.dumps(ens_body, ensure_ascii=False)
@@ -1009,5 +1076,52 @@ def test_b3_b5_b6_zalo_ensure_thread_redacts_uniform_403_existence_and_web_inbox
         live_json = client.get("/api/inbox/live", headers=h_master).json()
         conv_a_live = next(c for c in live_json["conversations"] if c["id"] == ids["conv_a"])
         assert conv_a_live["handoff_version"] == 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_p32_shared_long_and_disjoint_quyet_no_host_or_admin(db_session, monkeypatch):
+    monkeypatch.setattr(settings, "admin_api_token", "p32-offline-master")
+    ids = _seed_two_accounts_with_media_and_phones(db_session)
+    client = _make_client(db_session)
+    base = "/api/desk/v1"
+    try:
+        for name, own, other in (("long_a", "a", "b"), ("long_b", "a", "b"), ("quyet_c", "b", "a")):
+            user, _, token = create_desk_user(
+                db_session, username=name, display_name=name, role="SALE",
+                allowed_account_ids=[ids[f"acc_{own}"]], explicit_account_scope=True,
+                permissions={"view": True, "send": True, "read_attachments": True, "admin": True},
+            )
+            h = {"Authorization": f"Bearer {token}"}
+            assert client.get(f"{base}/admin/users", headers=h).status_code == 403
+            policy_url = f"{base}/admin/users/{user.id}/policy"
+            grants = {"permissions": {"view": True, "send": True, "read_attachments": True, "admin": True}}
+            assert client.patch(policy_url, headers=h, json=grants).status_code == 403
+            patched = client.patch(
+                policy_url, headers={"Authorization": "Bearer p32-offline-master"}, json=grants,
+            )
+            assert patched.status_code == 200, patched.text
+            assert client.get(f"{base}/me", headers=h).json()["user"]["permissions"]["admin"] is False
+            assert client.get(f"{base}/admin/users", headers=h).status_code == 403
+            for route, payload in (
+                ("events", {"uin": "100011", "messages": []}),
+                ("ensure-thread", {"uin": "100011", "thread_id": "77001122"}),
+                ("auto-bind", {"uin": "100011"}),
+                ("outbound-lease", {"uin": "100011", "lease_seconds": 30}),
+                ("outbound-complete", {
+                    "uin": "100011", "task_id": "fake", "task_lease_generation": 1,
+                    "account_lock_generation": 1, "outcome": "FAILED", "error_message": "offline",
+                }),
+            ):
+                response = client.post(f"{base}/zalo/{route}", headers=h, json=payload)
+                assert response.status_code == 403
+                assert response.json()["detail"] == "HOST_ROLE_REQUIRED"
+            rows = client.get(f"{base}/threads", headers=h).json()["threads"]
+            assert [row["id"] for row in rows] == [ids[f"conv_{own}"]]
+            for suffix in ("messages", "sales-context"):
+                path = f"{base}/threads/{ids[f'conv_{other}']}/{suffix}"
+                assert client.get(path, headers=h).status_code == 403
+            assert client.get(f"{base}/media/{ids[f'asset_{other}']}/bytes", headers=h).status_code == 403
+            assert client.get(f"{base}/media/{ids[f'asset_{own}']}/bytes", headers=h).status_code == 200
     finally:
         app.dependency_overrides.clear()

@@ -5,6 +5,10 @@ import json
 import uuid
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from app.core.desk_collab import DeskPrincipal
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -127,6 +131,8 @@ def handle_chatwoot_message_webhook(
     desk_media_ids: list[str] | None = None,
     desk_reply_id: str = "",
     desk_caption: str = "",
+    staff_sender: DeskPrincipal | None = None,
+    approved_ai_draft: bool = False,
 ) -> WebhookRouteOutcome:
     """
     05-data-and-contracts.md §3.1 & §3.3:
@@ -367,6 +373,16 @@ def handle_chatwoot_message_webhook(
         client_req_id = ""
         if idempotency_key and idempotency_key.startswith(f"desk:{conv.id}:"):
             client_req_id = idempotency_key.split(":", 2)[2]
+        # Worker authorization must see sender, handoff and media on the first committed read.
+        submission = {}
+        if staff_sender is not None and not staff_sender.is_master_token:
+            submission = {
+                "submitted_by_user_id": staff_sender.user_id,
+                "submitted_by_session_id": staff_sender.session_id or "",
+                "submitted_policy_version": int(staff_sender.policy_version),
+                "submitted_handoff_version": int(conv.handoff_version or 0),
+                "submitted_handoff_state": str(conv.handoff_state or ""),
+            }
         human_task = Task(
             id=task_id,
             account_id=account_id,
@@ -388,6 +404,8 @@ def handle_chatwoot_message_webhook(
                     "dispatch_id": disp_id,
                     "local_message_id": msg.id,
                     **({"client_request_id": client_req_id} if client_req_id else {}),
+                    **submission,
+                    **({"desk_media_ids": desk_media_ids, "desk_caption": desk_caption} if desk_media_ids else {}),
                     **({"desk_digest": request_digest} if request_digest else {}),
                     **({"zalo_reply_to": zalo_reply_to} if zalo_reply_to else {}),
                     **({"learn_customer_id": learn_customer_id, "edit_reason": edit_reason} if learn_customer_id else {}),
@@ -500,6 +518,10 @@ def handle_chatwoot_message_webhook(
                 commit=False,
                 defer_broadcast=True,
             )
+        if staff_sender is not None:
+            from app.core.desk_collab import record_human_send_attribution
+
+            record_human_send_attribution(session, conv, staff_sender, approved_ai_draft=approved_ai_draft)
         session.commit()
         return WebhookRouteOutcome(
             action="HUMAN_DISPATCH_QUEUED",

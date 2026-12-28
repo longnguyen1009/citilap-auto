@@ -909,6 +909,8 @@ function makeEl(id) {
     textContent: '',
     value: '',
     classList: {
+      add(...names) { names.forEach(name => classes.add(name)); },
+      remove(...names) { names.forEach(name => classes.delete(name)); },
       toggle(cls, force) { if (force) classes.add(cls); else classes.delete(cls); },
       contains(cls) { return classes.has(cls); },
     },
@@ -951,6 +953,12 @@ if (badge.hidden || !badge.textContent.includes('UIN 10001') || !ctx.isConvReady
   throw new Error('Conv A should show verified badge and allow send');
 }
 
+ctx.composerMode = 'note';
+ctx.renderComposerSourceBadge(ctx.loadedConvMeta.source_refs, '');
+if (!badge.classList.contains('is-internal-note-badge') || badge.classList.contains('is-verified')) {
+  throw new Error('Internal notes must not display a customer transport badge');
+}
+ctx.composerMode = 'reply';
 // 2) Switch to Conv B (before load finishes) -> badge cleared, send blocked
 ctx.selectedConvId = 'conv_b';
 ctx.loadedConvId = '';

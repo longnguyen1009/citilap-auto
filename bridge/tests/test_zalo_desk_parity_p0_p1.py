@@ -136,8 +136,9 @@ def test_p0_sender_media_quote_parity_across_event_desk_and_web(client, db_sessi
         "id": m1.id,
         "external_msg_id": "50001",
         "sender_name": "Alice Nguyen",
-        "content_text": m1.content_text,
+        "content_text": "Hoi may 09:15 📷 Ảnh Zalo",
         "content_kind": "IMAGE",
+        "thumbnail_url": "https://cdn.example.org/pic1.jpg",
     }
 
     # 2. Verify Desk REST and Web Chat parity WITH cross-page pagination (limit=2 excludes m1 from the page!)
@@ -169,8 +170,9 @@ def test_p0_sender_media_quote_parity_across_event_desk_and_web(client, db_sessi
         "id": m1.id,
         "external_msg_id": "50001",
         "sender_name": "Alice Nguyen",
-        "content_text": m1.content_text,
+        "content_text": "Hoi may 09:15 📷 Ảnh Zalo",
         "content_kind": "IMAGE",
+        "thumbnail_url": "https://cdn.example.org/pic1.jpg",
     }
     # m3 (09:21) quotes m2 (09:20)
     assert desk_msgs[1]["external_msg_id"] == "50003"
@@ -314,7 +316,8 @@ def test_p0_readonly_gap_audit_bounded_backfill_and_duplicate_enrichment(db_sess
     assert db_session.query(Message).filter_by(conversation_id=conv.id).count() == 2
 
 
-def test_p0_acl_phone_and_attachment_masking_in_quotes_and_events(client, db_session, monkeypatch):
+@pytest.mark.parametrize("thread_type", [0, 1], ids=["person", "group"])
+def test_p0_acl_phone_and_attachment_masking_in_quotes_and_events(client, db_session, monkeypatch, thread_type):
     """P0: Restricted Sale principal cannot see phone numbers or private attachment URLs in content, quotes, or events."""
     _seed_admin(monkeypatch)
     cid = _bind_fake_desk(monkeypatch, db_session, _new_state(uid="4001", version="0.2.0-beta"))
@@ -328,7 +331,7 @@ def test_p0_acl_phone_and_attachment_masking_in_quotes_and_events(client, db_ses
         raw_messages=[
             {
                 "threadId": "g4001",
-                "threadType": 1,
+                "threadType": thread_type,
                 "msgId": "4101",
                 "cliMsgId": "cli_4101",
                 "senderId": "u_cust",
@@ -338,7 +341,7 @@ def test_p0_acl_phone_and_attachment_masking_in_quotes_and_events(client, db_ses
             },
             {
                 "threadId": "g4001",
-                "threadType": 1,
+                "threadType": thread_type,
                 "msgId": "4102",
                 "replyToId": "cli_4101",
                 "senderId": "u_staff",
@@ -396,7 +399,7 @@ def test_p0_acl_phone_and_attachment_masking_in_quotes_and_events(client, db_ses
     note = ConversationInternalNote(
         id="cnote_acl_4001",
         conversation_id=conv.id,
-        author="Sale",
+        author="Sale 0987654321",
         note_text="Gọi 0912345678 xem [Ảnh đính kèm: Bill](https://cdn.example.org/secret-note.jpg)",
     )
     db_session.add(grp)
@@ -429,6 +432,8 @@ def test_p0_acl_phone_and_attachment_masking_in_quotes_and_events(client, db_ses
     assert "0987654321" not in d_raw
     url_leaking_keys = [k for k, v in d_json.items() if "secret-id.jpg" in json.dumps(v, ensure_ascii=False)]
     assert "https://cdn.example.org/secret-id.jpg" not in d_raw, f"URL leaked in Desk REST keys: {url_leaking_keys}"
+    assert "secret-note.jpg" not in d_raw and "secret-prof.jpg" not in d_raw
+    assert "med_prof_4001" not in d_raw
     d_by_ext = {m["external_msg_id"]: m for m in d_json["messages"]}
     assert isinstance(d_by_ext["4102"]["reply_to"], dict)
     assert "0912345678" not in d_by_ext["4102"]["reply_to"]["content_text"]
@@ -461,9 +466,9 @@ def test_p0_acl_phone_and_attachment_masking_in_quotes_and_events(client, db_ses
     assert c360_r.status_code == 200, c360_r.text
     c360_json = c360_r.json()
     c360_raw = json.dumps(c360_json, ensure_ascii=False)
-    assert c360_json.get("linked_group_posts") or (c360_json.get("customer_360") or {}).get("linked_group_posts"), (
-        f"Expected linked_group_posts to be populated in {list(c360_json.keys())}"
-    )
+    personal = thread_type == 0
+    assert bool(c360_json["linked_group_posts"]) == personal
+    assert (d_json["customer_profile"] is not None) == personal
     assert "0912345678" not in c360_raw
     assert "https://cdn.example.org/secret-id.jpg" not in c360_raw
     assert "secret-post.jpg" not in c360_raw
@@ -476,9 +481,9 @@ def test_p0_acl_phone_and_attachment_masking_in_quotes_and_events(client, db_ses
     assert crm_r.status_code == 200, crm_r.text
     crm_json = crm_r.json()
     crm_raw = json.dumps(crm_json, ensure_ascii=False)
-    assert crm_json["customer_360"]["linked_group_posts"], "Expected linked_group_posts in crm-extras"
+    assert bool(crm_json["customer_360"]["linked_group_posts"]) == personal
     assert crm_json["notes"], "Expected internal notes in crm-extras"
-    assert crm_json["customer_profile"]["has_profile"] is True
+    assert crm_json["customer_profile"]["has_profile"] is personal
     for forbidden in (
         "0912345678",
         "0987654321",
@@ -495,9 +500,9 @@ def test_p0_acl_phone_and_attachment_masking_in_quotes_and_events(client, db_ses
     admin_crm_r = client.get(f"/api/chat/{conv.id}/crm-extras", headers=_admin_headers())
     assert admin_crm_r.status_code == 200, admin_crm_r.text
     admin_crm_raw = json.dumps(admin_crm_r.json(), ensure_ascii=False)
-    assert "secret-prof.jpg" in admin_crm_raw
+    assert ("secret-prof.jpg" in admin_crm_raw) == personal
     assert "secret-note.jpg" in admin_crm_raw
-    assert "secret-id.jpg" in admin_crm_raw
+    assert ("secret-id.jpg" in admin_crm_raw) == personal
 
     # Internal note helper also enforces ACL when returning refreshed crm-extras
     from app.autosale.inbox_pro import add_conversation_internal_note
@@ -530,12 +535,23 @@ def test_p0_acl_phone_and_attachment_masking_in_quotes_and_events(client, db_ses
         policy_version=pver,
     )
     sync_ev = desk_sync.fetch_desk_sync_events(db_session, after_cursor=0, conversation_id=conv.id)
+    checked_valid_events = 0
+    suppressed_owner_read_events = 0
     for ev in sync_ev["events"]:
         safe = filter_and_sanitize_sync_event_for_principal(db_session, ev, principal)
+        if ev.get("event_type") == "read_watermark.updated":
+            reader = (ev.get("data") or {}).get("reader_user_id") if isinstance(ev.get("data"), dict) else None
+            if reader != principal.user_id:
+                assert safe is None, "Owner/shared read_watermark.updated must not be delivered to Sale"
+                suppressed_owner_read_events += 1
+                continue
         assert safe is not None
+        checked_valid_events += 1
         dump = json.dumps(safe, ensure_ascii=False)
         assert "0912345678" not in dump
         assert "https://cdn.example.org/secret-id.jpg" not in dump
+    assert checked_valid_events >= 2
+    assert suppressed_owner_read_events >= 1
 
     # Direct SSE media_metadata & reply_to ACL check
     raw_sse = {
@@ -571,6 +587,50 @@ def test_p0_acl_phone_and_attachment_masking_in_quotes_and_events(client, db_ses
     assert safe_sse["data"]["media_metadata"] == {"width": 800, "height": 600}
     assert isinstance(safe_sse["data"]["reply_to"], dict)
     assert safe_sse["data"]["reply_to"]["id"] == "m1"
+
+    from app.api.auth import CSRF_COOKIE_NAME, issue_csrf_token
+
+    _, _, writer_token = create_desk_user(
+        db_session, username="writer82", display_name="Sale 0987654321", role="SALE",
+        allowed_account_ids=[conn.account_id], explicit_account_scope=True,
+        permissions={"view": True, "send": True, "view_phone": False, "read_attachments": False, "ai": True},
+        device_label="Offline",
+    )
+    db_session.commit()
+    writer = _admin_headers(writer_token)
+    private = "Ghi chú 0912345678 [Ảnh đính kèm: Bill](https://cdn.example.org/hidden.jpg) /api/media/files/bill82"
+    created = client.post(f"/api/desk/v1/threads/{conv.id}/notes", headers=writer, json={"note_text": private})
+    assert created.status_code == 200
+    for token in ("0987654321", "0912345678", "hidden.jpg", "bill82"):
+        assert token not in created.text
+    assert "Ghi chú" in created.json()["note"]["note_text"]
+
+    csrf = issue_csrf_token("test-admin-token")
+    client.cookies.set(CSRF_COOKIE_NAME, csrf)
+    profile_url = f"/api/chat/{conv.id}/customer-profile"
+    refreshes = []
+
+    def fake_refresh(db, *, conversation_id):
+        refreshes.append(conversation_id)
+        return {"ok": True}
+
+    monkeypatch.setattr("app.brain.customer_profiles.refresh_customer_profile", fake_refresh)
+    for index, (action, version) in enumerate([("save", prof.version), ("save", prof.version), ("refresh", None)]):
+        saved = client.post(profile_url, headers=writer, data={
+            "csrf_token": csrf, "action": action, "profile_text": private, "expected_version": version,
+        })
+        if not personal:
+            assert saved.status_code == 409
+            assert db_session.get(CustomerProfile, conv.id, populate_existing=True).profile_text == prof_text
+        else:
+            assert saved.status_code == 200
+            assert saved.json()["ok"]
+            if action == "save":
+                assert saved.json()["conflict"] == (index == 1)
+            assert "Ghi chú" in saved.json()["customer_profile"]["profile_text"]
+            for token in ("0912345678", "hidden.jpg", "bill82"):
+                assert token not in saved.text
+    assert refreshes == ([conv.id] if personal else [])
 
 
 def test_p1_reactions_edit_recall_pin_media_meta_and_no_invented_state(client, db_session, monkeypatch):
@@ -800,3 +860,278 @@ def test_p1_recall_scrubs_media_stale_edit_ignored_and_history_ordering(client, 
     assert "secret" not in restricted_text("[Sticker: S](https://cdn.example.org/secret.webp)", False)
     assert "/api/media/files/abc" not in restricted_text("[Doc](/api/media/files/abc)", False)
 
+
+def test_desk84_authoritative_album_layout_transport_replay_recall_and_acl(client, db_session, monkeypatch):
+    """Desk84: album_layout/media_group transport, strict validation, replay/recall, and REST/sync ACL."""
+    _seed_admin(monkeypatch)
+    cid = _bind_fake_desk(monkeypatch, db_session, _new_state(uid="8401", version="0.2.0-beta"))
+    conn = db_session.get(ExternalConnection, cid)
+    assert conn is not None
+
+    base_ts = int(utcnow().timestamp() * 1000) - 30_000
+    r_ev = client.post(
+        "/api/desk/v1/zalo/events",
+        headers=_admin_headers(),
+        json={
+            "uin": "8401",
+            "messages": [
+                {
+                    "threadId": "g8401",
+                    "threadName": "Group 84",
+                    "threadType": 1,
+                    "msgId": "8410",
+                    "senderId": "u1",
+                    "senderName": "Mai",
+                    "msgType": "chat.photo",
+                    "imageUrl": "https://cdn.example.org/a0.jpg",
+                    "ts": base_ts,
+                    "mediaMetadata": {
+                        "album_layout": {"id": "1796926849554", "index": 0, "total": 2},
+                        "file_name": "bao-gia-0912345678.jpg",
+                        "thumbnail_url": "https://cdn.example.org/a0_t.jpg",
+                        "sticker_id": "stk_84",
+                    },
+                    "text": "[Hình ảnh]",
+                },
+                {
+                    "threadId": "g8401",
+                    "threadName": "Group 84",
+                    "threadType": 1,
+                    "msgId": "8411",
+                    "senderId": "u1",
+                    "senderName": "Mai",
+                    "msgType": "chat.photo",
+                    "imageUrl": "https://cdn.example.org/a1.jpg",
+                    "ts": base_ts + 1000,
+                    "media_metadata": {
+                        "album_layout": {"id": "alb_0912345678", "index": 1, "total": 2},
+                    },
+                    "text": "[Hình ảnh]",
+                },
+                {
+                    "threadId": "g8401",
+                    "threadName": "Group 84",
+                    "threadType": 1,
+                    "msgId": "8412",
+                    "senderId": "u1",
+                    "senderName": "Mai",
+                    "msgType": "chat.photo",
+                    "imageUrl": "https://cdn.example.org/bad0.jpg",
+                    "ts": base_ts + 2000,
+                    "mediaMetadata": {"album_layout": {"id": "0", "index": 0, "total": 2}},
+                    "text": "[Hình ảnh]",
+                },
+                {
+                    "threadId": "g8401",
+                    "threadName": "Group 84",
+                    "threadType": 1,
+                    "msgId": "8413",
+                    "senderId": "u1",
+                    "senderName": "Mai",
+                    "msgType": "chat.photo",
+                    "imageUrl": "https://cdn.example.org/bad1.jpg",
+                    "ts": base_ts + 3000,
+                    "mediaMetadata": {"album_layout": {"id": "nhóm 1", "index": 0, "total": 2}},
+                    "text": "[Hình ảnh]",
+                },
+                {
+                    "threadId": "g8401",
+                    "threadName": "Group 84",
+                    "threadType": 1,
+                    "msgId": "8414",
+                    "senderId": "u1",
+                    "senderName": "Mai",
+                    "msgType": "chat.photo",
+                    "imageUrl": "https://cdn.example.org/bad2.jpg",
+                    "ts": base_ts + 4000,
+                    "mediaMetadata": {"album_layout": {"id": "ok_id", "index": 0, "total": 1}},
+                    "text": "[Hình ảnh]",
+                },
+                {
+                    "threadId": "g8401",
+                    "threadName": "Group 84",
+                    "threadType": 1,
+                    "msgId": "8415",
+                    "senderId": "u1",
+                    "senderName": "Mai",
+                    "msgType": "chat.photo",
+                    "imageUrl": "https://cdn.example.org/bad3.jpg",
+                    "ts": base_ts + 5000,
+                    "mediaMetadata": {"album_layout": {"id": "ok_id", "index": 2, "total": 2}},
+                    "text": "[Hình ảnh]",
+                },
+                {
+                    "threadId": "g8401",
+                    "threadName": "Group 84",
+                    "threadType": 1,
+                    "msgId": "8416",
+                    "senderId": "u1",
+                    "senderName": "Mai",
+                    "msgType": "chat.photo",
+                    "imageUrl": "https://cdn.example.org/bad4.jpg",
+                    "ts": base_ts + 6000,
+                    "mediaMetadata": {"album_layout": {"id": "ok_id", "index": True, "total": 2}},
+                    "text": "[Hình ảnh]",
+                },
+            ],
+        },
+    )
+    assert r_ev.status_code == 200, r_ev.text
+
+    r_ens = client.post(
+        "/api/desk/v1/zalo/ensure-thread",
+        headers=_admin_headers(),
+        json={
+            "uin": "8401",
+            "thread_id": "g8401",
+            "thread_name": "Group 84",
+            "is_group": True,
+            "messages": [
+                {
+                    "threadId": "g8401",
+                    "threadType": 1,
+                    "msgId": "8420",
+                    "senderId": "u1",
+                    "senderName": "Mai",
+                    "msgType": "chat.photo",
+                    "imageUrl": "https://cdn.example.org/e0.jpg",
+                    "ts": base_ts + 7000,
+                    "media_metadata": {"album_layout": {"id": "ens_84", "index": 0, "total": 2}},
+                    "text": "[Hình ảnh]",
+                },
+                {
+                    "threadId": "g8401",
+                    "threadType": 1,
+                    "msgId": "8421",
+                    "senderId": "u1",
+                    "senderName": "Mai",
+                    "msgType": "chat.photo",
+                    "imageUrl": "https://cdn.example.org/e1.jpg",
+                    "ts": base_ts + 8000,
+                    "raw_json": json.dumps({"media_group": {"id": "raw_84", "index": 1, "total": 3}}),
+                    "text": "[Hình ảnh]",
+                },
+            ],
+        },
+    )
+    assert r_ens.status_code == 200, r_ens.text
+
+    conv = db_session.query(Conversation).filter_by(external_thread_id=f"zalo:{cid}:g8401").one()
+    sync_zalo_messages_to_inbox(
+        db_session,
+        connection_id=cid,
+        allow_desk_push=True,
+        raw_messages=[
+            {
+                "threadId": "g8401",
+                "threadType": 1,
+                "msgId": "8422",
+                "senderId": "u1",
+                "senderName": "Mai",
+                "msgType": "chat.photo",
+                "imageUrl": "https://cdn.example.org/r2.jpg",
+                "ts": base_ts + 9000,
+                "raw_json": json.dumps({"media_group": {"id": "raw_84", "index": 2, "total": 3}}),
+                "text": "[Hình ảnh]",
+            },
+            {
+                "threadId": "g8401",
+                "threadType": 1,
+                "msgId": "8410",
+                "reactions": [{"icon": "❤️", "count": 1}],
+                "text": "[Hình ảnh]",
+            },
+        ],
+    )
+
+    desk_full = client.get(
+        f"/api/desk/v1/threads/{conv.id}/messages", params={"mark_read": "false"}, headers=_admin_headers()
+    ).json()
+    web_full = client.get(f"/api/chat/{conv.id}/messages", headers=_admin_headers()).json()
+    d_by = {m["external_msg_id"]: m for m in desk_full["messages"]}
+    w_by = {m["external_msg_id"]: m for m in web_full["messages"]}
+    assert d_by["8410"]["media_metadata"]["album_layout"] == {"id": "1796926849554", "index": 0, "total": 2}
+    assert d_by["8410"]["reactions"] == [{"icon": "❤️", "count": 1}]
+    assert w_by["8410"]["media_metadata"]["album_layout"] == {"id": "1796926849554", "index": 0, "total": 2}
+    assert d_by["8411"]["media_metadata"]["album_layout"] == {"id": "alb_0912345678", "index": 1, "total": 2}
+    assert d_by["8420"]["media_metadata"]["album_layout"] == {"id": "ens_84", "index": 0, "total": 2}
+    assert d_by["8421"]["media_metadata"]["album_layout"] == {"id": "raw_84", "index": 1, "total": 3}
+    assert d_by["8422"]["media_metadata"]["album_layout"] == {"id": "raw_84", "index": 2, "total": 3}
+    for bad_id in ("8412", "8413", "8414", "8415", "8416"):
+        assert "media_metadata" not in d_by[bad_id], f"unexpected metadata on {bad_id}: {d_by[bad_id]}"
+
+    _, _, no_media_tok = create_desk_user(
+        db_session,
+        username="nomedia84",
+        display_name="No Media",
+        role="SALE",
+        allowed_account_ids=[conn.account_id],
+        explicit_account_scope=True,
+        permissions={"view": True, "send": False, "view_phone": False, "read_attachments": False, "ai": False},
+        device_label="Offline",
+    )
+    _, _, no_phone_tok = create_desk_user(
+        db_session,
+        username="nophone84",
+        display_name="No Phone",
+        role="SALE",
+        allowed_account_ids=[conn.account_id],
+        explicit_account_scope=True,
+        permissions={"view": True, "send": False, "view_phone": False, "read_attachments": True, "ai": False},
+        device_label="Offline",
+    )
+    db_session.commit()
+
+    nm_msgs = client.get(
+        f"/api/desk/v1/threads/{conv.id}/messages", params={"mark_read": "false"}, headers=_admin_headers(no_media_tok)
+    ).json()["messages"]
+    nm_by = {m["external_msg_id"]: m for m in nm_msgs}
+    nm_mm = nm_by["8410"].get("media_metadata") or {}
+    for stripped in ("album_layout", "file_name", "thumbnail_url", "sticker_id"):
+        assert stripped not in nm_mm
+
+    nm_sync_resp = client.get(
+        "/api/desk/v1/sync",
+        params={"after_cursor": 0, "conversation_id": conv.id},
+        headers=_admin_headers(no_media_tok),
+    )
+    assert nm_sync_resp.status_code == 200, nm_sync_resp.text
+    nm_sync = nm_sync_resp.json()["events"]
+    nm_sync_by = {ev["data"]["external_msg_id"]: ev["data"] for ev in nm_sync if ev.get("event_type") == "message.created"}
+    for stripped in ("album_layout", "file_name", "thumbnail_url", "sticker_id"):
+        assert stripped not in (nm_sync_by["8410"].get("media_metadata") or {})
+
+    np_msgs = client.get(
+        f"/api/desk/v1/threads/{conv.id}/messages", params={"mark_read": "false"}, headers=_admin_headers(no_phone_tok)
+    ).json()["messages"]
+    np_by = {m["external_msg_id"]: m for m in np_msgs}
+    assert np_by["8410"]["media_metadata"]["album_layout"] == {"id": "1796926849554", "index": 0, "total": 2}
+    assert "0912345678" not in np_by["8410"]["media_metadata"]["file_name"]
+    assert "album_layout" not in (np_by["8411"].get("media_metadata") or {})
+
+    np_sync_resp = client.get(
+        "/api/desk/v1/sync",
+        params={"after_cursor": 0, "conversation_id": conv.id},
+        headers=_admin_headers(no_phone_tok),
+    )
+    assert np_sync_resp.status_code == 200, np_sync_resp.text
+    np_sync = np_sync_resp.json()["events"]
+    np_sync_by = {ev["data"]["external_msg_id"]: ev["data"] for ev in np_sync if ev.get("event_type") == "message.created"}
+    assert np_sync_by["8410"]["media_metadata"]["album_layout"] == {"id": "1796926849554", "index": 0, "total": 2}
+    assert "0912345678" not in json.dumps(np_sync_by["8410"], ensure_ascii=False)
+    assert "album_layout" not in (np_sync_by["8411"].get("media_metadata") or {})
+
+    sync_zalo_messages_to_inbox(
+        db_session,
+        connection_id=cid,
+        allow_desk_push=True,
+        raw_messages=[{"threadId": "g8401", "threadType": 1, "msgId": "8410", "raw_json": json.dumps({"vanished": True})}],
+    )
+    recalled = {
+        m["external_msg_id"]: m
+        for m in client.get(
+            f"/api/desk/v1/threads/{conv.id}/messages", params={"mark_read": "false"}, headers=_admin_headers()
+        ).json()["messages"]
+    }["8410"]
+    assert recalled["is_recalled"] is True
+    assert "media_metadata" not in recalled

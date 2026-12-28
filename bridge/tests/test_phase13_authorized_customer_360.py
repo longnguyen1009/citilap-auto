@@ -1306,3 +1306,39 @@ def test_phase13_exact_verified_phone_group_posts_never_conflate_candidates_or_s
         assert bad_post_ids == {"post_direct_deal"}
     finally:
         bridge_app.dependency_overrides.pop(get_db, None)
+
+
+def test_history_masks_phone_and_rejects_deal_on_wrong_account(db_session):
+    from app.autosale.identity_links import build_authorized_customer_360
+
+    world = _seed_phase13_world(db_session)
+    a, b, *_ = world["convs"]
+    phone = "0912345678"
+    db_session.get(Account, b.account_id).name = f"Shop {phone}"
+    deal = db_session.get(DealPipelineItem, "deal_p13_b")
+    deal.sku = f"CL {phone}"
+    db_session.commit()
+    data = build_authorized_customer_360(db_session, b.id, can_view_phone=False)
+    row = next(r for r in data["linked_orders"] if r["kind"] == "DEAL")
+    assert phone not in row["sku"] and phone not in row["account_name"]
+    deal.account_id = a.account_id
+    db_session.commit()
+    data = build_authorized_customer_360(db_session, b.id)
+    assert not any(r["kind"] == "DEAL" for r in data["linked_orders"])
+
+
+def test_peer_account_name_mask_and_unknown_order_date(db_session):
+    from app.autosale.identity_links import build_authorized_customer_360, list_identity_links
+
+    a, b, *_ = _seed_phase13_world(db_session)["convs"]
+    phone = "0912345678"
+    db_session.get(Account, b.account_id).name = f"Shop {phone}"
+    db_session.commit()
+    create_manual_identity_link(db_session, a.id, b.id, evidence_note="verified", actor="owner", verified=True)
+    masked = list_identity_links(db_session, a.id, can_view_phone=False)
+    assert phone not in masked[0]["peer_account_name"]
+    assert phone in list_identity_links(db_session, a.id, can_view_phone=True)[0]["peer_account_name"]
+    data = build_authorized_customer_360(db_session, a.id, can_view_phone=False)
+    assert phone not in data["links"][0]["peer_account_name"]
+    codes = [r for r in data["linked_orders"] if r["kind"] == "ORDER_CODE"]
+    assert codes and all(r["updated_at"] is None for r in codes)

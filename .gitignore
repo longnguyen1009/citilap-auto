@@ -17,6 +17,11 @@ service_account*.json
 
 # Runtime data, browser profiles, raw exports, DBs & SQL backups (PII & secret protection — IMP-09)
 data/profiles/
+bridge/data/profiles/
+bridge/data/connectors/
+bridge/data/media_library/
+bridge/data/spec_cards/
+bridge/data/media_cache/
 data/raw/
 data/media_cache/
 data/connectors/ctdozlite/
@@ -43,3 +48,21 @@ logs/
 # CitiLap Desk Rust build output
 desk/target/
 data/media_library/
+
+# Runtime state, Zalo sessions/credentials, generated media (never commit)
+data/connectors/
+data/spec_cards/
+data/logs/
+data/*-review.txt
+data/Desk-*/
+data/citilap-desk-release/
+data/citilap-desk-sale-*.zip
+data/service_account.json
+app_settings.json
+ctdozlite.lock
+*.lock.tmp
+assets/*.txt
+*.db-wal
+*.db-shm
+*.db-journal
+*.db.bak*

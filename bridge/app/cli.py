@@ -147,6 +147,10 @@ def main(argv: list[str] | None = None) -> int:
     p_c17b.add_argument("--database-url", default=None, help="Explicit target DATABASE_URL")
 
     args = parser.parse_args(argv)
+    from app.config import settings
+
+    if (args.command, settings.bridge_process_role) in {("worker", "api_only"), ("serve", "worker_only")}:
+        parser.error(f"{args.command} incompatible with BRIDGE_PROCESS_ROLE={settings.bridge_process_role}")
 
     if args.command == "post-restore-quarantine":
         with _open_cli_session(args.database_url) as session:
@@ -173,7 +177,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "automation-status":
         import json
-        from app.config import settings
         from app.core.engine import is_stop_all_enabled
         from app.core.worker import get_automation_jobs_status
 
@@ -210,7 +213,6 @@ def main(argv: list[str] | None = None) -> int:
         import json
         from sqlalchemy import inspect
         from app.catalog.adapter import CatalogAdapter
-        from app.config import settings
         from app.core.engine import is_stop_all_enabled
         from app.core.models import Account, AccountStatus, AIAgentDecision, Task, TaskStatus
         from app.core.worker import get_automation_jobs_status
@@ -306,6 +308,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result["ok"] else 1
 
+    if args.command == "worker":
+        from app.core.mini_pc import worker_owner
+
+        with worker_owner():
+            return _run_worker(args)
+
     init_db()
 
     if args.command == "poc-check":
@@ -332,44 +340,45 @@ def main(argv: list[str] | None = None) -> int:
         uvicorn.run("app.api:app", host=args.host, port=args.port, reload=False)
         return 0
 
-    if args.command == "worker":
-        import json
-        import time
-        from app.api import seed_initial_demo_data
-        from app.core.worker import worker_manager
-
-        with SessionLocal() as session:
-            seed_initial_demo_data(session)
-
-        if args.once:
-            res = worker_manager.run_single_cycle()
-            print(json.dumps(res, indent=2, ensure_ascii=False))
-            return 0
-
-        print(f"[bridge-cli] Worker loop started (interval={args.interval}s). Ctrl+C to stop.")
-        from app.core.desk_collab import escalate_overdue_waiting_conversations
-        from app.core.desk_media import mirror_inbound_cdn_images
-
-        worker_manager.start_omnichannel_sync_daemon()
-        try:
-            while True:
-                res = worker_manager.run_single_cycle()
-                try:
-                    with SessionLocal() as aux_session:
-                        escalated = escalate_overdue_waiting_conversations(aux_session)
-                        mirrored = mirror_inbound_cdn_images(aux_session, limit=15)
-                        res = {**res, "sla_rotated": len(escalated), "media_mirrored": mirrored["mirrored"]}
-                except Exception as aux_exc:
-                    res = {**res, "aux_error": type(aux_exc).__name__}
-                print(json.dumps(res, ensure_ascii=False))
-                time.sleep(max(3.0, float(args.interval)))
-        except KeyboardInterrupt:
-            print("[bridge-cli] Worker stopped cleanly.")
-            return 0
-        finally:
-            worker_manager.stop_omnichannel_sync_daemon()
-
     return 1
+
+
+def _run_worker(args: argparse.Namespace) -> int:
+    import json
+    import time
+    from app.api import seed_initial_demo_data
+    from app.core.desk_collab import load_multisale_runtime_policy
+    from app.core.engine import clear_stale_idle_account_locks, mark_crashed_sending_tasks_uncertain
+    from app.core.worker import worker_manager
+
+    init_db()
+    with SessionLocal() as session:
+        mark_crashed_sending_tasks_uncertain(session)
+        clear_stale_idle_account_locks(session, actor="worker_startup")
+        seed_initial_demo_data(session)
+        load_multisale_runtime_policy(session)
+
+    if args.once:
+        res = worker_manager.run_single_cycle()
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"[bridge-cli] Worker loop started (interval={args.interval}s). Ctrl+C to stop.")
+    from app.core.mini_pc import maintenance_tick
+
+    worker_manager.start_omnichannel_sync_daemon()
+    try:
+        while True:
+            res = worker_manager.run_single_cycle()
+            for job in ("sla", "media"):
+                res.update(maintenance_tick(SessionLocal, job))
+            print(json.dumps(res, ensure_ascii=False))
+            time.sleep(max(3.0, float(args.interval)))
+    except KeyboardInterrupt:
+        print("[bridge-cli] Worker stopped cleanly.")
+        return 0
+    finally:
+        worker_manager.stop_omnichannel_sync_daemon()
 
 
 if __name__ == "__main__":

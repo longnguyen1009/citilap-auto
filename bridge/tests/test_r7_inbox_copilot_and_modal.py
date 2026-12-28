@@ -17,6 +17,7 @@ import app.api.routes_ui as routes_ui_mod
 import app.db as db_mod
 from app.catalog.adapter import CatalogAdapter
 from app.config import settings
+from app.core.desk_sync import ensure_desk_sync_tables
 from app.core.engine import ensure_stop_all_flag_bootstrapped
 from app.core.models import (
     Account,
@@ -52,6 +53,7 @@ def r7_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     def _init_test_db(target_engine=None) -> None:
         eng = target_engine or test_engine
         Base.metadata.create_all(bind=eng)
+        ensure_desk_sync_tables(eng)
         with eng.begin() as conn:
             ensure_stop_all_flag_bootstrapped(conn, default_value="TRUE")
 

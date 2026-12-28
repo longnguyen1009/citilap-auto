@@ -1,0 +1,24 @@
+﻿<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CitiLap · Đối chiếu giao diện Sale</title>
+<style>
+*{box-sizing:border-box}body{background:#f4f6fa;color:#183149;font:15px/1.55 "Segoe UI",sans-serif;margin:auto;max-width:1250px;padding:4vw}header,nav{display:flex;flex-wrap:wrap;align-items:center;gap:12px}h1{margin:4px auto 4px 0;font-size:clamp(24px,3vw,36px)}a,button{background:#fff;color:#1959ba;border:1px solid #cedbea;border-radius:8px;padding:10px 15px;font:600 14px "Segoe UI";cursor:pointer;text-decoration:none}a,button[aria-pressed=true]{background:#175bd3;color:white}p{color:#51647a}main{display:grid;grid-template-columns:26fr 48fr 26fr;gap:1px;background:#d9e1eb;border:1px solid #d9e1eb;border-radius:14px;overflow:hidden;margin:20px 0}section{background:white;padding:18px;min-width:0}section:nth-child(2){background:#edf3fa}h2{font-size:16px;margin:0 0 18px}article{border-top:1px solid #dae3ef;padding:14px 0}small{display:block;color:#556c82;margin-top:5px}b{display:inline-block;padding:4px 9px;background:#dcf5ec;color:#146348;border-radius:6px;font-size:13px;margin:3px 2px}section:nth-child(2) article{border:0;background:white;border-radius:10px;margin:12px 0;padding:12px}section:nth-child(2) article:nth-child(3){margin-left:14%;background:#d5e8ff}label{display:block;padding:7px}input{accent-color:#175bd3}output{color:#17674f;font-weight:600} @media(max-width:780px){main{grid-template-columns:1fr}}
+</style>
+<header><h1>Đối chiếu giao diện Sale</h1><a href="https://pancake.vn/multi_pages" target="_blank" rel="noopener noreferrer">Mở Pancake Multi Pages ↗</a></header>
+<p>Sơ đồ theo ảnh ngày 27/12 và phương án đề xuất. Mở trang thật bên cạnh để kiểm tra cùng độ rộng. Không kết nối dữ liệu khách.</p>
+<nav><button>Ảnh Pancake</button><button>Ảnh Desk Sale</button><button>Desk đề xuất</button></nav>
+<main></main><h2>Kiểm tra trên hội thoại thử đã đọc · <output>0/4</output></h2>
+<label><input type="checkbox"> Tìm đúng khách và nhận biết tài khoản gửi</label>
+<label><input type="checkbox"> Xem tin ghim, trích dẫn và người gửi trong nhóm</label>
+<label><input type="checkbox"> Xem ghi chú và đơn cũ mà vẫn giữ vị trí chat</label>
+<label><input type="checkbox"> Thu nhỏ cửa sổ vẫn thấy ô nhập và cảnh báo gửi</label>
+<small>Danh sách kiểm tra chỉ dùng trong trang này và đặt lại khi tải lại.</small>
+<script>
+const views=[
+[['Tìm kiếm · Lọc theo','Avatar nhóm + kênh','Tin cuối · giờ · ghim','Thẻ màu'],['Hội thoại nhóm','Tin ghim thu gọn','Trích dẫn · @nhắc tên','Ảnh · cảm xúc','Thẻ nhanh','Trả lời'],['Thông tin / Tạo đơn','Ghi chú nội bộ','Đơn gần nhất · trạng thái','Đơn trước thu gọn']],
+[['Tìm khách · Chưa đọc','Hai hàng kênh','Cần bạn · AI · Sale','Danh sách hội thoại'],['Kênh & Bộ lọc · Khách hàng / Kho / Ảnh','Thông tin khách · người phụ trách','AI tự động · AI nháp · Sale trực','Tin nhắn','Ảnh · Tệp · Mẫu nhanh','Trả lời / Ghi chú']],
+[['Tìm khách · Lọc','Kênh · tài khoản · giờ','Tin cuối · chưa đọc','Thẻ ưu tiên'],['CitiLap Desk Sale · Ca trực','Khách · người phụ trách · tin ghim','Trích dẫn · album · tệp','Cảnh báo gửi cạnh nội dung','Thẻ nhanh','Trả lời / Ghi chú'],['Khách hàng / Đơn nháp','Ghi chú riêng','Kho · ảnh máy','Lịch sử đơn thu gọn']]];
+const buttons=[...document.querySelectorAll('button')],main=document.querySelector('main');
+function show(i){buttons.forEach((b,j)=>b.setAttribute('aria-pressed',i===j));main.style.gridTemplateColumns=i===1?'32fr 68fr':'';main.innerHTML=views[i].map(([title,...rows])=>'<section><h2>'+title+'</h2>'+rows.map(r=>r.startsWith('Thẻ')?'<b>'+r+'</b>':'<article>'+r+'</article>').join('')+'</section>').join('')}
+buttons.forEach((b,i)=>b.onclick=()=>show(i));show(2);
+document.onchange=()=>document.querySelector('output').value=document.querySelectorAll('input:checked').length+'/4';
+</script></html>

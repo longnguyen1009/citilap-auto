@@ -197,9 +197,18 @@ Các đường dẫn dưới đây là phạm vi khởi điểm, gồm test tư�
 
 ### P3.4 — Cache cục bộ và kho media trên Mini PC
 
+**Cổng offline ngày 27/12/2026 đã đạt.** P3.3 được duyệt ở `ctx_4c52f82e6c30`. ChatGPT triển khai P3.4, Gemini Neon Medium rà soát chỉ đọc và chạy lại độc lập, kết luận **APPROVED** ở `ctx_08b55312dc44` (`task_dd6474405f54`). Không có lỗi chặn chuyển sang P1.1. Các ô mở bên dưới giữ lại phần nghiệm thu còn thiếu.
+
+- [x] **T10 trong môi trường cô lập** — tách cache theo máy chủ, nhân viên, quyền nguồn và phiên. Hai Sale có quyền cùng xem ảnh và thumbnail. URL cũ bị chặn khi mất quyền. Đồng hồ giả lập kiểm tra khóa sau 900 giây hoặc ngay khi thời gian quay ngược. Cache v2 dùng vault Windows DPAPI, giới hạn 7 ngày, 12 MiB/mục và 256 tệp media hoặc 128 MiB mỗi phạm vi. Tệp lỗi hoặc không mã hóa bị loại khi đọc. Chưa quét thư mục cũ ngoài phạm vi đang dùng.
+- [x] **T11 phần ảnh** — đã thử URL 410, giữ caption, lọc URL chứa thông tin phiên, thiếu dung lượng, tệp hỏng và mô phỏng ghi gián đoạn. Kiểm tra quyền theo đúng tham chiếu media, kể cả khi tên tệp chứa ID của nguồn khác.
+- [x] **Kiểm thử sau sửa quyền** — cả hai lượt đều đạt Bridge 217/217 (12 tệp, 1 cảnh báo Starlette), Desk 90/90 (8 bộ), Web 11/11, invariants 13/13 và rules 8/8. Các lệnh trên, Ruff và kiểm tra cú pháp JS đều thoát 0. Mypy thoát 1 với 4 lỗi đã có ở `ctdozlite.py`, `customer_profiles.py` và `routes_connections.py`. Kết quả này thuộc bản P3.4 trước thay đổi P1.1 và P2.1.
+- [x] **Đo đọc cache** — giữ cache tệp. P95 mở lại danh sách 60 hội thoại, trang 80 tin và thumbnail 32 KiB trước mã hóa lần lượt là 3,24 / 2,22 / 0,53 ms, sau mã hóa là 28,49 / 19,00 / 12,20 ms. Mỗi nhóm 100 mẫu trên Windows Core Ultra 5 225H, bản debug, mở lại đối tượng đọc, chưa xóa cache hệ điều hành. Biên bản cục bộ `%TEMP%/citilap-p34-evidence-1227.md` lưu lệnh, HEAD, diff ban đầu và P50/P95/P99/max.
+- [ ] **Hai lưu ý mức thấp** — sau đổi quyền trong phiên, cache ảnh trên đĩa có thể tạm ngừng tới bootstrap kế tiếp. Giữ HTTP 403 khi tải lên nội dung trùng tệp chỉ thuộc nguồn khác để tránh dùng lại ngoài quyền.
+- [ ] **Còn thiếu** — đo khóa thực tế T10, T11 đủ loại tệp và album lệch thứ tự trên các giao diện, dừng tiến trình thật giữa lúc ghi, kiểm tra trực quan và thời gian đến khi bấm được, Mini PC khởi động lạnh, PostgreSQL đồng thời, TLS LAN và kênh thật. Host chưa hỗ trợ cấp lại URL Zalo hết hạn. Chưa triển khai hoặc thay binary đang chạy.
+
 **Tệp** — `desk/src/citilap_bridge.rs` với `DeskCacheScope` và `DeskLocalCacheStore`, `desk/src/gui/citilap_desk.rs`, `bridge/app/core/desk_media.py`, `bridge/app/autosale/inbox_media.py`, route tải media hiện hữu.
 
-- [ ] Đo cache sẵn có trước khi chọn SQLite hay thay đổi định dạng. Tách namespace theo máy chủ, nhân viên, phạm vi quyền và nguồn. Bảo vệ dữ liệu lưu trên đĩa bằng khóa do hệ điều hành quản lý. Có phiên bản schema và phương án hủy cache lỗi để tải lại.
+- [x] Đo cache sẵn có trước khi chọn SQLite hay thay đổi định dạng. Tách namespace theo máy chủ, nhân viên, phạm vi quyền và nguồn. Bảo vệ dữ liệu lưu trên đĩa bằng khóa do hệ điều hành quản lý. Có phiên bản schema và phương án hủy cache lỗi để tải lại.
 - [ ] Mở nhanh danh sách gần nhất và trang tin gần nhất. Tải thêm khi cuộn, ưu tiên ảnh nhỏ trong vùng nhìn thấy. Giới hạn dung lượng, tuổi cache và số lượt tải song song. Không xóa nháp và yêu cầu chưa rõ kết quả khi dọn ảnh.
 - [ ] Mini PC tải media từ nguồn hợp lệ, kiểm tra redirect, IP, kích thước và loại tệp, tạo thumbnail ngoài luồng nhập. Lưu ID ổn định và trạng thái tải. Chỉ dùng lại tệp cùng nội dung trong phạm vi quyền hợp lệ. Kiểm tra quyền mỗi lần cấp đường dẫn hoặc mở tệp.
 - [ ] Nếu URL Zalo hết hạn, thử làm mới qua Host khi hỗ trợ. Tệp không thể phục hồi hiển thị lý do và giữ mô tả gốc. Không phát URL chứa thông tin phiên cho Client. Kiểm tra hết dung lượng, khởi động lại giữa lúc ghi và tệp hỏng.
@@ -207,6 +216,13 @@ Các đường dẫn dưới đây là phạm vi khởi điểm, gồm test tư�
 **Đạt khi** mở lại hội thoại không tải lại toàn bộ ảnh. Hai Sale xem được cùng media hợp lệ từ trung tâm. Máy bị thu hồi quyền không thể dùng đường dẫn cũ hay mở lại cache sau khi nhận thu hồi hoặc hết hạn xác thực offline.
 
 ### P1.1 — Độ chính xác và trải nghiệm chat Zalo
+
+**P1.1 đạt cổng offline ngày 27/12/2026.** Xem [fixture, bản sửa và giới hạn](72-p1-1-zalo-chat-fidelity.md). Giữ nguyên các thay đổi P2.1 đã có.
+
+- [x] Rà soát lần đầu `ctx_030a8786937f` yêu cầu sửa dù Bridge 26/26, Desk 36/36 và Web 16/16 đã đạt. Đã sửa 1 lỗi cao về URL riêng tư, 2 lỗi trung bình về mention và thứ tự album, cùng 3 lưu ý thấp về thu hồi, che số và cuộn.
+- [x] Kiểm thử lại offline sau sửa đạt Bridge 48/48 và Chromium cô lập 1/1 (mỗi lượt 1 cảnh báo Starlette), Desk debug 90/90, Web 16/16 và 11/11 ca cập nhật đồng thời, invariants 13/13, rules 8/8. Các bộ trên, Ruff, cú pháp JS và kiểm tra diff đều thoát 0. Mypy thoát 1 với 4 lỗi đã biết ở 3 tệp ngoài bản sửa.
+- [x] Gemini Neon Medium duyệt lại diff cuối tại `ctx_8265893ed512` (`task_cc7a46853ea7`), **APPROVED** cho P1.1. Các bộ kiểm thử và kiểm tra tĩnh đã chạy lại đều thoát 0. Mypy nằm ngoài lượt duyệt lại.
+- [ ] Chưa có ảnh đối chiếu Host, Client và Web, chưa nghiệm thu IME, clipboard, cuộn khi tải ảnh và sự kiện Zalo thật. Chưa thay bản đang chạy.
 
 **Tệp** — module `message_semantics.py`, `message_parity.py`, connector Zalo, hai route chat, `bridge/app/web/static/{app.js,app.css}`, `desk/src/gui/citilap_desk.rs` và lớp dữ liệu Desk.
 
@@ -220,6 +236,13 @@ Các đường dẫn dưới đây là phạm vi khởi điểm, gồm test tư�
 
 ### P2.1 — Bố cục Sale và CRM theo cách làm việc của Pancake
 
+**P2.1 đạt cổng offline.** [Biên bản kiểm thử](73-p2-1-sale-layout-and-crm.md) ghi riêng các thay đổi đã có và lần kiểm tra sau khi P1.1 được duyệt.
+
+- [x] Kiểm thử cô lập quyền tìm kiếm, bộ lọc sau thu hồi quyền, nháp riêng và ghi chú nội bộ. Ghi chú tạo 0 yêu cầu trả lời khách và 0 lệnh gửi Desk trong fixture.
+- [x] Kiểm tra Web 390×844, 820×844, 1366×768 và 1440×900. Đã tái hiện và sửa nút cài đặt bị cắt tại 820 px. Desk đã đo hình học ở 480, 880, 1280 và 1600 px. Bridge 34/34, Desk 40/40, Web 16/16 và 11/11, invariants 13/13 và rules 8/8, Ruff và cú pháp JS đạt.
+- [x] Gemini Neon Medium duyệt P2.1 tại `ctx_b925ec73506b`, APPROVED sau 8 lệnh kiểm thử độc lập thoát 0. Không có lỗi chặn P3.5.
+- [ ] Lưu ý thấp về bộ lọc đã lưu trên Desk chưa giữ tag như Web. Còn thiếu ảnh Desk trước/sau, nghiệm thu thao tác thật trên Mini PC, đường dẫn Admin thực tế và đối chiếu giao diện với Sale.
+
 **Tệp** — `bridge/app/web/templates/inbox.html`, `bridge/app/web/static/{app.js,app.css}`, `bridge/app/api/{routes_ops,routes_ui,routes_desk}.py`, `desk/src/gui/citilap_desk.rs`.
 
 - [ ] Cột trái ưu tiên tìm kiếm, kênh, cá nhân/nhóm, chưa đọc, cần trả lời, phụ trách và tag. Hiển thị avatar, tên, giờ, nội dung cuối, nguồn và bộ đếm. Thu gọn cảnh báo kỹ thuật. Lưu bộ lọc theo từng người dùng, không giữ bộ lọc mất quyền.
@@ -232,6 +255,13 @@ Các đường dẫn dưới đây là phạm vi khởi điểm, gồm test tư�
 
 ### P3.5 — Phối hợp nhiều Sale
 
+**P3.5 đạt cổng offline.** Xem [biên bản P3.5](74-p35-multi-sale.md).
+
+- [x] T09 giả lập với hai kết nối SQLite độc lập. Hai Sale gửi cùng phiên bản với ID khác nhau chỉ tạo một lệnh. Hai yêu cầu nhận cùng phiên bản chỉ có một người thắng. Mỗi cuộc đua trả 200 và 409.
+- [x] T08 kiểm tra mốc đã đọc riêng, ACK cũ sau khi đánh dấu chưa đọc, nhiều tab và thời hạn đang gõ. Web giữ nháp khi nhận 409, tải lại mà không tự gửi. Desk giữ phiên bản ban đầu của nháp.
+- [x] Gemini Neon Medium duyệt tại `ctx_88486526859e`, 0 lỗi chặn chuyển P3.6.
+- [ ] Desk chưa cố định lại phiên bản nháp nếu sau 409 có thêm cập nhật nền. Trạng thái hiện diện chỉ lưu trong một tiến trình. Còn thiếu PostgreSQL đồng thời và thử nhiều máy thật.
+
 **Tệp** — `bridge/app/core/desk_collab.py`, `bridge/app/api/{routes_desk,routes_ops}.py`, mô hình dữ liệu và migration khi cần, hai giao diện chat.
 
 - [ ] Phân biệt đang online, đang xem, đang gõ và đang phụ trách. Đề xuất thử heartbeat 15 giây, hết hạn online 45 giây, đang gõ 5 giây. Chỉ chia sẻ tín hiệu trong nhóm có quyền. Không phát nội dung đang gõ hoặc lưu heartbeat thành lịch sử tin.
@@ -243,6 +273,12 @@ Các đường dẫn dưới đây là phạm vi khởi điểm, gồm test tư�
 
 ### P3.6 — Phân công, SLA, AI và mở rộng kênh
 
+**P3.6 đạt cổng offline.** Xem [ma trận, lệnh thử và giới hạn P3.6](75-p36-routing-sla.md).
+
+- [x] Kiểm thử cô lập của người triển khai đạt 46/46 ca điều phối và chặn gửi, 298 ca theo nhóm connector, 96/96 ca Desk, 17/17 parity và 11/11 state races. Ruff, cú pháp JS và invariants đạt. Mypy còn 4 lỗi cũ.
+- [x] Gemini Neon Medium duyệt tại `ctx_8a1b5bde6931` sau khi chạy lại 344 ca Bridge, 96 ca Desk và các bộ kiểm tra giao diện, không có lỗi chặn P3.7.
+- [ ] Xác nhận các ô còn thiếu trong ma trận kênh, giao diện thật, tranh chấp PostgreSQL và LAN/TLS.
+
 **Tệp** — `bridge/app/core/{desk_collab,worker,engine}.py`, `bridge/app/autosale/{inbox_pro,sales_tools,identity_links,closing_suite}.py`, module lập lịch, route và connector liên quan. Chia từng kênh thành lượt kiểm tra riêng.
 
 - [ ] Ưu tiên người đã chăm khách nếu còn quyền và đang trực. Nếu không, chọn luân phiên trong nhóm đủ quyền, đang online, còn năng lực tiếp nhận. Khi hết người, đưa vào hàng chờ có cảnh báo. Ghi lý do gán và cho quản lý đổi thủ công.
@@ -253,6 +289,16 @@ Các đường dẫn dưới đây là phạm vi khởi điểm, gồm test tư�
 **Đạt khi** có test hết ca, mất quyền, hết người, tiếp quản lúc AI đang tạo câu trả lời và bật STOP_ALL khi lệnh đang chờ. Không có gửi sai tài khoản, sai người nhận hoặc tự gửi khi HUMAN_ACTIVE.
 
 ### P3.7 — Vận hành Mini PC và nghiệm thu nhiều máy
+
+**P3.7 đạt cổng ngoại tuyến ngày 27/12/2026. Chưa nghiệm thu triển khai thật.** Xem [biên bản và số đo độc lập ở mục 4.6](76-p37-mini-pc-operations.md).
+
+- [x] Chạy lại trên diff hiện tại đạt 10/10, gồm 7 ca vận hành và 3 mức tải. Đã đối chiếu nội dung 201 tin mỗi mức, số subscriber nội bộ, giám sát hai connector giả và mở lại bản sao SQLite sau cách ly. Xem mục 4.4 tài liệu 76. Dòng 9/9 dưới đây ghi lần chạy trước.
+- [x] Bản sửa hai lưu ý P3.7 đạt 64/64 ca offline. Chế độ `serve all` có lịch media và SLA độc lập. Quản trị xem thêm kích thước thư mục và dung lượng phân vùng. Xem mục 4.7 tài liệu 76.
+- [x] Gemini Neon Medium duyệt lại cả hai bản sửa tại `ctx_65cc5e37bffb` sau khi chạy độc lập 64/64 ca ngoại tuyến. Không còn lỗi chặn trong phạm vi này.
+
+- [x] Kiểm thử ngoại tuyến trên SQLite cô lập đạt 9/9 (`test_p37_operations.py` + `test_p37_load.py` cho 2/5/10 phiên mô phỏng, 201 tin/mức tải, 0 mất/trùng, 0 rò SSE) và 38/38 ca hồi quy liên quan (`phase4`, `phase16`, `phase9_3`, `t03_t04`, `phase17a`, `screen_completeness`). Ruff và `node --check` thoát 0; Mypy thoát 1 với 4 lỗi có sẵn ngoài P3.7.
+- [x] Gemini Neon Medium duyệt ngoại tuyến tại `ctx_1223ac9f89e8`. Kiểm thử độc lập đạt 10/10 ca vận hành và tải, 38/38 ca hồi quy, không có lỗi chặn. Hai lưu ý mức thấp về lịch nền chế độ `all` và dung lượng media được ghi ở mục 4.6.
+- [ ] Thiếu diễn tập phục hồi cô lập trên PostgreSQL/Mini PC thật và quay lui binary. Chưa nghiệm thu LAN/HTTPS/tường lửa, nhiều nick thật, soak 72 giờ, tranh chấp PostgreSQL, khóa giữa các tiến trình, tự chạy sau reboot và cập nhật bản chạy thật.
 
 **Tệp** — `bridge/app/config.py`, `bridge/app/core/{desk_health,worker}.py`, supervisor, `start_citilap.ps1`, cấu hình triển khai và runbook dưới `docs/`.
 

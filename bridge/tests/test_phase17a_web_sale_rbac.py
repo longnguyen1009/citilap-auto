@@ -22,6 +22,7 @@ from app.core.desk_collab import (
     ConversationAssignment,
     build_principal_from_user,
     create_desk_user,
+    get_ai_cancel_token,
     get_conversation_presence,
     reset_presence_for_test,
     revoke_desk_session,
@@ -189,7 +190,10 @@ def _seed_two_sales_and_two_accounts(db_session: Session) -> dict[str, Any]:
                 media_urls_json=json.dumps([f"/api/media/files/{asset_a.id}"]),
                 caption_text="SDT em la 0912345678",
                 sender_name="Khach A 0912345678",
-                metadata_json=json.dumps({"attachments": [{"asset_id": asset_a.id, "kind": "IMAGE"}]}),
+                metadata_json=json.dumps({"attachments": [{
+                    "asset_id": asset_a.id, "kind": "IMAGE",
+                    "file_name": f"copy-{asset_b.id}-{inb_b_name}.png",
+                }]}),
             ),
             MessageContent(
                 message_id=msg_b.id,
@@ -283,6 +287,251 @@ def _seed_two_sales_and_two_accounts(db_session: Session) -> dict[str, Any]:
 
 def _extract_csrf(client: TestClient) -> str:
     return client.cookies.get(CSRF_COOKIE_NAME) or ""
+
+
+def test_p34_two_sales_share_authorized_original_and_thumb_until_revoked(db_session, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "admin_api_token", "offline-master")
+    monkeypatch.setattr(settings, "media_library_dir", str(tmp_path / "media"))
+    data = _seed_two_sales_and_two_accounts(db_session)
+    client = _make_client(db_session)
+    a, b = ({"Authorization": f"Bearer {data[k]}"} for k in ("tok_a", "tok_b"))
+    asset = data["asset_b"]
+    paths = [
+        f"/api/desk/v1/media/{asset}/bytes",
+        f"/api/desk/v1/media/{asset}/bytes?variant=thumb",
+        f"/api/media/files/{asset}",
+    ]
+    try:
+        grants = {"view": True, "send": True, "read_attachments": True}
+        update_desk_user_policy(db_session, data["user_a"].id, permissions=grants)
+        for path in paths:
+            assert client.get(path, headers=a).status_code == 403
+        upload = client.post(
+            "/api/desk/v1/media/upload-file?filename=duplicate.png",
+            headers={**a, "Content-Type": "image/png"}, content=_tiny_png_bytes((220, 60, 40)),
+        )
+        assert upload.status_code == 403
+        assert asset not in upload.text
+        update_desk_user_policy(db_session, data["user_a"].id, allowed_account_ids=[data["acc_b"]])
+        for path in paths:
+            left, right = (client.get(path, headers=h) for h in (a, b))
+            assert left.status_code == right.status_code == 200
+            assert left.content == right.content
+            assert "no-store" in left.headers["cache-control"]
+        update_desk_user_policy(db_session, data["user_a"].id, permissions={"view": True})
+        for path in paths:
+            assert client.get(path, headers=a).status_code == 403
+            assert client.get(path, headers=b).status_code == 200
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_p35_same_snapshot_desk_and_web_reply_and_claim(db_session, monkeypatch):
+    from app.core.models import AuditLog, Task
+
+    monkeypatch.setattr(settings, "admin_api_token", "p35-offline")
+    seeded = _seed_two_sales_and_two_accounts(db_session)
+    update_desk_user_policy(
+        db_session, seeded["user_b"].id, allowed_account_ids=[seeded["acc_a"]],
+        permissions={"view": True, "send": True, "assign": True},
+    )
+    cid = seeded["conv_a"]
+    path = f"/api/desk/v1/threads/{cid}"
+    desk = _make_client(db_session)
+    web = _make_client(db_session)
+    a, b = ({"Authorization": f"Bearer {seeded[key]}"} for key in ("tok_a", "tok_b"))
+    try:
+        assert _login_web(web, "sale_17a_b", seeded["tok_b"]).status_code == 303
+        csrf = _extract_csrf(web)
+        first = {"text": "offline", "client_request_id": "p35_a", "expected_context_version": 1,
+                 "expected_handoff_version": 1}
+        reply = desk.post(path + "/send", headers=a, json=first)
+        assert reply.status_code == 200, reply.text
+        assert desk.post(path + "/send", headers=a, json=first).status_code == 200
+        conv = db_session.get(Conversation, cid, populate_existing=True)
+        assert conv.context_version == 2
+        hv = conv.handoff_version
+        stale = {**first, "client_request_id": "p35_b", "expected_handoff_version": hv}
+        assert desk.post(path + "/send", headers=b, json=stale).status_code == 409
+        for cv, handoff in [(1, hv), (2, hv - 1)]:
+            result = web.post(f"/api/chat/{cid}/human-reply", data={
+                "csrf_token": csrf, "reply_text": "stale", "expected_context_version": cv,
+                "expected_handoff_version": handoff,
+            }, headers={"Accept": "application/json"})
+            assert result.status_code == 409, result.text
+        assert db_session.query(Task).filter_by(conversation_id=cid).count() == 1
+        assert desk.post(path + "/presence", headers=b, json={"state": "typing"}).status_code == 200
+        claim = {"expected_handoff_version": hv}
+        before = get_ai_cancel_token(cid)
+        assert desk.post(path + "/claim", headers=a, json=claim).status_code == 200
+        committed = get_ai_cancel_token(cid)
+        assert committed > before
+        assert desk.post(path + "/claim", headers=b, json=claim).status_code == 409
+        assert get_ai_cancel_token(cid) == committed
+        log = db_session.query(AuditLog).filter_by(action="desk_conversation_claim").one()
+        assert log.actor == seeded["user_a"].id
+        assert db_session.get(ConversationAssignment, cid).assigned_user_id == log.actor
+        assert desk.post(path + "/send", headers=b, json={
+            **stale, "expected_context_version": 2, "expected_handoff_version": hv + 1,
+        }).status_code == 409
+    finally:
+        app.dependency_overrides.clear()
+        seeded["inb_b_path"].unlink(missing_ok=True)
+        reset_presence_for_test()
+
+
+def test_p35_simultaneous_sale_replies_and_claims_on_separate_connections(db_session):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from fastapi import HTTPException
+    from sqlalchemy.orm import sessionmaker
+
+    from app.api.routes_desk import (
+        DeskClaimRequest,
+        DeskSendRequest,
+        desk_claim_thread_endpoint,
+        desk_send_message_endpoint,
+    )
+    from app.core.desk_collab import DeskUserPolicy
+    from app.core.models import AuditLog, Task
+
+    assert settings.offline_test_mode
+    seeded = _seed_two_sales_and_two_accounts(db_session)
+    cid = seeded["conv_a"]
+    update_desk_user_policy(
+        db_session, seeded["user_b"].id, allowed_account_ids=[seeded["acc_a"]],
+        permissions={"view": True, "send": True, "assign": True},
+    )
+    principals = [
+        build_principal_from_user(user, db_session.get(DeskUserPolicy, user.id), auth_kind="token")
+        for user in (seeded["user_a"], seeded["user_b"])
+    ]
+    sessions = sessionmaker(db_session.get_bind(), expire_on_commit=False, autoflush=False)
+    db_session.commit()
+
+    def race(action):
+        barrier = Barrier(2, timeout=10)
+
+        def attempt(who):
+            with sessions() as db:
+                conv = db.get(Conversation, cid)
+                cv, hv = conv.context_version, conv.handoff_version
+                barrier.wait()
+                try:
+                    if action == "send":
+                        desk_send_message_endpoint(cid, DeskSendRequest(
+                            text="fixture", client_request_id=f"p35_{who.username}",
+                            expected_handoff_version=hv, expected_context_version=cv,
+                        ), who, db)
+                    else:
+                        desk_claim_thread_endpoint(cid, DeskClaimRequest(expected_handoff_version=hv), who, db)
+                except HTTPException as exc:
+                    return exc.status_code
+                return 200
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statuses = list(pool.map(attempt, principals))
+            assert sorted(statuses) == [200, 409]
+            return principals[statuses.index(200)].user_id
+
+    try:
+        race("send")
+        winner = race("claim")
+        db_session.expire_all()
+        assert db_session.query(Task).filter_by(conversation_id=cid).count() == 1
+        assert db_session.get(ConversationAssignment, cid).assigned_user_id == winner
+        assert db_session.get(Conversation, cid).handoff_state == "HUMAN_ACTIVE"
+        claim = db_session.query(AuditLog).filter_by(action="desk_conversation_claim").one()
+        assert claim.actor == winner and json.loads(claim.details_json)["conversation_id"] == cid
+        assert db_session.get(Conversation, cid).handoff_version == 3
+    finally:
+        seeded["inb_b_path"].unlink(missing_ok=True)
+
+
+def test_p35_presence_two_tabs_expire_independently():
+    from app.core.desk_collab import set_conversation_presence
+
+    def ping(tab, state, now):
+        return set_conversation_presence(
+            "p35", user_id="sale", display_name="Sale", state=state, client_id=tab, now_mono=now,
+        )
+
+    ping("a", "typing", 0)
+    assert ping("b", "viewing", 1)[0]["state"] == "typing"
+    assert ping("b", "idle", 2)[0]["state"] == "typing"
+    assert get_conversation_presence("p35", now_mono=5)[0]["state"] == "viewing"
+    assert get_conversation_presence("p35", now_mono=45) == []
+
+
+def test_p33_shared_source_personal_read_and_stale_ack(db_session, monkeypatch):
+    monkeypatch.setattr(settings, "admin_api_token", "p33-test-master")
+    seeded = _seed_two_sales_and_two_accounts(db_session)
+    update_desk_user_policy(db_session, seeded["user_b"].id, allowed_account_ids=[seeded["acc_a"]])
+    cid = seeded["conv_a"]
+    a, b = ({"Authorization": f"Bearer {seeded[key]}"} for key in ("tok_a", "tok_b"))
+    desk = _make_client(db_session)
+    web = _make_client(db_session)
+    path = f"/api/desk/v1/threads/{cid}"
+
+    def detail(headers):
+        return desk.get(path + "/messages?mark_read=true", headers=headers).json()["conversation"]
+
+    def ack(row):
+        return {
+            "expected_context_version": row["context_version"],
+            "last_seen_message_id": row["last_message_id"],
+            "expected_unread_version": row["unread_version"],
+        }
+
+    try:
+        assert _login_web(web, "sale_17a_a", seeded["tok_a"]).status_code == 303
+        row = detail(a)
+        assert row["is_unread"] and detail(b)["is_unread"]
+        first = desk.post(path + "/read", headers=a, json=ack(row))
+        assert first.status_code == 200, first.text
+        assert first.json()["provider_read_synced"] is False
+        assert not web.get("/api/inbox/live").json()["conversations"][0]["is_unread"]
+        assert detail(b)["is_unread"]
+        assert not desk.get("/api/desk/v1/threads?unread_only=true", headers=a).json()["threads"]
+        assert desk.get("/api/desk/v1/threads?bucket=unread", headers=b).json()["threads"]
+        assert web.post(f"/api/chat/{cid}/mark-unread", data={"csrf_token": _extract_csrf(web)}).is_success
+        assert desk.post(path + "/read", headers=a, json=ack(row)).status_code == 409
+        manual = detail(a)
+        assert manual["marked_unread_manually"] and not detail(b)["marked_unread_manually"]
+        events = desk.get("/api/desk/v1/sync?after_cursor=0", headers=b).json()["events"]
+        assert all(ev["source"] != "staff_read" for ev in events)
+        assert db_session.get(ConversationInboxState, cid).is_unread
+        db_session.add(Message(
+            id="p33_late", conversation_id=cid, external_msg_id="p33_late",
+            account_id=seeded["acc_a"], channel_type="ZALO", content_text="new",
+            sender_origin=SenderOrigin.CUSTOMER.value, created_at=utcnow(),
+        ))
+        db_session.commit()
+        assert desk.post(path + "/read", headers=a, json=ack(manual)).status_code == 409
+        assert detail(a)["is_unread"]
+        from app.core.desk_sync import get_latest_sync_cursor, merge_late_message_metadata
+
+        checkpoint = get_latest_sync_cursor(db_session)
+        msg = db_session.get(Message, "p33_late")
+        edit = merge_late_message_metadata(
+            db_session, message=msg, edited_text="updated after reconnect",
+            p1_metadata={"is_edited": True, "edited_at_ms": 1800000000000}, commit=True,
+        )
+        assert edit["updated"]
+        pages = []
+        for headers in (a, b):
+            delta = desk.get(f"/api/desk/v1/sync?after_cursor={checkpoint}", headers=headers).json()
+            assert [(e["event_type"], e["entity_id"]) for e in delta["events"]] == [
+                ("message.updated", "p33_late"),
+            ]
+            pages.append(desk.get(path + "/messages", headers=headers).json()["messages"])
+        pages.append(web.get(f"/api/chat/{cid}/messages").json()["messages"])
+        for messages in pages:
+            assert [m["id"] for m in messages] == ["msg_17a_a", "p33_late"]
+            assert "updated after reconnect" in json.dumps(messages[-1])
+    finally:
+        app.dependency_overrides.clear()
 
 
 def test_phase17a_login_logout_and_admin_isolation(db_session: Session, monkeypatch: Any) -> None:
@@ -463,6 +712,13 @@ def test_phase17a_mutations_csrf_attribution_typing_yield_and_order_draft(
         )
         assert r_cross.status_code == 403
 
+        forged = client_a.post(
+            f"/api/chat/{seeded['conv_a']}/human-reply",
+            data={"reply_text": "[Ảnh đính kèm: x](/api/media/files/foreign)", "csrf_token": csrf_a},
+            headers={"Accept": "application/json"},
+        )
+        assert forged.status_code == 422
+
         # Spoofed sender_name is overwritten by Sale An + KPI attribution recorded
         r_send = client_a.post(
             f"/api/chat/{seeded['conv_a']}/human-reply",
@@ -474,6 +730,13 @@ def test_phase17a_mutations_csrf_attribution_typing_yield_and_order_draft(
             headers={"Accept": "application/json"},
         )
         assert r_send.status_code == 200
+        from app.core.models import Task
+
+        queued = db_session.get(Task, r_send.json()["created_task_id"])
+        assert queued
+        body = json.loads(queued.payload_json)
+        assert body["submitted_by_user_id"] == seeded["user_a"].id
+        assert body["submitted_by_session_id"] == seeded["sess_a"].id
         sent_msg = db_session.get(Message, r_send.json()["message_id"])
         assert sent_msg is not None
         assert "Sale An" in (sent_msg.source_id or "")
@@ -633,3 +896,36 @@ def test_phase17a_sse_scoping_and_instant_revocation(db_session: Session, monkey
     finally:
         seeded["inb_b_path"].unlink(missing_ok=True)
         app.dependency_overrides.clear()
+
+
+def test_p3_no_send_cannot_self_claim_web_or_desk(db_session, monkeypatch):
+    from app.core.models import AuditLog
+
+    monkeypatch.setattr(settings, "admin_api_token", "p3-offline")
+    seeded = _seed_two_sales_and_two_accounts(db_session)
+    cid = seeded["conv_a"]
+    desk = _make_client(db_session)
+    web = _make_client(db_session)
+    try:
+        update_desk_user_policy(
+            db_session, seeded["user_a"].id, allowed_account_ids=[seeded["acc_a"]],
+            permissions={"view": True, "send": False, "assign": True},
+        )
+        assert _login_web(web, "sale_17a_a", seeded["tok_a"]).status_code == 303
+        csrf = _extract_csrf(web)
+        before = get_ai_cancel_token(cid)
+        web_result = web.post(f"/api/chat/{cid}/assign-sale", data={
+            "csrf_token": csrf, "target_user_id": "__self__", "expected_handoff_version": 1,
+        }, headers={"Accept": "application/json"})
+        desk_result = desk.post(f"/api/desk/v1/threads/{cid}/claim",
+                                headers={"Authorization": f"Bearer {seeded['tok_a']}"},
+                                json={"expected_handoff_version": 1})
+        assert [web_result.status_code, desk_result.status_code] == [403, 403]
+        assert web_result.json()["detail"] == desk_result.json()["detail"] == "PERMISSION_DENIED:send"
+        assert get_ai_cancel_token(cid) == before
+        assert db_session.get(Conversation, cid, populate_existing=True).handoff_version == 1
+        assert db_session.query(AuditLog).filter_by(action="desk_conversation_claim").count() == 0
+    finally:
+        app.dependency_overrides.clear()
+        seeded["inb_b_path"].unlink(missing_ok=True)
+        reset_presence_for_test()

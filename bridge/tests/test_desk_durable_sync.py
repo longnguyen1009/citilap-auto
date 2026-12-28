@@ -434,6 +434,11 @@ def test_channel_capabilities_text_image_file_and_fail_closed_file_send(
         )
         assert r_z2_file.status_code == 200, r_z2_file.text
         assert r_z2_file.json()["delivery_status"] == "queued"
+        queued = db_session.get(Task, r_z2_file.json()["created_task_id"])
+        assert queued
+        body = json.loads(queued.payload_json)
+        assert body["desk_media_ids"] == [pdf["id"]]
+        assert body["desk_caption"] == "Em gui bao gia PDF"
 
         detail = client.get(f"/api/desk/v1/threads/{convs['zalo_v2'].id}/messages", headers=headers).json()
         msg_row = detail["messages"][-1]

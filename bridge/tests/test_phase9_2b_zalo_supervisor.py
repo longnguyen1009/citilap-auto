@@ -238,6 +238,8 @@ def test_worker_tick_integration_local_ab_relay_secrets_and_no_queue_mutation(
     p = spawned[0]
     assert p.argv == [
         str(fake_bin),
+        "--mode",
+        "host",
         "--api-only",
         "--api-port",
         "17890",

@@ -13,6 +13,7 @@ toàn tại một nơi duy nhất{% endblock %}
   </div>
 </div>
 
+<a class="btn btn-sm" href="#desk-team">Quản lý Sale và token ↓</a>
 <!-- Thanh hành động kiểm tra nhanh -->
 <section class="card" aria-label="Kiểm tra nhanh kết nối">
   <div class="inline-row" style="justify-content: space-between;">
@@ -487,21 +488,26 @@ toàn tại một nơi duy nhất{% endblock %}
 </section>
 
 <!-- 6. Đội ngũ Sale CitiLap Desk (Mini PC Server), Cấp/Khóa Token & KPI Phối hợp AI -->
-<section class="card" aria-labelledby="set-multisale-heading">
+<section id="desk-team" class="card" style="scroll-margin-top: 90px" aria-labelledby="set-multisale-heading">
   <div class="card-header">
     <div>
       <h2 id="set-multisale-heading" class="card-title">6. Đội ngũ Sale CitiLap Desk (Mini PC Server), Cấp/Khóa Token &amp; KPI Đội Sale</h2>
-      <p class="card-desc">Cấp tài khoản và Token máy trạm riêng cho từng nhân viên Sale (chỉ lưu SHA-256 trong DB), cấu hình Trực đêm tự động, thời gian SLA xoay ca, và theo dõi hiệu suất AI mở phễu + Sale chốt đơn.</p>
+      <p class="card-desc">Cấp tài khoản và Token máy trạm riêng cho từng nhân viên Sale, cấu hình Trực đêm tự động, thời gian SLA xoay ca, và theo dõi hiệu suất AI mở phễu + Sale chốt đơn.</p>
     </div>
     <span class="badge badge-ok">{{ desk_team_kpi.online_sales_count }} Sale Online</span>
   </div>
 
+  <p class="card-desc">Token Sale cấp mới được mã hóa theo máy chủ. Chọn <strong>Xem token</strong> ở đúng máy trạm. Token cũ chỉ có mã băm nên cần cấp mới nếu bị mất.</p>
   {% if minted_token_info %}
-  <div class="card" style="border-color: var(--accent-warn, #f59e0b); background: rgba(245, 158, 11, 0.08); margin-bottom: 14px; padding: 12px 14px;">
-    <p style="margin: 0 0 6px 0; font-weight: 600;">Token mới cấp cho {{ minted_token_info.display_name }} ({{ minted_token_info.username }}) — máy "{{ minted_token_info.device_label }}" (chỉ hiển thị duy nhất 1 lần):</p>
-    <input type="text" readonly value="{{ minted_token_info.token }}" onclick="this.select();"
-      style="width: 100%; font-family: monospace; font-size: 13px; padding: 8px 10px;" aria-label="Token máy trạm CitiLap Desk mới cấp">
-    <p class="card-desc" style="margin: 6px 0 0 0;">Dán Token này vào mục Cấu hình trên CitiLap Desk của nhân viên. Khi tải lại trang, Token sẽ tự ẩn hoàn toàn.</p>
+  <div id="desk-sale-token" class="card" data-issued-token style="scroll-margin-top:90px; border-color:var(--accent-warn); padding:14px">
+    <strong>Token mới cấp cho {{ minted_token_info.display_name }} · {{ minted_token_info.device_label }}</strong>
+    <input type="text" readonly autocomplete="off" spellcheck="false" value="{{ minted_token_info.token }}"
+      style="width:100%;font-family:monospace" aria-label="Token máy trạm CitiLap Desk mới cấp">
+    <div class="inline-row">
+      <button type="button" class="btn btn-primary btn-sm" data-copy-token>Sao chép</button>
+      <button type="button" class="btn btn-sm" data-hide-token>Ẩn token</button>
+      <small role="status">Tự ẩn sau 30 giây. Dán vào Cấu hình Desk Sale trên máy trạm.</small>
+    </div>
   </div>
   {% endif %}
 
@@ -586,7 +592,7 @@ toàn tại một nơi duy nhất{% endblock %}
       </div>
     </div>
     <div class="inline-row" style="justify-content: flex-end; margin-top: 10px;">
-      <button type="submit" class="btn btn-sm btn-primary">+ Tạo Sale &amp; Cấp Token 1 lần</button>
+      <button type="submit" class="btn btn-sm btn-primary">+ Tạo Sale và cấp token</button>
     </div>
   </form>
 
@@ -627,6 +633,20 @@ toàn tại một nơi duy nhất{% endblock %}
               <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 4px;">
                 <span>{{ s.device_label }}</span>
                 {% if s.is_active %}
+                  {% if u.is_active and u.role == "SALE" %}
+                    {% if s.id in recoverable_sessions %}
+                    <form method="post" action="/api/settings/desk-sessions/{{ s.id }}/reveal" data-reveal-token>
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                      <button type="submit" class="btn btn-xs btn-primary" disabled>Xem token</button>
+                      <div hidden data-token-panel>
+                        <input readonly type="text" autocomplete="off" spellcheck="false" style="font-family:monospace" aria-label="Token {{ u.username }} · {{ s.device_label }}">
+                        <button type="button" class="btn btn-xs" data-copy-token>Sao chép</button>
+                        <button type="button" class="btn btn-xs" data-hide-token>Ẩn</button>
+                      </div>
+                      <small role="status"></small>
+                    </form>
+                    {% else %}<small>Token cũ · Không thể xem lại</small>{% endif %}
+                  {% endif %}
                   <form method="post" action="/api/settings/desk-sessions/{{ s.id }}/revoke" style="display: inline;">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="redirect_to" value="/settings">
@@ -674,7 +694,7 @@ toàn tại một nơi duy nhất{% endblock %}
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <input type="hidden" name="redirect_to" value="/settings">
               <input type="text" name="device_label" value="PC-Moi" style="width: 90px; font-size: 12px;">
-              <button type="submit" class="btn btn-xs">Cấp thêm máy</button>
+              <button type="submit" class="btn btn-xs">Cấp token mới</button>
             </form>
             <form method="post" action="/api/settings/desk-users/{{ u.id }}/revoke-all" style="display: inline;">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

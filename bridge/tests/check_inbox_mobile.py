@@ -47,7 +47,7 @@ def test_mobile_inbox(db_session, monkeypatch):
         page.route("**/*", handle)
         page.add_init_script(r"""
           window.EventSource = undefined;
-          window.setInterval = (fn, ms) => { if (ms === 10000) window.heartbeat = fn; };
+          window.setInterval = (fn, ms) => { if (ms === 15000) window.heartbeat = fn; };
           window.actions = [];
           window.fetch = async (url, opts) => {
             const id = String(url).split('/')[3];

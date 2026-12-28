@@ -481,6 +481,8 @@ def test_sticky_30d_expertise_load_revoked_skip_and_180s_rotation_competing_guar
     reset_presence_for_test()
     ensure_desk_sync_tables(db_session)
     monkeypatch.setattr(settings, "night_shift_autopilot_enabled", False)
+    monkeypatch.setattr(settings, "shop_work_start_hour_vn", 0)
+    monkeypatch.setattr(settings, "shop_work_end_hour_vn", 24)
     monkeypatch.setattr(settings, "sale_handoff_sla_seconds", 180)
 
     acc_tech = _seed_account(db_session, "acc_p14_rt_tech")
@@ -508,9 +510,10 @@ def test_sticky_30d_expertise_load_revoked_skip_and_180s_rotation_competing_guar
     t_5d = t0 + timedelta(days=5)
     s_gen.last_seen_at = t_5d
     s_tech.last_seen_at = t_5d
-    c_sales, _ = _seed_conv_with_msg(
+    c_sales, sales_msg = _seed_conv_with_msg(
         db_session, acc_sales.id, "conv_rt_sales", handoff_state=HandoffState.WAITING_HUMAN.value
     )
+    sales_msg.created_at = t_5d
     create_manual_identity_link(db_session, c_tech.id, c_sales.id, actor="admin", evidence_note="verified", verified=True)
     db_session.commit()
 
@@ -537,8 +540,16 @@ def test_sticky_30d_expertise_load_revoked_skip_and_180s_rotation_competing_guar
     )
     assert asgn_sales_2.assigned_user_id == u_general.id
 
+    # Restore eligibility so the timer is tested independently of immediate ACL revocation.
+    update_desk_user_policy(
+        db_session, u_tech.id, explicit_account_scope=True, allowed_account_ids=[acc_tech.id, acc_sales.id]
+    )
     # 180s rotation on c_sales: before 180s c_sales does NOT rotate; after 180s rotates to u_general
+    s_gen.last_seen_at = s_tech.last_seen_at = t_5d + timedelta(seconds=105)
+    db_session.commit()
     assert c_sales.id not in escalate_overdue_waiting_conversations(db_session, now=t_5d + timedelta(seconds=120))
+    s_gen.last_seen_at = s_tech.last_seen_at = t_5d + timedelta(seconds=180)
+    db_session.commit()
     rotated = escalate_overdue_waiting_conversations(db_session, now=t_5d + timedelta(seconds=181))
     assert c_sales.id in rotated
     refreshed_sales = db_session.get(ConversationAssignment, c_sales.id)
@@ -1037,7 +1048,7 @@ def test_consecutive_same_sale_sends_timed_yield_and_switch_away_back_protection
         # Relay lease endpoint MUST NOT lease stale task t3 even though Sale A is owner again!
         relay_res = client.post(
             "/api/desk/v1/zalo/outbound-lease",
-            headers=headers_a,
+            headers={"Authorization": "Bearer p14_manual_tok"},
             json={"uin": "990001234567"},
         )
         assert relay_res.status_code == 200, relay_res.text

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import io
 import os
 import re
@@ -202,6 +203,16 @@ def detect_safe_blob_type(
     raise ValueError("Định dạng tệp không được hỗ trợ hoặc không khớp chữ ký magic bytes.")
 
 
+def _intact(path: Path, digest: str, size: int) -> bool:
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size != size:
+            return False
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest() == digest
+    except OSError:
+        return False
+
+
 def save_durable_media_blob(
     db: Session,
     *,
@@ -211,12 +222,15 @@ def save_durable_media_blob(
     title: str = "",
     folder_id: str = "",
     sku: str | None = None,
+    commit: bool = True,
+    principal: Any = None,
 ) -> tuple[MediaAsset, str, bool]:
     """Store validated bytes atomically under `get_media_library_dir()` with SHA-256 dedup.
 
     Returns `(asset, kind, deduplicated)`.
     """
-    ensure_inbox_pro_defaults(db)
+    if commit:
+        ensure_inbox_pro_defaults(db)
     mime, ext, kind, width, height = detect_safe_blob_type(
         raw_bytes,
         original_filename=original_filename,
@@ -226,8 +240,8 @@ def save_durable_media_blob(
     media_dir = get_media_library_dir()
     media_dir.mkdir(parents=True, exist_ok=True)
     safe_fname = f"sha256_{sha256_hex[:32]}{ext}"
-    dest_path = (media_dir / safe_fname).resolve()
-    if dest_path.parent != media_dir:
+    dest_path = media_dir / safe_fname
+    if dest_path.is_symlink() or dest_path.resolve().parent != media_dir:
         raise ValueError("Invalid media storage path.")
 
     existing = db.execute(
@@ -237,14 +251,16 @@ def save_durable_media_blob(
         .limit(1)
     ).scalar_one_or_none()
     if existing is not None:
+        if principal is not None and not principal_can_access_media_asset(db, principal, existing.id):
+            raise PermissionError("MEDIA_FORBIDDEN")
         try:
             _a, existing_path = resolve_media_asset_path(db, existing.id)
-            if existing_path.stat().st_size == len(raw_bytes):
+            if _intact(existing_path, sha256_hex, len(raw_bytes)):
                 return existing, kind, True
         except FileNotFoundError:
             pass
 
-    if not dest_path.is_file() or dest_path.stat().st_size != len(raw_bytes):
+    if not _intact(dest_path, sha256_hex, len(raw_bytes)):
         tmp_path = (media_dir / f".{safe_fname}.{uuid.uuid4().hex[:8]}.tmp").resolve()
         if tmp_path.parent != media_dir:
             raise ValueError("Invalid temporary media path.")
@@ -256,6 +272,13 @@ def save_durable_media_blob(
 
     if kind == "IMAGE":
         ensure_image_thumbnail(media_dir, sha256_hex, raw_bytes=raw_bytes)
+    if existing is not None:
+        existing.file_name = safe_fname
+        existing.size_bytes = len(raw_bytes)
+        db.flush()
+        if commit:
+            db.commit()
+        return existing, kind, True
 
     folder = db.get(MediaFolder, folder_id) if folder_id else None
     if folder is None:
@@ -280,8 +303,10 @@ def save_durable_media_blob(
         created_at=utcnow(),
     )
     db.add(asset)
-    db.commit()
-    db.refresh(asset)
+    db.flush()
+    if commit:
+        db.commit()
+        db.refresh(asset)
     return asset, kind, False
 
 
@@ -297,12 +322,53 @@ def resolve_desk_media_asset(db: Session, asset_id: str) -> tuple[MediaAsset, Pa
         raise FileNotFoundError("Media asset symlink rejected")
     if full_path.parent != media_dir or not full_path.is_file():
         raise FileNotFoundError("Media file missing on disk")
+    if asset.sha256_hex and not _intact(full_path, asset.sha256_hex, asset.size_bytes):
+        raise FileNotFoundError("Media content mismatch")
     return asset, full_path
+
+
+def _references(raw: str | None, paths: set[str], asset_id: str = "") -> bool:
+    try:
+        data = json.loads(raw or "null")
+    except (ValueError, RecursionError):
+        return False
+    if isinstance(data, list):
+        return any(isinstance(url, str) and url in paths for url in data)
+    if not isinstance(data, dict):
+        return False
+    for key in ("desk_media_ids", "media_asset_ids", "mirrored_asset_ids"):
+        ids = data.get(key)
+        if asset_id and isinstance(ids, list) and asset_id in ids:
+            return True
+    attachments = data.get("attachments")
+    if isinstance(attachments, list):
+        for item in attachments:
+            if not isinstance(item, dict):
+                continue
+            if asset_id and item.get("asset_id") == asset_id:
+                return True
+            if any(isinstance(item.get(k), str) and item[k] in paths for k in ("url", "desk_url", "thumb_url")):
+                return True
+    return False
+
+
+def _media_candidates(db: Session, needle: str) -> Any:
+    from app.core.models import Conversation
+
+    return db.execute(
+        select(Conversation.account_id, MessageContent.media_urls_json, MessageContent.metadata_json)
+        .join_from(Conversation, Message, Message.conversation_id == Conversation.id)
+        .join(MessageContent, MessageContent.message_id == Message.id)
+        .where(or_(
+            MessageContent.media_urls_json.contains(needle, autoescape=True),
+            MessageContent.metadata_json.contains(needle, autoescape=True),
+        ))
+    )
 
 
 def principal_can_access_media_asset(db: Session, principal: Any, asset_id: str) -> bool:
     """Enforce `read_attachments` permission and per-account scoping for conversation media assets."""
-    from app.core.models import Conversation, Task
+    from app.core.models import Task
 
     if not principal.has_permission("read_attachments"):
         return False
@@ -315,39 +381,25 @@ def principal_can_access_media_asset(db: Session, principal: Any, asset_id: str)
     if not allowed:
         return False
 
-    like_pat = f"%{clean_id}%"
-    msg_accounts = set(
-        db.scalars(
-            select(Conversation.account_id)
-            .join(Message, Message.conversation_id == Conversation.id)
-            .join(MessageContent, MessageContent.message_id == Message.id)
-            .where(
-                or_(
-                    MessageContent.media_urls_json.like(like_pat),
-                    MessageContent.metadata_json.like(like_pat),
-                )
-            )
-            .distinct()
-        ).all()
-    )
-    task_accounts = set(
-        db.scalars(
-            select(Task.account_id)
-            .where(Task.payload_json.like(like_pat))
-            .distinct()
-        ).all()
-    )
-    referenced_accounts = {str(a).strip() for a in (msg_accounts | task_accounts) if a}
-    if referenced_accounts:
-        return bool(referenced_accounts & allowed)
-    # Unreferenced shared library/showroom asset is accessible to users with at least one allowed account.
-    return True
+    base = f"/api/desk/v1/media/{clean_id}/bytes"
+    paths = {f"/api/media/files/{clean_id}", base, base + "?variant=thumb", base + "?variant=original"}
+    candidate = False
+    for account, urls, metadata in _media_candidates(db, clean_id):
+        candidate = True
+        if account in allowed and (_references(urls, paths) or _references(metadata, paths, clean_id)):
+            return True
+    for account, payload in db.execute(
+        select(Task.account_id, Task.payload_json).where(Task.payload_json.contains(clean_id, autoescape=True))
+    ):
+        candidate = True
+        if account in allowed and _references(payload, paths, clean_id):
+            return True
+    # Only unreferenced showroom assets retain shared-library access.
+    return not candidate
 
 
 def principal_can_access_inbound_media(db: Session, principal: Any, file_name: str) -> bool:
     """Enforce `read_attachments` permission and strict account ownership for cached inbound customer images."""
-    from app.core.models import Conversation
-
     if not principal.has_permission("read_attachments"):
         return False
     if principal.is_master_token or not principal.account_scope_restricted:
@@ -358,23 +410,11 @@ def principal_can_access_inbound_media(db: Session, principal: Any, file_name: s
     allowed = set(principal.allowed_account_ids)
     if not allowed:
         return False
-    like_pat = f"%{clean_name}%"
-    msg_accounts = set(
-        db.scalars(
-            select(Conversation.account_id)
-            .join(Message, Message.conversation_id == Conversation.id)
-            .join(MessageContent, MessageContent.message_id == Message.id)
-            .where(
-                or_(
-                    MessageContent.media_urls_json.like(like_pat),
-                    MessageContent.metadata_json.like(like_pat),
-                )
-            )
-            .distinct()
-        ).all()
+    paths = {f"/api/media/inbound/{clean_name}", f"/api/desk/v1/media/inbound/{clean_name}"}
+    return any(
+        account in allowed and (_references(urls, paths) or _references(metadata, paths))
+        for account, urls, metadata in _media_candidates(db, clean_name)
     )
-    referenced_accounts = {str(a).strip() for a in msg_accounts if a}
-    return bool(referenced_accounts and (referenced_accounts & allowed))
 
 
 def ensure_image_thumbnail(
@@ -389,7 +429,9 @@ def ensure_image_thumbnail(
     clean_sha = (sha256_hex or "").strip().lower()
     if len(clean_sha) < 16 or not re.fullmatch(r"[0-9a-f]+", clean_sha):
         return None
-    thumbs_dir = (media_dir.resolve() / "thumbs").resolve()
+    thumbs_dir = media_dir.resolve() / "thumbs"
+    if thumbs_dir.is_symlink() or thumbs_dir.resolve().parent != media_dir.resolve():
+        return None
     try:
         thumbs_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -403,9 +445,11 @@ def ensure_image_thumbnail(
         return None
     if thumb_path.is_file():
         try:
-            if thumb_path.stat().st_size > 0:
-                return thumb_path
-        except OSError:
+            with Image.open(thumb_path) as cached:
+                if cached.format == "WEBP" and max(cached.size) <= max_dim:
+                    cached.load()
+                    return thumb_path
+        except (OSError, ValueError, Image.DecompressionBombError):
             pass
 
     src_bytes = raw_bytes
@@ -479,7 +523,6 @@ def mirror_inbound_cdn_images(
     http_client: Any | None = None,
 ) -> dict[str, int]:
     """Mirror expiring external HTTPS inbound images into durable SHA-256 `MediaAsset` storage."""
-    import json
 
     from app.autosale.inbox_pro import (
         cache_inbound_remote_image,
@@ -492,18 +535,15 @@ def mirror_inbound_cdn_images(
     ):
         return {"scanned": 0, "mirrored": 0, "failed": 0}
 
+    ensure_inbox_pro_defaults(db)
     rows = (
         db.execute(
             select(MessageContent, Message)
             .join(Message, Message.id == MessageContent.message_id)
             .where(
                 MessageContent.media_urls_json.like("%https://%"),
-                or_(
-                    MessageContent.metadata_json.is_(None),
-                    ~MessageContent.metadata_json.like('%"mirrored_asset_ids"%'),
-                ),
             )
-            .order_by(Message.created_at.desc())
+            .order_by(MessageContent.metadata_json.contains('"mirror_status"').asc().nulls_first(), Message.created_at.desc())
             .limit(max(1, min(200, int(limit))))
         )
         .all()
@@ -540,6 +580,7 @@ def mirror_inbound_cdn_images(
 
         updated_urls: list[Any] = []
         changed = False
+        status = "ready"
         last_asset_info: dict[str, Any] | None = None
         for entry in raw_urls:
             if not (isinstance(entry, str) and entry.strip().startswith("https://")):
@@ -553,6 +594,7 @@ def mirror_inbound_cdn_images(
             )
             if not cached_rel:
                 failed += 1
+                status = "expired" if _reason.endswith(("HTTP 403", "HTTP 410")) else "unavailable"
                 updated_urls.append(entry)
                 continue
             cached_name = cached_rel.rsplit("/", 1)[-1]
@@ -561,41 +603,51 @@ def mirror_inbound_cdn_images(
                 raw_bytes = cached_path.read_bytes()
             except Exception:
                 failed += 1
+                status = "unavailable"
                 updated_urls.append(entry)
                 continue
 
             try:
-                asset, _kind, _dedup = save_durable_media_blob(
-                    db,
-                    raw_bytes=raw_bytes,
-                    original_filename=cached_name,
-                    content_type=cached_mime,
-                    title=f"Ảnh khách ({msg.id[:12]})",
-                )
+                with db.begin_nested():
+                    asset, _kind, _dedup = save_durable_media_blob(
+                        db, raw_bytes=raw_bytes, original_filename=cached_name,
+                        content_type=cached_mime, title="Ảnh khách", commit=False,
+                    )
             except Exception:
-                db.rollback()
                 failed += 1
+                status = "unavailable"
                 updated_urls.append(entry)
                 continue
 
             desc = build_attachment_descriptor(asset)
             updated_urls.append(desc["url"])
-            mirrored_map[original_url] = asset.id
+            mirrored_map[hashlib.sha256(original_url.encode()).hexdigest()] = asset.id
             if asset.id not in mirrored_ids:
                 mirrored_ids.append(asset.id)
-            if not any(a.get("asset_id") == asset.id for a in attachments if isinstance(a, dict)):
+            attachments = [
+                a for a in attachments if isinstance(a, dict)
+                and original_url not in (a.get("url"), a.get("desk_url"))
+            ]
+            if not any(a.get("asset_id") == asset.id for a in attachments):
                 attachments.append(desc)
             last_asset_info = desc
             changed = True
             mirrored += 1
 
-        if changed:
+        if changed or meta.get("mirror_status") != status:
+            meta["mirror_status"] = status
             mc.media_urls_json = json.dumps(updated_urls, ensure_ascii=False)
             meta["mirrored_cdn_map"] = mirrored_map
             meta["mirrored_asset_ids"] = mirrored_ids
             meta["attachments"] = attachments
             mc.metadata_json = json.dumps(meta, ensure_ascii=False)
-            if last_asset_info is not None:
+            if last_asset_info is None:
+                record_desk_sync_event(
+                    db, event_type="message.updated", conversation_id=msg.conversation_id,
+                    account_id=msg.account_id, entity_id=msg.id, source="cdn_media_mirror",
+                    payload={"message_id": msg.id, "mirror_status": status, "refresh_required": True},
+                )
+            else:
                 record_desk_sync_event(
                     db,
                     event_type="message.updated",
@@ -605,6 +657,8 @@ def mirror_inbound_cdn_images(
                     source="cdn_media_mirror",
                     payload={
                         "message_id": msg.id,
+                        "mirror_status": status,
+                        "refresh_required": True,
                         "asset_id": last_asset_info["asset_id"],
                         "desk_url": last_asset_info["desk_url"],
                         "thumb_url": last_asset_info["thumb_url"],

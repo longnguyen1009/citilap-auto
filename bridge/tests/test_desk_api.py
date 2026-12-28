@@ -783,7 +783,7 @@ def test_desk_zalo_ensure_thread_auth_bounds_readonly_truncation_and_multi_orpha
             },
         ).status_code == 422
 
-        # 3. >60 messages truncation imports exactly the 60 most recent with 0 AI tasks
+        # 3. History must preserve the complete batch beyond the legacy 60-message window.
         base_ts = int(utcnow().timestamp() * 1000) - 100_000
         batch = [
             {
@@ -802,14 +802,17 @@ def test_desk_zalo_ensure_thread_auth_bounds_readonly_truncation_and_multi_orpha
             json={"uin": "555444", "thread_id": "111222", "messages": batch},
         )
         assert r_bulk.status_code == 200, r_bulk.text
-        assert r_bulk.json()["imported_messages"] == 60
+        assert r_bulk.json()["imported_messages"] == len(batch)
+        assert client.post(
+            "/api/desk/v1/zalo/ensure-thread", headers=headers,
+            json={"uin": "555444", "thread_id": "111222", "messages": [batch[0]] * 501},
+        ).status_code == 422
         assert db_session.query(Task).count() == 0
         imported_ids = {
             m.external_msg_id
             for m in db_session.query(Message).filter_by(conversation_id=r_bulk.json()["conversation_id"]).all()
         }
-        assert "bulk_014" not in imported_ids
-        assert "bulk_015" in imported_ids and "bulk_074" in imported_ids
+        assert {item["msgId"] for item in batch} <= imported_ids
 
         # 4. Legacy perm_level="readonly" still allows Sale send_text=True; stop_flag=True blocks send_text=False
         conn.perm_level = "readonly"

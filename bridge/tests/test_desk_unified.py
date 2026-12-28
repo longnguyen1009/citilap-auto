@@ -108,17 +108,20 @@ def test_read_watermark_handoff_and_channel_capabilities(api_client, admin_heade
     assert db_session.query(Message).filter_by(conversation_id="custom").count() == 2
 
 
-def test_sse_resync_and_image_upload(api_client, admin_headers, monkeypatch, tmp_path):
+def test_sse_resync_and_image_upload(api_client, admin_headers, monkeypatch, tmp_path, db_session):
     import io
 
     from PIL import Image
 
+    from app.core.desk_sync import get_latest_sync_cursor
     from app.core.realtime_bus import get_latest_inbox_seq
 
     base = "/api/desk/v1"
     seq = get_latest_inbox_seq()
-    res = api_client.get(f"{base}/stream?once=true", headers={**admin_headers, "Last-Event-ID": str(seq+1)})
-    assert f"id: {seq}" in res.text and '"type": "resync"' in res.text
+    cursor = get_latest_sync_cursor(db_session)
+    res = api_client.get(f"{base}/stream?once=true", headers={**admin_headers, "Last-Event-ID": str(max(seq, cursor) + 1)})
+    assert res.text.startswith(f"id: {cursor}\n") and '"type": "resync"' in res.text
+    assert f'"seq": {seq},' in res.text and f'"cursor": {cursor},' in res.text
     monkeypatch.setattr("app.autosale.inbox_pro.MEDIA_LIBRARY_DIR", tmp_path / "media")
     url = base + "/media/upload"
     assert api_client.post(url, content=b"bad").status_code == 401

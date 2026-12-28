@@ -675,6 +675,20 @@ def list_media_library(
     }
 
 
+_bare_media_path_re = re.compile(r"/api/(?:media|desk/v1/media)/[^\s)\"']+")
+
+
+def visible_crm_text(val: str, can_view_phone: bool, can_read_attachments: bool) -> str:
+    from app.autosale.inbox_media import restricted_text
+    from app.core.desk_collab import mask_phone_numbers
+
+    safe = val if can_view_phone else mask_phone_numbers(val)
+    if not can_read_attachments:
+        safe = restricted_text(safe, False)
+        safe = _bare_media_path_re.sub("[Tệp đính kèm bị giới hạn quyền]", safe)
+    return safe
+
+
 def get_conversation_crm_extras(
     db: Session,
     conversation_id: str,
@@ -685,12 +699,10 @@ def get_conversation_crm_extras(
     can_read_attachments: bool = True,
 ) -> dict[str, Any]:
     from app.autosale.closing_suite import get_active_sale_viewers, get_customer_360_by_conversation
-    from app.autosale.inbox_media import restricted_text
     from app.autosale.retention_and_qa import (
         evaluate_conversation_qa,
         list_post_purchase_care_schedules,
     )
-    from app.core.desk_collab import mask_phone_numbers
     from app.core.engine import is_stop_all_enabled
 
     tags = (
@@ -755,14 +767,8 @@ def get_conversation_crm_extras(
         "thumbnail_url",
         "spec_card_url",
     })
-    _bare_media_path_re = re.compile(r"/api/(?:media|desk/v1/media)/[^\s)\"']+")
-
     def _sanitize_crm_text(val: str) -> str:
-        safe = val if can_view_phone else mask_phone_numbers(val)
-        if not can_read_attachments:
-            safe = restricted_text(safe, False)
-            safe = _bare_media_path_re.sub("[Tệp đính kèm bị giới hạn quyền]", safe)
-        return safe
+        return visible_crm_text(val, can_view_phone, can_read_attachments)
 
     def _sanitize_crm_nested(obj: Any) -> Any:
         if can_view_phone and can_read_attachments:
@@ -1438,14 +1444,20 @@ def _collect_folded_search_matched_conv_ids(
 
     remaining = [cid for cid in candidate_ids if cid not in matched_ids]
     if remaining:
-        for cid, msg_txt in (
-            db.query(Message.conversation_id, Message.content_text)
+        from app.core.models import MessageContent
+
+        for cid, msg_txt, msg_sender_name in (
+            db.query(Message.conversation_id, Message.content_text, MessageContent.sender_name)
+            .outerjoin(MessageContent, MessageContent.message_id == Message.id)
             .filter(Message.conversation_id.in_(remaining))
             .order_by(Message.created_at.desc(), Message.id.desc())
             .limit(None if full_search else 2000)
             .yield_per(500)
         ):
-            if cid not in matched_ids and folded_q in fold_vietnamese_search_text(msg_txt):
+            if cid not in matched_ids and (
+                folded_q in fold_vietnamese_search_text(msg_txt)
+                or folded_q in fold_vietnamese_search_text(msg_sender_name)
+            ):
                 matched_ids.add(cid)
 
     remaining = [cid for cid in candidate_ids if cid not in matched_ids]
@@ -1486,9 +1498,12 @@ def find_matched_message_snippets_by_conv(
         return {}
     folded_q = fold_vietnamese_search_text(clean_q)
     lower_q = clean_q.lower()
+    from app.core.models import MessageContent
+
     out: dict[str, str] = {}
-    for cid, raw_txt in (
-        db.query(Message.conversation_id, Message.content_text)
+    for cid, raw_txt, raw_sender_name in (
+        db.query(Message.conversation_id, Message.content_text, MessageContent.sender_name)
+        .outerjoin(MessageContent, MessageContent.message_id == Message.id)
         .filter(Message.conversation_id.in_(conv_ids))
         .order_by(Message.created_at.desc(), Message.id.desc())
         .all()
@@ -1497,10 +1512,22 @@ def find_matched_message_snippets_by_conv(
             continue
         cleaned = _MEDIA_MD_TAG_RE.sub("", str(raw_txt or ""))
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
-        if not cleaned:
+        sender_clean = str(raw_sender_name or "").strip()
+        if not cleaned and not sender_clean:
             continue
-        is_match = (lower_q in cleaned.lower()) or (bool(folded_q) and folded_q in fold_vietnamese_search_text(cleaned))
-        if not is_match:
+        text_match = bool(cleaned) and (
+            (lower_q in cleaned.lower())
+            or (bool(folded_q) and folded_q in fold_vietnamese_search_text(cleaned))
+        )
+        sender_match = bool(sender_clean) and (
+            (lower_q in sender_clean.lower())
+            or (bool(folded_q) and folded_q in fold_vietnamese_search_text(sender_clean))
+        )
+        if not text_match and not sender_match:
+            continue
+        if sender_match and not text_match:
+            preview_body = f"{sender_clean}: {cleaned}" if cleaned else sender_clean
+            out[cid] = preview_body[:max_chars]
             continue
         if len(cleaned) <= max_chars:
             excerpt = cleaned
@@ -1842,13 +1869,22 @@ def _inbox_query(
 
     search_q = (q or "").strip()
     if search_q:
+        from app.core.models import MessageContent
+
         like_pat = f"%{search_q}%"
-        sql_search_clause = or_(
+        search_predicates: list[Any] = [
             Conversation.customer_name.ilike(like_pat),
             Conversation.external_thread_id.ilike(like_pat),
             Conversation.order_code.ilike(like_pat),
             Conversation.source_tag.ilike(like_pat),
             exists().where(and_(Message.conversation_id == Conversation.id, Message.content_text.ilike(like_pat))),
+            exists().where(
+                and_(
+                    Message.conversation_id == Conversation.id,
+                    MessageContent.message_id == Message.id,
+                    MessageContent.sender_name.ilike(like_pat),
+                )
+            ),
             exists().where(
                 and_(
                     ConversationInternalNote.conversation_id == Conversation.id,
@@ -1862,7 +1898,22 @@ def _inbox_query(
                     CustomerProfile.profile_text.ilike(like_pat),
                 )
             ),
-        )
+        ]
+        if inspect(db.connection()).has_table("desk_sales_order_drafts"):
+            from app.autosale.sales_tools import SalesOrderDraft
+
+            search_predicates.append(
+                exists().where(
+                    and_(
+                        SalesOrderDraft.conversation_id == Conversation.id,
+                        or_(
+                            SalesOrderDraft.id.ilike(like_pat),
+                            SalesOrderDraft.sku.ilike(like_pat),
+                        ),
+                    )
+                )
+            )
+        sql_search_clause = or_(*search_predicates)
         folded_q = fold_vietnamese_search_text(search_q)
         extra_ids: set[str] = set()
         if folded_q:
@@ -2089,7 +2140,11 @@ def compute_inbox_filter_and_channel_counts(
                 func.lower(ConversationTagAssignment.tag_key) == tag.strip().lower(),
             )
         )
+    from app.core.desk_reads import join_staff_reads
+
+    scoped_query, unread, _ = join_staff_reads(scoped_query, viewer_user_id)
     preds = _bucket_predicates(viewer_user_id=viewer_user_id, now_utc=now_utc)
+    preds["unread"] = unread
     row = scoped_query.with_entities(
         func.count(Conversation.id),
         func.sum(case((preds["mine"], 1), else_=0)),
@@ -2134,7 +2189,9 @@ def inbox_conversation_page(
     query = query.join(Account, Account.id == Conversation.account_id).outerjoin(
         state, state.conversation_id == Conversation.id,
     )
-    unread = state.is_unread.is_(True)
+    from app.core.desk_reads import join_staff_reads
+
+    query, unread, personal_count = join_staff_reads(query, viewer_user_id)
     unread_rank = case((unread, 1), else_=0)
     if unread_only:
         query = query.filter(unread)
@@ -2148,6 +2205,7 @@ def inbox_conversation_page(
             viewer_user_id=viewer_user_id,
             now_utc=normalize_utc_datetime(now) or utcnow(),
         )
+        preds["unread"] = unread
         if clean_bucket in preds:
             query = query.filter(preds[clean_bucket])
         else:
@@ -2169,7 +2227,7 @@ def inbox_conversation_page(
         else_="ai",
     ).label("role")
     counts = {**summarize_who_counts([]), "unread": 0}
-    grouped = query.with_entities(role, state.unread_count, unread.label("unread")).subquery()
+    grouped = query.with_entities(role, personal_count.label("unread_count"), unread.label("unread")).subquery()
     for key, count, n in db.query(grouped.c.role, func.count(), func.sum(
         case((grouped.c.unread, grouped.c.unread_count), else_=0)
     )).group_by(grouped.c.role):
@@ -3317,8 +3375,10 @@ def get_customer_profile_for_inbox(db: Session, conversation_id: str) -> dict[st
             return {"profile_text": "", "paused_reason": "", "version": 0, "updated_by": "", "updated_at": ""}
     except Exception:
         return {"profile_text": "", "paused_reason": "", "version": 0, "updated_by": "", "updated_at": ""}
+    from app.autosale.identity_links import is_group_conversation
+
     prof = db.get(CustomerProfile, conversation_id)
-    if prof is None:
+    if prof is None or is_group_conversation(db, conversation_id):
         return {
             "profile_text": "",
             "summary_text": "",
@@ -3717,8 +3777,14 @@ def cache_inbound_remote_image(
     stem = f"inb_{hashlib.sha256(safe_url.encode('utf-8')).hexdigest()[:16]}"
     if cache_dir.is_dir():
         for existing in cache_dir.glob(f"{stem}.*"):
-            if _SAFE_INBOUND_CACHE_FILENAME_RE.fullmatch(existing.name) and existing.is_file() and existing.stat().st_size > 0:
-                return f"/api/media/inbound/{existing.name}", ""
+            if _SAFE_INBOUND_CACHE_FILENAME_RE.fullmatch(existing.name) and not existing.is_symlink() and existing.is_file():
+                try:
+                    if 0 < existing.stat().st_size <= max_bytes:
+                        with Image.open(existing) as cached:
+                            cached.verify()
+                        return f"/api/media/inbound/{existing.name}", ""
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    continue
 
     if client is None and settings.ai_provider_mode == "heuristic_fallback":
         return None, "offline_mode"
@@ -3793,7 +3859,7 @@ def cache_inbound_remote_image(
     fname = f"{stem}{ext}"
     cache_dir.mkdir(parents=True, exist_ok=True)
     dest = (cache_dir / fname).resolve()
-    if dest.parent != cache_dir:
+    if dest.parent != cache_dir or (cache_dir / fname).is_symlink():
         return None, "Đường dẫn lưu cache không hợp lệ."
     tmp_dest = (cache_dir / f".{fname}.{uuid.uuid4().hex[:8]}.tmp").resolve()
     if tmp_dest.parent != cache_dir:
@@ -3801,6 +3867,8 @@ def cache_inbound_remote_image(
     try:
         tmp_dest.write_bytes(bytes(buf))
         os.replace(tmp_dest, dest)
+    except OSError:
+        return None, "Không thể lưu ảnh trên máy chủ."
     finally:
         tmp_dest.unlink(missing_ok=True)
     return f"/api/media/inbound/{fname}", ""
@@ -3812,7 +3880,7 @@ def resolve_cached_inbound_image_path(file_name: str) -> tuple[Path, str]:
         raise FileNotFoundError("Invalid cached image filename")
     cache_dir = get_inbound_media_cache_dir()
     full = (cache_dir / clean).resolve()
-    if full.parent != cache_dir or not full.is_file():
+    if full.parent != cache_dir or (cache_dir / clean).is_symlink() or not full.is_file():
         raise FileNotFoundError("Cached inbound image not found")
     mime_map = {
         ".jpg": "image/jpeg",

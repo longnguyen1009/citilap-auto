@@ -1130,6 +1130,7 @@ def lease_next_task(
     *,
     only_task_id: str | None = None,
     can_lease: Callable[[Task], bool] | None = None,
+    candidate_limit: int = 1,
 ) -> LeasedTask | None:
     """
     Atomically claim the highest-priority PENDING task for account_id using SKIP LOCKED.
@@ -1177,12 +1178,13 @@ def lease_next_task(
         select(Task)
         .where(and_(*conditions))
         .order_by(Task.priority.asc(), Task.created_at.asc())
-        .limit(1)
+        .limit(max(1, min(candidate_limit, 32)) if can_lease else 1)
         .with_for_update(skip_locked=True)
         .execution_options(populate_existing=True)
     )
-    task = session.execute(stmt).scalar_one_or_none()
-    if task is None or (can_lease is not None and not can_lease(task)):
+    # Relay may skip incompatible peers. Other workers still lock only the queue head.
+    task = next((row for row in session.scalars(stmt) if can_lease is None or can_lease(row)), None)
+    if task is None:
         return None
 
     # Fail closed if task payload declares delayed schedule but schedule table/row is missing:
@@ -1420,13 +1422,22 @@ def authorize_dispatch(
         return False, lease_reason
 
     # 3. Check locked global STOP_ALL and Account state
-    if stop_all_active:
-        session.rollback()
-        return False, "STOP_ALL_ACTIVE"
+    ai_message = task.type == TaskType.MESSENGER_SEND.value and task.origin == TaskOrigin.AI.value
+    dispatch_account_id = task.account_id
 
-    if not acc or acc.stop_flag or acc.status != AccountStatus.ACTIVE.value:
+    def audit_ai_block(reason: str) -> None:
+        session.add(AuditLog(
+            actor=worker_id[:64], action="AI_DISPATCH_BLOCKED", account_id=dispatch_account_id,
+            task_id=task_id, result=reason[:64], created_at=now_locked,
+        ))
+
+    if stop_all_active or not acc or acc.stop_flag or acc.status != AccountStatus.ACTIVE.value:
+        reason = "STOP_ALL_ACTIVE" if stop_all_active else "ACCOUNT_STOPPED_OR_INACTIVE"
         session.rollback()
-        return False, "ACCOUNT_STOPPED_OR_INACTIVE"
+        if ai_message:
+            audit_ai_block(reason)
+            session.commit()
+        return False, reason
 
     # 3b. Enforce persistent TaskSchedule due_at (fail closed on missing schedule metadata or introspection error)
     has_sched_table = _has_task_schedules_table(session)
@@ -1462,6 +1473,8 @@ def authorize_dispatch(
 
     def cancel_stale(reason: str, detail: str | None = None) -> tuple[bool, str]:
         assert task is not None
+        if ai_message and reason.startswith("HANDOFF_STATE_"):
+            audit_ai_block(reason)
         task.status = TaskStatus.CANCELLED_STALE.value
         task.error_message = detail or reason
         session.execute(

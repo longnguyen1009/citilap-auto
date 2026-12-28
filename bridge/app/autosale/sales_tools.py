@@ -31,7 +31,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.autosale.brand_policy import CITILAP_BRAND
 from app.autosale.copilot import calculate_installment, compare_skus
-from app.autosale.identity_links import collect_verified_linked_conversations
+from app.autosale.identity_links import collect_verified_linked_conversations, is_group_conversation
 from app.autosale.inbox_pro import format_utc_iso_timestamp
 from app.catalog.adapter import CatalogAdapter, CatalogItem, CatalogSnapshot, CatalogStatus
 from app.catalog.media import _parse_and_validate_https_url
@@ -599,6 +599,14 @@ def compute_verified_installment(
     return res
 
 
+def _require_customer_thread(db: Session, conv: Conversation) -> None:
+    if is_group_conversation(db, conv.id):
+        raise SalesToolError(
+            status_code=409, code="GROUP_NOT_CUSTOMER",
+            detail="Hội thoại nhóm không xác định một khách hàng. Hãy mở chat riêng đã xác minh.",
+        )
+
+
 def _ensure_source_and_lock(
     db: Session,
     conv: Conversation,
@@ -945,6 +953,7 @@ def create_sales_order_draft(
     principal: DeskPrincipal,
     catalog_adapter: CatalogAdapter,
     sku: str,
+    idempotency_key: str | None = None,
     quantity: int = 1,
     deposit_vnd: int = 0,
     payment_method: str = "COD",
@@ -962,6 +971,7 @@ def create_sales_order_draft(
 ) -> dict[str, Any]:
     """Create a local editable order draft strictly revalidated against CatalogAdapter."""
     ensure_desk_sync_tables(db)
+    _require_customer_thread(db, conv)
     _ensure_source_and_lock(
         db,
         conv,
@@ -1003,8 +1013,12 @@ def create_sales_order_draft(
         )
     clean_phone = _VN_PHONE_CLEAN_RE.sub("", (customer_phone or "").strip())[:32] or None
     now = utcnow()
+    draft_id = f"orddraft_{uuid.uuid4().hex[:12]}"
+    if idempotency_key:
+        scope = json.dumps([principal.user_id, conv.account_id, conv.id, idempotency_key])
+        draft_id = "orddraft_" + hashlib.sha256(scope.encode()).hexdigest()[:32]
     draft = SalesOrderDraft(
-        id=f"orddraft_{uuid.uuid4().hex[:12]}",
+        id=draft_id,
         conversation_id=conv.id,
         account_id=conv.account_id,
         customer_name=clean_customer,
@@ -1033,7 +1047,37 @@ def create_sales_order_draft(
         created_at=now,
         updated_at=now,
     )
-    db.add(draft)
+
+    def replay(prior: SalesOrderDraft) -> dict[str, Any]:
+        if (
+            prior.created_by_user_id != principal.user_id
+            or prior.version != 1
+            or prior.status != "DRAFT"
+            or prior.customer_name != draft.customer_name
+            or prior.customer_phone != draft.customer_phone
+            or prior.catalog_item_version != draft.catalog_item_version
+            or compute_draft_confirm_digest(prior) != compute_draft_confirm_digest(draft)
+        ):
+            raise SalesToolError(
+                status_code=409,
+                code="DRAFT_CREATE_CONFLICT",
+                detail="Yêu cầu đã tạo đơn khác hoặc đơn đã thay đổi. Hãy tải lại danh sách đơn.",
+            )
+        return serialize_order_draft(
+            prior, can_view_phone=principal.has_permission("view_phone"), catalog_adapter=catalog_adapter
+        )
+
+    if idempotency_key and (prior := db.get(SalesOrderDraft, draft_id)) is not None:
+        return replay(prior)
+    try:
+        db.add(draft)
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        prior = db.get(SalesOrderDraft, draft_id) if idempotency_key else None
+        if prior is None:
+            raise
+        return replay(prior)
     _audit_sales_action(
         db,
         actor=principal.username,
@@ -1092,6 +1136,7 @@ def update_sales_order_draft(
 ) -> dict[str, Any]:
     """Edit a local `DRAFT` order with optimistic concurrency and live CatalogAdapter revalidation."""
     ensure_desk_sync_tables(db)
+    _require_customer_thread(db, conv)
     _ensure_source_and_lock(
         db,
         conv,
@@ -1259,6 +1304,7 @@ def confirm_sales_order_draft(
             detail="Thiếu hoặc sai định dạng mã chống trùng (idempotency_key).",
         )
 
+    _require_customer_thread(db, conv)
     _ensure_source_and_lock(
         db,
         conv,
@@ -1558,6 +1604,7 @@ def create_internal_appointment(
 ) -> dict[str, Any]:
     """Schedule an internal showroom/warranty appointment tied to an authorized thread (zero external send)."""
     ensure_desk_sync_tables(db)
+    _require_customer_thread(db, conv)
     _ensure_source_and_lock(
         db,
         conv,
@@ -1741,6 +1788,8 @@ def get_authorized_sales_context(
         allowed_account_ids=allowed_accounts,
     )
     linked_convs: list[Conversation] = [conv, *[c for c in peer_convs if c.id != conv.id]]
+    if is_group_conversation(db, conv.id):
+        linked_convs = []
     authorized_conv_ids = [c.id for c in linked_convs]
     conv_by_id = {c.id: c for c in linked_convs}
 
@@ -1755,7 +1804,9 @@ def get_authorized_sales_context(
     drafts = [
         serialize_order_draft(d, can_view_phone=can_view_phone, catalog_adapter=catalog_adapter)
         for d in draft_rows
-        if allowed_accounts is None or d.account_id in allowed_accounts
+        if (allowed_accounts is None or d.account_id in allowed_accounts)
+        and d.conversation_id in conv_by_id
+        and d.account_id == conv_by_id[d.conversation_id].account_id
     ]
 
     # 2. Internal appointments across authorized verified conversations
@@ -1773,6 +1824,9 @@ def get_authorized_sales_context(
     ]
 
     # 3. Actual verified warranty records ONLY (never fabricate customer warranty when absent)
+    def visible_text(value: str | None) -> str:
+        return (value or "") if can_view_phone else mask_phone_numbers(value or "")
+
     warranty_records: list[dict[str, Any]] = []
     seen_warranty_keys: set[str] = set()
 
@@ -1789,6 +1843,8 @@ def get_authorized_sales_context(
         if allowed_accounts is not None and deal.account_id not in allowed_accounts:
             continue
         c_row = conv_by_id.get(deal.conversation_id or "")
+        if c_row is None or c_row.account_id != deal.account_id:
+            continue
         wkey = f"deal:{deal.id}"
         if wkey in seen_warranty_keys:
             continue
@@ -1799,8 +1855,8 @@ def get_authorized_sales_context(
                 "record_id": deal.id,
                 "conversation_id": deal.conversation_id,
                 "account_id": deal.account_id,
-                "order_code": (c_row.order_code or "") if c_row else "",
-                "sku": deal.sku or "",
+                "order_code": visible_text(c_row.order_code),
+                "sku": visible_text(deal.sku),
                 "deal_value_vnd": int(deal.deal_value_vnd or 0),
                 "purchased_at": format_utc_iso_timestamp(deal.closed_at or deal.updated_at),
                 "warranty_policy_summary": CITILAP_BRAND["warranty"]["used_laptop"],
@@ -1820,10 +1876,10 @@ def get_authorized_sales_context(
                         "record_id": c_row.id,
                         "conversation_id": c_row.id,
                         "account_id": c_row.account_id,
-                        "order_code": (c_row.order_code or "").strip(),
+                        "order_code": visible_text(c_row.order_code).strip(),
                         "sku": "",
                         "deal_value_vnd": 0,
-                        "purchased_at": format_utc_iso_timestamp(c_row.created_at),
+                        "purchased_at": None,
                         "warranty_policy_summary": CITILAP_BRAND["warranty"]["used_laptop"],
                         "return_policy_summary": CITILAP_BRAND["warranty"]["return_note"],
                         "verified": True,
@@ -1840,13 +1896,16 @@ def get_authorized_sales_context(
     for care in care_rows:
         if allowed_accounts is not None and care.account_id not in allowed_accounts:
             continue
+        source = conv_by_id.get(care.conversation_id)
+        if source is None or source.account_id != care.account_id:
+            continue
         care_schedules.append(
             {
                 "id": care.id,
                 "conversation_id": care.conversation_id,
                 "account_id": care.account_id,
-                "order_code": care.order_code or "",
-                "sku": care.sku or "",
+                "order_code": visible_text(care.order_code),
+                "sku": visible_text(care.sku),
                 "milestone_type": care.milestone_type,
                 "due_at": format_utc_iso_timestamp(care.due_at),
                 "status": care.status,
@@ -1872,7 +1931,7 @@ def get_authorized_sales_context(
                     "record_id": aw.id,
                     "conversation_id": aw.conversation_id,
                     "account_id": c_row.account_id,
-                    "order_code": aw.order_code or aw.order_key,
+                    "order_code": visible_text(aw.order_code or aw.order_key),
                     "sku": "",
                     "deal_value_vnd": 0,
                     "purchased_at": format_utc_iso_timestamp(aw.created_at),
@@ -1887,7 +1946,8 @@ def get_authorized_sales_context(
     assign = db.get(ConversationAssignment, conv.id)
 
     # P1.1: Expire stale serial reservations before listing
-    expire_stale_serial_reservations(db, conversation_ids=authorized_conv_ids)
+    if authorized_conv_ids:
+        expire_stale_serial_reservations(db, conversation_ids=authorized_conv_ids)
     res_rows = (
         db.query(SalesSerialReservation)
         .filter(SalesSerialReservation.conversation_id.in_(authorized_conv_ids))
@@ -2157,6 +2217,7 @@ def reserve_serial_for_conversation(
             code="ACCOUNT_FORBIDDEN",
             detail="Không có quyền giữ Serial trên tài khoản nguồn này.",
         )
+    _require_customer_thread(db, conv)
     _ensure_source_and_lock(
         db,
         conv,
@@ -2777,6 +2838,7 @@ def create_sales_shipment(
             code="ACCOUNT_FORBIDDEN",
             detail="Không có quyền tạo vận đơn trên tài khoản nguồn này.",
         )
+    _require_customer_thread(db, conv)
     _ensure_source_and_lock(
         db,
         conv,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 from pathlib import Path
 
 import httpx
@@ -47,6 +48,40 @@ def _make_client(db_session: Session) -> TestClient:
 
     app.dependency_overrides[get_db] = _override_db
     return TestClient(app)
+
+
+def test_p34_content_integrity_repair_enospc_and_restart(db_session, monkeypatch, tmp_path):
+    from app.core.desk_media import resolve_desk_media_asset
+
+    root = tmp_path / "media"
+    monkeypatch.setattr(settings, "media_library_dir", str(root))
+    raw = _png_bytes(30, 40)
+    asset, _, _ = save_durable_media_blob(db_session, raw_bytes=raw)
+    _, path = resolve_desk_media_asset(db_session, asset.id)
+    path.write_bytes(b"x" * len(raw))
+    with pytest.raises(FileNotFoundError):
+        resolve_desk_media_asset(db_session, asset.id)
+    thumb = ensure_image_thumbnail(root, asset.sha256_hex, raw_bytes=raw)
+    assert thumb
+    thumb.write_bytes(b"bad-webp")
+    partial = root / ".incomplete.tmp"
+    partial.write_bytes(b"interrupted")
+    db_session.expire_all()
+    repaired, _, dedup = save_durable_media_blob(db_session, raw_bytes=raw)
+    assert repaired.id == asset.id and dedup
+    assert resolve_desk_media_asset(db_session, asset.id)[1].read_bytes() == raw
+    with Image.open(thumb) as image:
+        image.load()
+        assert image.format == "WEBP"
+
+    def full(*args):
+        raise OSError(28, "disk full")
+
+    monkeypatch.setattr("app.core.desk_media.os.replace", full)
+    with pytest.raises(OSError):
+        save_durable_media_blob(db_session, raw_bytes=_png_bytes(32, 42))
+    assert list(root.glob("*.tmp")) == [partial]
+    assert path.read_bytes() == raw
 
 
 def test_webp_thumbnail_generation_and_immutable_headers(
@@ -180,6 +215,29 @@ def test_mirror_inbound_cdn_images_and_ssrf_guard(
 
     db_session.refresh(mc_ssrf)
     assert mc_ssrf.media_urls_json == '["https://127.0.0.1/secret.png"]'
+
+    from app.autosale.inbox_media import message_media
+
+    private = "https://scontent.fbcdn.net/expired.png?access_token=fixture-secret"
+    mc_ssrf.media_urls_json = json.dumps([private])
+    mc_ssrf.caption_text = "Original caption"
+    mc_ssrf.metadata_json = json.dumps({
+        "media_metadata": {"thumbnail_url": private.split("?")[0] + "#sid=fixture-secret"}, "attachments": [{"url": private}],
+    })
+    db_session.commit()
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(410))) as expired:
+        assert mirror_inbound_cdn_images(db_session, http_client=expired)["failed"] == 1
+    public = message_media(mc_ssrf, True)
+    assert "fixture-secret" not in json.dumps(public)
+    assert public[1][-1]["kind"] == "MEDIA_STATUS"
+    assert "hết hạn" in public[1][-1]["title"]
+    assert mc_ssrf.caption_text == "Original caption"
+    with httpx.Client(transport=transport) as recovered:
+        assert mirror_inbound_cdn_images(db_session, http_client=recovered)["mirrored"] == 1
+    urls, attachments, info = message_media(mc_ssrf, True)
+    assert info["mirror_status"] == "ready"
+    assert urls == json.loads(mc_ok.media_urls_json)
+    assert "fixture-secret" not in json.dumps([urls, attachments, info])
 
     sync_res = fetch_desk_sync_events(db_session, after_cursor=0, conversation_id=conv.id)
     assert any(

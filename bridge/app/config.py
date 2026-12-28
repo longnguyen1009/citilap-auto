@@ -202,6 +202,7 @@ class Settings(BaseSettings):
 
     # Multi-Sale Desk Collaboration, SLA Rotation, Night-Shift & Split Process Role
     sale_handoff_sla_seconds: int = Field(default=180, ge=30, le=3600)
+    sale_max_waiting_conversations: int = Field(default=20, ge=1, le=1000)
     shop_work_start_hour_vn: int = Field(default=8, ge=0, le=23)
     shop_work_end_hour_vn: int = Field(default=22, ge=1, le=24)
     night_shift_autopilot_enabled: bool = False

@@ -618,6 +618,23 @@ class MessengerAIConsultant:
             )
         else:
             # Fallback for heuristic_fallback / non-autonomous test orchestrators
+            expected_turn = (conv.account_id, conv.context_version, conv.handoff_version, conv.handoff_state)
+
+            def hand_off_current_turn(reason: str) -> bool:
+                from app.autosale.inbox_control import lock_verified_customer_cluster
+
+                lock_verified_customer_cluster(session, conversation_id)
+                session.refresh(conv, with_for_update=True)
+                if (conv.account_id, conv.context_version, conv.handoff_version, conv.handoff_state) != expected_turn:
+                    return False
+                conv.handoff_state = HandoffState.WAITING_HUMAN.value
+                conv.handoff_version = (conv.handoff_version or 0) + 1
+                # The assignment router reloads the row even in autoflush=False sessions.
+                session.flush()
+                assign_waiting_human_conversation(session, conv, handoff_reason=reason, commit=False)
+                session.commit()
+                return True
+
             chat_tpls = get_allowed_template_ids(session, persona_id=acc.persona_id, task_type="chat")
             effective_task_type = "chat" if chat_tpls else "comment"
 
@@ -633,27 +650,13 @@ class MessengerAIConsultant:
                 conversation_history=history_turns,
             )
             if not ok or not ai_output:
-                conv.handoff_state = HandoffState.WAITING_HUMAN.value
-                conv.handoff_version = (conv.handoff_version or 0) + 1
-                assign_waiting_human_conversation(
-                    session,
-                    conv,
-                    handoff_reason=f"fail_closed:{info}"[:160],
-                    commit=False,
-                )
-                session.commit()
+                if not hand_off_current_turn(f"fail_closed:{info}"[:160]):
+                    return {"action": "STALE_CONTEXT", "task_id": None}
                 return {"action": f"FAIL_CLOSED_TO_WAITING_HUMAN:{info}", "task_id": None}
 
             if ai_output.get("need_handoff") is True:
-                conv.handoff_state = HandoffState.WAITING_HUMAN.value
-                conv.handoff_version = (conv.handoff_version or 0) + 1
-                assign_waiting_human_conversation(
-                    session,
-                    conv,
-                    handoff_reason=str(ai_output.get("handoff_reason") or "ai_handoff"),
-                    commit=False,
-                )
-                session.commit()
+                if not hand_off_current_turn(str(ai_output.get("handoff_reason") or "ai_handoff")):
+                    return {"action": "STALE_CONTEXT", "task_id": None}
                 notifier.send_alert(
                     title=f"Cần Sale Tiếp Quản Hội Thoại ({acc.id})",
                     body=(
@@ -680,15 +683,8 @@ class MessengerAIConsultant:
                 max_length=1200,
             )
             if not render_res.passed or not render_res.rendered_text:
-                conv.handoff_state = HandoffState.WAITING_HUMAN.value
-                conv.handoff_version = (conv.handoff_version or 0) + 1
-                assign_waiting_human_conversation(
-                    session,
-                    conv,
-                    handoff_reason=f"guardrail:{render_res.failure_reason}"[:160],
-                    commit=False,
-                )
-                session.commit()
+                if not hand_off_current_turn(f"guardrail:{render_res.failure_reason}"[:160]):
+                    return {"action": "STALE_CONTEXT", "task_id": None}
                 return {
                     "action": f"GUARDRAIL_BLOCKED_TO_WAITING_HUMAN:{render_res.failure_reason}",
                     "task_id": None,

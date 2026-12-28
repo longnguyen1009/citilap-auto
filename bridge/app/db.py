@@ -131,6 +131,7 @@ def init_db(target_engine: Engine | None = None) -> None:
     from app.core.desk_sync import DeskSyncBase
     import app.autosale.sales_tools  # noqa: F401
     import app.core.desk_collab  # noqa: F401
+    import app.core.desk_reads  # noqa: F401
     import app.core.observability_rollout  # noqa: F401
 
     DeskSyncBase.metadata.create_all(bind=eng)

@@ -99,6 +99,9 @@ def test_inbox_headless_layout_composer_accessible_no_clipping(
     rendered_inbox_html: tuple[str, str],
 ) -> None:
     html_text, conv_id = rendered_inbox_html
+    capture_dir = os.environ.get("CITILAP_TEST_LAYOUT_DIR")
+    if capture_dir:
+        Path(capture_dir).mkdir(parents=True, exist_ok=True)
     css_bytes = (STATIC_DIR / "app.css").read_bytes()
     js_bytes = (STATIC_DIR / "app.js").read_bytes()
 
@@ -157,6 +160,7 @@ def test_inbox_headless_layout_composer_accessible_no_clipping(
                 (390, 844, "mobile"),
                 (820, 844, "medium"),
                 (1366, 768, "wide"),
+                (1440, 900, "wide"),
             ):
                 context = browser.new_context(viewport={"width": width, "height": height})
                 page = context.new_page()
@@ -171,6 +175,12 @@ def test_inbox_headless_layout_composer_accessible_no_clipping(
                         route.fulfill(status=200, content_type="application/javascript; charset=utf-8", body=js_bytes)
                     elif url.startswith(f"http://inbox.local/api/chat/{conv_id}/messages"):
                         route.fulfill(status=200, content_type="application/json", body=json.dumps(synthetic_messages))
+                    elif url.startswith(f"http://inbox.local/api/chat/{conv_id}/notes"):
+                        note_calls.append(url)
+                        route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True, "notes": []}))
+                    elif url.startswith(f"http://inbox.local/api/chat/{conv_id}/human-reply"):
+                        reply_calls.append(url)
+                        route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True}))
                     elif url.startswith("http://inbox.local/api/inbox/live"):
                         route.fulfill(status=200, content_type="application/json", body=json.dumps(synthetic_live))
                     elif url.startswith("http://inbox.local/api/"):
@@ -178,9 +188,12 @@ def test_inbox_headless_layout_composer_accessible_no_clipping(
                     else:
                         route.abort()
 
+                note_calls: list[str] = []
+                reply_calls: list[str] = []
                 page.route("**/*", _handle_route)
                 page.goto(f"http://inbox.local/inbox?focus={conv_id}", wait_until="domcontentloaded")
                 page.wait_for_selector("#pk-live-reply-input", state="visible", timeout=5000)
+                page.wait_for_selector(".pk-bubble", state="visible", timeout=5000)
 
                 if mode == "mobile":
                     page.evaluate(
@@ -200,6 +213,11 @@ def test_inbox_headless_layout_composer_accessible_no_clipping(
                                 visibility: cs.visibility,
                             };
                         };
+                        const bubbles = Array.from(document.querySelectorAll('.pk-bubble'));
+                        const lastBubble = bubbles.length ? bubbles[bubbles.length - 1].getBoundingClientRect() : null;
+                        const composerDock = rect('.pk-composer-dock');
+                        const badgeEl = document.querySelector('#pk-composer-source-badge');
+                        const subEl = document.querySelector('#pk-active-sub');
                         return {
                             scrollWidth: document.documentElement.scrollWidth,
                             innerWidth: window.innerWidth,
@@ -210,10 +228,25 @@ def test_inbox_headless_layout_composer_accessible_no_clipping(
                             chatMain: rect('.pk-chat-main'),
                             crmPanel: rect('.pk-crm-panel'),
                             channelRail: rect('#pk-channel-rail'),
+                            composerDock,
+                            lastBubble: lastBubble ? { top: lastBubble.top, bottom: lastBubble.bottom, height: lastBubble.height } : null,
+                            badgeText: badgeEl && !badgeEl.hidden ? (badgeEl.textContent || '').trim() : '',
+                            subText: subEl ? (subEl.textContent || '').trim() : '',
                         };
                     }"""
                 )
 
+                if mode != "mobile":
+                    clipped = page.locator(".pk-sidebar-header-row").evaluate(
+                        """row => {
+                            const bounds = row.closest('.pk-conv-sidebar').getBoundingClientRect();
+                            return [...row.querySelectorAll('button, a')].filter(el => {
+                                const box = el.getBoundingClientRect();
+                                return box.width && (box.left < bounds.left || box.right > bounds.right);
+                            }).map(el => el.title || el.textContent);
+                        }"""
+                    )
+                    assert not clipped, f"{width}px clipped sidebar buttons: {clipped}"
                 assert metrics["scrollWidth"] <= width + 2, f"{mode} ({width}px) horizontal overflow: {metrics['scrollWidth']}"
                 for key in ("input", "sendBtn"):
                     box = metrics[key]
@@ -221,6 +254,34 @@ def test_inbox_headless_layout_composer_accessible_no_clipping(
                     assert box["width"] > 20 and box["height"] > 20, f"{mode}: {key} collapsed: {box}"
                     assert box["left"] >= -1 and box["right"] <= width + 1, f"{mode}: {key} clipped horizontally: {box}"
                     assert box["top"] >= 0 and box["bottom"] <= height + 1, f"{mode}: {key} clipped vertically: {box} (vh={height})"
+
+                # P2.1: Sending account vs assignee clarity + last bubble visible above composer
+                assert "Tài khoản gửi:" in metrics["subText"], f"{mode}: missing sending account in subline: {metrics['subText']}"
+                assert "Phụ trách:" in metrics["subText"], f"{mode}: missing assignee in subline: {metrics['subText']}"
+                assert "Gửi bằng:" in metrics["badgeText"], f"{mode}: missing sending badge in public mode: {metrics['badgeText']}"
+                assert metrics["lastBubble"] is not None and metrics["composerDock"] is not None
+                assert metrics["lastBubble"]["bottom"] <= metrics["composerDock"]["top"] + 4, (
+                    f"{mode}: last message bubble occluded by composer ({metrics['lastBubble']} vs {metrics['composerDock']})"
+                )
+
+                # P2.1: Public reply vs Internal note toggle preserves draft & sends 0 human-reply calls
+                page.fill("#pk-live-reply-input", "Nháp trả lời khách test")
+                if capture_dir:
+                    page.screenshot(path=Path(capture_dir) / f"reply-{width}.png", animations="disabled")
+                page.click('[data-pk-composer-mode="note"]')
+                page.wait_for_selector("#pk-internal-note-composer", state="visible", timeout=3000)
+                note_badge = page.text_content("#pk-composer-source-badge") or ""
+                assert "Ghi chú nội bộ" in note_badge and "Gửi bằng:" not in note_badge, f"{mode}: wrong note badge: {note_badge}"
+                page.fill("#pk-internal-note-composer", "Ghi chú riêng cho Sale")
+                if capture_dir:
+                    page.screenshot(path=Path(capture_dir) / f"note-{width}.png", animations="disabled")
+                page.click("#pk-internal-note-submit-btn")
+                page.wait_for_timeout(150)
+                assert len(note_calls) == 1, f"{mode}: expected 1 /notes call, got {note_calls}"
+                assert len(reply_calls) == 0, f"{mode}: note submit must NEVER call /human-reply"
+                page.click('[data-pk-composer-mode="public"]')
+                page.wait_for_selector("#pk-live-reply-input", state="visible", timeout=3000)
+                assert page.input_value("#pk-live-reply-input") == "Nháp trả lời khách test", f"{mode}: public draft lost after note toggle"
 
                 if mode == "wide":
                     assert metrics["channelRail"]["display"] == "none", "Wide default 3-pane should keep channel rail collapsed"

@@ -135,11 +135,32 @@ function buildHarness({ hasFocusFn = null, clientHeight = 0, scrollHeight = 100,
   const winListeners = new Map();
   const docListeners = new Map();
 
-  const convRowA = makeEl('div', { 'data-pk-conv-item': 'A', 'data-conv-name': 'CitiGroup', 'data-conv-handoff': 'HUMAN_ACTIVE' });
-  const convRowB = makeEl('div', { 'data-pk-conv-item': 'B', 'data-conv-name': 'Khach B', 'data-conv-handoff': 'HUMAN_ACTIVE' });
+  const convRowA = makeEl('div', {
+    'data-pk-conv-item': 'A',
+    'data-conv-name': 'CitiGroup',
+    'data-conv-channel': 'Zalo',
+    'data-conv-account': 'Zalo Long Citilap',
+    'data-conv-assigned-name': 'Sale Mai',
+    'data-conv-source': 'trực tiếp',
+    'data-conv-handoff': 'HUMAN_ACTIVE',
+  });
+  const convRowB = makeEl('div', {
+    'data-pk-conv-item': 'B',
+    'data-conv-name': 'Khach B',
+    'data-conv-channel': 'Messenger',
+    'data-conv-account': 'Page CitiLap',
+    'data-conv-assigned-name': '',
+    'data-conv-source': 'quảng cáo',
+    'data-conv-handoff': 'HUMAN_ACTIVE',
+  });
   const btnSelectA = makeEl('button', { 'data-select-conv': 'A' });
   const btnSelectB = makeEl('button', { 'data-select-conv': 'B' });
+  const btnSelectOut = makeEl('button', { 'data-select-conv': 'C_OUT' });
+  const btnSelectOut2 = makeEl('button', { 'data-select-conv': 'C_OUT_2' });
   const tagFilterVip = makeEl('button', { 'data-pk-filter-tag': 'vip' });
+  const modeBtnPublic = makeEl('button', { 'data-pk-composer-mode': 'public' });
+  const modeBtnNote = makeEl('button', { 'data-pk-composer-mode': 'note' });
+  const railAccAllowed = makeEl('button', { 'data-pk-rail-account': 'acc_ok' });
 
   const msgsBox = makeEl('div');
   msgsBox.clientHeight = clientHeight;
@@ -162,6 +183,7 @@ function buildHarness({ hasFocusFn = null, clientHeight = 0, scrollHeight = 100,
     '#pk-live-messages': msgsBox,
     '#pk-pinned-bar': makeEl('div'),
     '#pk-jump-latest-btn': makeEl('button'),
+    '#pk-quote-return-btn': makeEl('button'),
     '#pk-reply-preview-bar': makeEl('div'),
     '#pk-reply-preview-author': makeEl('strong'),
     '#pk-reply-preview-excerpt': makeEl('span'),
@@ -170,6 +192,13 @@ function buildHarness({ hasFocusFn = null, clientHeight = 0, scrollHeight = 100,
     '#pk-live-reply-form': makeEl('form'),
     '#pk-live-reply-input': makeEl('textarea'),
     '#pk-live-send-btn': makeEl('button'),
+    '#pk-composer-source-badge': makeEl('div'),
+    '#pk-internal-note-composer-form': makeEl('form'),
+    '#pk-internal-note-composer': makeEl('textarea'),
+    '#pk-internal-note-submit-btn': makeEl('button'),
+    '#pk-saved-views-list': makeEl('div'),
+    '#pk-sale-assign-badge': makeEl('span'),
+    '#pk-handover-warning': makeEl('div'),
     '#pk-outcome-form': makeEl('form'),
     '#pk-outcome-select': makeEl('select'),
     '#pk-order-code': makeEl('input'),
@@ -196,13 +225,16 @@ function buildHarness({ hasFocusFn = null, clientHeight = 0, scrollHeight = 100,
   byId['#pk-pinned-bar'].hidden = true;
   byId['#pk-reply-preview-bar'].hidden = true;
   byId['#pk-jump-latest-btn'].hidden = true;
+  byId['#pk-quote-return-btn'].hidden = true;
 
   const lists = {
     '[data-pk-set-handoff]': [],
     '[data-pk-conv-item]': [convRowA, convRowB],
     '[data-pk-toggle-tag]': [],
     '[data-pk-filter-tag]': [tagFilterVip],
-    '[data-select-conv]': [btnSelectA, btnSelectB],
+    '[data-pk-composer-mode]': [modeBtnPublic, modeBtnNote],
+    '[data-pk-rail-account]': [railAccAllowed],
+    '[data-select-conv]': [btnSelectA, btnSelectB, btnSelectOut, btnSelectOut2],
     '[data-mark-unread-conv]': [],
     '[data-insert-qr-body]': [],
     '[data-edit-qr]': [],
@@ -277,7 +309,8 @@ function buildHarness({ hasFocusFn = null, clientHeight = 0, scrollHeight = 100,
   }
 
   return {
-    byId, convRowA, convRowB, btnSelectA, btnSelectB, tagFilterVip,
+    byId, convRowA, convRowB, btnSelectA, btnSelectB, btnSelectOut, btnSelectOut2, tagFilterVip,
+    modeBtnPublic, modeBtnNote, railAccAllowed,
     msgsBox, documentStub, windowStub, pending, toasts, flushMicrotasks, findReq,
   };
 }
@@ -401,7 +434,7 @@ await check('P0: Group senders never merge on missing identity and update cleanl
   assert(collectText(bubbles[1]).includes('Thành viên B'));
   // Missing sender identity must NOT fall back to group name "CitiGroup" and must NOT group together
   assert(!collectText(bubbles[2]).includes('CitiGroup'));
-  assert(collectText(bubbles[2]).includes('Thành viên nhóm'));
+  assert(collectText(bubbles[2]).includes('Chưa xác định người gửi'));
   assert(!String(bubbles[3].className).includes('is-grouped-prev'), 'Missing sender identity must split bubbles');
 
   // Late refresh fills in g3 sender_name & sender_id while omitting g1 sender_name -> g3 updates, g1 preserves name!
@@ -584,7 +617,7 @@ await check('Regression #2: Group placeholder or group-name sender without sende
   assert.equal(bubbles.length, 4);
   for (const b of bubbles) {
     assert(!collectText(b).includes('CitiGroup'), 'Group name must never be rendered as sender');
-    assert(collectText(b).includes('Thành viên nhóm'), 'Placeholder sender should be Thành viên nhóm');
+    assert(collectText(b).includes('Chưa xác định người gửi'), 'Placeholder sender should be Chưa xác định người gửi');
     assert(!String(b.className).includes('is-grouped-prev'), 'Missing sender_id in group must never merge bubbles');
   }
 });
@@ -764,6 +797,419 @@ await check('Regression #8b: Manual Mark Unread is not reverted on subsequent po
     'Subsequent poll/scroll/focus must NOT send mark-read after manual mark-unread'
   );
   assert(h.convRowA.classList.contains('is-unread'), 'Manual unread state must persist across poll');
+});
+
+await check('P0.1: preview_only quote renders non-clickable view-only card, skips fuzzy match, and loses to resolved quote / recall', async () => {
+  const h = buildHarness();
+  h.findReq('/api/chat/A/messages').resolve(okJson({
+    ok: true,
+    conversation: { id: 'A', customer_name: 'CitiGroup', peer_kind: 'GROUP', handoff_state: 'HUMAN_ACTIVE' },
+    messages: [
+      { id: 'm_orig_1', external_msg_id: '9001', sender_origin: 'CUSTOMER', sender_name: 'Thắng', content_text: 'Tin gốc khác' },
+      {
+        id: 'm_prev_only',
+        external_msg_id: '9002',
+        sender_origin: 'CUSTOMER',
+        sender_name: 'Vương Phan',
+        content_text: 'Trả lời tin đã thiếu đích',
+        reply_to: {
+          sender_name: 'Thắng',
+          content_text: 'Đoạn trích chỉ xem',
+          content_kind: 'TEXT',
+          preview_only: true,
+        },
+      },
+    ],
+  }));
+  h.findReq('/api/chat/A/crm-extras').resolve(okJson({ ok: true, tags: [], notes: [] }));
+  await h.flushMicrotasks();
+
+  const quoteNodes = walk(h.msgsBox).filter((n) => String(n.className || '').includes('pk-quote-block'));
+  assert.equal(quoteNodes.length, 1, 'Expected exactly one preview_only quote block');
+  const qNode = quoteNodes[0];
+  assert.equal(qNode.tagName, 'DIV', 'preview_only quote must render as non-clickable DIV');
+  assert(String(qNode.className).includes('is-preview-only'), 'preview_only quote must carry is-preview-only class');
+  assert.equal(qNode.getAttribute('data-quote-target-id'), null, 'preview_only quote must not set data-quote-target-id');
+  assert.equal(qNode.getAttribute('role'), 'note');
+  assert(collectText(qNode).includes('Đoạn trích chỉ xem'));
+  // Clicking preview_only must NOT trigger any older-page fetch or highlight jump
+  await qNode.dispatch('click');
+  assert.equal(h.pending.filter((p) => p.url.includes('before=')).length, 0);
+});
+
+await check('P1.1: Mentions, quote thumbnail + return-to-origin, out-of-order album order, and monotonic recall protection', async () => {
+  const h = buildHarness({ clientHeight: 400, scrollHeight: 1200, scrollTop: 700 });
+  h.findReq('/api/chat/A/messages').resolve(okJson({
+    ok: true,
+    conversation: { id: 'A', customer_name: 'CitiGroup Anon', peer_kind: 'GROUP', handoff_state: 'HUMAN_ACTIVE' },
+    messages: [
+      {
+        id: 'm_p1_img',
+        external_msg_id: '7001',
+        sender_origin: 'CUSTOMER',
+        sender_id: 'u_nam',
+        sender_name: 'Anh Nam',
+        content_text: 'Album ThinkPad',
+        content_kind: 'IMAGE_LIST',
+        attachments: [
+          { kind: 'IMAGE', url: 'https://cdn.example.com/alb_3.jpg', file_name: '3.jpg', album_index: 2 },
+          { kind: 'IMAGE', url: 'https://cdn.example.com/alb_1.jpg', file_name: '1.jpg', album_index: 0 },
+          { kind: 'IMAGE', url: 'https://cdn.example.com/alb_2.jpg', file_name: '2.jpg', album_index: 1 },
+        ],
+      },
+      {
+        id: 'm_p1_reply',
+        external_msg_id: '7002',
+        sender_origin: 'CUSTOMER',
+        sender_id: 'u_lan',
+        sender_name: 'Chị Lan',
+        content_text: 'Chào @Anh Nam @Lan [SĐT đã ẩn] xem báo giá [Liên kết: citilap.vn](https://citilap.vn/t14)',
+        mentions: [
+          { uid: 'u_nam', pos: 5, len: 8, display_name: 'Anh Nam' },
+          { uid: 'u_lan', pos: 14, len: 15, display_name: '@Lan [SĐT đã ẩn]' },
+        ],
+        reply_to: {
+          id: 'm_p1_img',
+          external_msg_id: '7001',
+          sender_name: 'Anh Nam',
+          content_text: '{"raw":"json"}',
+          content_kind: 'IMAGE',
+          thumbnail_url: 'https://cdn.example.com/alb_1.jpg',
+        },
+      },
+      {
+        id: 'm_p1_recalled',
+        external_msg_id: '7003',
+        sender_origin: 'CUSTOMER',
+        sender_id: 'u_nam',
+        sender_name: 'Anh Nam',
+        content_text: '',
+        is_recalled: true,
+      },
+    ],
+  }));
+  h.findReq('/api/chat/A/crm-extras').resolve(okJson({ ok: true, tags: [], notes: [] }));
+  await h.flushMicrotasks();
+
+  const nodes = walk(h.msgsBox);
+  // Out-of-order album sorted by album_index -> 1, 2, 3
+  const galleryImgs = nodes.filter((n) => n.tagName === 'IMG' && String(n.src).includes('alb_'));
+  assert.deepEqual(
+    galleryImgs.slice(0, 3).map((n) => n.src),
+    [
+      'https://cdn.example.com/alb_1.jpg',
+      'https://cdn.example.com/alb_2.jpg',
+      'https://cdn.example.com/alb_3.jpg',
+    ],
+    'Album images must follow deterministic album_index order'
+  );
+  // Mention span rendered safely with uid
+  const mentionEl = nodes.find((n) => String(n.className).includes('pk-mention'));
+  assert(mentionEl && mentionEl.getAttribute('data-mention-uid') === 'u_nam' && collectText(mentionEl) === '@Anh Nam');
+  const masked = nodes.find((n) => n.getAttribute?.('data-mention-uid') === 'u_lan');
+  assert.equal(collectText(masked), '@Lan [SĐT đã ẩn]');
+  h.msgsBox.scrollTop = 200;
+  const image = galleryImgs[0];
+  assert.equal(image.getAttribute('data-prev-layout-h'), '40');
+  image.getBoundingClientRect = () => ({ top: -200, height: 90 });
+  await image.dispatch('load');
+  assert.equal(h.msgsBox.scrollTop, 250);
+  image.getBoundingClientRect = () => ({ top: -200, height: 30 });
+  await image.dispatch('load');
+  assert.equal(h.msgsBox.scrollTop, 190);
+  // Link card rendered cleanly without raw markdown
+  assert(nodes.some((n) => String(n.className).includes('pk-link-card') && collectText(n).includes('citilap.vn')));
+  // Quote thumbnail rendered and raw JSON stripped from quote excerpt
+  const qThumb = nodes.find((n) => String(n.className).includes('pk-quote-thumb'));
+  assert(qThumb && qThumb.src === 'https://cdn.example.com/alb_1.jpg');
+  const qBlock = nodes.find((n) => String(n.className).includes('pk-quote-block'));
+  assert(!collectText(qBlock).includes('{"raw":"json"}'), 'Raw JSON must never appear in quote excerpt');
+
+  // Clicking quote jumps to m_p1_img and reveals Return button; clicking Return goes back to m_p1_reply
+  await qBlock.dispatch('click');
+  assert.equal(h.byId['#pk-quote-return-btn'].hidden, false, 'Return-to-origin button should appear after quote jump');
+  await h.byId['#pk-quote-return-btn'].dispatch('click');
+  assert.equal(h.byId['#pk-quote-return-btn'].hidden, true, 'Return button should hide after returning');
+  const bReply = walk(h.msgsBox).find((n) => n.getAttribute?.('data-msg-id') === 'm_p1_reply');
+  assert(bReply && bReply.classList.contains('pk-quote-jump-hit'), 'Returning from quote must focus origin bubble');
+
+  // Stale refresh with original text/attachments must NEVER revive recalled m_p1_recalled
+  h.btnSelectA.onclick();
+  h.findReq('/api/chat/A/messages').resolve(okJson({
+    ok: true,
+    conversation: { id: 'A', customer_name: 'CitiGroup Anon', peer_kind: 'GROUP', handoff_state: 'HUMAN_ACTIVE' },
+    messages: [
+      {
+        id: 'm_p1_recalled',
+        external_msg_id: '7003',
+        sender_origin: 'CUSTOMER',
+        sender_id: 'u_nam',
+        sender_name: 'Anh Nam',
+        content_text: 'NOI DUNG BI REVIVE',
+        is_recalled: false,
+        attachments: [{ kind: 'IMAGE', url: 'https://cdn.example.com/leaked.jpg' }],
+      },
+    ],
+  }));
+  h.findReq('/api/chat/A/crm-extras').resolve(okJson({ ok: true, tags: [], notes: [] }));
+  await h.flushMicrotasks();
+  assert(!collectText(h.msgsBox).includes('NOI DUNG BI REVIVE'), 'Stale packet must never revive recalled message');
+  assert(!walk(h.msgsBox).some((n) => n.tagName === 'IMG' && String(n.src).includes('leaked.jpg')));
+});
+
+await check('P3.5: A stale draft keeps its snapshot and 409 refresh never resubmits', async () => {
+  const h = buildHarness();
+  const page = (v) => okJson({
+    ok: true,
+    conversation: { id: 'A', customer_name: 'A', handoff_state: 'HUMAN_ACTIVE',
+      context_version: v, handoff_version: v + 1 },
+    messages: [{ id: 'm' + v, sender_origin: 'CUSTOMER', content_text: 'hello' }],
+  });
+  h.findReq('/api/chat/A/messages').resolve(page(3));
+  h.findReq('/api/chat/A/crm-extras').resolve(okJson({ ok: true, tags: [], notes: [] }));
+  await h.flushMicrotasks();
+  const input = h.byId['#pk-live-reply-input'];
+  input.value = 'draft A';
+  await input.dispatch('input');
+  await input.dispatch('keydown', { key: 'Enter', preventDefault() {} });
+  const req = h.findReq('/api/chat/A/human-reply');
+  assert.equal(req.opts.body.get('expected_context_version'), '3');
+  assert.equal(req.opts.body.get('expected_handoff_version'), '4');
+  req.resolve({ ok: false, status: 409 });
+  await h.flushMicrotasks();
+  h.findReq('/api/chat/A/messages').resolve(page(4));
+  await h.flushMicrotasks();
+  assert.equal(input.value, 'draft A');
+  assert(!h.pending.some((p) => p.url.includes('/human-reply')));
+  assert(h.toasts.some((s) => String(s).includes('giữ nháp')));
+});
+
+await check('P1.1: Composer handles image paste, Enter sends, Shift+Enter keeps draft, and Vietnamese IME blocks Enter send', async () => {
+  const h = buildHarness();
+  h.findReq('/api/chat/A/messages').resolve(okJson({
+    ok: true,
+    conversation: { id: 'A', customer_name: 'Khach A', handoff_state: 'HUMAN_ACTIVE' },
+    messages: [{ id: 'm1', sender_origin: 'CUSTOMER', content_text: 'Chào shop' }],
+  }));
+  h.findReq('/api/chat/A/crm-extras').resolve(okJson({ ok: true, tags: [], notes: [] }));
+  await h.flushMicrotasks();
+
+  const inp = h.byId['#pk-live-reply-input'];
+  inp.value = 'Tiếng Việt thử';
+
+  // 1) Shift+Enter must NOT submit
+  let prevented = false;
+  await inp.dispatch('keydown', { key: 'Enter', shiftKey: true, isComposing: false, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
+  assert.equal(h.pending.filter((p) => p.url.includes('/human-reply')).length, 0);
+
+  // 2) Vietnamese IME composition (isComposing / compositionstart / keyCode 229) must NOT submit
+  await inp.dispatch('compositionstart', {});
+  await inp.dispatch('keydown', { key: 'Enter', shiftKey: false, isComposing: false, preventDefault() { prevented = true; } });
+  assert.equal(h.pending.filter((p) => p.url.includes('/human-reply')).length, 0, 'compositionstart must suppress Enter send');
+  await inp.dispatch('compositionend', {});
+  await inp.dispatch('keydown', { key: 'Enter', shiftKey: false, isComposing: true, preventDefault() { prevented = true; } });
+  await inp.dispatch('keydown', { key: 'Enter', shiftKey: false, isComposing: false, keyCode: 229, preventDefault() { prevented = true; } });
+  assert.equal(h.pending.filter((p) => p.url.includes('/human-reply')).length, 0, 'isComposing / keyCode 229 must suppress Enter send');
+
+  // 3) Paste image triggers quick image upload
+  let pastePrevented = false;
+  const fakeImgFile = new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' });
+  await inp.dispatch('paste', {
+    preventDefault() { pastePrevented = true; },
+    clipboardData: {
+      items: [{ kind: 'file', type: 'image/png', getAsFile: () => fakeImgFile }],
+      getData: () => '',
+    },
+  });
+  assert.equal(pastePrevented, true, 'Pasting an image must be intercepted for upload');
+  const upReq = h.findReq('/api/media/upload');
+  upReq.resolve(okJson({ ok: true, items: [{ id: 'med_paste_1', url: '/api/media/files/med_paste_1' }] }));
+  await h.flushMicrotasks();
+
+  // 4) Plain Enter submits cleanly
+  await inp.dispatch('keydown', { key: 'Enter', shiftKey: false, isComposing: false, keyCode: 13, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  const sendReq = h.findReq('/api/chat/A/human-reply');
+  assert.equal(sendReq.opts.body.get('reply_text'), 'Tiếng Việt thử');
+  sendReq.resolve(okJson({ ok: true, delivery_status: 'sent' }));
+  await h.flushMicrotasks();
+});
+
+await check('P2.1: Header separates sending account & assignee, note mode isolates draft/badge/transport, and saved view drops revoked account', async () => {
+  const h = buildHarness();
+  h.findReq('/api/chat/A/messages').resolve(okJson({
+    ok: true,
+    conversation: {
+      id: 'A',
+      customer_name: 'CitiGroup',
+      account_name: 'Zalo Long Citilap',
+      channel_short: 'Zalo',
+      handoff_state: 'HUMAN_ACTIVE',
+      source_refs: { verified: true, badge_text: 'Zalo · Zalo Long Citilap' },
+    },
+    messages: [{ id: 'm1', sender_origin: 'CUSTOMER', content_text: 'Hỏi máy' }],
+  }));
+  h.findReq('/api/chat/A/crm-extras').resolve(okJson({ ok: true, tags: [], notes: [] }));
+  await h.flushMicrotasks();
+
+  const subText = h.byId['#pk-active-sub'].textContent;
+  assert(subText.includes('Tài khoản gửi: Zalo Long Citilap'), `Expected sending account in subline, got: ${subText}`);
+  assert(subText.includes('Phụ trách: Sale Mai'), `Expected assignee in subline, got: ${subText}`);
+  assert(h.byId['#pk-composer-source-badge'].textContent.includes('✓ Gửi bằng: Zalo · Zalo Long Citilap'));
+
+  // Keep separate drafts across public <-> note toggle and submit ONLY /notes (0 /human-reply)
+  h.byId['#pk-live-reply-input'].value = 'Nháp công khai cho khách';
+  await h.modeBtnNote.dispatch('click', {});
+  assert.equal(h.byId['#pk-live-reply-form'].hidden, true);
+  assert.equal(h.byId['#pk-internal-note-composer-form'].hidden, false);
+  assert(h.byId['#pk-composer-source-badge'].textContent.includes('Ghi chú nội bộ'));
+  assert(!h.byId['#pk-composer-source-badge'].textContent.includes('Gửi bằng:'));
+
+  h.byId['#pk-internal-note-composer'].value = 'Ghi chú nội bộ chỉ Sale thấy';
+  const noteSubmitPromise = h.byId['#pk-internal-note-composer-form'].dispatch('submit', { preventDefault() {} });
+  assert.equal(h.pending.filter((p) => p.url.includes('/human-reply')).length, 0);
+  const noteReq = h.findReq('/api/chat/A/notes');
+  assert.equal(noteReq.opts.body.get('note_text'), 'Ghi chú nội bộ chỉ Sale thấy');
+  noteReq.resolve(okJson({ ok: true, notes: [] }));
+  await noteSubmitPromise;
+  await h.flushMicrotasks();
+
+  await h.modeBtnPublic.dispatch('click', {});
+  assert.equal(h.byId['#pk-live-reply-input'].value, 'Nháp công khai cho khách');
+  assert(h.byId['#pk-composer-source-badge'].textContent.includes('✓ Gửi bằng: Zalo · Zalo Long Citilap'));
+
+  // Applying a saved view referencing a revoked account_id drops account_id cleanly
+  const applyBtn = makeEl('button', {
+    'data-apply-saved-view': 'sv_revoked',
+    'data-saved-view-filters': JSON.stringify({ account_id: 'acc_revoked', channel: 'ZALO', tag: 'vip' }),
+  });
+  await h.byId['#pk-saved-views-list'].dispatch('click', {
+    target: { closest(sel) { return sel === '[data-apply-saved-view]' ? applyBtn : null; } },
+  });
+  assert.equal(h.byId['#pancake-inbox-root'].getAttribute('data-account-filter'), '');
+  assert.equal(h.byId['#pancake-inbox-root'].getAttribute('data-tag-filter'), 'vip');
+  assert(h.toasts.some((t) => t.includes('không còn quyền')));
+});
+
+await check('P2.1 review: Account filter drops on confirmed-empty permissions, NOT when unloaded or on fetch error', async () => {
+  // Build harness WITHOUT preloaded rail accounts or data-accounts-loaded
+  const h = buildHarness();
+  h.findReq('/api/chat/A/messages').resolve(okJson({
+    ok: true,
+    conversation: { id: 'A', customer_name: 'CitiGroup', handoff_state: 'HUMAN_ACTIVE' },
+    messages: [{ id: 'm1', sender_origin: 'CUSTOMER', content_text: 'Hi' }],
+  }));
+  h.findReq('/api/chat/A/crm-extras').resolve(okJson({ ok: true, tags: [], notes: [] }));
+  await h.flushMicrotasks();
+
+  // Remove rail account so DOM has 0 accounts and data-accounts-loaded is NOT set (unloaded state)
+  h.railAccAllowed.setAttribute('data-pk-rail-account', '');
+  const applyOldBtn = makeEl('button', {
+    'data-apply-saved-view': 'sv_old',
+    'data-saved-view-filters': JSON.stringify({ account_id: 'acc_old', channel: 'ZALO' }),
+  });
+
+  // 1) Unloaded state must NOT drop account_id prematurely
+  await h.byId['#pk-saved-views-list'].dispatch('click', {
+    target: { closest(sel) { return sel === '[data-apply-saved-view]' ? applyOldBtn : null; } },
+  });
+  assert.equal(h.byId['#pancake-inbox-root'].getAttribute('data-account-filter'), 'acc_old');
+
+  // 2) Failed /api/inbox/live response must NOT drop active account_id
+  const failedLive = h.findReq('/api/inbox/live');
+  failedLive.resolve({ ok: false, status: 500, async json() { return { ok: false }; } });
+  await h.flushMicrotasks();
+  assert.equal(h.byId['#pancake-inbox-root'].getAttribute('data-account-filter'), 'acc_old');
+
+  // 3) Confirmed-empty SSR (data-accounts-loaded="1" with 0 account options) MUST drop stale account_id
+  h.byId['#pancake-inbox-root'].setAttribute('data-accounts-loaded', '1');
+  await h.byId['#pk-saved-views-list'].dispatch('click', {
+    target: { closest(sel) { return sel === '[data-apply-saved-view]' ? applyOldBtn : null; } },
+  });
+  assert.equal(h.byId['#pancake-inbox-root'].getAttribute('data-account-filter'), '');
+  assert(h.toasts.some((t) => t.includes('không còn quyền')));
+  // Drain the live poll triggered by step 3
+  h.findReq('/api/inbox/live').resolve(okJson({ ok: true, conversations: [], has_more: false }));
+  await h.flushMicrotasks();
+
+  // 4) Live poll returning authorized_account_ids: [] clears an already-active stale account filter
+  h.byId['#pancake-inbox-root'].setAttribute('data-accounts-loaded', '');
+  await h.byId['#pk-saved-views-list'].dispatch('click', {
+    target: { closest(sel) { return sel === '[data-apply-saved-view]' ? applyOldBtn : null; } },
+  });
+  assert.equal(h.byId['#pancake-inbox-root'].getAttribute('data-account-filter'), 'acc_old');
+  const okEmptyLive = h.findReq('/api/inbox/live');
+  okEmptyLive.resolve(okJson({
+    ok: true,
+    conversations: [],
+    authorized_account_ids: [],
+    has_more: false,
+  }));
+  await h.flushMicrotasks();
+  assert.equal(h.byId['#pancake-inbox-root'].getAttribute('data-account-filter'), '');
+});
+
+await check('P2.1 review: Out-of-list conversation clears stale assignee and shows only authorized confirmed assignee', async () => {
+  const h = buildHarness();
+  h.findReq('/api/chat/A/messages').resolve(okJson({
+    ok: true,
+    conversation: {
+      id: 'A',
+      customer_name: 'CitiGroup',
+      account_name: 'Zalo Long',
+      handoff_state: 'HUMAN_ACTIVE',
+      assignment: { assigned_user_id: 'u_mai', assigned_display_name: 'Sale Mai', is_night_shift_queued: false },
+    },
+    messages: [{ id: 'm1', sender_origin: 'CUSTOMER', content_text: 'Hi' }],
+  }));
+  h.findReq('/api/chat/A/crm-extras').resolve(okJson({ ok: true, tags: [], notes: [] }));
+  await h.flushMicrotasks();
+  assert(h.byId['#pk-active-sub'].textContent.includes('Phụ trách: Sale Mai'));
+  assert(h.byId['#pk-sale-assign-badge'].textContent.includes('Phụ trách: Sale Mai'));
+
+  // Open an out-of-list conversation C_OUT (not in [data-pk-conv-item])
+  h.btnSelectOut.onclick();
+  // Before /messages returns, stale "Sale Mai" MUST be cleared
+  assert(!h.byId['#pk-active-sub'].textContent.includes('Sale Mai'), 'Stale assignee leaked before out-of-list load');
+  assert(!h.byId['#pk-sale-assign-badge'].textContent.includes('Sale Mai'), 'Stale badge leaked before out-of-list load');
+
+  // 1) If out-of-list /messages returns 403, no assignee name may appear
+  h.findReq('/api/chat/C_OUT/messages').resolve({ ok: false, status: 403, async json() { return { detail: 'FORBIDDEN' }; } });
+  h.findReq('/api/chat/C_OUT/crm-extras').resolve({ ok: false, status: 403, async json() { return {}; } });
+  await h.flushMicrotasks();
+  assert(!h.byId['#pk-active-sub'].textContent.includes('Sale Mai'));
+  assert(!h.byId['#pk-sale-assign-badge'].textContent.includes('Sale Mai'));
+
+  // 2) If out-of-list /messages omits assignment field, show unverified (never stale name)
+  h.btnSelectOut.onclick();
+  h.findReq('/api/chat/C_OUT/messages').resolve(okJson({
+    ok: true,
+    conversation: { id: 'C_OUT', customer_name: 'Khách Ngoài DS', account_name: 'Zalo Long', handoff_state: 'HUMAN_ACTIVE' },
+    messages: [{ id: 'm_out_1', sender_origin: 'CUSTOMER', content_text: 'Alo' }],
+  }));
+  h.findReq('/api/chat/C_OUT/crm-extras').resolve(okJson({ ok: true, tags: [], notes: [] }));
+  await h.flushMicrotasks();
+  assert(h.byId['#pk-active-sub'].textContent.includes('Phụ trách: Chưa xác minh'));
+  assert(!h.byId['#pk-active-sub'].textContent.includes('Sale Mai'));
+
+  // 3) When authorized /messages confirms assignment for C_OUT_2, show the confirmed assignee
+  h.btnSelectOut2.onclick();
+  h.findReq('/api/chat/C_OUT_2/messages').resolve(okJson({
+    ok: true,
+    conversation: {
+      id: 'C_OUT_2',
+      customer_name: 'Khách Ngoài DS 2',
+      account_name: 'Zalo Long',
+      handoff_state: 'HUMAN_ACTIVE',
+      assignment: { assigned_user_id: 'u_lan', assigned_display_name: 'Sale Lan', is_night_shift_queued: false },
+    },
+    messages: [{ id: 'm_out_2', sender_origin: 'CUSTOMER', content_text: 'Tư vấn' }],
+  }));
+  h.findReq('/api/chat/C_OUT_2/crm-extras').resolve(okJson({ ok: true, tags: [], notes: [] }));
+  await h.flushMicrotasks();
+  assert(h.byId['#pk-active-sub'].textContent.includes('Phụ trách: Sale Lan'));
+  assert(h.byId['#pk-sale-assign-badge'].textContent.includes('Phụ trách: Sale Lan'));
 });
 
 if (failures.length) process.exitCode = 1;

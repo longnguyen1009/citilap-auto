@@ -30,6 +30,7 @@ from app.api.routes_ops import build_system_diagnostics, infer_catalog_brand
 from app.api.state import catalog_adapter, seed_initial_demo_data
 from app.api.templating import POST_STATUS_LABELS, humanize_task_error, render_html
 from app.config import settings
+from app.core.desk_reads import staff_states
 from app.core.desk_collab import (
     DeskPrincipal,
     DeskSession,
@@ -857,6 +858,7 @@ def settings_page(
     cloud_order = ",".join(get_provider_order())
     cloud_breakers = get_breaker_state()
     from app.core.desk_collab import (
+        DeskSaleToken,
         DeskSession,
         DeskUser,
         DeskUserPolicy,
@@ -880,9 +882,13 @@ def settings_page(
     ]
     desk_team_kpi = compute_team_kpi_report(db)
     minted_token_info = pop_one_time_minted_token(request.query_params.get("minted_ref"))
+    if minted_token_info:
+        token_hash = hash_desk_token(minted_token_info["token"])
+        if not any(s.token_sha256 == token_hash and s.revoked_at is None for s in raw_desk_sessions):
+            minted_token_info = None
     accounts_list = db.query(Account).order_by(Account.id.asc()).all()
 
-    return render_html(
+    response = render_html(
         request,
         "settings.html",
         {
@@ -904,11 +910,15 @@ def settings_page(
             "desk_users_list": desk_users_list,
             "desk_team_kpi": desk_team_kpi,
             "minted_token_info": minted_token_info,
+            "recoverable_sessions": {row[0] for row in db.query(DeskSaleToken.session_id).all()},
             "accounts_list": accounts_list,
         },
         db=db,
         active_nav="settings",
     )
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 @router.get("/inbox", response_model=None)
@@ -1069,6 +1079,7 @@ def inbox_chatwoot_hub_page(
         db,
         user_id=principal.user_id,
         server_origin=normalize_server_origin(str(request.base_url)),
+        principal=principal,
     )
     if focus:
         from app.autosale.inbox_pro import _apply_active_connection_filter
@@ -1094,6 +1105,7 @@ def inbox_chatwoot_hub_page(
     conv_ids = [c.id for c in conversations]
     context_map = conversation_context_map(db, conv_ids)
     inbox_states_map, sla_map, tags_by_conv = inbox_window_metadata(db, conv_ids)
+    staff_states(db, principal.user_id, conv_ids, inbox_states_map)
     sla_breached_count = sum(1 for v in sla_map.values() if v["status"] == "BREACHED")
     sla_breaching_count = sum(1 for v in sla_map.values() if v["status"] == "BREACHING")
 

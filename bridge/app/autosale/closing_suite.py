@@ -77,7 +77,7 @@ _DEPOSIT_KEYWORDS = ("đặt cọc", "chuyển cọc", "cọc trước", "giữ 
 
 # ==================== A5: Live Multi-Sale Presence / Collision Tracker ====================
 
-PRESENCE_TTL_SECONDS = 25.0
+PRESENCE_TTL_SECONDS = 45.0
 _presence_lock = threading.Lock()
 # conv_id -> {tab_id: {"viewer": str, "is_typing": bool, "ts": float}}
 _presence_by_conv: dict[str, dict[str, dict[str, Any]]] = {}
@@ -106,7 +106,7 @@ def record_sale_presence(
             bucket.pop(k, None)
         bucket[tid] = {"viewer": clean_viewer, "is_typing": bool(is_typing), "ts": ts}
         others = [
-            {"tab_id": k, "viewer": str(v["viewer"]), "is_typing": bool(v["is_typing"])}
+            {"tab_id": k, "viewer": str(v["viewer"]), "is_typing": bool(v["is_typing"]) and ts - v["ts"] < 5}
             for k, v in bucket.items()
             if k != tid
         ]
@@ -132,7 +132,7 @@ def get_active_sale_viewers(
         for k in expired:
             bucket.pop(k, None)
         return [
-            {"tab_id": k, "viewer": str(v["viewer"]), "is_typing": bool(v["is_typing"])}
+            {"tab_id": k, "viewer": str(v["viewer"]), "is_typing": bool(v["is_typing"]) and ts - v["ts"] < 5}
             for k, v in bucket.items()
             if k != excl
         ]
@@ -209,6 +209,11 @@ def capture_customer_phones_from_text(
     phones = extract_vietnam_phones(text)
     if not phones:
         return []
+    if conversation_id:
+        from app.autosale.identity_links import is_group_conversation
+
+        if is_group_conversation(db, conversation_id):
+            return []
     if not inspect(db.connection()).has_table(CustomerPhoneIdentity.__tablename__):
         return phones
 

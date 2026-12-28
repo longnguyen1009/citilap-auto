@@ -348,6 +348,7 @@ def refresh_customer_profile(
             "profile_text": existing.profile_text,
         }
 
+    new_auto: str | None
     if local_only:
         new_auto = _extract_deterministic_profile(conv, messages, base_profile_for_ai)
     else:

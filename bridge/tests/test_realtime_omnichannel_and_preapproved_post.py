@@ -329,10 +329,26 @@ def test_pancake_and_zalo_two_way_chatwoot_sync_and_echo_filter(rt_env, monkeypa
         ]
 
 
+@pytest.fixture()
+def offline_sse_stream(db_session, monkeypatch):
+    from app.core.desk_collab import DeskPrincipal
+
+    monkeypatch.setattr(ops_mod, "SessionLocal", sessionmaker(bind=db_session.get_bind()))
+    owner = DeskPrincipal(user_id="fixture", username="fixture", display_name="Test",
+                          role="OWNER", auth_kind="bearer_token", is_master_token=True)
+
+    def open_stream(endpoint):
+        if endpoint is ops_mod.inbox_sse_stream_endpoint:
+            return endpoint(once=False, principal=owner, db=db_session).body_iterator
+        return endpoint(once=False, _auth="fixture").body_iterator
+
+    return open_stream
+
+
 @pytest.mark.parametrize("tabs", [5, 20, 50])
-async def test_idle_sse_does_not_occupy_executor(tabs, monkeypatch):
+async def test_idle_sse_does_not_occupy_executor(tabs, monkeypatch, offline_sse_stream):
     streams = [
-        endpoint(once=False).body_iterator
+        offline_sse_stream(endpoint)
         for _ in range(tabs)
         for endpoint in (ops_mod.inbox_sse_stream_endpoint, ops_mod.unified_realtime_sse_stream_endpoint)
     ]
@@ -356,8 +372,8 @@ async def test_idle_sse_does_not_occupy_executor(tabs, monkeypatch):
     (ops_mod.inbox_sse_stream_endpoint, 64),
     (ops_mod.unified_realtime_sse_stream_endpoint, 128),
 ])
-async def test_sse_overflow_resync_and_cancel(endpoint, limit):
-    stream = endpoint(once=False).body_iterator
+async def test_sse_overflow_resync_and_cancel(endpoint, limit, offline_sse_stream):
+    stream = offline_sse_stream(endpoint)
     await anext(stream)
     for i in range(limit + 1):
         bus.publish_inbox_event(conv_id=str(i))

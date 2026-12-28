@@ -281,12 +281,15 @@ def ensure_desk_sync_tables(bind_or_session: Engine | Connection | Session) -> N
     import app.autosale.pwa_push  # noqa: F401
     import app.autosale.sales_tools  # noqa: F401
     import app.core.desk_collab  # noqa: F401
+    import app.core.desk_reads  # noqa: F401
     import app.core.observability_rollout  # noqa: F401
 
     required = (
         DeskSyncEvent.__tablename__,
+        "desk_staff_reads",
         "desk_users",
         "desk_sessions",
+        "desk_sale_tokens",
         "desk_conversation_assignments",
         "desk_user_policies",
         "desk_saved_views",
@@ -860,12 +863,15 @@ def _sanitize_attachment_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
     out: dict[str, Any] = {}
     url = _sanitize_desk_attachment_url(raw.get("url"))
     desk_url = _sanitize_desk_attachment_url(raw.get("desk_url"))
+    thumb_url = _sanitize_desk_attachment_url(raw.get("thumb_url"))
     if raw.get("url") and not url and not desk_url:
         return None
     if url:
         out["url"] = url
     if desk_url:
         out["desk_url"] = desk_url
+    if thumb_url:
+        out["thumb_url"] = thumb_url
     for k in ("asset_id", "id", "remote_id", "kind", "mime_type", "file_name", "title", "sha256"):
         val = raw.get(k)
         if isinstance(val, str) and val.strip():
@@ -874,6 +880,11 @@ def _sanitize_attachment_entry(raw: dict[str, Any]) -> dict[str, Any] | None:
         val = raw.get(k)
         if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
             out[k] = val
+    for ak in ("album_index", "order", "index"):
+        aval = raw.get(ak)
+        if isinstance(aval, int) and not isinstance(aval, bool) and aval >= 0:
+            out["album_index"] = aval
+            break
     if not out:
         return None
     return out
@@ -933,6 +944,7 @@ def merge_late_message_metadata(
     cli_msg_id: str | None = None,
     p1_metadata: dict[str, Any] | None = None,
     edited_text: str | None = None,
+    original_text: str | None = None,
     extra_metadata: dict[str, Any] | None = None,
     source: str = "late_metadata_enrichment",
     commit: bool = False,
@@ -940,6 +952,7 @@ def merge_late_message_metadata(
     """Deterministically enrich existing MessageContent without duplicating messages or regressing state."""
     from app.core.message_parity import (
         build_message_sync_payload,
+        extract_reply_preview_from_info,
         merge_cli_msg_ids,
         merge_p1_metadata,
     )
@@ -970,6 +983,15 @@ def merge_late_message_metadata(
     cur_meta: dict[str, Any] = dict(cur_meta_raw) if isinstance(cur_meta_raw, dict) else {}
 
     changed = False
+
+    # A late original must not reclassify a tombstone or publish a no-op media update.
+    if cur_meta.get("is_recalled") is True:
+        media_urls = None
+        attachments = None
+        call_metadata = None
+        caption_text = None
+        if p1_metadata:
+            p1_metadata = {k: v for k, v in p1_metadata.items() if k not in ("media_metadata", "mentions")}
 
     # 1. Merge media_urls (preserve order, deduplicate, reject unsafe URLs)
     for raw_u in media_urls or []:
@@ -1013,6 +1035,29 @@ def merge_late_message_metadata(
             changed = True
 
     if attachments:
+        if any(isinstance(a.get("album_index"), int) for a in merged_atts):
+            sorted_atts = [
+                a for _, a in sorted(
+                    enumerate(merged_atts),
+                    key=lambda pair: (
+                        0 if isinstance(pair[1].get("album_index"), int) else 1,
+                        pair[1].get("album_index", 0) if isinstance(pair[1].get("album_index"), int) else pair[0],
+                        pair[0],
+                    ),
+                )
+            ]
+            if sorted_atts != merged_atts:
+                merged_atts = sorted_atts
+                changed = True
+            ordered_urls = [
+                u for u in (a.get("url") for a in merged_atts)
+                if isinstance(u, str) and u in cur_urls
+            ]
+            remaining_urls = [u for u in cur_urls if u not in ordered_urls]
+            reordered_urls = ordered_urls + remaining_urls
+            if reordered_urls != cur_urls:
+                cur_urls = reordered_urls
+                changed = True
         cur_meta["attachments"] = merged_atts[:50]
 
     # 3. Merge call metadata monotonically
@@ -1033,7 +1078,15 @@ def merge_late_message_metadata(
     if clean_sid and not (mc.sender_id or "").strip():
         mc.sender_id = clean_sid
         changed = True
-    _placeholder_senders = frozenset({"", "thanh vien nhom", "thành viên nhóm", "khách", "khach"})
+    _placeholder_senders = frozenset({
+        "",
+        "thanh vien nhom",
+        "thành viên nhóm",
+        "chưa xác định người gửi",
+        "chua xac dinh nguoi gui",
+        "khách",
+        "khach",
+    })
     clean_sname = str(sender_name or "").strip()[:256]
     cur_sname = (mc.sender_name or "").strip()
     if (
@@ -1067,7 +1120,7 @@ def merge_late_message_metadata(
         if cur_urls:
             cur_urls.clear()
             changed = True
-        for scrub_key in ("attachments", "thumbnail_url", "media_metadata"):
+        for scrub_key in ("sender_avatar_url", "attachments", "thumbnail_url", "media_metadata", "reply_to_preview", "mentions", "call"):
             if scrub_key in cur_meta:
                 cur_meta.pop(scrub_key, None)
                 changed = True
@@ -1087,10 +1140,31 @@ def merge_late_message_metadata(
         if can_apply_edit:
             message.content_text = edited_text.strip()[:16000]
             changed = True
+    elif (
+        isinstance(original_text, str)
+        and original_text.strip()
+        and not (message.content_text or "").strip()
+        and not prev_is_edited
+        and cur_meta.get("is_recalled") is not True
+    ):
+        message.content_text = original_text.strip()[:16000]
+        changed = True
 
     # 5. Merge optional extra non-empty metadata fields
+    is_recalled_now = cur_meta.get("is_recalled") is True
     for k, v in (extra_metadata or {}).items():
         if k in ("attachments", "call", "cli_msg_id", "cli_msg_ids") or not isinstance(k, str):
+            continue
+        if is_recalled_now and k in ("reply_to_preview", "thumbnail_url", "media_metadata", "media_urls", "mentions"):
+            continue
+        if k == "sender_avatar_url" and (is_recalled_now or not clean_sid or clean_sid != mc.sender_id):
+            continue
+        if k == "reply_to_preview":
+            if cur_meta.get("reply_to_preview") in (None, "", [], {}):
+                clean_prev = extract_reply_preview_from_info({"reply_to_preview": v})
+                if clean_prev:
+                    cur_meta["reply_to_preview"] = clean_prev
+                    changed = True
             continue
         if v not in (None, "", [], {}) and cur_meta.get(k) in (None, "", [], {}):
             cur_meta[k] = v
@@ -1103,7 +1177,7 @@ def merge_late_message_metadata(
     if not target_kind and cur_urls:
         target_kind = "IMAGE_LIST" if len(cur_urls) > 1 else "IMAGE"
     cur_kind = str(mc.content_kind or "UNKNOWN").upper()
-    if target_kind and _CONTENT_KIND_RANK.get(target_kind, 0) > _CONTENT_KIND_RANK.get(cur_kind, 0):
+    if not is_recalled_now and target_kind and _CONTENT_KIND_RANK.get(target_kind, 0) > _CONTENT_KIND_RANK.get(cur_kind, 0):
         mc.content_kind = target_kind
         changed = True
 

@@ -57,8 +57,9 @@ VALID_DESK_PERMISSIONS = (
 VALID_ACCOUNT_SCOPE_MODES = ("LEGACY_UNRESTRICTED", "EXPLICIT")
 VALID_AVAILABILITY_STATUSES = ("ONLINE", "BUSY_AT_COUNTER", "OFFLINE")
 VALID_PRESENCE_STATES = ("viewing", "typing", "idle")
-PRESENCE_TTL_SECONDS = 15.0
-ONLINE_SESSION_MAX_AGE_SECONDS = 900
+PRESENCE_TTL_SECONDS = 45.0
+TYPING_TTL_SECONDS = 5.0
+ONLINE_SESSION_MAX_AGE_SECONDS = 45
 STICKY_OWNERSHIP_DAYS = 30
 VN_TZ = timezone(timedelta(hours=7))
 
@@ -136,6 +137,34 @@ class DeskSession(DeskSyncBase):
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class DeskSaleToken(DeskSyncBase):
+    __tablename__ = "desk_sale_tokens"
+
+    session_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+def reveal_sale_token(db: Session, session_id: str) -> str | None:
+    from app.connectors.secrets_store import decrypt_secret
+
+    row = db.execute(
+        select(DeskSaleToken.ciphertext, DeskSession.token_sha256)
+        .join(DeskSession, DeskSession.id == DeskSaleToken.session_id)
+        .join(DeskUser, DeskUser.id == DeskSession.user_id)
+        .where(DeskSession.id == session_id, DeskSession.revoked_at.is_(None),
+               DeskUser.is_active.is_(True), DeskUser.role == "SALE")
+    ).one_or_none()
+    if row is None or not row.ciphertext.startswith("enc:"):
+        return None
+    try:
+        token = decrypt_secret(row.ciphertext)
+    except (OSError, ValueError):
+        return None
+    if not token.startswith("ctk_") or not hmac.compare_digest(hash_desk_token(token), row.token_sha256):
+        return None
+    return token
 
 
 class DeskDraftLearningCandidate(DeskSyncBase):
@@ -360,6 +389,8 @@ def resolve_user_effective_grants(
     else:
         account_scope_restricted = bool(allowed_ids)
 
+    if role == "SALE":
+        perms["admin"] = False
     if perms_malformed:
         perms = empty_permissions()
     policy_version = int(policy_row.policy_version or 1) if policy_row is not None else 1
@@ -426,7 +457,9 @@ def _redact_phone_in_payload(obj: Any) -> Any:
 
 
 def _strip_sensitive_sync_fields(data: dict[str, Any], principal: DeskPrincipal) -> dict[str, Any]:
-    out = dict(data)
+    from app.autosale.inbox_media import public_media_fields
+
+    out = public_media_fields(data)
     if not principal.has_permission("ai"):
         for k in ("ai_draft_text", "ai_activity"):
             if k in out:
@@ -434,6 +467,7 @@ def _strip_sensitive_sync_fields(data: dict[str, Any], principal: DeskPrincipal)
     if not principal.has_permission("read_attachments"):
         from app.autosale.inbox_media import restricted_text
 
+        out.pop("sender_avatar_url", None)
         for key in ("content_text", "caption_text", "last_message_text"):
             if isinstance(out.get(key), str):
                 out[key] = restricted_text(out[key], False)
@@ -452,16 +486,27 @@ def _strip_sensitive_sync_fields(data: dict[str, Any], principal: DeskPrincipal)
             out["media_metadata"] = safe_mm or None
         if isinstance(out.get("reply_to"), dict):
             safe_rt: dict[str, Any] = {}
-            for rk in ("id", "external_msg_id", "sender_name", "content_kind", "is_recalled"):
+            for rk in ("id", "external_msg_id", "sender_name", "content_kind", "is_recalled", "preview_only"):
                 if rk in out["reply_to"]:
                     safe_rt[rk] = out["reply_to"][rk]
             if isinstance(out["reply_to"].get("content_text"), str):
                 safe_rt["content_text"] = restricted_text(out["reply_to"]["content_text"], False)
-            out["reply_to"] = safe_rt if safe_rt else None
+            if safe_rt.get("preview_only") is True and not str(safe_rt.get("content_text") or "").strip():
+                out["reply_to"] = None
+            else:
+                out["reply_to"] = safe_rt if safe_rt else None
         elif "reply_to" in out and out["reply_to"] is not None:
             if not isinstance(out["reply_to"], str):
                 out["reply_to"] = None
     if not principal.has_permission("view_phone"):
+        if isinstance(out.get("media_metadata"), dict) and isinstance(
+            out["media_metadata"].get("album_layout"), dict
+        ):
+            aid = str(out["media_metadata"]["album_layout"].get("id") or "")
+            if mask_phone_numbers(aid) != aid:
+                mm_copy = dict(out["media_metadata"])
+                mm_copy.pop("album_layout", None)
+                out["media_metadata"] = mm_copy or None
         out = _redact_phone_in_payload(out)
     return out
 
@@ -484,6 +529,11 @@ def filter_and_sanitize_sync_event_for_principal(
                 conv_acc = db.scalar(select(Conversation.account_id).where(Conversation.id == conv_id))
                 acc_id = str(conv_acc or "").strip()
         if not acc_id or not principal.can_access_account(acc_id):
+            return None
+    if ev.get("event_type") == "read_watermark.updated":
+        payload = ev.get("data") or {}
+        reader = payload.get("reader_user_id") if isinstance(payload, dict) else None
+        if reader != (None if principal.is_master_token else principal.user_id):
             return None
     sanitized = dict(ev)
     if isinstance(sanitized.get("data"), dict):
@@ -659,7 +709,7 @@ def authenticate_desk_principal(
             sess_row, user_row = row
             now = utcnow()
             last_seen = _as_utc(sess_row.last_seen_at)
-            if last_seen is None or (now - last_seen).total_seconds() >= 30:
+            if last_seen is None or (now - last_seen).total_seconds() >= 15:
                 sess_row.last_seen_at = now
                 try:
                     db.commit()
@@ -695,7 +745,7 @@ def authenticate_desk_principal(
             sess_row, user_row = row
             now = utcnow()
             last_seen = _as_utc(sess_row.last_seen_at)
-            if last_seen is None or (now - last_seen).total_seconds() >= 30:
+            if last_seen is None or (now - last_seen).total_seconds() >= 15:
                 sess_row.last_seen_at = now
                 try:
                     db.commit()
@@ -1037,6 +1087,9 @@ def update_desk_user_policy(
         clean_role = role.strip().upper()
         if clean_role not in VALID_DESK_ROLES:
             raise ValueError("Vai trò không hợp lệ (OWNER | ADMIN | SALE).")
+        if user.role == "SALE" and clean_role != "SALE":
+            session_ids = select(DeskSession.id).where(DeskSession.user_id == user.id)
+            db.execute(delete(DeskSaleToken).where(DeskSaleToken.session_id.in_(session_ids)))
         user.role = clean_role
     if is_active is not None:
         user.is_active = bool(is_active)
@@ -1104,6 +1157,14 @@ def issue_desk_session_token(
         revoked_at=None,
         created_at=now,
     )
+    if user.role == "SALE":
+        from app.connectors.secrets_store import encrypt_secret
+
+        try:
+            ciphertext = encrypt_secret(raw_token)
+        except (OSError, ValueError):
+            raise ValueError("Không thể mã hóa token Sale trên máy chủ.") from None
+        db.add(DeskSaleToken(session_id=sess.id, ciphertext=ciphertext))
     db.add(sess)
     if commit:
         db.commit()
@@ -1119,6 +1180,7 @@ def revoke_desk_session(db: Session, session_id: str) -> DeskSession | None:
         return None
     if sess.revoked_at is None:
         sess.revoked_at = utcnow()
+        db.execute(delete(DeskSaleToken).where(DeskSaleToken.session_id == sess.id))
         db.flush()
         remaining_active = db.scalar(
             select(func.count(DeskSession.id)).where(
@@ -1146,6 +1208,8 @@ def revoke_all_user_sessions(db: Session, user_id: str, *, deactivate_user: bool
         .scalars()
         .all()
     )
+    if sessions:
+        db.execute(delete(DeskSaleToken).where(DeskSaleToken.session_id.in_([s.id for s in sessions])))
     for s in sessions:
         s.revoked_at = now
     if deactivate_user:
@@ -1197,6 +1261,36 @@ def get_ai_cancel_token(conversation_id: str) -> int:
         return _AI_CANCEL_GENERATION_BY_CONV.get(conversation_id, 0)
 
 
+def guard_reply_versions(
+    db: Session, conv: Conversation, principal: DeskPrincipal | None,
+    expected_context_version: int | None, expected_handoff_version: int | None,
+) -> None:
+    """Hold the conversation through enqueue, including on SQLite where FOR UPDATE is ignored."""
+    from sqlalchemy import update
+
+    cv = conv.context_version if expected_context_version is None else expected_context_version
+    hv = conv.handoff_version if expected_handoff_version is None else expected_handoff_version
+    if db.get_bind().dialect.name == "sqlite":
+        matched = db.scalar(
+            update(Conversation).where(
+                Conversation.id == conv.id, Conversation.context_version == cv,
+                Conversation.handoff_version == hv, Conversation.account_id == conv.account_id,
+            ).values(context_version=Conversation.context_version)
+            .returning(Conversation.id).execution_options(synchronize_session=False)
+        )
+    else:
+        matched = db.scalar(select(Conversation.id).where(
+            Conversation.id == conv.id, Conversation.context_version == cv,
+            Conversation.handoff_version == hv, Conversation.account_id == conv.account_id,
+        ).with_for_update())
+    if not matched or conv.context_version != cv or conv.handoff_version != hv:
+        raise HTTPException(409, "Hội thoại đã thay đổi. Giữ nháp và xem lại tin mới trước khi gửi.")
+    if principal and principal.role == "SALE" and conv.handoff_state == HandoffState.HUMAN_ACTIVE.value:
+        assignment = db.get(ConversationAssignment, conv.id, populate_existing=True)
+        if assignment and assignment.assigned_user_id and assignment.assigned_user_id != principal.user_id:
+            raise HTTPException(409, "Đồng nghiệp đang phụ trách hội thoại. Hãy xem lại trước khi gửi.")
+
+
 def _prune_presence_locked(conversation_id: str, now_mono: float) -> list[dict[str, Any]]:
     bucket = _PRESENCE_BY_CONV.get(conversation_id)
     if not bucket:
@@ -1207,6 +1301,13 @@ def _prune_presence_locked(conversation_id: str, now_mono: float) -> list[dict[s
     if not bucket:
         _PRESENCE_BY_CONV.pop(conversation_id, None)
         return []
+    by_user: dict[str, dict[str, Any]] = {}
+    for entry in bucket.values():
+        if entry["state"] == "typing" and entry["typing_until"] <= now_mono:
+            entry["state"] = "viewing"
+        uid = entry["user_id"]
+        if uid not in by_user or entry["state"] == "typing":
+            by_user[uid] = entry
     return [
         {
             "user_id": info["user_id"],
@@ -1214,7 +1315,7 @@ def _prune_presence_locked(conversation_id: str, now_mono: float) -> list[dict[s
             "state": info["state"],
             "updated_at": info["updated_at"],
         }
-        for info in sorted(bucket.values(), key=lambda x: x["display_name"])
+        for info in sorted(by_user.values(), key=lambda x: x["display_name"])
     ]
 
 
@@ -1237,6 +1338,7 @@ def set_conversation_presence(
     display_name: str,
     state: str,
     ttl_seconds: float = PRESENCE_TTL_SECONDS,
+    client_id: str = "",
     now_mono: float | None = None,
 ) -> list[dict[str, Any]]:
     clean_state = (state or "viewing").strip().lower()
@@ -1245,11 +1347,13 @@ def set_conversation_presence(
     mono = time.monotonic() if now_mono is None else now_mono
     with _PRESENCE_LOCK:
         bucket = _PRESENCE_BY_CONV.setdefault(conversation_id, {})
+        key = json.dumps([user_id, client_id[:128]])
         if clean_state == "idle":
-            bucket.pop(user_id, None)
+            bucket.pop(key, None)
         else:
-            bucket[user_id] = {
+            bucket[key] = {
                 "user_id": user_id,
+                "typing_until": mono + TYPING_TTL_SECONDS,
                 "display_name": display_name,
                 "state": clean_state,
                 "updated_at": utcnow().isoformat(),
@@ -1277,7 +1381,7 @@ def get_online_eligible_sales(
         for (uid,) in db.execute(
             select(DeskSession.user_id).where(
                 DeskSession.revoked_at.is_(None),
-                DeskSession.last_seen_at >= cutoff,
+                DeskSession.last_seen_at > cutoff,
             )
         ).all()
     }
@@ -1492,7 +1596,56 @@ def _is_outside_shop_hours(now_utc: datetime) -> bool:
     vn_hour = now_utc.astimezone(VN_TZ).hour
     start_h = int(settings.shop_work_start_hour_vn)
     end_h = int(settings.shop_work_end_hour_vn)
+    if start_h > end_h:
+        return end_h <= vn_hour < start_h
     return not (start_h <= vn_hour < end_h)
+
+
+def _waiting_deadline(db: Session, conv: Conversation, row: ConversationAssignment, now: datetime) -> datetime:
+    """Only a new unanswered customer turn starts a new first-response clock."""
+    answered = _as_utc(db.scalar(select(func.max(Message.created_at)).where(
+        Message.conversation_id == conv.id,
+        Message.sender_origin == SenderOrigin.HUMAN_CHATWOOT.value,
+    )))
+    query = select(func.min(Message.created_at)).where(
+        Message.conversation_id == conv.id, Message.sender_origin == SenderOrigin.CUSTOMER.value,
+    )
+    if answered:
+        query = query.where(Message.created_at > answered)
+    first = _as_utc(db.scalar(query))
+    previous = _as_utc(row.sla_deadline_at)
+    prior_response = _as_utc(row.first_human_response_at)
+    if first and prior_response and first > prior_response:
+        # Manual handover can reuse the previous turn's assignment.
+        row.first_human_response_at = None
+        previous = None
+    if previous and (not answered or answered < (_as_utc(row.assigned_at) or now)):
+        return previous
+    start = min(first or now, now)
+    if _is_outside_shop_hours(start):
+        local = start.astimezone(VN_TZ)
+        opening = local.replace(hour=settings.shop_work_start_hour_vn, minute=0, second=0, microsecond=0)
+        if opening < local:
+            opening += timedelta(days=1)
+        start = opening.astimezone(UTC)
+    return start + timedelta(seconds=settings.sale_handoff_sla_seconds)
+
+
+def _available_sales(db: Session, conv: Conversation, online: list[DeskUser], *, lock: bool = True) -> list[DeskUser]:
+    if not online:
+        return []
+    ids = [u.id for u in online]
+    if lock and db.get_bind().dialect.name == "postgresql":
+        db.scalars(select(DeskUser.id).where(DeskUser.id.in_(ids)).order_by(DeskUser.id).with_for_update()).all()
+    full = set(db.scalars(
+        select(ConversationAssignment.assigned_user_id)
+        .join(Conversation, Conversation.id == ConversationAssignment.conversation_id)
+        .where(ConversationAssignment.assigned_user_id.in_(ids), Conversation.id != conv.id,
+               Conversation.handoff_state == HandoffState.WAITING_HUMAN.value)
+        .group_by(ConversationAssignment.assigned_user_id)
+        .having(func.count() >= settings.sale_max_waiting_conversations)
+    ))
+    return [u for u in online if u.id not in full]
 
 
 def _tag_phone_if_present(db: Session, conv: Conversation) -> bool:
@@ -1536,7 +1689,7 @@ def _tag_phone_if_present(db: Session, conv: Conversation) -> bool:
 def _queue_night_shift_holding_message(db: Session, conv: Conversation) -> str | None:
     from app.core.engine import is_stop_all_enabled
 
-    if is_stop_all_enabled(db):
+    if conv.handoff_state != HandoffState.WAITING_HUMAN.value or is_stop_all_enabled(db):
         return None
     acc = db.get(Account, conv.account_id)
     if acc is None or acc.status != AccountStatus.ACTIVE.value or acc.stop_flag:
@@ -1546,11 +1699,7 @@ def _queue_night_shift_holding_message(db: Session, conv: Conversation) -> str |
     if existing is not None:
         return existing.id
 
-    hold_text = (
-        "Dạ em đã ghi nhận yêu cầu của anh/chị ạ. Hiện đã hết ca trực kỹ thuật tại showroom, "
-        "anh/chị để lại SĐT hoặc Zalo nhé — đúng 08:30 sáng mai bạn Sale phụ trách vào ca sẽ "
-        "kiểm tra máy trực tiếp trên kệ và gửi video test chi tiết cho anh/chị đầu tiên ạ!"
-    )
+    hold_text = "Dạ em đã ghi nhận yêu cầu của anh/chị. Hiện cửa hàng ngoài giờ trực, Sale sẽ xem lại khi vào ca ạ."
     task_id = f"tsk_night_{uuid.uuid4().hex[:10]}"
     disp_id = f"dsp_night_{uuid.uuid4().hex[:10]}"
     now = utcnow()
@@ -1620,7 +1769,7 @@ def assign_waiting_human_conversation(
         db.add(row)
 
     # Guard against competing takeover: never overwrite a HUMAN_ACTIVE claim.
-    if conv.handoff_state == HandoffState.HUMAN_ACTIVE.value and row.assigned_user_id:
+    if conv.handoff_state == HandoffState.HUMAN_ACTIVE.value:
         if commit:
             db.commit()
             db.refresh(row)
@@ -1628,11 +1777,11 @@ def assign_waiting_human_conversation(
             db.flush()
         return row
 
-    online_sales = get_online_eligible_sales(db, account_id=conv.account_id, now=cur_now)
+    online_sales = _available_sales(db, conv, get_online_eligible_sales(db, account_id=conv.account_id, now=cur_now))
     online_by_id = {u.id: u for u in online_sales}
-    night_mode = bool(settings.night_shift_autopilot_enabled) and (
-        len(online_sales) == 0 or _is_outside_shop_hours(cur_now)
-    )
+    night_mode = _is_outside_shop_hours(cur_now)
+    deadline = _waiting_deadline(db, conv, row, cur_now)
+    was_night = row.is_night_shift_queued
 
     if night_mode:
         row.assigned_user_id = None
@@ -1640,11 +1789,10 @@ def assign_waiting_human_conversation(
         row.assignment_reason = "morning_queue"
         row.handoff_reason = (handoff_reason or row.handoff_reason or "")[:160]
         row.assigned_at = cur_now
-        row.sla_deadline_at = None
-        row.is_night_shift_queued = True
         row.updated_at = cur_now
-        _tag_phone_if_present(db, conv)
-        _queue_night_shift_holding_message(db, conv)
+        if settings.night_shift_autopilot_enabled and not was_night:
+            _tag_phone_if_present(db, conv)
+            _queue_night_shift_holding_message(db, conv)
     else:
         sticky_uid = _find_sticky_owner_user_id(db, conv, online_ids=set(online_by_id), now=cur_now)
         chosen: DeskUser | None = None
@@ -1663,17 +1811,19 @@ def assign_waiting_human_conversation(
             row.assigned_display_name = chosen.display_name
             row.assignment_reason = reason
             row.assigned_at = cur_now
-            row.sla_deadline_at = cur_now + timedelta(seconds=int(settings.sale_handoff_sla_seconds))
-            row.is_night_shift_queued = False
         else:
             row.assigned_user_id = None
             row.assigned_display_name = ""
-            row.assignment_reason = "unassigned"
+            row.assignment_reason = "waiting_capacity"
             row.assigned_at = cur_now
-            row.sla_deadline_at = None
         row.handoff_reason = (handoff_reason or row.handoff_reason or "")[:160]
         row.updated_at = cur_now
 
+    # Sticky lookup reloads the assignment. Apply shared fields after that refresh.
+    if conv.handoff_state == HandoffState.WAITING_HUMAN.value:
+        row.first_human_response_at = None
+    row.sla_deadline_at = deadline
+    row.is_night_shift_queued = night_mode
     record_desk_sync_event(
         db,
         event_type="thread.updated",
@@ -1687,6 +1837,7 @@ def assign_waiting_human_conversation(
             "assigned_display_name": row.assigned_display_name or "",
             "assignment_reason": row.assignment_reason,
             "is_night_shift_queued": bool(row.is_night_shift_queued),
+            "sla_deadline_at": deadline.isoformat(),
         },
     )
     if commit:
@@ -1711,6 +1862,7 @@ def escalate_overdue_waiting_conversations(
     ensure_desk_sync_tables(db)
     cur_now = _as_utc(now) or utcnow()
     rotated: list[str] = []
+    queue_changed = False
 
     stmt = (
         select(ConversationAssignment, Conversation)
@@ -1727,18 +1879,25 @@ def escalate_overdue_waiting_conversations(
     rows = db.execute(stmt).all()
     for row, conv in rows:
         online_sales = get_online_eligible_sales(db, account_id=conv.account_id, now=cur_now)
-        if not online_sales:
+        outside = _is_outside_shop_hours(cur_now)
+        if outside and row.is_night_shift_queued:
             continue
-
-        if row.is_night_shift_queued:
-            assign_waiting_human_conversation(
+        eligible = {u.id for u in online_sales}
+        if outside or row.is_night_shift_queued or row.assigned_user_id not in eligible:
+            if not outside and row.assignment_reason == "waiting_capacity" and not _available_sales(
+                db, conv, online_sales, lock=False
+            ):
+                continue
+            assigned = assign_waiting_human_conversation(
                 db,
                 conv,
                 handoff_reason=row.handoff_reason,
                 now=cur_now,
                 commit=False,
             )
-            rotated.append(conv.id)
+            queue_changed = True
+            if assigned.assigned_user_id and not assigned.is_night_shift_queued:
+                rotated.append(conv.id)
             continue
 
         deadline = _as_utc(row.sla_deadline_at)
@@ -1772,7 +1931,7 @@ def escalate_overdue_waiting_conversations(
         req_exp = _required_expertise_for_account(db, fresh_conv.account_id)
         next_sale = _pick_least_loaded_sale(
             db,
-            online_sales,
+            _available_sales(db, fresh_conv, online_sales),
             exclude_user_id=prev_uid,
             required_expertise=req_exp,
         )
@@ -1826,7 +1985,7 @@ def escalate_overdue_waiting_conversations(
         )
         rotated.append(fresh_conv.id)
 
-    if rotated:
+    if rotated or queue_changed:
         db.commit()
     return rotated
 
@@ -1969,11 +2128,11 @@ def list_assignable_desk_users(db: Session) -> list[dict[str, Any]]:
     ensure_desk_sync_tables(db)
     users = (
         db.execute(
-            select(DeskUser)
+            select(DeskUser, DeskUserPolicy)
+            .outerjoin(DeskUserPolicy, DeskUserPolicy.user_id == DeskUser.id)
             .where(DeskUser.is_active.is_(True))
             .order_by(DeskUser.role.asc(), DeskUser.display_name.asc())
         )
-        .scalars()
         .all()
     )
     return [
@@ -1984,7 +2143,8 @@ def list_assignable_desk_users(db: Session) -> list[dict[str, Any]]:
             "role": u.role,
             "availability_status": u.availability_status,
         }
-        for u in users
+        for u, policy in users
+        if (permissions := resolve_user_effective_grants(u, policy)[2]).get("view") and permissions.get("send")
     ]
 
 
@@ -2032,7 +2192,6 @@ def assign_conversation_from_admin_web(
     from app.core.desk_sync import ensure_desk_sync_tables
 
     ensure_desk_sync_tables(db)
-    bump_ai_cancel_token(conv.id)
     clean_target = (target_user_id or "").strip()
     if clean_target in ("", "__owner__"):
         owner = DeskPrincipal(
@@ -2056,7 +2215,7 @@ def assign_conversation_from_admin_web(
         raise ValueError("DESK_USER_NOT_FOUND")
     target_policy = db.get(DeskUserPolicy, target_user.id)
     allowed_ids, restricted, perms, _pv = resolve_user_effective_grants(target_user, target_policy)
-    if not perms.get("view") or (restricted and conv.account_id not in allowed_ids):
+    if not perms.get("view") or not perms.get("send") or (restricted and conv.account_id not in allowed_ids):
         raise PermissionError("TARGET_SALE_FORBIDDEN_FOR_ACCOUNT")
 
     from sqlalchemy import update as sa_update
@@ -2088,6 +2247,7 @@ def assign_conversation_from_admin_web(
     conv.handoff_state = HandoffState.WAITING_HUMAN.value
     conv.handoff_version = int(next_v)
 
+    bump_ai_cancel_token(conv.id)
     cancelled_ids = db.scalars(
         sa_update(Task)
         .where(
@@ -2118,8 +2278,8 @@ def assign_conversation_from_admin_web(
     row.assigned_user_id = target_user.id
     row.assigned_display_name = target_user.display_name
     row.assignment_reason = "admin_web_assign"
+    row.sla_deadline_at = _waiting_deadline(db, conv, row, cur_now)
     row.assigned_at = cur_now
-    row.sla_deadline_at = cur_now + timedelta(seconds=int(settings.sale_handoff_sla_seconds))
     row.is_night_shift_queued = False
     row.updated_at = cur_now
     ser = serialize_assignment(row) or {}
@@ -2689,6 +2849,7 @@ def list_saved_views(
     *,
     user_id: str,
     server_origin: str,
+    principal: DeskPrincipal | None = None,
 ) -> list[dict[str, Any]]:
     from app.core.desk_sync import ensure_desk_sync_tables
 
@@ -2706,7 +2867,21 @@ def list_saved_views(
         .scalars()
         .all()
     )
-    return [serialize_saved_view(r) for r in rows]
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        item = serialize_saved_view(r)
+        if principal is not None:
+            filters = dict(item.get("filters") or {})
+            acc_id = str(filters.get("account_id") or "").strip()
+            if acc_id and not principal.can_access_account(acc_id):
+                # Drop saved views scoped to an account this principal no longer has permission to view.
+                continue
+            q_val = str(filters.get("q") or "").strip()
+            if q_val and not principal.has_permission("view_phone") and is_phone_like_query(q_val):
+                filters.pop("q", None)
+                item["filters"] = filters
+        out.append(item)
+    return out
 
 
 def create_saved_view(
@@ -2716,6 +2891,7 @@ def create_saved_view(
     server_origin: str,
     name: str,
     filters: dict[str, Any],
+    principal: DeskPrincipal | None = None,
 ) -> dict[str, Any]:
     from app.core.desk_sync import ensure_desk_sync_tables
 
@@ -2725,6 +2901,13 @@ def create_saved_view(
         raise ValueError("Tên bộ lọc đã lưu không được trống.")
     norm_origin = normalize_server_origin(server_origin)
     clean_filters = sanitize_saved_view_filters(filters)
+    if principal is not None:
+        acc_id = str(clean_filters.get("account_id") or "").strip()
+        if acc_id and not principal.can_access_account(acc_id):
+            raise PermissionError("Không thể lưu bộ lọc cho tài khoản không thuộc quyền xem của bạn.")
+        q_val = str(clean_filters.get("q") or "").strip()
+        if q_val and not principal.has_permission("view_phone") and is_phone_like_query(q_val):
+            raise PermissionError("Không thể lưu bộ lọc tìm theo số điện thoại khi không có quyền xem SĐT.")
     now = utcnow()
 
     existing = (
@@ -2875,6 +3058,8 @@ def bulk_assign_conversations(
             )
             if not target_perms.get("view"):
                 raise PermissionError("TARGET_USER_LACKS_VIEW")
+            if not target_perms.get("send"):
+                raise PermissionError("TARGET_USER_LACKS_SEND")
             target_mode = "user"
             target_uid_resolved = target_user.id
             target_display_name = target_user.display_name
@@ -3003,12 +3188,12 @@ def bulk_assign_conversations(
             if target_mode == "unassigned"
             else ("bulk_owner_takeover" if target_mode == "owner" else "bulk_assign")
         )
-        row.assigned_at = cur_now
         row.sla_deadline_at = (
-            cur_now + timedelta(seconds=int(settings.sale_handoff_sla_seconds))
+            _waiting_deadline(db, conv, row, cur_now)
             if target_mode == "user"
             else None
         )
+        row.assigned_at = cur_now
         row.is_night_shift_queued = False
         row.updated_at = cur_now
 

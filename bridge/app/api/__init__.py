@@ -1,7 +1,7 @@
 """FastAPI Application Assembly for CitiLap Auto Bridge & Control Plane."""
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
@@ -26,17 +26,32 @@ from app.db import SessionLocal, get_db, init_db
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from app.config import settings
+    from app.core.mini_pc import worker_owner
+
+    with worker_owner() if settings.bridge_process_role == "all" else nullcontext():
+        async with _runtime(app):
+            yield
+
+
+@asynccontextmanager
+async def _runtime(app: FastAPI):
+    from app.config import settings
     from app.core.desk_sync import DeskSyncDbTailer
+    from app.core.mini_pc import periodic_maintenance
     from app.core.realtime_bus import stop_realtime_bridge
     from app.core.startup_sync import sync_coordinator
     from app.core.worker import worker_manager
 
+    role = settings.bridge_process_role
+    if role == "worker_only":
+        raise RuntimeError("worker_only cannot serve the API")
     worker_manager.orchestrator.catalog_adapter = catalog_adapter
     init_db()
     with SessionLocal() as session:
         # On startup, transition any orphaned SENDING tasks to UNCERTAIN (05-data-and-contracts.md §1.3)
-        mark_crashed_sending_tasks_uncertain(session)
-        clear_stale_idle_account_locks(session, actor="app_startup")
+        if role == "all":
+            mark_crashed_sending_tasks_uncertain(session)
+            clear_stale_idle_account_locks(session, actor="app_startup")
         seed_initial_demo_data(session)
         from app.autosale.inbox_pro import ensure_inbox_pro_defaults
 
@@ -44,9 +59,9 @@ async def lifespan(app: FastAPI):
         from app.core.desk_collab import load_multisale_runtime_policy
 
         load_multisale_runtime_policy(session)
-        worker_manager.restore_persisted_state(session)
+        if role == "all":
+            worker_manager.restore_persisted_state(session)
 
-    role = settings.bridge_process_role
     db_tailer: DeskSyncDbTailer | None = None
     if role == "api_only":
         db_tailer = DeskSyncDbTailer(session_factory=SessionLocal, poll_interval_seconds=0.5)
@@ -55,11 +70,13 @@ async def lifespan(app: FastAPI):
         worker_manager.start_omnichannel_sync_daemon()
         sync_coordinator.start_background_7d_sync()
     try:
-        yield
+        with periodic_maintenance(SessionLocal):
+            yield
     finally:
         if db_tailer is not None:
             db_tailer.stop()
         if role != "api_only":
+            worker_manager.stop()
             sync_coordinator.stop()
             worker_manager.stop_omnichannel_sync_daemon()
         stop_realtime_bridge()

@@ -12,16 +12,18 @@ import asyncio
 import hashlib
 import json
 import re
+import time
 import uuid
 from datetime import UTC, timedelta
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, update
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.routes_ops import (
     _map_task_status_to_delivery,
@@ -37,6 +39,7 @@ from app.autosale.identity_links import (
     StaleIdentityLinkError,
     build_authorized_customer_360,
     create_manual_identity_link,
+    is_group_conversation,
     list_identity_links,
     propose_evidence_links_for_conversation,
     update_identity_link_status,
@@ -58,6 +61,7 @@ from app.autosale.inbox_pro import (
     normalize_utc_datetime,
     resolve_media_asset_path,
     save_uploaded_media_asset,
+    visible_crm_text,
 )
 from app.autosale.inbox_projection import (
     build_thread_contract as _thread_contract,
@@ -71,6 +75,7 @@ from app.connectors import ctdozlite
 from app.connectors.meta_graph import (
     reconcile_fanpage_uncertain_tasks_with_recorded_receipts,
 )
+from app.core.desk_reads import staff_states, write_staff_read
 from app.core.desk_collab import (
     ConversationAssignment,
     DeskPrincipal,
@@ -94,6 +99,7 @@ from app.core.desk_collab import (
     escalate_overdue_waiting_conversations,
     filter_and_sanitize_sync_event_for_principal,
     get_conversation_presence,
+    guard_reply_versions,
     is_phone_like_query,
     is_unrestricted_owner,
     issue_desk_session_token,
@@ -101,7 +107,6 @@ from app.core.desk_collab import (
     list_saved_views,
     mask_phone_numbers,
     normalize_server_origin,
-    record_human_send_attribution,
     record_outcome_attribution,
     require_desk_owner_or_admin,
     resolve_effective_sender_name,
@@ -139,7 +144,7 @@ from app.core.engine import (
     release_account_lock,
 )
 from app.core.kpi import tag_conversation_sales_outcome
-from app.core.message_semantics import message_content_map
+from app.core.message_semantics import message_content_map, native_group_avatar
 from app.autosale.inbox_media import message_media, restricted_text
 from app.core.models import (
     Account,
@@ -322,6 +327,7 @@ class DeskSalesInstallmentRequest(BaseModel):
 
 
 class DeskOrderDraftCreateRequest(BaseModel):
+    idempotency_key: str | None = Field(default=None, min_length=8, max_length=128, pattern=r"^[a-zA-Z0-9_-]+$")
     sku: str = Field(..., min_length=1, max_length=80)
     quantity: int = Field(default=1)
     deposit_vnd: int = Field(default=0)
@@ -394,6 +400,8 @@ class DeskAppointmentUpdateRequest(BaseModel):
 
 
 class DeskZaloPushMessage(BaseModel):
+    senderAvatar: str | None = Field(default=None, max_length=512)
+    groupAvatar: str | None = Field(default=None, max_length=512)
     threadId: str = Field(..., min_length=1, max_length=64)
     threadName: str | None = None
     threadType: int = 0  # 0 = PERSON, 1 = GROUP
@@ -406,8 +414,15 @@ class DeskZaloPushMessage(BaseModel):
     senderName: str | None = None
     msgType: str | None = "webchat"
     replyToId: str | None = Field(default=None, max_length=128)
+    replyToSender: str | None = Field(default=None, max_length=120)
+    reply_to_sender: str | None = Field(default=None, max_length=120)
+    replyToText: str | None = Field(default=None, max_length=600)
+    reply_to_text: str | None = Field(default=None, max_length=600)
+    replyToPreview: dict[str, Any] | None = None
+    reply_to_preview: dict[str, Any] | None = None
     imageUrl: str | None = Field(default=None, max_length=2048)
     attachments: list[dict[str, Any]] | None = Field(default=None, max_length=50)
+    mentions: list[dict[str, Any]] | None = Field(default=None, max_length=50)
     mediaAssetIds: list[str] | None = Field(default=None, max_length=8)
     callMetadata: dict[str, Any] | None = None
     raw_json: str | dict[str, Any] | None = None
@@ -451,6 +466,7 @@ class DeskZaloEnsureThreadMessage(BaseModel):
     is_self: bool | None = None
     is_outgoing: bool | None = None
     ts: int | float | str | None = None
+    senderAvatar: str | None = Field(default=None, max_length=512)
     senderId: str | None = Field(default=None, max_length=128)
     sender_id: str | None = Field(default=None, max_length=128)
     senderName: str | None = Field(default=None, max_length=256)
@@ -459,9 +475,16 @@ class DeskZaloEnsureThreadMessage(BaseModel):
     msg_type: str | None = Field(default=None, max_length=64)
     replyToId: str | None = Field(default=None, max_length=128)
     reply_to_id: str | None = Field(default=None, max_length=128)
+    replyToSender: str | None = Field(default=None, max_length=120)
+    reply_to_sender: str | None = Field(default=None, max_length=120)
+    replyToText: str | None = Field(default=None, max_length=600)
+    reply_to_text: str | None = Field(default=None, max_length=600)
+    replyToPreview: dict[str, Any] | None = None
+    reply_to_preview: dict[str, Any] | None = None
     imageUrl: str | None = Field(default=None, max_length=2048)
     image_url: str | None = Field(default=None, max_length=2048)
     attachments: list[dict[str, Any]] | None = Field(default=None, max_length=50)
+    mentions: list[dict[str, Any]] | None = Field(default=None, max_length=50)
     mediaAssetIds: list[str] | None = Field(default=None, max_length=8)
     callMetadata: dict[str, Any] | None = None
     raw_json: str | dict[str, Any] | None = None
@@ -878,6 +901,18 @@ def desk_observability_summary_endpoint(
     return snap
 
 
+def _is_host_authorized(principal: DeskPrincipal) -> bool:
+    return bool(
+        principal.is_master_token
+        or str(principal.role or "").strip().upper() in ("OWNER", "ADMIN")
+    )
+
+
+def _require_host_role(principal: DeskPrincipal) -> None:
+    if not _is_host_authorized(principal):
+        raise HTTPException(status_code=403, detail="HOST_ROLE_REQUIRED")
+
+
 @router.get("/bootstrap")
 def desk_bootstrap_endpoint(
     request: Request,
@@ -926,6 +961,11 @@ def desk_bootstrap_endpoint(
         "app": "citilap-bridge",
         "protocol_version": "desk-v1",
         "current_user": principal.to_public_dict(),
+        "cache_session": hashlib.sha256(
+            f"desk-cache-v2:{principal.session_id}".encode()
+        ).hexdigest() if principal.session_id else "",
+        "host_authorized": _is_host_authorized(principal),
+        "server_role": "OWNER" if principal.is_master_token else str(principal.role or "SALE").strip().upper(),
         "stop_all": is_stop_all_enabled(db),
         "latest_seq": get_latest_inbox_seq(),
         "latest_cursor": cursor_state.latest_cursor,
@@ -971,6 +1011,7 @@ def desk_bootstrap_endpoint(
             db,
             user_id=principal.user_id,
             server_origin=normalize_server_origin(server_origin or str(request.base_url)),
+            principal=principal,
         ),
     }
 
@@ -1107,12 +1148,29 @@ def desk_list_threads_endpoint(
         ai_activity_map,
         matched_snippets,
     ) = load_thread_window_context(db, conv_ids, q)
+    staff_states(db, principal.user_id, conv_ids, inbox_states_map)
 
     send_states = _desk_send_states_batch(db, raw_convs)
+    last_meta_by_msg = message_content_map(db, [m.id for m in last_msg_by_conv.values()])
+    from app.core.message_parity import default_message_sender_name, format_thread_last_preview
+
     rows: list[dict[str, Any]] = []
     for c in raw_convs:
         last_m = last_msg_by_conv.get(c.id)
+        last_mc = last_meta_by_msg.get(last_m.id) if last_m else None
         last_m_dt = normalize_utc_datetime(last_m.created_at) if last_m else None
+        last_sender_name = (
+            default_message_sender_name(
+                last_m,
+                last_mc,
+                conv=c,
+                context=contexts.get(c.id),
+                account_name=accounts_map.get(c.account_id, ""),
+                can_view_phone=can_view_phone,
+            )
+            if last_m
+            else ""
+        )
         ist = inbox_states_map.get(c.id) or {}
         ch_short, is_pancake = _channel_short_label(c)
         hmeta = HANDOFF_STATE_LABELS.get(c.handoff_state, {"label": c.handoff_state, "badge": "neutral"})
@@ -1137,7 +1195,10 @@ def desk_list_threads_endpoint(
             principal,
         )
         raw_cust_name = c.customer_name or c.external_thread_id
-        raw_last_text = matched_snippets.get(c.id) or ((last_m.content_text or "").strip() if last_m else "")
+        raw_last_text = format_thread_last_preview(
+            matched_snippets.get(c.id) or ((last_m.content_text or "").strip() if last_m else ""),
+            None if matched_snippets.get(c.id) else last_mc,
+        )
         raw_ai_draft = str(ist.get("ai_draft_text") or "") if can_use_ai else ""
         if not can_view_phone:
             raw_cust_name = mask_phone_numbers(raw_cust_name)
@@ -1152,6 +1213,7 @@ def desk_list_threads_endpoint(
                 "channel_short": ch_short,
                 "is_pancake": is_pancake,
                 **contract,
+                "avatar_url": native_group_avatar(contexts.get(c.id)) if principal.has_permission("read_attachments") else "",
                 "has_unresolved_send": unresolved,
                 "previous_send_uncertain": previous,
                 "unresolved_send_task": _public_unresolved_task(unresolved_task),
@@ -1169,6 +1231,7 @@ def desk_list_threads_endpoint(
                 "last_message_text": restricted_text(raw_last_text, principal.has_permission("read_attachments")),
                 "marked_unread_manually": bool(ist.get("marked_unread_manually")),
                 "last_sender_origin": last_m.sender_origin if last_m else "",
+                "last_sender_name": last_sender_name,
                 "last_message_at": format_inbox_vn_timestamp(last_m.created_at) if last_m else "",
                 "last_message_iso": format_utc_iso_timestamp(last_m.created_at) if last_m else None,
                 "last_message_ts_ms": int(last_m_dt.timestamp() * 1000) if last_m_dt is not None else 0,
@@ -1212,6 +1275,16 @@ def _redact_attachments_in_obj(obj: Any) -> Any:
     return obj
 
 
+def _visible_note(note: ConversationInternalNote, phone: bool, attachments: bool) -> dict[str, Any]:
+    return {
+        "id": note.id,
+        "author": visible_crm_text(note.author, phone, attachments),
+        "note_text": visible_crm_text(note.note_text, phone, attachments),
+        "created_at_vn": format_inbox_vn_timestamp(note.created_at),
+        "created_at_iso": format_utc_iso_timestamp(note.created_at),
+    }
+
+
 def _mask_tags_for_acl(tags: list[dict[str, Any]], can_view_phone: bool) -> list[dict[str, Any]]:
     if can_view_phone or not tags:
         return tags
@@ -1236,11 +1309,13 @@ def _format_desk_messages(
     db: Session | None = None,
     conv: Conversation | None = None,
     context: ConversationContext | None = None,
+    account_name: str = "",
     can_view_phone: bool = True,
     can_read_attachments: bool = True,
 ) -> list[dict[str, Any]]:
     from app.core.message_parity import (
         build_resolved_reply_to,
+        default_message_sender_name,
         extract_p1_public_fields,
         extract_reply_preview_from_info,
         extract_reply_ref_from_info,
@@ -1262,15 +1337,22 @@ def _format_desk_messages(
         (context is not None and context.peer_kind in ("GROUP", "COMMENT"))
         or contract.get("peer_kind") in ("GROUP", "COMMENT")
     )
+    resolved_acc_name = (account_name or "").strip()
+    if not resolved_acc_name and db is not None and conv is not None:
+        acc_row = db.get(Account, conv.account_id)
+        if acc_row is not None and acc_row.name:
+            resolved_acc_name = acc_row.name.strip()
 
     def _sender_name_for(msg: Message, meta: MessageContent | None) -> str:
-        if meta is not None and meta.sender_name and meta.sender_name.strip():
-            clean_sn = meta.sender_name.strip()
-            if not (is_group_ctx and clean_sn.lower() in ("thanh vien nhom", "thành viên nhóm")):
-                return clean_sn
-        if is_group_ctx and msg.sender_origin == "CUSTOMER":
-            return ""
-        return "Khách" if msg.sender_origin == "CUSTOMER" else "CitiLap"
+        return default_message_sender_name(
+            msg,
+            meta,
+            conv=conv,
+            context=context,
+            account_name=resolved_acc_name,
+            is_group=is_group_ctx,
+            can_view_phone=True,
+        )
 
     def message_fields(msg: Message) -> dict[str, Any]:
         meta = meta_by_msg.get(msg.id)
@@ -1332,6 +1414,16 @@ def _format_desk_messages(
         )
         return out
 
+    def _is_recalled_msg(mid: str) -> bool:
+        mc = meta_by_msg.get(mid)
+        if mc is None or not mc.metadata_json:
+            return False
+        try:
+            parsed = json.loads(mc.metadata_json)
+            return isinstance(parsed, dict) and parsed.get("is_recalled") is True
+        except (TypeError, ValueError):
+            return False
+
     return [
         {
             "id": m.id,
@@ -1341,6 +1433,7 @@ def _format_desk_messages(
                 contract["capabilities"]["quote"]
                 and m.id in meta_by_msg
                 and meta_by_msg[m.id].content_kind == "TEXT"
+                and not _is_recalled_msg(m.id)
                 and m.external_msg_id.isdecimal()
             ),
             "sender_origin": m.sender_origin,
@@ -1387,7 +1480,7 @@ def desk_thread_messages_endpoint(
         db, conv, limit=limit, before=before, after=after, overlap=overlap,
         account=acc, stop_all=is_stop_all_enabled(db),
     )
-    if mark_read and before is None and after is None and msgs:
+    if mark_read and principal.is_master_token and before is None and after is None and msgs:
         # Legacy clients may only acknowledge the last message returned on the initial page.
         read = mark_conversation_read(db, conv.id, expected_context_version=conv.context_version,
                                       last_seen_message_id=msgs[-1].id, commit=False)
@@ -1421,6 +1514,9 @@ def desk_thread_messages_endpoint(
     ist = inbox_states_map.get(conv.id) or {}
     ist_row = db.get(ConversationInboxState, conv.id)
     last_read_at_iso = format_utc_iso_timestamp(ist_row.last_read_at) if ist_row and ist_row.last_read_at else None
+    if not principal.is_master_token:
+        staff_states(db, principal.user_id, [conv.id], {conv.id: ist})
+        last_read_at_iso = ist["last_read_at"]
     notes = (
         db.query(ConversationInternalNote)
         .filter(
@@ -1483,6 +1579,7 @@ def desk_thread_messages_endpoint(
         "conversation": {
             "id": conv.id,
             **contract,
+            "avatar_url": native_group_avatar(context) if can_read_attachments else "",
             "has_unresolved_send": unresolved,
             "previous_send_uncertain": previous,
             "unresolved_send_task": _public_unresolved_task(unresolved_task),
@@ -1505,35 +1602,28 @@ def desk_thread_messages_endpoint(
             "ai_draft_text": conv_ai_draft,
             "is_unread": bool(ist.get("is_unread")),
             "unread_count": int(ist.get("unread_count") or 0),
+            "marked_unread_manually": bool(ist.get("marked_unread_manually")),
             "last_read_at": last_read_at_iso,
             "sla": sla_map.get(conv.id),
             "presence": get_conversation_presence(conv.id),
             "assignment": serialize_assignment(db.get(ConversationAssignment, conv.id)),
         },
         "tags": _mask_tags_for_acl(tags_by_conv.get(conv.id, []), can_view_phone),
-        "notes": [
-            {
-                "id": n.id,
-                "author": n.author,
-                "note_text": mask_phone_numbers(n.note_text) if not can_view_phone else n.note_text,
-                "created_at_vn": format_inbox_vn_timestamp(n.created_at),
-                "created_at_iso": format_utc_iso_timestamp(n.created_at),
-            }
-            for n in notes
-        ],
+        "notes": [_visible_note(n, can_view_phone, can_read_attachments) for n in notes],
         "customer_profile": (
             {
                 "customer_name": (
                     mask_phone_numbers(profile.customer_name or "") if not can_view_phone else profile.customer_name
                 ),
-                "profile_text": restricted_text(
-                    mask_phone_numbers(profile.profile_text or "") if not can_view_phone else (profile.profile_text or ""),
-                    can_read_attachments,
+                "profile_text": visible_crm_text(
+                    restricted_text(profile.profile_text or "", True), can_view_phone, can_read_attachments,
                 ),
                 "version": profile.version,
                 "updated_by": profile.updated_by,
             }
-            if profile is not None
+            if profile is not None and profile.account_id == conv.account_id and not (
+                context is not None and context.peer_kind == "GROUP"
+            )
             else None
         ),
         "customer_360": customer_360,
@@ -1545,6 +1635,7 @@ def desk_thread_messages_endpoint(
             db=db,
             conv=conv,
             context=context,
+            account_name=(acc.name if acc and acc.name else ""),
             can_view_phone=can_view_phone,
             can_read_attachments=can_read_attachments,
         ),
@@ -1680,6 +1771,7 @@ def _dispatch_desk_send(
             if replay:
                 return replay
             _check_outbound_guard(db, conv, capability, expected_target)
+    guard_reply_versions(db, conv, principal, payload.expected_context_version, payload.expected_handoff_version)
     ensure_no_unresolved_transport_send(db, conv)
     prior_state = db.get(ConversationInboxState, conv.id, populate_existing=True)
     prior_ai_draft_text = (prior_state.ai_draft_text or "").strip() if prior_state else ""
@@ -1706,6 +1798,7 @@ def _dispatch_desk_send(
             idempotency_key=request_key, request_digest=digest, zalo_reply_to=reply,
             catalog_snapshot=catalog_snapshot, policy_version=policy_version,
             desk_media_ids=media_ids, desk_reply_id=payload.reply_to_id, desk_caption=raw_text,
+            staff_sender=principal, approved_ai_draft=bool(payload.approve_draft),
         )
     except IntegrityError:
         db.rollback()
@@ -1716,27 +1809,6 @@ def _dispatch_desk_send(
     if not outcome.created_task_id:
         raise HTTPException(409, "Chưa tạo được lệnh gửi.")
     if principal is not None:
-        if not principal.is_master_token:
-            queued_task = db.get(Task, outcome.created_task_id, populate_existing=True)
-            if queued_task is not None:
-                queued_payload = _parse_task_payload(queued_task.payload_json)
-                queued_payload.update(
-                    {
-                        "submitted_by_user_id": principal.user_id,
-                        "submitted_by_session_id": principal.session_id or "",
-                        "submitted_policy_version": int(principal.policy_version),
-                        "submitted_handoff_version": int(conv.handoff_version or 0),
-                        "submitted_handoff_state": str(conv.handoff_state or ""),
-                    }
-                )
-                queued_task.payload_json = json.dumps(queued_payload, ensure_ascii=False)
-                db.flush()
-        record_human_send_attribution(
-            db,
-            conv,
-            principal,
-            approved_ai_draft=bool(payload.approve_draft),
-        )
         capture_ai_draft_feedback_on_send(
             db,
             conv,
@@ -1770,6 +1842,8 @@ def desk_mark_read_endpoint(
     conv = _get_authorized_conversation(
         db, principal, conversation_id, with_for_update=True, populate_existing=True
     )
+    if not principal.is_master_token:
+        return write_staff_read(db, principal.user_id, conv, **payload.model_dump())
     row = db.get(ConversationInboxState, conv.id, with_for_update=True, populate_existing=True)
     version = conversation_unread_version(row)
     latest = db.scalar(select(Message.id).where(Message.conversation_id == conv.id)
@@ -1872,6 +1946,8 @@ def desk_mark_unread_endpoint(
     conv = _get_authorized_conversation(
         db, principal, conversation_id, with_for_update=True, populate_existing=True
     )
+    if not principal.is_master_token:
+        return write_staff_read(db, principal.user_id, conv, manual=True)
     st = mark_conversation_unread(db, conv.id, increment=False, manual=True, commit=False)
     ev = record_desk_sync_event(
         db,
@@ -2247,13 +2323,7 @@ def desk_add_note_endpoint(
     return {
         "ok": True,
         "sync_cursor": ev_note["cursor"],
-        "note": {
-            "id": note.id,
-            "author": note.author,
-            "note_text": note.note_text if can_view_phone else mask_phone_numbers(note.note_text),
-            "created_at_vn": format_inbox_vn_timestamp(note.created_at),
-            "created_at_iso": format_utc_iso_timestamp(note.created_at),
-        },
+        "note": _visible_note(note, can_view_phone, principal.has_permission("read_attachments")),
     }
 
 
@@ -2267,6 +2337,8 @@ def desk_set_outcome_endpoint(
     """Tag conversation sales outcome (QUALIFIED / WON / LOST) & order code from CitiLap Desk."""
     ensure_principal_permission(principal, "send")
     conv = _get_authorized_conversation(db, principal, conversation_id)
+    if is_group_conversation(db, conv.id):
+        raise HTTPException(status_code=409, detail={"code": "GROUP_NOT_CUSTOMER"})
     updated = tag_conversation_sales_outcome(
         db,
         conversation_id=conv.id,
@@ -2537,7 +2609,14 @@ async def desk_upload_file_endpoint(
             title=raw_title,
             folder_id=folder_id.strip(),
             sku=sku.strip() or None,
+            principal=principal,
         )
+    except PermissionError as exc:
+        if str(exc) == "MEDIA_FORBIDDEN":
+            raise HTTPException(403, "MEDIA_FORBIDDEN") from exc
+        raise HTTPException(507, "Không thể lưu tệp trên máy chủ.") from exc
+    except OSError as exc:
+        raise HTTPException(507, "Không thể lưu tệp trên máy chủ.") from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     return {
@@ -2571,7 +2650,7 @@ def desk_serve_inbound_media_bytes_endpoint(
         media_type=mime_type,
         headers={
             "X-Content-Type-Options": "nosniff",
-            "Cache-Control": "private, max-age=3600",
+            "Cache-Control": "private, no-store",
         },
     )
 
@@ -2612,7 +2691,7 @@ def desk_serve_media_bytes_endpoint(
                 media_type="image/webp",
                 headers={
                     "X-Content-Type-Options": "nosniff",
-                    "Cache-Control": "private, max-age=31536000, immutable",
+                    "Cache-Control": "private, max-age=31536000, immutable" if principal.is_master_token else "private, no-store",
                     "ETag": f'"{asset.sha256_hex}:thumb360"',
                     "Content-Disposition": f'inline; filename="thumb360_{asset.id}.webp"',
                 },
@@ -2630,7 +2709,7 @@ def desk_serve_media_bytes_endpoint(
         media_type=asset.mime_type,
         headers={
             "X-Content-Type-Options": "nosniff",
-            "Cache-Control": cache_hdr,
+            "Cache-Control": cache_hdr if principal.is_master_token else "private, no-store",
             "ETag": f'"{asset.sha256_hex}"',
             "Content-Disposition": f'{disposition}; filename="{safe_dl_name}"',
         },
@@ -2902,6 +2981,7 @@ def desk_zalo_auto_bind_endpoint(
     """Auto-register or refresh the active CitiLap Desk Zalo connection without manual /connections clicks."""
     from app.connectors.zalo_mcp import _ensure_zalo_sale_account
 
+    _require_host_role(principal)
     ensure_principal_permission(principal, "send")
 
     uin = payload.uin.strip()
@@ -3163,13 +3243,37 @@ def desk_resolve_uncertain_task_endpoint(
     }
 
 
+def _run_deferred_profile_refreshes(engine: Engine, conv_ids: list[str]) -> None:
+    """Run local-only customer profile refreshes on a fresh session after HTTP ACK."""
+    if not conv_ids:
+        return
+    from app.brain.customer_profiles import refresh_customer_profile
+
+    bg_session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    with bg_session_factory() as bg_db:
+        for cid in conv_ids:
+            try:
+                refresh_customer_profile(
+                    bg_db,
+                    conversation_id=cid,
+                    on_sync=True,
+                    local_only=True,
+                )
+            except Exception:
+                bg_db.rollback()
+
+
 @router.post("/zalo/events")
 def desk_zalo_push_events_endpoint(
     payload: DeskZaloPushRequest,
+    background_tasks: BackgroundTasks,
     principal: DeskPrincipal = Depends(require_desk_mutation),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Receive realtime Zalo messages pushed directly from the CitiLap Desk (ctdozlite fork)."""
+    t_req_start = time.perf_counter()
+    received_at = utcnow()
+    _require_host_role(principal)
     ensure_principal_permission(principal, "send")
     uin = payload.uin.strip()
     if not re.fullmatch(r"[1-9][0-9]{0,23}", uin):
@@ -3189,7 +3293,19 @@ def desk_zalo_push_events_endpoint(
         ensure_principal_account_access(principal, conn.account_id)
 
     if not payload.messages:
-        return {"ok": True, "connection_id": conn.id, "imported_messages": 0}
+        return {
+            "ok": True,
+            "connection_id": conn.id,
+            "imported_messages": 0,
+            "acked_msg_ids": [],
+            "rejected_items": [],
+            "timing_ms": {
+                "lock_wait_ms": 0.0,
+                "tx_hold_ms": 0.0,
+                "commit_ms": 0.0,
+                "total_ms": round((time.perf_counter() - t_req_start) * 1000.0, 3),
+            },
+        }
 
     from app.connectors.zalo_mcp import sync_zalo_messages_to_inbox
 
@@ -3200,9 +3316,22 @@ def desk_zalo_push_events_endpoint(
         raw_messages=raw_items,
         history=payload.history,
         allow_desk_push=True,
+        defer_profile_refresh=True,
     )
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=str(res.get("error") or "ZALO_PUSH_INGEST_FAILED"))
+    deferred_conv_ids = res.pop("profile_refresh_conv_ids", [])
+    if deferred_conv_ids:
+        bind = db.get_bind()
+        target_engine = bind.engine if isinstance(bind, Connection) else bind
+        if isinstance(target_engine, Engine):
+            background_tasks.add_task(_run_deferred_profile_refreshes, target_engine, list(deferred_conv_ids))
+    timing = res.get("timing_ms")
+    if isinstance(timing, dict):
+        timing["total_ms"] = round((time.perf_counter() - t_req_start) * 1000.0, 3)
+        from app.core.mini_pc import record_push
+
+        record_push(conn.id, received_at, timing, bool(res.get("acked_msg_ids")))
     return res
 
 
@@ -3215,6 +3344,7 @@ def desk_zalo_ensure_thread_endpoint(
     """Ensure a canonical Zalo ctdozlite Conversation exists, import history, and return full DeskThread."""
     from app.api.templating import HANDOFF_STATE_LABELS
 
+    _require_host_role(principal)
     ensure_principal_permission(principal, "send")
     uin = payload.uin.strip()
     if not re.fullmatch(r"[1-9][0-9]{0,23}", uin):
@@ -3280,7 +3410,22 @@ def desk_zalo_ensure_thread_endpoint(
     can_read_attachments = principal.has_permission("read_attachments")
     can_use_ai = principal.has_permission("ai")
 
+    from app.core.message_parity import default_message_sender_name, format_thread_last_preview
+
     last_m = last_msg_by_conv.get(conv.id)
+    last_mc = message_content_map(db, [last_m.id]).get(last_m.id) if last_m else None
+    last_sender_name = (
+        default_message_sender_name(
+            last_m,
+            last_mc,
+            conv=conv,
+            context=context,
+            account_name=(acc.name if acc and acc.name else ""),
+            can_view_phone=can_view_phone,
+        )
+        if last_m
+        else ""
+    )
     last_m_dt = normalize_utc_datetime(last_m.created_at) if last_m else None
     ist = inbox_states_map.get(conv.id) or {}
     ch_short, is_pancake = _channel_short_label(conv)
@@ -3295,7 +3440,10 @@ def desk_zalo_ensure_thread_endpoint(
     )
     conv_tags = tags_by_conv.get(conv.id, [])
     raw_cust_name = conv.customer_name or conv.external_thread_id
-    raw_last_text = (last_m.content_text or "").strip() if last_m else ""
+    raw_last_text = format_thread_last_preview(
+        (last_m.content_text or "").strip() if last_m else "",
+        last_mc,
+    )
     raw_ai_draft = str(ist.get("ai_draft_text") or "") if can_use_ai else ""
     if not can_view_phone:
         raw_cust_name = mask_phone_numbers(raw_cust_name)
@@ -3309,6 +3457,7 @@ def desk_zalo_ensure_thread_endpoint(
         "channel_short": ch_short,
         "is_pancake": is_pancake,
         **contract,
+        "avatar_url": native_group_avatar(context) if principal.has_permission("read_attachments") else "",
         "has_unresolved_send": unresolved,
         "previous_send_uncertain": previous,
         "unresolved_send_task": _public_unresolved_task(unresolved_task),
@@ -3323,6 +3472,7 @@ def desk_zalo_ensure_thread_endpoint(
         "order_code": conv.order_code or "",
         "last_message_text": restricted_text(raw_last_text, can_read_attachments),
         "last_sender_origin": last_m.sender_origin if last_m else "",
+        "last_sender_name": last_sender_name,
         "last_message_at": format_inbox_vn_timestamp(last_m.created_at) if last_m else "",
         "last_message_iso": format_utc_iso_timestamp(last_m.created_at) if last_m else None,
         "last_message_ts_ms": int(last_m_dt.timestamp() * 1000) if last_m_dt is not None else 0,
@@ -3368,20 +3518,12 @@ def desk_zalo_ensure_thread_endpoint(
             db=db,
             conv=conv,
             context=context,
+            account_name=(acc.name if acc and acc.name else ""),
             can_view_phone=can_view_phone,
             can_read_attachments=can_read_attachments,
         ),
         "tags": _mask_tags_for_acl(conv_tags, can_view_phone),
-        "notes": [
-            {
-                "id": n.id,
-                "author": n.author,
-                "note_text": mask_phone_numbers(n.note_text) if not can_view_phone else n.note_text,
-                "created_at_vn": format_inbox_vn_timestamp(n.created_at),
-                "created_at_iso": format_utc_iso_timestamp(n.created_at),
-            }
-            for n in notes
-        ],
+        "notes": [_visible_note(n, can_view_phone, can_read_attachments) for n in notes],
     }
 
 
@@ -3498,6 +3640,9 @@ def desk_sse_stream_endpoint(
             fallback_seq = get_latest_inbox_seq()
             if clean_last_id is not None:
                 record_sse_reconnect(resynced=clean_last_id != fallback_seq)
+        # Only plain values survive the snapshot. Release the request connection before streaming.
+        if effective_db is not None and not (effective_db.new or effective_db.dirty or effective_db.deleted):
+            effective_db.rollback()
     except Exception:
         unsubscribe_inbox_events(sub_id)
         raise
@@ -3519,6 +3664,42 @@ def desk_sse_stream_endpoint(
         except Exception:
             check_db.close()
             return None, False, None
+
+    def _stream_stop_frame(fresh: DeskPrincipal | None, changed: bool, cursor: int) -> str | None:
+        if fresh is None:
+            return 'event: auth_revoked\ndata: {"type": "auth_revoked", "reason": "SESSION_REVOKED"}\n\n'
+        if changed:
+            event = {
+                "type": "resync",
+                "resync_required": True,
+                "resync_reason": "PERMISSIONS_CHANGED",
+                "cursor": cursor,
+                "latest_cursor": cursor,
+            }
+            return f"data: {json.dumps(event)}\n\n"
+        return None
+
+    def _sync_frame(rev: dict[str, Any]) -> str:
+        rcur = int(rev["cursor"])
+        sse_payload = {
+            "type": "sync_event",
+            "event_type": rev["event_type"],
+            "cursor": rcur,
+            "seq": rcur,
+            "conv_id": rev["conversation_id"],
+            "conversation_id": rev["conversation_id"],
+            "account_id": rev["account_id"],
+            "entity_id": rev["entity_id"],
+            "source": rev["source"],
+            "created_at": rev["created_at"],
+            "created_at_ms": rev["created_at_ms"],
+            "data": rev["data"],
+        }
+        return f"id: {rcur}\ndata: {json.dumps(sse_payload, ensure_ascii=False)}\n\n"
+
+    def _read_live_page(after: int) -> dict[str, Any]:
+        with Session(bind=stream_bind) as page_db:
+            return fetch_desk_sync_events(page_db, after_cursor=after, limit=clean_limit)
 
     async def _event_gen():
         live_principal = effective_principal
@@ -3560,24 +3741,18 @@ def desk_sse_stream_endpoint(
                     max_seen_cursor = latest_cur
                 else:
                     for rev in replayed_events:
+                        # The client may pause between frames while its grants change.
+                        if live_principal is not None and not live_principal.is_master_token:
+                            fresh, changed, replay_db = _recheck_stream_principal(live_principal)
+                            if replay_db is not None:
+                                replay_db.close()
+                            if stop := _stream_stop_frame(fresh, changed, max_seen_cursor):
+                                yield stop
+                                return
                         rcur = int(rev["cursor"])
                         if rcur > max_seen_cursor:
                             max_seen_cursor = rcur
-                        sse_payload = {
-                            "type": "sync_event",
-                            "event_type": rev["event_type"],
-                            "cursor": rcur,
-                            "seq": rcur,
-                            "conv_id": rev["conversation_id"],
-                            "conversation_id": rev["conversation_id"],
-                            "account_id": rev["account_id"],
-                            "entity_id": rev["entity_id"],
-                            "source": rev["source"],
-                            "created_at": rev["created_at"],
-                            "created_at_ms": rev["created_at_ms"],
-                            "data": rev["data"],
-                        }
-                        yield f"id: {rcur}\ndata: {json.dumps(sse_payload, ensure_ascii=False)}\n\n"
+                        yield _sync_frame(rev)
                     if replay_next_cur > max_seen_cursor:
                         max_seen_cursor = replay_next_cur
             else:
@@ -3594,7 +3769,7 @@ def desk_sse_stream_endpoint(
                     "source": "desk_sse_init",
                     "imported": 0,
                 }
-                yield f"id: {fallback_seq}\ndata: {json.dumps(init_evt, ensure_ascii=False)}\n\n"
+                yield f"id: 0\ndata: {json.dumps(init_evt, ensure_ascii=False)}\n\n"
 
             if clean_once:
                 return
@@ -3603,67 +3778,64 @@ def desk_sse_stream_endpoint(
                     async with asyncio.timeout(15):
                         evt = await q.receive()
                 except TimeoutError:
+                    evt = None
+                # Bus delivery can be reordered, coalesced or dropped. Only the durable
+                # log can advance the client cursor. Heartbeats recover a lost final hint.
+                hint = evt.get("cursor") if evt is not None else None
+                if stream_bind is not None and (evt is None or (type(hint) is int and hint > max_seen_cursor)):
+                    while True:
+                        page = await asyncio.to_thread(_read_live_page, max_seen_cursor)
+                        if page["resync_required"]:
+                            latest = page["latest_cursor"]
+                            reset = {
+                                "type": "resync", "resync_required": True,
+                                "resync_reason": page["resync_reason"], "latest_cursor": latest,
+                                "cursor": latest,
+                            }
+                            yield f"data: {json.dumps(reset)}\n\n"
+                            return
+                        for row in page["events"]:
+                            check_db = None
+                            safe_row = row
+                            stop = None
+                            try:
+                                if live_principal is not None and not live_principal.is_master_token:
+                                    fresh, changed, check_db = _recheck_stream_principal(live_principal)
+                                    stop = _stream_stop_frame(fresh, changed, max_seen_cursor)
+                                if live_principal is not None and not stop:
+                                    safe_row = filter_and_sanitize_sync_event_for_principal(
+                                        check_db, row, live_principal,
+                                    )
+                            finally:
+                                if check_db is not None:
+                                    check_db.close()
+                            if stop:
+                                yield stop
+                                return
+                            max_seen_cursor = int(row["cursor"])
+                            if safe_row is not None:
+                                yield _sync_frame(safe_row)
+                        if not page["has_more"] or not page["events"]:
+                            break
+                check_db = None
+                stop = None
+                try:
                     if live_principal is not None and not live_principal.is_master_token:
                         fresh, changed, check_db = _recheck_stream_principal(live_principal)
-                        if check_db is not None:
-                            check_db.close()
-                        if fresh is None:
-                            revoked_evt = {"type": "auth_revoked", "reason": "SESSION_REVOKED"}
-                            yield f"event: auth_revoked\ndata: {json.dumps(revoked_evt, ensure_ascii=False)}\n\n"
-                            return
-                        if changed:
-                            live_principal = fresh
-                            resync_evt = {
-                                "type": "resync",
-                                "resync_required": True,
-                                "resync_reason": "PERMISSIONS_CHANGED",
-                                "cursor": max_seen_cursor,
-                                "latest_cursor": max_seen_cursor,
-                            }
-                            yield f"data: {json.dumps(resync_evt, ensure_ascii=False)}\n\n"
+                        stop = _stream_stop_frame(fresh, changed, max_seen_cursor)
+                    if live_principal is not None and not stop and evt is not None and evt.get("cursor") is None:
+                        evt = filter_and_sanitize_sync_event_for_principal(check_db, evt, live_principal)
+                finally:
+                    if check_db is not None:
+                        check_db.close()
+                if stop:
+                    yield stop
+                    return
+                if evt is None:
                     yield ": keepalive\n\n"
-                else:
-                    check_db: Session | None = None
-                    try:
-                        if live_principal is not None and not live_principal.is_master_token:
-                            fresh, changed, check_db = _recheck_stream_principal(live_principal)
-                            if fresh is None:
-                                revoked_evt = {"type": "auth_revoked", "reason": "SESSION_REVOKED"}
-                                yield f"event: auth_revoked\ndata: {json.dumps(revoked_evt, ensure_ascii=False)}\n\n"
-                                return
-                            if changed:
-                                live_principal = fresh
-                                resync_evt = {
-                                    "type": "resync",
-                                    "resync_required": True,
-                                    "resync_reason": "PERMISSIONS_CHANGED",
-                                    "cursor": max_seen_cursor,
-                                    "latest_cursor": max_seen_cursor,
-                                }
-                                yield f"data: {json.dumps(resync_evt, ensure_ascii=False)}\n\n"
-                        if evt.get("event_type") == "auth.changed" or evt.get("source") == "desk_auth_change":
-                            continue
-                        if live_principal is not None:
-                            safe_evt = filter_and_sanitize_sync_event_for_principal(check_db, evt, live_principal)
-                            if safe_evt is None:
-                                continue
-                            evt = safe_evt
-                    finally:
-                        if check_db is not None:
-                            check_db.close()
-
-                    evt_cursor = evt.get("cursor")
-                    if isinstance(evt_cursor, int) and not isinstance(evt_cursor, bool) and evt_cursor >= 0:
-                        if evt_cursor <= max_seen_cursor:
-                            continue
-                        max_seen_cursor = evt_cursor
-                        yield f"id: {evt_cursor}\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n"
-                        continue
-                    evt_seq = evt.get("seq")
-                    if isinstance(evt_seq, int) and not isinstance(evt_seq, bool) and evt_seq >= 0:
-                        yield f"id: {evt_seq}\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n"
-                    else:
-                        yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+                elif evt.get("cursor") is None and evt.get("source") != "desk_auth_change":
+                    # A process-local sequence is never a durable Last-Event-ID.
+                    yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
         finally:
             unsubscribe_inbox_events(sub_id)
 
@@ -3933,6 +4105,7 @@ def desk_thread_presence_endpoint(
         user_id=principal.user_id,
         display_name=principal.display_name,
         state=payload.state,
+        client_id=principal.session_id or "",
     )
     ai_yield_triggered = False
     if payload.state == "typing":
@@ -3968,10 +4141,10 @@ def desk_claim_thread_endpoint(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     ensure_principal_permission(principal, "assign")
+    ensure_principal_permission(principal, "send")
     conv = _get_authorized_conversation(
         db, principal, conversation_id, with_for_update=True, populate_existing=True
     )
-    bump_ai_cancel_token(conv.id)
     expected_v = payload.expected_handoff_version if payload is not None else None
     try:
         assignment = claim_conversation_for_principal(
@@ -4050,7 +4223,7 @@ def desk_list_saved_views_endpoint(
         "ok": True,
         "user_id": principal.user_id,
         "server_origin": norm_origin,
-        "views": list_saved_views(db, user_id=principal.user_id, server_origin=norm_origin),
+        "views": list_saved_views(db, user_id=principal.user_id, server_origin=norm_origin, principal=principal),
     }
 
 
@@ -4070,13 +4243,16 @@ def desk_create_saved_view_endpoint(
             server_origin=norm_origin,
             name=payload.name,
             filters=payload.filters,
+            principal=principal,
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "ok": True,
         "view": view,
-        "views": list_saved_views(db, user_id=principal.user_id, server_origin=norm_origin),
+        "views": list_saved_views(db, user_id=principal.user_id, server_origin=norm_origin, principal=principal),
     }
 
 
@@ -4101,7 +4277,7 @@ def desk_delete_saved_view_endpoint(
     return {
         "ok": True,
         "deleted_id": view_id,
-        "views": list_saved_views(db, user_id=principal.user_id, server_origin=norm_origin),
+        "views": list_saved_views(db, user_id=principal.user_id, server_origin=norm_origin, principal=principal),
     }
 
 
@@ -4186,6 +4362,7 @@ def _resolve_unique_zalo_conn_for_relay(
     uin_raw: str,
     principal: DeskPrincipal,
 ) -> tuple[str, ExternalConnection, Account]:
+    _require_host_role(principal)
     ensure_principal_permission(principal, "send")
     uin = uin_raw.strip()
     if not re.fullmatch(r"[1-9][0-9]{0,23}", uin):
@@ -4264,11 +4441,12 @@ def desk_zalo_outbound_lease_endpoint(
             or (conv_row.external_thread_id if conv_row is not None else "")
             or ""
         ).strip()
-        if ext_t.startswith("zalo:"):
-            parts = ext_t.split(":", 2)
-            if len(parts) != 3 or parts[1].strip() != _conn.id or not parts[2].strip():
-                return False
-        return True
+        parts = ext_t.split(":", 2)
+        return bool(
+            conv_row is not None and conv_row.channel_type == ChannelType.ZALO.value
+            and conv_row.external_thread_id == ext_t
+            and len(parts) == 3 and parts[0] == "zalo" and parts[1] == _conn.id and parts[2].strip()
+        )
 
     leased = lease_next_task(
         db,
@@ -4277,6 +4455,7 @@ def desk_zalo_outbound_lease_endpoint(
         lease_seconds=payload.lease_seconds,
         allowed_types=[TaskType.MESSENGER_SEND.value],
         can_lease=_relay_task_matches_conn,
+        candidate_limit=32,
     )
     if leased is None:
         release_account_lock(
@@ -4324,16 +4503,27 @@ def desk_zalo_outbound_lease_endpoint(
     clean_text = re.sub(r"\n?\[Ảnh đính kèm:[^\]]*\]", "", raw_text).strip()
     attachments: list[dict[str, Any]] = []
     media_ids = t_payload.get("desk_media_ids")
+    if media_ids and isinstance(t_payload.get("desk_caption"), str):
+        clean_text = t_payload["desk_caption"].strip()
     if isinstance(media_ids, list):
         for raw_mid in media_ids:
             mid = str(raw_mid or "").strip()
-            if not mid:
-                continue
             try:
                 asset, _full_path = resolve_desk_media_asset(db, mid)
                 attachments.append(build_attachment_descriptor(asset))
             except (ValueError, FileNotFoundError):
-                continue
+                # Nothing reached the Host. Never send just the caption or a partial album.
+                try:
+                    complete_task_dispatch(
+                        db, task.id, TaskStatus.FAILED, error_message="RELAY_MEDIA_UNAVAILABLE",
+                        worker_id=worker_id, task_lease_generation=leased.lease_generation,
+                        account_lock_generation=acc_lock.lock_generation,
+                    )
+                finally:
+                    release_account_lock(
+                        db, acc_id, worker_id, acc_lock.lock_generation, fence_callback=lambda *_: True
+                    )
+                return {"ok": True, "leased": None, "reason": "RELAY_MEDIA_UNAVAILABLE"}
 
     return {
         "ok": True,
@@ -4647,6 +4837,7 @@ def desk_create_order_draft_endpoint(
             conv=conv,
             principal=principal,
             catalog_adapter=catalog_adapter,
+            idempotency_key=payload.idempotency_key,
             sku=payload.sku,
             quantity=payload.quantity,
             deposit_vnd=payload.deposit_vnd,

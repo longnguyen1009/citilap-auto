@@ -1517,6 +1517,8 @@ def test_pg_phase14_simultaneous_verified_linked_inbound_single_owner_and_no_mul
 
     reset_presence_for_test()
     monkeypatch.setattr(settings, "night_shift_autopilot_enabled", False)
+    monkeypatch.setattr(settings, "shop_work_start_hour_vn", 0)
+    monkeypatch.setattr(settings, "shop_work_end_hour_vn", 24)
     monkeypatch.setattr(settings, "smart_delay_seconds", 0)
     monkeypatch.setattr(settings, "sale_handoff_sla_seconds", 180)
 

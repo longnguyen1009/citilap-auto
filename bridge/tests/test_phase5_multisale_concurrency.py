@@ -52,6 +52,8 @@ def test_five_sales_twenty_conversations_full_lifecycle_and_quarantine_resync(
     reset_presence_for_test()
     monkeypatch.setattr(settings, "admin_api_token", "owner-master-p5")
     monkeypatch.setattr(settings, "night_shift_autopilot_enabled", False)
+    monkeypatch.setattr(settings, "shop_work_start_hour_vn", 0)
+    monkeypatch.setattr(settings, "shop_work_end_hour_vn", 24)
     monkeypatch.setattr(settings, "sale_handoff_sla_seconds", 180)
     set_stop_all(db_session, enabled=False, actor="test")
 
@@ -155,6 +157,12 @@ def test_five_sales_twenty_conversations_full_lifecycle_and_quarantine_resync(
         prev_c2 = db_session.get(ConversationAssignment, convs[1].id)
         assert prev_c2 is not None
         prev_uid_c2 = prev_c2.assigned_user_id
+        from app.core.desk_collab import DeskSession
+
+        # Advance the last heartbeat as well as the simulated SLA clock.
+        for session in db_session.query(DeskSession).filter(DeskSession.user_id.in_([s[0] for s in sale_tokens])):
+            session.last_seen_at = t0 + timedelta(seconds=225)
+        db_session.commit()
         rotated = escalate_overdue_waiting_conversations(
             db_session, now=t0 + timedelta(seconds=240)
         )

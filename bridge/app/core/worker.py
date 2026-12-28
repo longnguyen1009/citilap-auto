@@ -277,6 +277,8 @@ class AccountWorkerOrchestrator:
         start_browser: bool = False,
         only_task_id: str | None = None,
     ) -> dict[str, Any]:
+        if settings.bridge_process_role == "api_only":
+            return {"ok": False, "account_id": account_id, "action": "API_ONLY"}
         if is_stop_all_enabled(session):
             return {"ok": True, "account_id": account_id, "action": "SKIPPED_STOP_ALL"}
 
@@ -286,6 +288,11 @@ class AccountWorkerOrchestrator:
 
         from app.autosale.schedule import is_account_in_active_hours
 
+        if acc.channel_type == ChannelType.ZALO.value:
+            from app.connectors.ctdozlite import is_zalo_relay_mode_account
+
+            if is_zalo_relay_mode_account(session, account_id):
+                return {"ok": True, "account_id": account_id, "action": "SKIPPED_HOST_RELAY"}
         target_for_schedule = session.get(Task, only_task_id) if only_task_id else None
         human_send = bool(target_for_schedule and target_for_schedule.origin == TaskOrigin.HUMAN.value
                          and target_for_schedule.type == TaskType.MESSENGER_SEND.value)
@@ -2766,7 +2773,7 @@ class BackgroundWorkerManager:
            using keep-alive HTTP pools and non-blocking per-connector in-flight guards.
         2) Outbound connector dispatch loop (`citilap-connector-outbound`) waking immediately on queued AI/Human replies.
         """
-        if not settings.auto_omnichannel_sync_enabled or settings.offline_test_mode:
+        if settings.bridge_process_role == "api_only" or not settings.auto_omnichannel_sync_enabled or settings.offline_test_mode:
             return False
         with self._lock:
             self._omni_stop_event.clear()
@@ -3492,6 +3499,8 @@ class BackgroundWorkerManager:
         """
         from app.core.realtime_bus import publish_inbox_event, wake_connector_outbound
 
+        if settings.bridge_process_role == "api_only":
+            return False
         logger = logging.getLogger(__name__)
         if self.is_running:
             wake_connector_outbound()
@@ -3601,6 +3610,8 @@ class BackgroundWorkerManager:
         account is already `LOGGED_IN`, auto-opens its persistent Chrome profile and waits up to
         15s before sending. Never starts the global worker loop and never replays older tasks.
         """
+        if settings.bridge_process_role == "api_only":
+            return False
         needs_browser_open = False
         if not self.orchestrator.supervisor.has_live_managed_session(account_id):
             if settings.offline_test_mode:
@@ -3706,6 +3717,8 @@ class BackgroundWorkerManager:
         director_executor: Callable[[Session], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Run one safe non-blocking orchestration sweep across all active accounts."""
+        if settings.bridge_process_role == "api_only":
+            return {"ok": False, "action": "API_ONLY", "processed": 0}
         factory = session_factory or db_mod.SessionLocal
         results: list[dict[str, Any]] = []
         processed = 0
@@ -3956,7 +3969,7 @@ class BackgroundWorkerManager:
 
     def restore_persisted_state(self, session: Session) -> bool:
         """Restore persisted scanner running state on startup (no-op in offline_test_mode)."""
-        if settings.offline_test_mode:
+        if settings.bridge_process_role == "api_only" or settings.offline_test_mode:
             return False
         if not inspect(session.connection()).has_table(SystemFlag.__tablename__):
             return False
@@ -4013,6 +4026,8 @@ class BackgroundWorkerManager:
         interval_seconds: float = 30.0,
         max_post_age_hours: float | None = 1.5,
     ) -> tuple[bool, str]:
+        if settings.bridge_process_role == "api_only":
+            return False, "API_ONLY"
         with self._lock:
             self._interval_seconds = max(3.0, float(interval_seconds))
             self._max_post_age_hours = max_post_age_hours if (max_post_age_hours is None or max_post_age_hours > 0) else None

@@ -874,6 +874,10 @@ def build_observability_snapshot(
         "sales": sales,
     }
     if include_host_resources:
+        if allowed_set is None:
+            from app.core.mini_pc import enrich_admin_snapshot
+
+            enrich_admin_snapshot(db, result)
         probe_fn = system_probe or _default_system_probe
         try:
             raw_probe = probe_fn() or {}

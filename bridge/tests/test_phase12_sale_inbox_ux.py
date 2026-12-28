@@ -682,7 +682,9 @@ def test_phase12_web_inbox_four_pane_browser_harness(
 
             page.goto("http://fixture.test/inbox")
 
-            # 1. Wide desktop (1440px): all 4 panes visible, zero horizontal overflow
+            # Desktop starts compact. Open the channel rail to exercise all four panes.
+            assert not page.locator("#pk-channel-rail").is_visible()
+            page.locator("#pk-open-channels-btn").click()
             assert page.locator("#pk-channel-rail").is_visible()
             assert page.locator(".pk-conv-sidebar").is_visible()
             assert page.locator(".pk-chat-main").is_visible()

@@ -32,6 +32,7 @@ from app.core.models import (
     AuditLog,
     ChannelType,
     Conversation,
+    ConversationContext,
     CustomerIdentityLink,
     CustomerPhoneIdentity,
     CustomerProfile,
@@ -168,7 +169,7 @@ def _serialize_link(
         "peer_channel_type": peer.channel_type if peer else "",
         "peer_channel_short": _channel_short(peer) if peer else "",
         "peer_account_id": peer_acc_id,
-        "peer_account_name": peer_acc_name,
+        "peer_account_name": _mask_text_if_needed(peer_acc_name, can_view_phone=can_view_phone),
         "peer_external_thread_id": peer.external_thread_id if peer else "",
         "canonical_pair_key": link.canonical_pair_key,
         "method": link.method,
@@ -182,6 +183,19 @@ def _serialize_link(
     }
 
 
+def is_group_conversation(db: Session, conversation_id: str) -> bool:
+    # Inbound sync may have just classified the thread in a session with autoflush off.
+    for row in db.new:
+        if isinstance(row, ConversationContext) and row.conversation_id == conversation_id:
+            return row.peer_kind == "GROUP"
+    context = db.get(ConversationContext, conversation_id)
+    return context is not None and context.peer_kind == "GROUP"
+
+
+def _group_ids(db: Session):
+    return db.query(ConversationContext.conversation_id).filter(ConversationContext.peer_kind == "GROUP")
+
+
 def list_identity_links(
     db: Session,
     conversation_id: str,
@@ -192,7 +206,7 @@ def list_identity_links(
     """STRICTLY read-only listing of authorized, non-stale identity links referencing `conversation_id`."""
     allowed = _normalize_allowed_accounts(allowed_account_ids)
     root = db.get(Conversation, conversation_id)
-    if root is None or not _is_account_allowed(root.account_id, allowed):
+    if root is None or not _is_account_allowed(root.account_id, allowed) or is_group_conversation(db, root.id):
         return []
 
     rows = (
@@ -220,7 +234,9 @@ def list_identity_links(
     peers_by_id = (
         {
             c.id: c
-            for c in db.query(Conversation).filter(Conversation.id.in_(peer_ids)).all()
+            for c in db.query(Conversation).filter(
+                Conversation.id.in_(peer_ids), Conversation.id.notin_(_group_ids(db))
+            ).all()
         }
         if peer_ids
         else {}
@@ -319,7 +335,7 @@ def collect_verified_linked_conversations(
     """
     allowed = _normalize_allowed_accounts(allowed_account_ids)
     root = db.get(Conversation, conversation_id)
-    if root is None or not _is_account_allowed(root.account_id, allowed):
+    if root is None or not _is_account_allowed(root.account_id, allowed) or is_group_conversation(db, root.id):
         return [], {}, {}
 
     visited: set[str] = {root.id}
@@ -363,7 +379,9 @@ def collect_verified_linked_conversations(
         loaded_candidates: dict[str, Conversation] = (
             {
                 c.id: c
-                for c in db.query(Conversation).filter(Conversation.id.in_(list(candidate_peer_ids))).all()
+                for c in db.query(Conversation).filter(
+                    Conversation.id.in_(list(candidate_peer_ids)), Conversation.id.notin_(_group_ids(db))
+                ).all()
             }
             if candidate_peer_ids
             else {}
@@ -416,6 +434,11 @@ def propose_evidence_links_for_conversation(
         raise PermissionError("ACCOUNT_FORBIDDEN")
 
     clean_actor = (actor or "system").strip()[:64] or "system"
+    if is_group_conversation(db, conv.id):
+        return {
+            "ok": True, "conversation_id": conv.id, "created_count": 0, "created_link_ids": [],
+            "links": [], "affected_conversation_ids": [],
+        }
     candidates: dict[str, dict[str, Any]] = {}
 
     # 1. Exact CustomerPhoneIdentity.phone_norm match across distinct conversations.
@@ -441,6 +464,7 @@ def propose_evidence_links_for_conversation(
                 CustomerPhoneIdentity.phone_norm.in_(phone_norms),
                 CustomerPhoneIdentity.conversation_id.is_not(None),
                 CustomerPhoneIdentity.conversation_id != conv.id,
+                CustomerPhoneIdentity.conversation_id.notin_(_group_ids(db)),
             )
             .all()
         )
@@ -482,6 +506,7 @@ def propose_evidence_links_for_conversation(
             .filter(
                 Conversation.id != conv.id,
                 Conversation.order_code.is_not(None),
+                Conversation.id.notin_(_group_ids(db)),
                 func.trim(Conversation.order_code) == clean_order,
             )
             .all()
@@ -634,6 +659,8 @@ def create_manual_identity_link(
         raise LookupError("Conversation not found")
     if not _is_account_allowed(src_conv.account_id, allowed) or not _is_account_allowed(dst_conv.account_id, allowed):
         raise PermissionError("ACCOUNT_FORBIDDEN")
+    if is_group_conversation(db, src) or is_group_conversation(db, dst):
+        raise ValueError("GROUP_NOT_CUSTOMER")
 
     clean_note = (evidence_note or "").strip()
     if not clean_note:
@@ -802,6 +829,10 @@ def update_identity_link_status(
         raise StaleIdentityLinkError("STALE_DANGLING_IDENTITY_LINK")
     if not _is_account_allowed(src_conv.account_id, allowed) or not _is_account_allowed(dst_conv.account_id, allowed):
         raise PermissionError("ACCOUNT_FORBIDDEN")
+    if clean_status != "REJECTED" and (
+        is_group_conversation(db, src_conv.id) or is_group_conversation(db, dst_conv.id)
+    ):
+        raise ValueError("GROUP_NOT_CUSTOMER")
 
     if expected_status is not None and expected_status.strip():
         if link.status != expected_status.strip().upper():
@@ -978,7 +1009,7 @@ def build_authorized_customer_360(
         "projection_fingerprint": "",
     }
     root = db.get(Conversation, conversation_id)
-    if root is None or not _is_account_allowed(root.account_id, allowed):
+    if root is None or not _is_account_allowed(root.account_id, allowed) or is_group_conversation(db, root.id):
         return empty_res
 
     verified_peers, hop_distance, link_ids_by_peer = collect_verified_linked_conversations(
@@ -999,7 +1030,10 @@ def build_authorized_customer_360(
     all_conv_ids = [c.id for c in all_convs]
     acc_ids = list({c.account_id for c in all_convs if c.account_id})
     accounts_by_id = (
-        {a.id: (a.name or a.id) for a in db.query(Account).filter(Account.id.in_(acc_ids)).all()}
+        {
+            a.id: _mask_text_if_needed(a.name or a.id, can_view_phone=can_view_phone)
+            for a in db.query(Account).filter(Account.id.in_(acc_ids)).all()
+        }
         if acc_ids
         else {}
     )
@@ -1275,7 +1309,7 @@ def build_authorized_customer_360(
                         "sku": "",
                         "stage_key": c.lead_outcome or "",
                         "amount_vnd": None,
-                        "updated_at": format_utc_iso_timestamp(c.created_at),
+                        "updated_at": None,  # Conversation creation does not date the order.
                     }
                 )
 
@@ -1289,7 +1323,7 @@ def build_authorized_customer_360(
         )
         for d in deal_rows:
             c_obj = conv_by_id.get(str(d.conversation_id or ""))
-            if c_obj is None or not _is_account_allowed(d.account_id, allowed):
+            if c_obj is None or d.account_id != c_obj.account_id or not _is_account_allowed(d.account_id, allowed):
                 continue
             if d.discovered_post_id:
                 deal_post_ids.append(str(d.discovered_post_id))
@@ -1300,7 +1334,7 @@ def build_authorized_customer_360(
                     "account_id": c_obj.account_id,
                     "channel_short": _channel_short(c_obj),
                     "stage_key": d.stage_key,
-                    "sku": d.sku or "",
+                    "sku": _mask_text_if_needed(d.sku, can_view_phone=can_view_phone),
                     "deal_value_vnd": int(d.deal_value_vnd or 0),
                 }
             )
@@ -1314,7 +1348,7 @@ def build_authorized_customer_360(
                     "channel_type": c_obj.channel_type,
                     "channel_short": _channel_short(c_obj),
                     "order_code": _mask_text_if_needed(c_obj.order_code, can_view_phone=can_view_phone),
-                    "sku": d.sku or "",
+                    "sku": _mask_text_if_needed(d.sku, can_view_phone=can_view_phone),
                     "stage_key": d.stage_key,
                     "amount_vnd": int(d.deal_value_vnd or 0) if d.deal_value_vnd else None,
                     "updated_at": format_utc_iso_timestamp(d.updated_at),

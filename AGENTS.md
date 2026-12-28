@@ -4,7 +4,9 @@ Welcome! This file is the single source of truth for any AI coding agent (Antigr
 
 ## Coordination
 
-ChatGPT Astra 6.3 Medium (`codex`, `gpt-6.3-astra`, `medium`) coordinates. Write a detailed brief with scope, allowed files, invariants, acceptance checks and required evidence. Use Orca's `orchestration` skill to assign implementation, debugging and offline tests to Gemini Neon Medium. Track results and report verification gaps. Preserve unrelated edits.
+ChatGPT Astra 6.3 Medium (`codex`, `gpt-6.3-astra`, `medium`) coordinates, implements, debugs and runs offline tests. Use Orca's `orchestration` skill for independent read-only review and retesting by Gemini Neon Medium. Write a detailed review brief with scope, allowed files, invariants, acceptance checks and required evidence. Track results and report verification gaps. Preserve unrelated edits.
+
+If ChatGPT quota is exhausted, the user authorizes Gemini Neon Medium (`antigravity`, `gemini-4-neon`, `medium`) to take over coordination and implementation in a coordinator session. Resume the current package from the latest verified checkpoint, checking both working trees, outstanding reviews and test results first. Keep one active implementer. A separate Gemini Neon Medium session must independently review and retest all fixes before advancing. Existing read-only reviewers retain their original scope. Preserve the Long Citilap Zalo session and data, and never send real customer messages during verification.
 
 Use `orca orchestration worker-start --environment local --worktree current --agent antigravity --model gemini-4-neon-medium --effort medium --spec-file <brief>` for each new assignment. Check `agy models` for the exact Gemini Neon (Medium) ID if Orca's catalog and Antigravity disagree. Once implementation settles, dispatch a **different** Gemini Neon Medium to review read-only and rerun relevant tests. Return findings to the implementer and request independent retesting before advancing. Report unavailable models or quota limits without silently substituting another model.
 

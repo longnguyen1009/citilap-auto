@@ -652,9 +652,13 @@ def start(port: int, *, bridge_url: str = _DEFAULT_BRIDGE_URL) -> bool:
                 child_env["CTDOZLITE_MCP_FILE_ROOTS"] = os.pathsep.join(str(p) for p in roots)
             created_cfg = _write_local_desk_config(home, clean_bridge_url)
         _allow_set_foreground_window()
+        launch_argv = [str(binary)]
+        if is_local_desk_fork:
+            launch_argv.extend(["--mode", "host"])
+        launch_argv.extend(["--gui", "--api-port", str(port), "--data-dir", str(home)])
         try:
             subprocess.Popen(
-                [str(binary), "--gui", "--api-port", str(port), "--data-dir", str(home)],
+                launch_argv,
                 cwd=home, env=child_env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
@@ -1205,10 +1209,22 @@ def _extract_native_message_fields(msg: dict[str, Any]) -> dict[str, Any]:
                 continue
             seen_att_urls.add(att_url)
             att_entry: dict[str, Any] = {"url": att_url}
-            for mk in ("type", "kind", "mime_type", "mimeType", "name"):
+            for mk in ("type", "kind", "mime_type", "mimeType", "name", "file_name", "fileName", "title"):
                 mv = att.get(mk)
                 if isinstance(mv, str) and mv.strip():
-                    att_entry[mk] = mv.strip()[:120]
+                    att_entry[mk] = mv.strip()[:160]
+            for nk in ("size_bytes", "sizeBytes", "fileSize", "width", "height"):
+                nv = att.get(nk)
+                if isinstance(nv, int) and not isinstance(nv, bool) and nv >= 0:
+                    att_entry["size_bytes" if nk in ("sizeBytes", "fileSize") else nk] = nv
+            for ak in ("album_index", "order", "index"):
+                av = att.get(ak)
+                if isinstance(av, int) and not isinstance(av, bool) and av >= 0:
+                    att_entry["album_index"] = av
+                    break
+            t_url = _safe_url(att.get("thumb_url") or att.get("thumbUrl"))
+            if t_url:
+                att_entry["thumb_url"] = t_url
             attachments.append(att_entry)
 
     if is_voice and not raw_msg_type:
@@ -1443,7 +1459,7 @@ def ensure_thread_conversation(
                 "senderName": str(raw_msg.get("senderName") or raw_msg.get("sender_name") or "")[:256],
                 **extracted,
             }
-            for passthrough in ("mediaAssetIds", "media_asset_ids", "callMetadata", "call_metadata"):
+            for passthrough in ("senderAvatar", "mediaAssetIds", "media_asset_ids", "callMetadata", "call_metadata"):
                 if raw_msg.get(passthrough) is not None and passthrough not in norm_item:
                     norm_item[passthrough] = raw_msg[passthrough]
             normalized.append(norm_item)
@@ -1540,7 +1556,7 @@ def poll_messages(conn: ExternalConnection, *, history: bool = False) -> dict[st
         if not history and len(threads) > 12:
             top_newest = threads[:6]
             # Older Desk builds ignore offset. Only page when the server advertises it.
-            count = total if paged else len(threads)
+            count = total if paged and isinstance(total, int) else len(threads)
             offset = int(cur_meta.get("offset", 0)) % count
             if paged and offset >= len(threads):
                 page = _json(client.get(f"threads?limit=12&offset={offset}"))

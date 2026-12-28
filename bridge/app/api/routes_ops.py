@@ -29,6 +29,7 @@ from app.api.auth import (
 from app.api.state import catalog_adapter
 from app.config import COMMENT_DAILY_CAP, COMMENT_HOURLY_CAP, settings
 from app.content.guardrail import validate_manual_comment_edit
+from app.core.desk_reads import staff_states, write_staff_read
 from app.core.desk_collab import (
     DeskPrincipal,
     apply_principal_capabilities_to_contract,
@@ -2180,6 +2181,7 @@ def assign_conversation_sale_endpoint(
         raise HTTPException(status_code=403, detail="Chỉ Chủ shop/Admin mới có thể giao về Chủ shop.")
     try:
         if not principal.is_master_token and clean_target in ("", "__self__", principal.user_id):
+            ensure_principal_permission(principal, "send")
             assignment = claim_conversation_for_principal(
                 db,
                 conv,
@@ -2310,7 +2312,14 @@ def mark_conversation_read_endpoint(
 
     verify_admin_form_csrf(request, csrf_token)
     ensure_principal_permission(principal, "send")
-    conv = get_authorized_conversation_for_principal(db, principal, conversation_id)
+    conv = get_authorized_conversation_for_principal(
+        db, principal, conversation_id, with_for_update=True, populate_existing=True
+    )
+    if not principal.is_master_token:
+        return write_staff_read(
+            db, principal.user_id, conv, expected_context_version=expected_context_version,
+            last_seen_message_id=last_seen_message_id, expected_unread_version=expected_unread_version,
+        )
     st = mark_conversation_read(
         db,
         conv.id,
@@ -2361,6 +2370,8 @@ def mark_conversation_unread_endpoint(
     conv = get_authorized_conversation_for_principal(
         db, principal, conversation_id, with_for_update=True, populate_existing=True
     )
+    if not principal.is_master_token:
+        return write_staff_read(db, principal.user_id, conv, manual=True)
     st = mark_conversation_unread(db, conv.id, increment=False, manual=True, commit=False)
     ev_u = record_desk_sync_event(
         db,
@@ -2663,6 +2674,7 @@ def _send_private_comment_reply(
     owner = f"private_{uuid.uuid4().hex}"
     conv_id = conv.id
     account_id = conv.account_id
+    prior_versions = (conv.context_version, conv.handoff_version)
     # Release any prior read/row locks so lock order stays strictly L1 -> L2 -> L5 -> L4 -> L6.
     db.rollback()
     lock = acquire_account_lock(db, account_id, owner, ttl_seconds=120)
@@ -2679,6 +2691,9 @@ def _send_private_comment_reply(
                 locked_conv = db.get(Conversation, conv_id, with_for_update=True, populate_existing=True)
                 if locked_conv is None:
                     raise HTTPException(404, "Conversation not found")
+        from app.core.desk_collab import guard_reply_versions
+
+        guard_reply_versions(db, locked_conv, None, *prior_versions)
         latest = (
             db.query(Message.id, Message.external_msg_id)
             .filter_by(account_id=account_id, conversation_id=locked_conv.id, sender_origin=SenderOrigin.CUSTOMER.value)
@@ -2763,6 +2778,8 @@ def send_human_reply_from_chat_ui_endpoint(
     edit_reason: str = Form(""),
     draft_instruction: str = Form(""),
     original_draft_text: str = Form(""),
+    expected_context_version: int | None = Form(None, ge=0),
+    expected_handoff_version: int | None = Form(None, ge=0),
     csrf_token: str | None = Form(None),
     principal: DeskPrincipal = Depends(require_web_inbox_read),
     db: Session = Depends(get_db),
@@ -2771,7 +2788,8 @@ def send_human_reply_from_chat_ui_endpoint(
         learn_confirmed_reply_from_inbox,
         resolve_media_asset_path,
     )
-    from app.core.desk_collab import ConversationAssignment, record_human_send_attribution
+    from app.connectors import ctdozlite
+    from app.core.desk_collab import ConversationAssignment, guard_reply_versions, record_human_send_attribution
     from app.core.desk_media import principal_can_access_media_asset
 
     verify_admin_form_csrf(request, csrf_token)
@@ -2825,7 +2843,6 @@ def send_human_reply_from_chat_ui_endpoint(
             if not principal_can_access_media_asset(db, principal, mid):
                 raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
     if conv.external_thread_id.startswith("zalo:"):
-        from app.connectors import ctdozlite
         from app.core.models import ExternalConnection
 
         parts = conv.external_thread_id.split(":", 2)
@@ -2931,6 +2948,8 @@ def send_human_reply_from_chat_ui_endpoint(
         )
 
     effective_text = (reply_text or "").strip()
+    if "[Ảnh đính kèm:" in effective_text or "[Tệp đính kèm:" in effective_text:
+        raise HTTPException(422, "Chọn ảnh hoặc tệp từ thư viện để gửi.")
     if attached_titles:
         effective_text = (effective_text + "\n" + "\n".join(attached_titles)).strip()
     if not effective_text:
@@ -2974,6 +2993,7 @@ def send_human_reply_from_chat_ui_endpoint(
                 with_for_update=not private_reply,
                 populate_existing=True,
             )
+    guard_reply_versions(db, conv, principal, expected_context_version, expected_handoff_version)
     ensure_no_unresolved_transport_send(db, conv)
     if private_reply:
         expected_context_version = conv.context_version
@@ -3095,6 +3115,11 @@ def send_human_reply_from_chat_ui_endpoint(
         private=False,
         source_id=src_id,
         content_text=effective_text,
+        staff_sender=principal,
+        approved_ai_draft=bool(original_draft_text.strip()),
+        desk_media_ids=media_ids,
+        desk_caption=(reply_text or "").strip(),
+        desk_reply_id=reply_to_id or "",
         zalo_reply_to=zalo_reply_to,
         edit_reason=edit_reason,
         learn_customer_id=last_cust.id if learn_reply and last_cust and (
@@ -3104,6 +3129,7 @@ def send_human_reply_from_chat_ui_endpoint(
         customer_name=conv.customer_name,
     )
 
+    relay_zalo = conv.channel_type == ChannelType.ZALO.value and ctdozlite.is_zalo_relay_mode_account(db, conv.account_id)
     chatwoot_synced: bool | None = None
     tick_res: dict[str, Any] | None = None
     tick_error: str | None = None
@@ -3117,7 +3143,7 @@ def send_human_reply_from_chat_ui_endpoint(
                 chatwoot_synced = True
             except Exception:
                 chatwoot_synced = False
-        if is_connector_outbound_target(
+        if not relay_zalo and is_connector_outbound_target(
             channel_type=conv.channel_type,
             account_id=conv.account_id,
             external_thread_id=conv.external_thread_id,
@@ -3169,10 +3195,6 @@ def send_human_reply_from_chat_ui_endpoint(
         )
 
     learned_flag = bool(task_obj and db.info.pop("learned_task_id", None) == task_obj.id)
-    record_human_send_attribution(
-        db, conv, principal, approved_ai_draft=bool(original_draft_text.strip())
-    )
-    db.commit()
     if not learned_flag and learn_reply and last_cust and delivery_status == "sent" and task_status == TaskStatus.SUCCEEDED.value:
         learn_res = learn_confirmed_reply_from_inbox(
             db,
@@ -3188,7 +3210,7 @@ def send_human_reply_from_chat_ui_endpoint(
 
     publish_inbox_event(conv_id=conv.id, source="human_reply", imported=1)
     if outcome.created_task_id:
-        if conv.channel_type != ChannelType.PERSONAL.value and not settings.offline_test_mode:
+        if not relay_zalo and conv.channel_type != ChannelType.PERSONAL.value and not settings.offline_test_mode:
             if task_status == TaskStatus.PENDING.value:
                 worker_manager.dispatch_connector_human_task(conv.account_id, outcome.created_task_id)
             else:
@@ -3581,6 +3603,9 @@ def list_inbox_conversations_live_endpoint(
     if (account_id.strip() and not principal.can_access_account(account_id.strip())) or (
         not can_view_phone and q.strip() and is_phone_like_query(q)
     ):
+        authorized_ids = [
+            a.id for a in db.query(Account).all() if principal.can_access_account(a.id)
+        ]
         return {
             "ok": True,
             "has_more": False,
@@ -3593,6 +3618,7 @@ def list_inbox_conversations_live_endpoint(
             "filter_counts": empty_filter_counts,
             "channel_counts": empty_channel_counts,
             "account_counts": {},
+            "authorized_account_ids": authorized_ids,
             "channel_health": {} if principal.account_scope_restricted else worker_manager.inbox_channel_health(),
             "conversations": [],
         }
@@ -3653,6 +3679,7 @@ def list_inbox_conversations_live_endpoint(
         ai_activity_map,
         matched_snippets,
     ) = load_thread_window_context(db, conv_ids, q)
+    staff_states(db, principal.user_id, conv_ids, inbox_states_map)
     assignments_map, presence_map = load_assignments_and_presence_map(db, conv_ids)
 
     raw_health = worker_manager.inbox_channel_health()
@@ -3663,13 +3690,29 @@ def list_inbox_conversations_live_endpoint(
 
     from app.api.routes_desk import _apply_unresolved_send_capabilities, _desk_send_states_batch
     from app.autosale.inbox_media import restricted_text
+    from app.core.message_parity import default_message_sender_name, format_thread_last_preview
+    from app.core.message_semantics import message_content_map
 
     send_states = _desk_send_states_batch(db, convs)
+    last_meta_by_msg = message_content_map(db, [m.id for m in last_msg_by_conv.values()])
     can_read_attachments = principal.has_permission("read_attachments")
     cw_base = settings.chatwoot_base_url.rstrip("/")
     items: list[dict[str, Any]] = []
     for c in convs:
         last_m = last_msg_by_conv.get(c.id)
+        last_mc = last_meta_by_msg.get(last_m.id) if last_m else None
+        last_sender_name = (
+            default_message_sender_name(
+                last_m,
+                last_mc,
+                conv=c,
+                context=contexts.get(c.id),
+                account_name=accounts_map.get(c.account_id, ""),
+                can_view_phone=can_view_phone,
+            )
+            if last_m
+            else ""
+        )
         ist = inbox_states_map.get(c.id) or {}
         ch_short, is_pancake = channel_short_label(c)
         unresolved, previous, reason, _, n_pending = send_states[c.id]
@@ -3695,7 +3738,10 @@ def list_inbox_conversations_live_endpoint(
             yield_until=yield_map.get(c.id),
         )
         disp_cust = c.customer_name or c.external_thread_id
-        disp_last = matched_snippets.get(c.id) or ((last_m.content_text or "").strip() if last_m else "")
+        disp_last = format_thread_last_preview(
+            matched_snippets.get(c.id) or ((last_m.content_text or "").strip() if last_m else ""),
+            None if matched_snippets.get(c.id) else last_mc,
+        )
         disp_draft = str(ist.get("ai_draft_text") or "") if can_use_ai else ""
         disp_order = c.order_code or ""
         if not can_view_phone:
@@ -3734,6 +3780,7 @@ def list_inbox_conversations_live_endpoint(
                 "previous_send_uncertain": previous,
                 "unresolved_send_count": n_pending,
                 "last_sender_origin": last_m.sender_origin if last_m else "",
+                "last_sender_name": last_sender_name,
                 "last_message_at": format_inbox_vn_timestamp(last_m.created_at) if last_m else "",
                 "messages_count": msg_count_by_conv.get(c.id, 0),
                 "sla": sla_map.get(c.id),
@@ -3775,6 +3822,7 @@ def list_inbox_conversations_live_endpoint(
         "filter_counts": filter_counts,
         "channel_counts": channel_counts,
         "account_counts": account_counts,
+        "authorized_account_ids": [a.id for a in accounts],
         "channel_health": scoped_health,
         "conversations": items,
     }
@@ -3830,7 +3878,7 @@ def web_inbox_list_saved_views_endpoint(
         "ok": True,
         "user_id": principal.user_id,
         "server_origin": origin,
-        "views": list_saved_views(db, user_id=principal.user_id, server_origin=origin),
+        "views": list_saved_views(db, user_id=principal.user_id, server_origin=origin, principal=principal),
     }
 
 
@@ -3859,13 +3907,16 @@ async def web_inbox_create_saved_view_endpoint(
             server_origin=origin,
             name=str(body.get("name") or ""),
             filters=filters_dict,
+            principal=principal,
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "ok": True,
         "view": view,
-        "views": list_saved_views(db, user_id=principal.user_id, server_origin=origin),
+        "views": list_saved_views(db, user_id=principal.user_id, server_origin=origin, principal=principal),
     }
 
 
@@ -3885,7 +3936,7 @@ def web_inbox_delete_saved_view_endpoint(
     return {
         "ok": True,
         "deleted_id": view_id,
-        "views": list_saved_views(db, user_id=principal.user_id, server_origin=origin),
+        "views": list_saved_views(db, user_id=principal.user_id, server_origin=origin, principal=principal),
     }
 
 
@@ -3907,6 +3958,7 @@ def web_inbox_clear_saved_views_endpoint(
 def inbox_sse_stream_endpoint(
     once: bool = Query(False),
     principal: DeskPrincipal = Depends(require_web_inbox_read),
+    db: Session = Depends(get_db),
 ) -> StreamingResponse:
     """Server-Sent Events (SSE) stream notifying `/inbox` immediately on new messages/webhooks."""
     import asyncio
@@ -3919,6 +3971,9 @@ def inbox_sse_stream_endpoint(
         subscribe_inbox_events,
         unsubscribe_inbox_events,
     )
+
+    if isinstance(db, Session) and not (db.new or db.dirty or db.deleted):
+        db.rollback()
 
     async def _event_gen():
         sub_id, q = subscribe_inbox_events()
@@ -3950,6 +4005,7 @@ def inbox_sse_stream_endpoint(
                     with SessionLocal() as check_db:
                         refreshed = revalidate_desk_principal(check_db, live_principal)
                         if refreshed is None or not refreshed.has_permission("view"):
+                            check_db.close()
                             yield f"data: {json.dumps({'type': 'auth_revoked', 'reason': 'SESSION_REVOKED_OR_DENIED'}, ensure_ascii=False)}\n\n"
                             return
                         live_principal = refreshed
@@ -5666,6 +5722,9 @@ def get_conversation_messages_endpoint(
 
     ist_row = db.get(ConversationInboxState, conv.id)
     last_read_at_iso = format_utc_iso_timestamp(ist_row.last_read_at) if ist_row and ist_row.last_read_at else None
+    if not principal.is_master_token:
+        staff_states(db, principal.user_id, [conv.id], {conv.id: ist})
+        last_read_at_iso = ist["last_read_at"]
     context = conversation_context_map(db, [conv.id]).get(conv.id)
     content_meta = message_content_map(db, [m.id for m in msgs])
 
@@ -5700,32 +5759,33 @@ def get_conversation_messages_endpoint(
         else None
     )
 
-    def _resolve_msg_sender_name(m: Message) -> str:
-        meta = content_meta.get(m.id)
-        if context is not None and context.peer_kind in ("GROUP", "COMMENT"):
-            if meta is not None and meta.sender_name:
-                clean_sn = meta.sender_name.strip()
-                if clean_sn.lower() not in ("thanh vien nhom", "thành viên nhóm"):
-                    return clean_sn if can_view_phone else mask_phone_numbers(clean_sn)
-            if m.sender_origin == SenderOrigin.CUSTOMER.value:
-                return ""
-        if m.sender_origin == SenderOrigin.CUSTOMER.value:
-            return cust_display
-        if m.sender_origin == SenderOrigin.AI.value:
-            return "Trợ lý AI"
-        src = str(m.source_id or "")
-        # Embedded Sale name format: "cw:human_ui:<Sale Name>:<8hex>"
-        if src.startswith("cw:human_ui:"):
-            parts = src.split(":")
-            if len(parts) >= 4 and parts[2].strip():
-                return parts[2].strip()
-        acc_label = accounts_map.get(m.account_id) or conv_acc_name
-        return acc_label or "Sale CitiLap"
+    from app.core.message_parity import (
+        build_resolved_reply_to,
+        default_message_sender_name,
+        extract_p1_public_fields,
+        extract_reply_preview_from_info,
+        extract_reply_ref_from_info,
+        resolve_reply_targets_for_messages,
+    )
+
+    def _resolve_msg_sender_name(m: Message, meta: MessageContent | None = None) -> str:
+        eff_meta = meta if meta is not None else content_meta.get(m.id)
+        return default_message_sender_name(
+            m,
+            eff_meta,
+            conv=conv,
+            context=context,
+            account_name=accounts_map.get(m.account_id) or conv_acc_name,
+            can_view_phone=can_view_phone,
+        )
 
     from app.autosale.inbox_projection import build_thread_contract, channel_short_label
     from app.connectors import ctdozlite
+    from app.core.desk_collab import ConversationAssignment, serialize_assignment
     from app.core.desk_sync import get_latest_sync_cursor
     from app.core.models import ExternalConnection
+
+    conv_assignment_row = db.get(ConversationAssignment, conv.id)
 
     all_conns = db.query(ExternalConnection).all()
     contract = apply_principal_capabilities_to_contract(
@@ -5746,13 +5806,6 @@ def get_conversation_messages_endpoint(
             native_mode = "text" if linked.enabled else "disabled"
 
     from app.autosale.inbox_media import message_media, restricted_text
-    from app.core.message_parity import (
-        build_resolved_reply_to,
-        extract_p1_public_fields,
-        extract_reply_preview_from_info,
-        extract_reply_ref_from_info,
-        resolve_reply_targets_for_messages,
-    )
 
     resolved_replies = resolve_reply_targets_for_messages(
         db,
@@ -5763,9 +5816,14 @@ def get_conversation_messages_endpoint(
     )
 
     def _resolve_reply_sender_name(pm: Message, pmc: MessageContent | None) -> str:
-        if pmc is not None and pmc.sender_name:
-            return pmc.sender_name
-        return _resolve_msg_sender_name(pm)
+        return default_message_sender_name(
+            pm,
+            pmc,
+            conv=conv,
+            context=context,
+            account_name=accounts_map.get(pm.account_id) or conv_acc_name,
+            can_view_phone=True,
+        )
 
     rendered_messages: list[dict[str, Any]] = []
     for m in msgs:
@@ -5811,6 +5869,7 @@ def get_conversation_messages_endpoint(
                 and conv.external_thread_id.startswith("zalo:")
                 and m.id in content_meta
                 and content_meta[m.id].content_kind == "TEXT"
+                and raw_meta_dict.get("is_recalled") is not True
                 and m.external_msg_id.isdecimal()
                 and settings.ai_provider_mode != "heuristic_fallback"
             ),
@@ -5885,6 +5944,7 @@ def get_conversation_messages_endpoint(
             ),
             "yield_minutes": get_account_yield_minutes(db, conv.account_id),
             "ai_activity": ai_activity,
+            "assignment": serialize_assignment(conv_assignment_row),
             **who_info,
         },
         "messages": rendered_messages,
@@ -6743,15 +6803,14 @@ def serve_media_asset_file_endpoint(
     principal: DeskPrincipal = Depends(require_web_inbox_read),
     db: Session = Depends(get_db),
 ) -> FileResponse:
-    from app.autosale.inbox_pro import resolve_media_asset_path
-    from app.core.desk_media import principal_can_access_media_asset
+    from app.core.desk_media import principal_can_access_media_asset, resolve_desk_media_asset
 
     ensure_principal_permission(principal, "read_attachments")
     if not principal_can_access_media_asset(db, principal, asset_id):
         raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
     try:
-        asset, full_path = resolve_media_asset_path(db, asset_id)
-    except FileNotFoundError as exc:
+        asset, full_path = resolve_desk_media_asset(db, asset_id)
+    except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(status_code=404, detail="Media asset not found") from exc
     headers = {"Cache-Control": "private, no-store"} if not principal.is_master_token else None
     return FileResponse(path=str(full_path), media_type=asset.mime_type, headers=headers)
@@ -6841,19 +6900,31 @@ def update_or_refresh_customer_profile_endpoint(
     principal: DeskPrincipal = Depends(require_web_inbox_read),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    from app.autosale.inbox_pro import get_customer_profile_for_inbox
+    from app.autosale.identity_links import is_group_conversation
+    from app.autosale.inbox_pro import get_customer_profile_for_inbox, visible_crm_text
     from app.brain.customer_profiles import refresh_customer_profile, save_manual_customer_profile
 
     verify_admin_form_csrf(request, csrf_token)
     ensure_principal_permission(principal, "ai")
     conv = get_authorized_conversation_for_principal(db, principal, conversation_id)
 
+    if is_group_conversation(db, conv.id):
+        raise HTTPException(status_code=409, detail={"code": "GROUP_NOT_CUSTOMER"})
+
+    def visible_profile() -> dict[str, Any]:
+        profile = get_customer_profile_for_inbox(db, conv.id)
+        return {
+            key: visible_crm_text(value, principal.has_permission("view_phone"), principal.has_permission("read_attachments"))
+            if isinstance(value, str) else value
+            for key, value in profile.items()
+        }
+
     clean_act = (action or "save").strip().lower()
     if clean_act == "refresh":
         res = refresh_customer_profile(db, conversation_id=conv.id)
         if not res.get("ok"):
             return {"ok": False, "error": str(res.get("error") or "Không thể làm mới hồ sơ khách hàng.")}
-        return {"ok": True, "conversation_id": conv.id, "customer_profile": get_customer_profile_for_inbox(db, conv.id)}
+        return {"ok": True, "conversation_id": conv.id, "customer_profile": visible_profile()}
 
     effective_text = profile_text if profile_text.strip() or not summary_text else summary_text
     try:
@@ -6870,13 +6941,13 @@ def update_or_refresh_customer_profile_endpoint(
             "ok": True,
             "conflict": True,
             "error": str(res_save.get("error") or "Xung đột phiên bản hồ sơ khách."),
-            "customer_profile": get_customer_profile_for_inbox(db, conv.id),
+            "customer_profile": visible_profile(),
         }
     return {
         "ok": True,
         "conflict": False,
         "conversation_id": conv.id,
-        "customer_profile": get_customer_profile_for_inbox(db, conv.id),
+        "customer_profile": visible_profile(),
     }
 
 
@@ -7145,21 +7216,27 @@ def post_conversation_presence_heartbeat_endpoint(
     from app.core.desk_collab import bump_ai_cancel_token, set_conversation_presence
 
     verify_admin_form_csrf(request, csrf_token)
+    ensure_principal_permission(principal, "view")
+    if is_typing:
+        ensure_principal_permission(principal, "send")
     conv = get_authorized_conversation_for_principal(db, principal, conversation_id)
     eff_label = resolve_effective_sender_name(principal, viewer_label)
-    others = record_sale_presence(
-        conversation_id=conv.id,
-        tab_id=tab_id,
-        viewer_label=eff_label,
-        is_typing=bool(is_typing),
-    )
     p_state = "typing" if is_typing else "viewing"
-    set_conversation_presence(
+    active = set_conversation_presence(
         conv.id,
         user_id=principal.user_id,
         display_name=eff_label,
         state=p_state,
+        client_id=f"web:{tab_id[:64]}",
     )
+    others = record_sale_presence(
+        conversation_id=conv.id, tab_id=tab_id, viewer_label=eff_label, is_typing=is_typing,
+    )
+    for entry in active:
+        if entry["user_id"] == principal.user_id:
+            continue
+        if not any(v["viewer"] == entry["display_name"] for v in others):
+            others.append({"viewer": entry["display_name"], "is_typing": entry["state"] == "typing"})
     if is_typing:
         from app.autosale.inbox_pro import record_human_yield_window
 
@@ -7520,7 +7597,8 @@ def _redirect_settings_with_minted_ref(
     params: dict[str, str] = {"flash": message, "kind": kind}
     if minted_ref:
         params["minted_ref"] = minted_ref
-    return RedirectResponse(url=f"{safe_base}?{urlencode(params)}", status_code=303)
+    anchor = "#desk-sale-token" if minted_ref else "#desk-team"
+    return RedirectResponse(url=f"{safe_base}?{urlencode(params)}{anchor}", status_code=303)
 
 
 @router.post("/api/settings/desk-users/create")
@@ -7592,7 +7670,7 @@ def settings_create_desk_user_endpoint(
         )
     return _redirect_settings_with_minted_ref(
         redirect_to,
-        f"Đã tạo tài khoản Sale '{user.display_name}' ({user.username}) và cấp Token máy trạm (hiển thị 1 lần).",
+        f"Đã tạo tài khoản Sale '{user.display_name}' ({user.username}) và cấp Token máy trạm.",
         minted_ref=minted_ref,
         kind="ok",
     )
@@ -7681,10 +7759,31 @@ def settings_issue_desk_user_token_endpoint(
     )
     return _redirect_settings_with_minted_ref(
         redirect_to,
-        f"Đã cấp thêm Token máy trạm mới cho '{user.display_name}' (hiển thị 1 lần).",
+        f"Đã cấp thêm Token máy trạm mới cho '{user.display_name}'.",
         minted_ref=minted_ref,
         kind="ok",
     )
+
+
+@router.post("/api/settings/desk-sessions/{session_id}/reveal")
+def settings_reveal_sale_token(
+    request: Request,
+    session_id: str,
+    csrf_token: str | None = Form(None),
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> JSONResponse:
+    from app.core.desk_collab import reveal_sale_token
+
+    verify_admin_form_csrf(request, csrf_token)
+    headers = {"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"}
+    token = reveal_sale_token(db, session_id)
+    if not token:
+        return JSONResponse({"ok": False}, status_code=404, headers=headers)
+    db.add(AuditLog(actor="web_admin", action="desk.sale_token.reveal", result="OK",
+                    details_json=json.dumps({"session_id": session_id})))
+    db.commit()
+    return JSONResponse({"ok": True, "token": token}, headers=headers)
 
 
 @router.post("/api/settings/desk-sessions/{session_id}/revoke")

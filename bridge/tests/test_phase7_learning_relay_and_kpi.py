@@ -237,23 +237,23 @@ def test_remote_zalo_outbound_relay_lifecycle_and_no_uncertain_retry(db_session:
 
     uin = "777888999"
     acc_id = f"acc_zalo_{uin}"
-    user, _sess, sale_tok = create_desk_user(
+    user, _sess, host_tok = create_desk_user(
         db_session,
-        username="sale_zalo_relay",
-        display_name="Sale Relay",
-        role="SALE",
+        username="host_zalo_relay",
+        display_name="Host Relay",
+        role="ADMIN",
         persona_id="sale_1",
         allowed_account_ids=[acc_id],
         issue_initial_token=True,
     )
-    assert sale_tok is not None
+    assert host_tok is not None
     db_session.commit()
 
     client = _override_db_ctx(db_session)
     try:
         bind_resp = client.post(
             "/api/desk/v1/zalo/auto-bind",
-            headers={"Authorization": f"Bearer {sale_tok}"},
+            headers={"Authorization": f"Bearer {host_tok}"},
             json={"uin": uin, "display_name": "Zalo Relay Sale", "api_port": 17891, "version": "0.2.0-beta", "relay_mode": True},
         )
         assert bind_resp.status_code == 200, bind_resp.text
@@ -311,11 +311,43 @@ def test_remote_zalo_outbound_relay_lifecycle_and_no_uncertain_retry(db_session:
         factory = sessionmaker(bind=db_session.get_bind(), expire_on_commit=False)
         ready, _pending, _flushed = orch._connector_queue(factory, account_id=acc_id)
         assert ready == []
+        for target in (None, "tsk_relay_1"):
+            result = orch.run_account_tick(db_session, account_id=acc_id, only_task_id=target)
+            assert result["action"] == "SKIPPED_HOST_RELAY"
+        assert db_session.get(Task, "tsk_relay_1").status == "PENDING"
+
+        # A missing file must fail before the Host gets the caption. A mismatched
+        # peer on the same connection must never be leased.
+        for suffix, extra in (
+            ("missing", {"desk_media_ids": ["missing_asset"], "desk_caption": "caption"}),
+            ("wrong_peer", {"external_thread_id": f"zalo:{conn_id}:12345"}),
+        ):
+            tid = f"tsk_relay_{suffix}"
+            db_session.add(Task(
+                id=tid, account_id=acc_id, conversation_id=conv.id, origin=TaskOrigin.HUMAN.value,
+                type=TaskType.MESSENGER_SEND.value, status=TaskStatus.PENDING.value, priority=1,
+                idempotency_key=tid, payload_json=json.dumps({
+                    "text": "caption", "external_thread_id": conv.external_thread_id, **extra,
+                }),
+            ))
+            db_session.flush()
+            db_session.add(OutboundDispatch(
+                dispatch_id=f"dsp_{suffix}", task_id=tid, channel_type=ChannelType.ZALO.value,
+                account_id=acc_id, source_id=f"br:dsp_{suffix}", delivery_status="queued",
+            ))
+        db_session.commit()
+        missing = client.post(
+            "/api/desk/v1/zalo/outbound-lease",
+            headers={"Authorization": f"Bearer {host_tok}"},
+            json={"uin": uin, "lease_seconds": 45},
+        )
+        assert missing.json() == {"ok": True, "leased": None, "reason": "RELAY_MEDIA_UNAVAILABLE"}
+        assert db_session.get(Task, "tsk_relay_missing", populate_existing=True).status == "FAILED"
 
         # Lease #1 and complete SUCCEEDED with external_msg_id
         lease1 = client.post(
             "/api/desk/v1/zalo/outbound-lease",
-            headers={"Authorization": f"Bearer {sale_tok}"},
+            headers={"Authorization": f"Bearer {host_tok}"},
             json={"uin": uin, "lease_seconds": 45},
         )
         assert lease1.status_code == 200, lease1.text
@@ -327,7 +359,7 @@ def test_remote_zalo_outbound_relay_lifecycle_and_no_uncertain_retry(db_session:
         # SUCCEEDED without external_msg_id is rejected
         bad_done = client.post(
             "/api/desk/v1/zalo/outbound-complete",
-            headers={"Authorization": f"Bearer {sale_tok}"},
+            headers={"Authorization": f"Bearer {host_tok}"},
             json={
                 "uin": uin,
                 "task_id": l1["task_id"],
@@ -341,7 +373,7 @@ def test_remote_zalo_outbound_relay_lifecycle_and_no_uncertain_retry(db_session:
 
         done1 = client.post(
             "/api/desk/v1/zalo/outbound-complete",
-            headers={"Authorization": f"Bearer {sale_tok}"},
+            headers={"Authorization": f"Bearer {host_tok}"},
             json={
                 "uin": uin,
                 "task_id": l1["task_id"],
@@ -357,7 +389,7 @@ def test_remote_zalo_outbound_relay_lifecycle_and_no_uncertain_retry(db_session:
         # Lease #2 and mark UNCERTAIN -> must NEVER be re-leased again
         lease2 = client.post(
             "/api/desk/v1/zalo/outbound-lease",
-            headers={"Authorization": f"Bearer {sale_tok}"},
+            headers={"Authorization": f"Bearer {host_tok}"},
             json={"uin": uin, "lease_seconds": 45},
         )
         l2 = lease2.json()["leased"]
@@ -365,7 +397,7 @@ def test_remote_zalo_outbound_relay_lifecycle_and_no_uncertain_retry(db_session:
 
         done2 = client.post(
             "/api/desk/v1/zalo/outbound-complete",
-            headers={"Authorization": f"Bearer {sale_tok}"},
+            headers={"Authorization": f"Bearer {host_tok}"},
             json={
                 "uin": uin,
                 "task_id": l2["task_id"],
@@ -380,7 +412,7 @@ def test_remote_zalo_outbound_relay_lifecycle_and_no_uncertain_retry(db_session:
 
         lease3 = client.post(
             "/api/desk/v1/zalo/outbound-lease",
-            headers={"Authorization": f"Bearer {sale_tok}"},
+            headers={"Authorization": f"Bearer {host_tok}"},
             json={"uin": uin, "lease_seconds": 45},
         )
         assert lease3.status_code == 200

@@ -256,6 +256,28 @@ def classify_message_content(raw: Mapping[str, Any] | None, text: str = "") -> d
     }
 
 
+def safe_group_avatar(value: object, *, allow_reset: bool = False) -> str:
+    if not isinstance(value, str) or len(value) > 512 or ".." in value:
+        return ""
+    if not allow_reset and value.endswith("/default"):
+        return ""
+    match = re.fullmatch(r"https://([a-zA-Z0-9.-]+)\.zadn\.vn/[a-zA-Z0-9._/-]+", value)
+    if not match:
+        return ""
+    prefix, _, suffix = match[1].partition("-ava-")
+    return value if prefix and suffix else ""
+
+
+def native_group_avatar(ctx: ConversationContext | None) -> str:
+    if ctx is None or ctx.peer_kind != "GROUP" or ctx.provider != "ctdozlite":
+        return ""
+    try:
+        data = json.loads(ctx.evidence_json or "{}")
+    except ValueError:
+        return ""
+    return safe_group_avatar(data.get("groupAvatar")) if isinstance(data, dict) else ""
+
+
 def upsert_conversation_context(
     db: Session,
     *,
@@ -271,12 +293,17 @@ def upsert_conversation_context(
     if row is None:
         row = ConversationContext(conversation_id=conversation_id)
         db.add(row)
+    details = dict(evidence or {})
+    if provider == "ctdozlite" and peer_kind == "GROUP" and row.native_thread_id == native_thread_id:
+        previous = native_group_avatar(row)
+        if previous:
+            details.setdefault("groupAvatar", previous)
     row.peer_kind = peer_kind if peer_kind in {"PERSON", "GROUP", "COMMENT"} else "PERSON"
     row.thread_type = str(thread_type or "")[:32] or None
     row.native_thread_id = str(native_thread_id or "")[:256]
     row.display_name = str(display_name or "")[:256]
     row.provider = str(provider or "")[:32]
-    row.evidence_json = json.dumps(dict(evidence or {}), ensure_ascii=False)[:4000]
+    row.evidence_json = json.dumps(details, ensure_ascii=False)[:4000]
     return row
 
 

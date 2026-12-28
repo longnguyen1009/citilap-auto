@@ -142,6 +142,20 @@
     <div id="obs-action-feedback" class="obs-feedback" role="status" aria-live="polite" hidden></div>
 
     <!-- KPI Summary Cards -->
+    {% if obs.storage %}
+    <div class="stat-meta" style="overflow-wrap:anywhere">
+      Bridge {{ obs.process_role }} · DB {{ ('%.1f MiB'|format(obs.storage.database_bytes / 1048576)) if obs.storage.database_bytes is not none else '—' }}
+      · Media đã lập chỉ mục {{ '%.1f MiB'|format(obs.storage.media_asset_bytes / 1048576) }}
+      · Thư mục media {{ ('%.1f MiB'|format(obs.storage.media_folder_bytes / 1048576)) if obs.storage.media_folder_bytes is number else '—' }}
+      · Phân vùng media
+      {% if obs.storage.volume_total_bytes is number %}
+        {{ '%.2f GiB đã dùng, %.2f GiB trống, tổng %.2f GiB'|format(obs.storage.volume_used_bytes / 1073741824, obs.storage.volume_free_bytes / 1073741824, obs.storage.volume_total_bytes / 1073741824) }}
+      {% else %}—{% endif %}
+      · SSE {{ obs.sse.active_subscribers }} · Kết nối lại {{ obs.sse.reconnect_count }} · Đồng bộ lại {{ obs.sse.resync_count }}
+      · Chờ lâu nhất {{ obs.queue.oldest_queue_age_seconds or 0 }} giây
+      {% if obs.queue.age_alert %}<strong class="text-danger" role="alert">Hàng đợi quá hạn</strong>{% endif %}
+    </div>
+    {% endif %}
     <div class="stats-grid obs-kpi-grid">
       <div class="stat-card">
         <div class="stat-label">CPU / RAM Máy chủ</div>
@@ -351,6 +365,15 @@
           <tr data-obs-conn-row="{{ c.id }}">
             <td data-label="Nick / Connector">
               <strong>{{ c.label }}</strong>
+              {% if c.queue_alert %}<div class="text-danger">Chờ {{ c.oldest_queue_age_seconds }} giây</div>{% endif %}
+              {% if c.host_push %}
+              <div class="obs-cell-sub" style="overflow-wrap:anywhere">
+                Nhận lô {{ c.host_push.received_at }} · ACK gần nhất {{ c.host_push.ack_ready_at or '—' }}
+                <br>Chờ khóa / giao dịch / commit / tổng (ms)
+                {% set t = c.host_push.stages %}
+                {{ t.lock_wait_ms }} / {{ t.tx_hold_ms }} / {{ t.commit_ms }} / {{ t.total_ms }}
+              </div>
+              {% endif %}
               <div class="obs-cell-sub"><code>{{ c.id }}</code>{% if c.account_id %} · {{ c.account_id }}{% endif %}{% if c.relay_mode %} · Relay{% endif %}</div>
             </td>
             <td data-label="Provider"><code>{{ c.provider }}</code></td>
