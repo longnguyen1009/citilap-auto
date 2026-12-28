@@ -26,13 +26,15 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.routes_ops import (
-    _map_task_status_to_delivery,
-    _sanitize_task_error_text as _safe_desk_task_error,
     change_inbox_handoff,
     check_private_reply_request_id_conflict,
     ensure_no_unresolved_transport_send,
-    fetch_message_history,
     private_reply_request_keys,
+)
+from app.core.message_history import (
+    _map_task_status_to_delivery,
+    _sanitize_task_error_text as _safe_desk_task_error,
+    fetch_message_history,
 )
 from app.api.state import catalog_adapter
 from app.autosale.identity_links import (
@@ -83,6 +85,7 @@ from app.core.desk_collab import (
     DeskUser,
     DeskUserPolicy,
     TakeoverConflictError,
+    apply_principal_capabilities_to_contract as _apply_principal_capabilities,
     authenticate_desk_principal,
     bulk_assign_conversations,
     bump_ai_cancel_token,
@@ -96,6 +99,7 @@ from app.core.desk_collab import (
     ensure_can_manage_desk_target,
     ensure_principal_account_access,
     ensure_principal_permission,
+    get_authorized_conversation_for_principal as _get_authorized_conversation,
     escalate_overdue_waiting_conversations,
     filter_and_sanitize_sync_event_for_principal,
     get_conversation_presence,
@@ -826,50 +830,6 @@ def _desk_receipt(db: Session, conv: Conversation, request_id: str) -> dict[str,
             "delivery_error": _safe_desk_task_error(error) if error else ""}
 
 
-def _get_authorized_conversation(
-    db: Session,
-    principal: DeskPrincipal,
-    conversation_id: str,
-    *,
-    with_for_update: bool = False,
-    populate_existing: bool = False,
-) -> Conversation:
-    """Load a conversation and enforce account scope without leaking existence (403 vs 404)."""
-    conv = db.get(
-        Conversation,
-        conversation_id,
-        with_for_update=with_for_update,
-        populate_existing=populate_existing,
-    )
-    if conv is None:
-        if principal.account_scope_restricted:
-            raise HTTPException(status_code=403, detail="ACCOUNT_FORBIDDEN")
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    ensure_principal_account_access(principal, conv.account_id)
-    return conv
-
-
-def _apply_principal_capabilities(
-    contract: dict[str, Any],
-    principal: DeskPrincipal,
-) -> dict[str, Any]:
-    """Gate displayed capabilities strictly by principal's explicit permissions."""
-    caps = dict(contract.get("capabilities") or {})
-    updated = dict(contract)
-    if not principal.has_permission("send"):
-        for key in _UNRESOLVED_BLOCKED_SEND_CAPABILITIES:
-            caps[key] = False
-        if not str(updated.get("send_block_reason") or "").strip():
-            updated["send_block_reason"] = "Tài khoản không có quyền gửi tin."
-    if not principal.has_permission("ai"):
-        caps["approve_draft"] = False
-    if not principal.has_permission("read_attachments"):
-        for key in ("send_media", "send_image", "send_file"):
-            caps[key] = False
-    updated["capabilities"] = caps
-    return updated
-
-
 @router.get("/health")
 def desk_health_endpoint(
     principal: DeskPrincipal = Depends(require_desk_read), db: Session = Depends(get_db),
@@ -1477,7 +1437,7 @@ def desk_thread_messages_endpoint(
 
     acc = db.get(Account, conv.account_id)
     msgs, msg_delivery_map, page = fetch_message_history(
-        db, conv, limit=limit, before=before, after=after, overlap=overlap,
+        db, conv, principal=principal, limit=limit, before=before, after=after, overlap=overlap,
         account=acc, stop_all=is_stop_all_enabled(db),
     )
     if mark_read and principal.is_master_token and before is None and after is None and msgs:
@@ -3345,6 +3305,7 @@ def desk_zalo_ensure_thread_endpoint(
     from app.api.templating import HANDOFF_STATE_LABELS
 
     _require_host_role(principal)
+    ensure_principal_permission(principal, "view")
     ensure_principal_permission(principal, "send")
     uin = payload.uin.strip()
     if not re.fullmatch(r"[1-9][0-9]{0,23}", uin):
@@ -3487,7 +3448,7 @@ def desk_zalo_ensure_thread_endpoint(
     }
 
     msgs, msg_delivery_map, page = fetch_message_history(
-        db, conv, limit=60, before=None, after=None, overlap=0,
+        db, conv, principal=principal, limit=60, before=None, after=None, overlap=0,
         account=acc, stop_all=stop_all_now,
     )
     meta_by_msg = message_content_map(db, [m.id for m in msgs])
@@ -4399,6 +4360,35 @@ def _relay_task_has_payload(task: Task) -> bool:
     return isinstance(media_ids, list) and any(str(x).strip() for x in media_ids)
 
 
+def _relay_worker_prefix(principal: DeskPrincipal, uin: str) -> str:
+    # Bind each dispatch to the authenticated device session. The legacy master
+    # principal has no session; keep its compatibility boundary explicit.
+    identity = json.dumps([principal.user_id, principal.session_id, uin], separators=(",", ":"))
+    return f"desk_relay:{hashlib.sha256(identity.encode()).hexdigest()[:32]}:"
+
+
+def _relay_task_matches_connection(
+    db: Session, task: Task, conn: ExternalConnection, account_id: str,
+) -> bool:
+    if task.account_id != account_id or task.type != TaskType.MESSENGER_SEND.value:
+        return False
+    try:
+        parsed = json.loads(task.payload_json or "{}")
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    conv = db.get(Conversation, task.conversation_id) if task.conversation_id else None
+    if conv is None or conv.account_id != account_id or conv.channel_type != ChannelType.ZALO.value:
+        return False
+    target = str(parsed.get("external_thread_id") or conv.external_thread_id or "").strip()
+    parts = target.split(":", 2)
+    return bool(
+        conv.external_thread_id == target
+        and len(parts) == 3 and parts[0] == "zalo" and parts[1] == conn.id and parts[2].strip()
+    )
+
+
 @router.post("/zalo/outbound-lease")
 def desk_zalo_outbound_lease_endpoint(
     payload: DeskZaloRelayLeaseRequest,
@@ -4407,46 +4397,33 @@ def desk_zalo_outbound_lease_endpoint(
 ) -> dict[str, Any]:
     """Lease a pending outbound Zalo message for remote CitiLap Desk relay under AccountLock fencing."""
     uin, _conn, acc = _resolve_unique_zalo_conn_for_relay(db, payload.uin, principal)
+    # The Bridge worker owns non-relay accounts. A relay request must never
+    # seize its queue simply because it knows a valid UIN.
+    if ctdozlite._safe_meta_dict(_conn.meta_json).get("relay_mode") is not True:
+        return {"ok": True, "leased": None, "reason": "RELAY_DISABLED"}
     if is_stop_all_enabled(db):
         return {"ok": True, "leased": None, "reason": "STOP_ALL"}
     if acc.status != AccountStatus.ACTIVE.value or acc.stop_flag:
         return {"ok": True, "leased": None, "reason": "ACCOUNT_PAUSED"}
 
     acc_id = acc.id
-    worker_id = f"desk_relay:{principal.user_id}:{uin}"
+    # One fresh owner per lease prevents same-device concurrent polling from
+    # renewing an active dispatch's fence and issuing another task.
+    worker_id = _relay_worker_prefix(principal, uin) + uuid.uuid4().hex
     acc_lock = acquire_account_lock(
         db,
         acc_id,
         worker_id,
         ttl_seconds=payload.lease_seconds,
-        fence_callback=lambda *_: True,
+        # A remote connection cannot prove the prior process has stopped.
+        # Refuse replacement without a verified fence/reconciliation.
+        fence_callback=None,
     )
     if acc_lock is None:
         return {"ok": True, "leased": None, "reason": "ACCOUNT_BUSY_OR_STOPPED"}
 
     def _relay_task_matches_conn(task: Task) -> bool:
-        if not _relay_task_has_payload(task):
-            return False
-        if task.account_id != acc_id:
-            return False
-        try:
-            parsed = json.loads(task.payload_json or "{}")
-        except Exception:
-            parsed = {}
-        conv_row = db.get(Conversation, task.conversation_id) if task.conversation_id else None
-        if conv_row is not None and conv_row.account_id != acc_id:
-            return False
-        ext_t = str(
-            (parsed.get("external_thread_id") if isinstance(parsed, dict) else "")
-            or (conv_row.external_thread_id if conv_row is not None else "")
-            or ""
-        ).strip()
-        parts = ext_t.split(":", 2)
-        return bool(
-            conv_row is not None and conv_row.channel_type == ChannelType.ZALO.value
-            and conv_row.external_thread_id == ext_t
-            and len(parts) == 3 and parts[0] == "zalo" and parts[1] == _conn.id and parts[2].strip()
-        )
+        return _relay_task_has_payload(task) and _relay_task_matches_connection(db, task, _conn, acc_id)
 
     leased = lease_next_task(
         db,
@@ -4558,7 +4535,17 @@ def desk_zalo_outbound_complete_endpoint(
             detail="Cần mã tin nhắn Zalo gốc khi xác nhận gửi thành công.",
         )
 
-    worker_id = f"desk_relay:{principal.user_id}:{uin}"
+    task = db.get(Task, payload.task_id.strip(), populate_existing=True)
+    prefix = _relay_worker_prefix(principal, uin)
+    if (
+        task is None
+        or not _relay_task_matches_connection(db, task, _conn, acc.id)
+        or not task.lease_owner
+        or not task.lease_owner.startswith(prefix)
+        or task.lease_generation != payload.task_lease_generation
+    ):
+        raise HTTPException(409, "RELAY_RECEIPT_MISMATCH")
+    worker_id = task.lease_owner
     try:
         done_task = complete_task_dispatch(
             db,
@@ -4571,15 +4558,15 @@ def desk_zalo_outbound_complete_endpoint(
             account_lock_generation=payload.account_lock_generation,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    finally:
-        release_account_lock(
-            db,
-            acc.id,
-            worker_id,
-            payload.account_lock_generation,
-            fence_callback=lambda *_: True,
-        )
+        # Never release an in-flight lock on a rejected receipt.
+        raise HTTPException(status_code=409, detail="RELAY_RECEIPT_MISMATCH") from exc
+    release_account_lock(
+        db,
+        acc.id,
+        worker_id,
+        payload.account_lock_generation,
+        fence_callback=lambda *_: True,
+    )
 
     record_desk_sync_event(
         db,

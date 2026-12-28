@@ -18,10 +18,13 @@ from app.core.desk_collab import (
     DeskDraftLearningCandidate,
     compute_team_kpi_report,
     create_desk_user,
+    issue_desk_session_token,
+    update_desk_user_policy,
 )
 from app.core.desk_sync import ensure_desk_sync_tables
 from app.core.models import (
     Account,
+    AccountLock,
     AccountStatus,
     ChannelType,
     Conversation,
@@ -316,6 +319,21 @@ def test_remote_zalo_outbound_relay_lifecycle_and_no_uncertain_retry(db_session:
             assert result["action"] == "SKIPPED_HOST_RELAY"
         assert db_session.get(Task, "tsk_relay_1").status == "PENDING"
 
+        # Do not lease a Bridge-worker-owned account; mode is explicit.
+        conn = db_session.get(ExternalConnection, conn_id)
+        original_meta = conn.meta_json
+        conn.meta_json = json.dumps({**ctdozlite._safe_meta_dict(original_meta), "relay_mode": False})
+        db_session.commit()
+        disabled = client.post(
+            "/api/desk/v1/zalo/outbound-lease",
+            headers={"Authorization": f"Bearer {host_tok}"},
+            json={"uin": uin, "lease_seconds": 45},
+        )
+        assert disabled.json() == {"ok": True, "leased": None, "reason": "RELAY_DISABLED"}
+        assert db_session.get(Task, "tsk_relay_1").status == "PENDING"
+        conn.meta_json = original_meta
+        db_session.commit()
+
         # A missing file must fail before the Host gets the caption. A mismatched
         # peer on the same connection must never be leased.
         for suffix, extra in (
@@ -356,6 +374,56 @@ def test_remote_zalo_outbound_relay_lifecycle_and_no_uncertain_retry(db_session:
         assert l1["raw_thread_id"] == "987654321"
         assert l1["text"] == "Chào khách tin #1"
 
+        # Both concurrent polling from this session and another device
+        # cannot renew or release the same in-flight fence.
+        _other, other_tok = issue_desk_session_token(db_session, user_id=user.id)
+        owner = db_session.get(AccountLock, acc_id, populate_existing=True).lock_owner
+        assert owner == l1["worker_id"]
+        for tok in (host_tok, other_tok):
+            poll = client.post(
+                "/api/desk/v1/zalo/outbound-lease",
+                headers={"Authorization": f"Bearer {tok}"},
+                json={"uin": uin, "lease_seconds": 45},
+            )
+            assert poll.json()["leased"] is None
+            assert db_session.get(AccountLock, acc_id, populate_existing=True).lock_owner == owner
+            assert db_session.get(Task, "tsk_relay_2", populate_existing=True).status == "PENDING"
+        valid_receipt = {
+            "uin": uin, "task_id": l1["task_id"],
+            "task_lease_generation": l1["task_lease_generation"],
+            "account_lock_generation": l1["account_lock_generation"],
+            "outcome": "SUCCEEDED", "external_msg_id": "zl_msg_ok_1",
+        }
+        for tok, diff in (
+            (other_tok, {}),
+            (host_tok, {"task_id": "tsk_relay_wrong_peer"}),
+            (host_tok, {"task_id": "not-existing"}),
+            (host_tok, {"task_lease_generation": l1["task_lease_generation"] + 1}),
+            (host_tok, {"account_lock_generation": l1["account_lock_generation"] + 1}),
+        ):
+            denied = client.post(
+                "/api/desk/v1/zalo/outbound-complete",
+                headers={"Authorization": f"Bearer {tok}"},
+                json={**valid_receipt, **diff},
+            )
+            assert denied.status_code == 409
+            assert db_session.get(AccountLock, acc_id, populate_existing=True).lock_owner == owner
+            assert db_session.get(Task, l1["task_id"], populate_existing=True).status == "SENDING"
+
+        # Changed target no longer matches the authorized lease.
+        original_target = conv.external_thread_id
+        conv.external_thread_id = f"zalo:{conn_id}:12345"
+        db_session.commit()
+        denied = client.post(
+            "/api/desk/v1/zalo/outbound-complete",
+            headers={"Authorization": f"Bearer {host_tok}"},
+            json=valid_receipt,
+        )
+        assert denied.status_code == 409
+        assert db_session.get(AccountLock, acc_id, populate_existing=True).lock_owner == owner
+        conv.external_thread_id = original_target
+        db_session.commit()
+
         # SUCCEEDED without external_msg_id is rejected
         bad_done = client.post(
             "/api/desk/v1/zalo/outbound-complete",
@@ -395,6 +463,22 @@ def test_remote_zalo_outbound_relay_lifecycle_and_no_uncertain_retry(db_session:
         l2 = lease2.json()["leased"]
         assert l2 is not None and l2["task_id"] == "tsk_relay_2"
 
+        # A fresh request must observe revoked scope even if it previously leased.
+        update_desk_user_policy(db_session, user.id, allowed_account_ids=[], explicit_account_scope=True)
+        denied = client.post(
+            "/api/desk/v1/zalo/outbound-complete",
+            headers={"Authorization": f"Bearer {host_tok}"},
+            json={
+                "uin": uin, "task_id": l2["task_id"],
+                "task_lease_generation": l2["task_lease_generation"],
+                "account_lock_generation": l2["account_lock_generation"],
+                "outcome": "UNCERTAIN", "error_message": "network_drop",
+            },
+        )
+        assert denied.status_code == 403
+        assert db_session.get(AccountLock, acc_id, populate_existing=True).lock_owner == l2["worker_id"]
+        update_desk_user_policy(db_session, user.id, allowed_account_ids=[acc_id], explicit_account_scope=True)
+
         done2 = client.post(
             "/api/desk/v1/zalo/outbound-complete",
             headers={"Authorization": f"Bearer {host_tok}"},
@@ -417,6 +501,20 @@ def test_remote_zalo_outbound_relay_lifecycle_and_no_uncertain_retry(db_session:
         )
         assert lease3.status_code == 200
         assert lease3.json()["leased"] is None
+
+        # The service cannot prove a crashed remote process closed; it must
+        # refuse to reclaim an expired remote owner without reconciliation.
+        lock = db_session.get(AccountLock, acc_id, populate_existing=True)
+        lock.lock_owner = "unknown-remote"
+        lock.lock_until = utcnow() - timedelta(seconds=1)
+        db_session.commit()
+        blocked = client.post(
+            "/api/desk/v1/zalo/outbound-lease",
+            headers={"Authorization": f"Bearer {host_tok}"},
+            json={"uin": uin, "lease_seconds": 45},
+        )
+        assert blocked.json() == {"ok": True, "leased": None, "reason": "ACCOUNT_BUSY_OR_STOPPED"}
+        assert db_session.get(AccountLock, acc_id, populate_existing=True).lock_owner == "unknown-remote"
     finally:
         app.dependency_overrides.pop(get_db, None)
 
