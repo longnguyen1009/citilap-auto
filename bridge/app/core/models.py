@@ -996,3 +996,43 @@ class CustomerIdentityLink(Base):
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class InboxPhoneLookup(Base):
+    """Short-lived session-bound lookup evidence; never stores the full phone."""
+    __tablename__ = "inbox_phone_lookups"
+    __table_args__ = (UniqueConstraint("session_id", "request_id", name="uq_inbox_phone_lookup_request"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    session_id: Mapped[str] = mapped_column(String(64))
+    request_id: Mapped[str] = mapped_column(String(64))
+    account_id: Mapped[str] = mapped_column(String(64))
+    connection_id: Mapped[str] = mapped_column(String(64))
+    grants_fingerprint: Mapped[str] = mapped_column(String(128))
+    request_digest: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[int] = mapped_column(BigInteger, index=True)
+    status: Mapped[str] = mapped_column(String(24), default="PENDING")
+    uid: Mapped[str] = mapped_column(String(128), default="")
+    display_name: Mapped[str] = mapped_column(String(200), default="")
+
+
+class InboxLookupQuota(Base):
+    """Fixed-window quota shared by API workers; only opaque scope and counts."""
+    __tablename__ = "inbox_lookup_quotas"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    expires_at: Mapped[int] = mapped_column(BigInteger, index=True)
+    count: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class InboxSendRequest(Base):
+    """Bind a v2 request to one user/account, conversation and payload."""
+    __tablename__ = "inbox_send_requests"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64))
+    account_id: Mapped[str] = mapped_column(String(64))
+    conversation_id: Mapped[str] = mapped_column(String(64))
+    request_id: Mapped[str] = mapped_column(String(64))
+    digest: Mapped[str] = mapped_column(String(64))

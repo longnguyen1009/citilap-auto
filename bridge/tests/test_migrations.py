@@ -344,7 +344,7 @@ def test_alembic_sqlite_upgrade_data_preservation_nullability_and_roundtrip(
         with SessionFactory() as sess:
             assert (
                 sess.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0020_customer_identity_links"
+                == "0021_inbox_v2_requests"
             )
             for aux_tbl in (
                 "task_schedules",
@@ -365,6 +365,9 @@ def test_alembic_sqlite_upgrade_data_preservation_nullability_and_roundtrip(
                 "conversation_internal_notes",
                 "customer_phone_identities",
                 "customer_identity_links",
+                "inbox_phone_lookups",
+                "inbox_lookup_quotas",
+                "inbox_send_requests",
                 "post_purchase_care_schedules",
                 "sale_qa_audit_reports",
                 "sync_checkpoints",
@@ -570,7 +573,7 @@ def test_pg_migrations_isolated_schema_opt_in() -> None:
         with SessionFactory() as sess:
             assert (
                 sess.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0020_customer_identity_links"
+                == "0021_inbox_v2_requests"
             )
             row = sess.query(AuditLog).filter(AuditLog.workflow_run_id == "pg_legacy").one()
             assert row.tokens_in is None and row.tokens_out is None
