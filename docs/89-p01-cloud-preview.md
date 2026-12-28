@@ -38,12 +38,14 @@ Phiên bản fixture `p0.1-fixture-1` (chỉ thử UI, không phải API sản x
 | Portability của test launcher | Đã sửa chỉ test, không đổi logic vận hành; ca riêng đạt | Windows thật vẫn cần chạy |
 | 5 bộ Bridge + fixture/server | 51/51 đạt, 1 cảnh báo Starlette | Không xác minh production; không tính F07–F10 đạt |
 | JS syntax/Ruff | Đạt trên tệp mới và test sửa | Không suy ra UI thật |
-| Chromium headless | **CI lần 1 đạt 52/52 trên mỗi Ubuntu/Windows** ([run 52245063708](https://github.com/longnguyen1009/citilap-auto/actions/runs/52245063708), commit 574a3f6). Cloud trực tiếp thiếu browser | 10 ảnh mỗi OS, DPR mô phỏng; kiểm tra lại CI sau bổ sung UI |
+| Chromium headless | **CI lần 1 và 2, 52/52 trên mỗi Ubuntu/Windows** ([run 1](https://github.com/longnguyen1009/citilap-auto/actions/runs/52245063708), [run 2](https://github.com/longnguyen1009/citilap-auto/actions/runs/52245831323), commit UI 2bdb5a2). Cloud trực tiếp thiếu browser | 10 ảnh mỗi OS, DPR mô phỏng; run 2 xác minh cả phần UI lấy cảm hứng Pancake |
 | Rust 6 bộ gốc | Chưa chạy: cloud không có Cargo | Không sửa Rust ở đợt này |
 | Windows WebView2, DPI, IME, clipboard thực, nội bộ/Zalo | Chưa thử | Bắt buộc trước chuyển P0.2 |
 | Gemini Neon Medium độc lập | Chưa có Orca/Gemini trên cloud này | Không tự thay reviewer hoặc đánh dấu đạt |
 
 CI chỉ chạy test offline và xuất ảnh P0.1, không dùng secrets hệ thống, không triển khai. Kết quả Chromium là bằng chứng mô phỏng browser; không thay thế WebView2 Windows, thiết bị và tài khoản thử. Tiếp tục P0.1 cho đến khi kiểm tra đủ điều kiện trong 87–88; không chuyển P0.2 sớm.
+
+Đã đối chiếu ảnh synthetic Windows 1600×900 sáng và 480×760 tối của run 2. ZIP artifact 18029731907 SHA-256 `bfccaf57c4fe5b1c42fa0b2b717caa4e6cc7a8266e4e88706734b4832dca9e26` khớp. Thẻ nhanh, lọc, mẫu trả lời và tab thông tin/tạo đơn đều được kiểm thử trên Chromium; không phải UI Windows native.
 
 ## Đối chiếu quy trình Pancake (quan sát giao diện, 28/12)
 
