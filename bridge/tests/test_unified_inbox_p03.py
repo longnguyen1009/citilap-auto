@@ -56,6 +56,11 @@ def test_p03_phone_to_send_receipt(api_client, admin_headers, db_session, monkey
     fake = Fake()
     monkeypatch.setitem(app.dependency_overrides, get_phone_lookup_connector, lambda: fake)
     auth = {"Authorization": f"Bearer {token}"}
+    boot = api_client.get(f"{V2}/bootstrap", headers=auth)
+    assert boot.status_code == 200
+    assert {a["id"] for a in boot.json()["accounts"]} == {A, B}
+    assert all(a["lookup_available"] for a in boot.json()["accounts"])
+    assert boot.json()["permissions"]["lookup_phone"] is True
     res = lookup(api_client, auth)
     assert res.status_code == 200, res.text
     lid = res.json()["lookup_id"]
@@ -72,6 +77,13 @@ def test_p03_phone_to_send_receipt(api_client, admin_headers, db_session, monkey
     assert open_chat(api_client, auth, lid).json()["conversation_id"] == cid
     assert db_session.query(Conversation).count() == 1
     assert db_session.query(Task).count() == db_session.query(Message).count() == 0
+    crm = api_client.post(f"{V2}/crm/search", headers=auth, json={"account_id": A, "query": "Synthetic person"})
+    assert crm.status_code == 200 and [t["id"] for t in crm.json()["threads"]] == [cid], crm.text
+    h = api_client.get(f"{V2}/conversations/{cid}/messages", headers=auth)
+    assert h.status_code == 200
+    c = h.json()["conversation"]
+    assert c["account_id"] == A and c["capabilities"]["send_text"]
+    assert c["context_version"] > 0 and c["handoff_version"] > 0
     other = lookup(api_client, auth, B, "req2").json()["lookup_id"]
     assert open_chat(api_client, auth, other, B).json()["conversation_id"] != cid
     conv = db_session.get(Conversation, cid)

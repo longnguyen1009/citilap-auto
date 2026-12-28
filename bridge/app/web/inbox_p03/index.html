@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,"><title>CitiLap · Inbox P0.3 thử</title><link rel="stylesheet" href="inbox.css"><script type="module" src="inbox.js"></script></head>
+<body>
+<header class="top"><strong>CitiLap <span>Inbox</span></strong><span class="badge">P0.3 · dữ liệu thử</span><span id="connection" role="status">Đang tải quyền…</span></header>
+<main>
+<aside class="search-pane" aria-label="Tìm khách">
+<h1>Hội thoại</h1><label for="account">Tài khoản nguồn</label><select id="account"><option value="">Chọn nick</option></select>
+<form id="search-form">
+<fieldset><legend>Tìm kiếm</legend><label><input type="radio" name="mode" value="crm" checked> Tìm trong CRM</label><label><input type="radio" name="mode" value="zalo"> Tìm trên Zalo</label></fieldset>
+<div class="input-row"><input id="query" aria-label="Từ khóa hoặc số điện thoại" placeholder="Tên hoặc SĐT" autocomplete="off"><button id="search">Tìm</button></div>
+</form><p id="search-status" role="status">Chọn nick để tìm.</p><div id="results" aria-label="Kết quả tìm"></div>
+</aside>
+<section class="chat" aria-label="Hội thoại hiện tại"><header class="chat-header"><div class="avatar" aria-hidden="true">CL</div><div><strong id="title">Chưa mở hội thoại</strong><small id="subject">Chọn một kết quả tìm kiếm</small></div></header>
+<div id="timeline" aria-label="Lịch sử tin nhắn" tabindex="0"></div>
+<footer class="composer"><label for="draft">Tin nhắn</label><div class="input-row"><textarea id="draft" rows="2" placeholder="Soạn tin nhắn" disabled></textarea><button id="send" type="button" disabled>Gửi</button></div><p id="send-status" role="status">Chưa mở hội thoại.</p><div class="input-row"><button id="retry" type="button" hidden>Gửi lại cùng mã yêu cầu</button><button id="check" type="button" hidden>Kiểm tra biên nhận</button></div></footer>
+</section>
+<aside class="info" aria-label="Thông tin khách"><h2>Thông tin</h2><p class="muted">Tài khoản đã xác minh</p><strong id="info-account">—</strong><p class="muted">Hội thoại</p><span id="info-id">—</span><hr><h2>Trạng thái lệnh</h2><p id="info-operation">Chưa có lệnh gửi.</p><p class="note">Mở hội thoại không gửi tin hay kết bạn. Mất phản hồi không tự gửi lại.</p></aside>
+</main></body></html>

@@ -9,16 +9,17 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.api.routes_desk import (
-    DeskSendRequest, _desk_receipt, desk_send_message_endpoint, desk_thread_messages_endpoint,
+    DeskSendRequest, _desk_receipt, desk_list_threads_endpoint, desk_send_message_endpoint, desk_thread_messages_endpoint,
     require_desk_mutation, require_desk_read,
 )
 from app.core.desk_collab import (
-    DeskPrincipal, ensure_principal_permission, get_authorized_conversation_for_principal,
+    DeskPrincipal, ensure_principal_account_access, ensure_principal_permission, get_authorized_conversation_for_principal,
+    mask_phone_numbers,
     revalidate_desk_principal,
 )
-from app.core.models import InboxSendRequest, Task, TaskType
+from app.core.models import Account, InboxSendRequest, Task, TaskType
 from app.core.phone_lookup import (
-    PhoneLookupConnector, insert_ignore, lookup_phone, open_lookup_conversation,
+    PhoneLookupConnector, connection_for_account, insert_ignore, lookup_phone, open_lookup_conversation,
 )
 from app.db import get_db
 
@@ -40,6 +41,11 @@ class OpenLookupBody(StrictBody):
     lookup_id: str = Field(pattern=r"^[a-f0-9]{32}$")
 
 
+class CRMSearchBody(StrictBody):
+    account_id: str = Field(min_length=1, max_length=64)
+    query: str = Field(min_length=1, max_length=200)
+
+
 class SendBody(StrictBody):
     request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     text: str = Field(default="", max_length=16000)
@@ -56,6 +62,52 @@ def get_phone_lookup_connector() -> PhoneLookupConnector | None:
 
 def _no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
+
+
+@router.get("/bootstrap")
+def bootstrap_endpoint(
+    response: Response, principal: DeskPrincipal = Depends(require_desk_read), db: Session = Depends(get_db),
+    connector: PhoneLookupConnector | None = Depends(get_phone_lookup_connector),
+) -> dict:
+    _no_store(response)
+    ensure_principal_permission(principal, "view")
+    employee = not principal.is_master_token and bool(principal.session_id)
+    phone_grant = employee and principal.has_permission("lookup_phone") and principal.has_permission("view_phone")
+    accounts = []
+    for acc in db.query(Account).order_by(Account.name, Account.id).all():
+        if not principal.can_access_account(acc.id):
+            continue
+        lookup_available = False
+        if phone_grant and connector is not None and acc.channel_type == "ZALO":
+            try:
+                connection_for_account(db, acc.id)
+                lookup_available = True
+            except HTTPException:
+                pass
+        accounts.append({"id": acc.id, "name": acc.name if principal.has_permission("view_phone") else mask_phone_numbers(acc.name),
+                         "channel_type": acc.channel_type, "lookup_available": lookup_available})
+    return {"user_id": principal.user_id, "policy_version": principal.policy_version,
+            "grants_fingerprint": principal.grants_fingerprint, "accounts": accounts,
+            "permissions": {"view": True, "send": employee and principal.has_permission("send"),
+                            "lookup_phone": phone_grant}}
+
+
+@router.post("/crm/search")
+def crm_search_endpoint(
+    payload: CRMSearchBody, response: Response,
+    principal: DeskPrincipal = Depends(require_desk_mutation), db: Session = Depends(get_db),
+) -> dict:
+    """Reuse scoped CRM search. POST keeps the query out of URL/access logs."""
+    _no_store(response)
+    ensure_principal_permission(principal, "view")
+    ensure_principal_account_access(principal, payload.account_id)
+    if not payload.query.strip():
+        raise HTTPException(422, "EMPTY_CRM_QUERY")
+    result = desk_list_threads_endpoint(account_id=payload.account_id, q=payload.query.strip(),
+                                         limit=60, offset=0, cursor="", principal=principal, db=db)
+    return {"threads": [{"id": row["id"], "account_id": row["account_id"], "customer_name": row["customer_name"]}
+                        for row in result.get("threads", [])],
+            "has_more": bool(result.get("has_more", False))}
 
 
 @router.post("/zalo/phone-lookups")
