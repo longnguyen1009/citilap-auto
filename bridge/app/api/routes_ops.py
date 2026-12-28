@@ -12,7 +12,7 @@ from urllib.parse import quote
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
@@ -31,6 +31,7 @@ from app.core.desk_reads import staff_states, write_staff_read
 from app.core.desk_collab import (
     DeskPrincipal,
     apply_principal_capabilities_to_contract,
+    authenticate_desk_principal,
     ensure_principal_permission,
     get_authorized_conversation_for_principal,
     is_phone_like_query,
@@ -54,6 +55,9 @@ from app.core.message_history import (
     _resolve_account_inactive_reason,
     _sanitize_task_error_text,
     fetch_message_history,
+    fetch_message_history_around,
+    project_visible_message_content,
+    search_message_history,
 )
 from app.core.kpi import (
     MessengerAIConsultant,
@@ -100,6 +104,22 @@ router = APIRouter()
 
 def require_web_inbox_read(request: Request, db: Session = Depends(get_db)) -> DeskPrincipal:
     return resolve_web_inbox_principal(request, db)
+
+
+def require_web_inbox_post_read(request: Request, db: Session = Depends(get_db)) -> DeskPrincipal:
+    """Authenticate POST-body read endpoints with existing web auth, same-origin, and CSRF guards."""
+    principal = authenticate_desk_principal(request, db, is_mutation=True)
+    ensure_principal_permission(principal, "view")
+    return principal
+
+
+class ConversationHistorySearchPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(..., min_length=1, max_length=200)
+    cursor: str | None = Field(default=None, max_length=512)
+    limit: int = Field(default=20, ge=1, le=50)
+    scan_limit: int = Field(default=400, ge=1, le=1000)
 
 
 class GroupScanSimulatePayload(BaseModel):
@@ -3635,7 +3655,13 @@ def list_inbox_conversations_live_endpoint(
     from app.api.routes_desk import _apply_unresolved_send_capabilities, _desk_send_states_batch
     from app.autosale.inbox_media import restricted_text
     from app.core.message_parity import default_message_sender_name, format_thread_last_preview
-    from app.core.message_semantics import message_content_map
+    from app.core.message_semantics import (
+        message_content_map,
+        native_group_avatar,
+        native_group_count,
+        native_group_crm_alias,
+        native_group_title,
+    )
 
     send_states = _desk_send_states_batch(db, convs)
     last_meta_by_msg = message_content_map(db, [m.id for m in last_msg_by_conv.values()])
@@ -3681,7 +3707,8 @@ def list_inbox_conversations_live_endpoint(
             stop_all=stop_all_now,
             yield_until=yield_map.get(c.id),
         )
-        disp_cust = c.customer_name or c.external_thread_id
+        disp_cust = native_group_title(contexts.get(c.id)) or c.customer_name or c.external_thread_id
+        disp_crm_alias = native_group_crm_alias(c, contexts.get(c.id))
         disp_last = format_thread_last_preview(
             matched_snippets.get(c.id) or ((last_m.content_text or "").strip() if last_m else ""),
             None if matched_snippets.get(c.id) else last_mc,
@@ -3690,6 +3717,7 @@ def list_inbox_conversations_live_endpoint(
         disp_order = c.order_code or ""
         if not can_view_phone:
             disp_cust = mask_phone_numbers(disp_cust)
+            disp_crm_alias = mask_phone_numbers(disp_crm_alias)
             disp_last = mask_phone_numbers(disp_last)
             disp_draft = mask_phone_numbers(disp_draft)
             disp_order = mask_phone_numbers(disp_order)
@@ -3697,6 +3725,9 @@ def list_inbox_conversations_live_endpoint(
             {
                 "id": c.id,
                 "customer_name": disp_cust,
+                "crm_alias": disp_crm_alias,
+                "member_count": native_group_count(contexts.get(c.id)),
+                "avatar_url": native_group_avatar(contexts.get(c.id)) if can_read_attachments else "",
                 "external_thread_id": c.external_thread_id,
                 "channel_type": c.channel_type,
                 "channel_short": ch_short,
@@ -5449,17 +5480,133 @@ def delete_omnichannel_account_endpoint(
     return _redirect_with_flash(redirect_to, f"Đã gỡ kênh '{acc_name}' khỏi Chatwoot Hub.", kind="ok")
 
 
-@router.get("/api/chat/{conversation_id}/messages")
-def get_conversation_messages_endpoint(
-    conversation_id: str,
-    response: Response,
-    limit: int = Query(default=100, ge=1, le=200),
-    before: str | None = Query(default=None),
-    after: str | None = Query(default=None),
-    overlap: int = Query(default=0, ge=0, le=100),
-    principal: DeskPrincipal = Depends(require_web_inbox_read),
-    db: Session = Depends(get_db),
+def _serialize_web_conversation_messages(
+    db: Session,
+    *,
+    conv: Conversation,
+    msgs: list[Message],
+    msg_delivery_map: dict[str, tuple[str, str | None]],
+    principal: DeskPrincipal,
+    accounts_map: dict[str, str],
+    context: Any,
+    can_quote_contract: bool,
+) -> list[dict[str, Any]]:
+    from app.autosale.inbox_pro import format_utc_iso_timestamp
+    from app.core.message_parity import (
+        build_resolved_reply_to,
+        default_message_sender_name,
+        extract_reply_preview_from_info,
+        extract_reply_ref_from_info,
+        resolve_reply_targets_for_messages,
+    )
+    from app.core.message_semantics import message_content_map
+
+    can_view_phone = principal.has_permission("view_phone")
+    can_read_attachments = principal.has_permission("read_attachments")
+    conv_acc_name = accounts_map.get(conv.account_id, conv.account_id)
+    content_meta = message_content_map(db, [m.id for m in msgs])
+    resolved_replies = resolve_reply_targets_for_messages(
+        db,
+        conversation_id=conv.id,
+        account_id=conv.account_id,
+        msgs=msgs,
+        meta_by_msg=content_meta,
+    )
+
+    def _resolve_msg_sender_name(m: Message, meta: MessageContent | None = None) -> str:
+        eff_meta = meta if meta is not None else content_meta.get(m.id)
+        return default_message_sender_name(
+            m,
+            eff_meta,
+            conv=conv,
+            context=context,
+            account_name=accounts_map.get(m.account_id) or conv_acc_name,
+            can_view_phone=can_view_phone,
+        )
+
+    def _resolve_reply_sender_name(pm: Message, pmc: MessageContent | None) -> str:
+        return default_message_sender_name(
+            pm,
+            pmc,
+            conv=conv,
+            context=context,
+            account_name=accounts_map.get(pm.account_id) or conv_acc_name,
+            can_view_phone=True,
+        )
+
+    is_zalo_conv = conv.channel_type == ChannelType.ZALO.value
+    rendered_messages: list[dict[str, Any]] = []
+    for m in msgs:
+        meta = content_meta.get(m.id)
+        projected = project_visible_message_content(
+            m,
+            meta,
+            can_view_phone=can_view_phone,
+            can_read_attachments=can_read_attachments,
+        )
+        raw_meta_dict = projected["raw_meta_dict"]
+        if projected["is_recalled"]:
+            reply_to_val = None
+        else:
+            reply_ref = extract_reply_ref_from_info(raw_meta_dict)
+            reply_to_val = build_resolved_reply_to(
+                reply_ref,
+                resolved_replies.get(reply_ref) if reply_ref else None,
+                sender_name_resolver=_resolve_reply_sender_name,
+                can_view_phone=can_view_phone,
+                can_read_attachments=can_read_attachments,
+                reply_preview=extract_reply_preview_from_info(raw_meta_dict) if is_zalo_conv else None,
+            )
+        row_out: dict[str, Any] = {
+            "id": m.id,
+            "external_msg_id": m.external_msg_id,
+            "sender_origin": m.sender_origin,
+            "sender_name": _resolve_msg_sender_name(m),
+            "can_quote": bool(
+                can_quote_contract
+                and conv.external_thread_id.startswith("zalo:")
+                and m.id in content_meta
+                and (
+                    content_meta[m.id].content_kind == "TEXT"
+                    or (content_meta[m.id].content_kind == "IMAGE" and can_read_attachments)
+                )
+                and not projected["is_recalled"]
+                and m.external_msg_id.isdecimal()
+                and settings.ai_provider_mode != "heuristic_fallback"
+            ),
+            "content_text": projected["content_text"],
+            "content_kind": projected["content_kind"],
+            "media_urls": projected["media_urls"],
+            "attachments": projected["attachments"],
+            "call_metadata": projected["call_metadata"],
+            "reply_to": reply_to_val,
+            "caption_text": projected["caption_text"],
+            "sender_id": meta.sender_id if meta else None,
+            "created_at": format_utc_iso_timestamp(m.created_at),
+            "delivery_status": msg_delivery_map[m.id][0] if m.id in msg_delivery_map else None,
+            "delivery_error": msg_delivery_map[m.id][1] if m.id in msg_delivery_map else None,
+        }
+        cli_mid = raw_meta_dict.get("cli_msg_id")
+        if isinstance(cli_mid, str) and cli_mid.strip():
+            row_out["cli_msg_id"] = cli_mid.strip()
+        row_out.update(projected["p1_fields"])
+        rendered_messages.append(row_out)
+    return rendered_messages
+
+
+def _build_web_conversation_history_response(
+    db: Session,
+    *,
+    conv: Conversation,
+    conv_acc_obj: Account | None,
+    principal: DeskPrincipal,
+    stop_all_now: bool,
+    msgs: list[Message],
+    msg_delivery_map: dict[str, tuple[str, str | None]],
+    page: dict[str, Any],
+    is_at_latest: bool,
 ) -> dict[str, Any]:
+    from app.api.routes_desk import _apply_unresolved_send_capabilities, _desk_send_state
     from app.autosale.inbox_pro import (
         compute_conversation_who_state,
         format_utc_iso_timestamp,
@@ -5468,40 +5615,41 @@ def get_conversation_messages_endpoint(
         get_effective_conversation_ai_activity,
         get_inbox_states_map,
     )
-    from app.core.message_semantics import conversation_context_map, message_content_map
+    from app.autosale.inbox_projection import build_thread_contract, channel_short_label
+    from app.connectors import ctdozlite
+    from app.core.desk_collab import ConversationAssignment, serialize_assignment
+    from app.core.desk_sync import get_latest_sync_cursor
+    from app.core.message_semantics import (
+        conversation_context_map,
+        native_group_avatar,
+        native_group_count,
+        native_group_crm_alias,
+        native_group_title,
+    )
+    from app.core.models import ConversationInboxState, ExternalConnection
 
-    response.headers["Cache-Control"] = "no-store, private"
-    conv = get_authorized_conversation_for_principal(db, principal, conversation_id)
     can_view_phone = principal.has_permission("view_phone")
     can_read_attachments = principal.has_permission("read_attachments")
     can_use_ai = principal.has_permission("ai")
 
-    stop_all_now = is_stop_all_enabled(db)
-    conv_acc_obj = db.get(Account, conv.account_id)
-    msgs, msg_delivery_map, page = fetch_message_history(
-        db, conv, principal=principal, limit=limit, before=before, after=after, overlap=overlap,
-        account=conv_acc_obj, stop_all=stop_all_now,
-    )
     acc_ids = {conv.account_id} | {m.account_id for m in msgs if m.account_id}
     accounts_map = {
         a.id: (a.name or a.id)
         for a in db.query(Account).filter(Account.id.in_(list(acc_ids))).all()
     }
-    raw_cust_display = conv.customer_name or conv.external_thread_id or "Khách hàng"
+    context = conversation_context_map(db, [conv.id]).get(conv.id)
+    raw_cust_display = native_group_title(context) or conv.customer_name or conv.external_thread_id or "Khách hàng"
     cust_display = raw_cust_display if can_view_phone else mask_phone_numbers(raw_cust_display)
+    raw_crm_alias = native_group_crm_alias(conv, context)
+    crm_alias_display = raw_crm_alias if can_view_phone else mask_phone_numbers(raw_crm_alias)
     conv_acc_name = accounts_map.get(conv.account_id, conv.account_id)
     ist = get_inbox_states_map(db, [conv.id]).get(conv.id) or {}
-    from app.core.models import ConversationInboxState
 
     ist_row = db.get(ConversationInboxState, conv.id)
     last_read_at_iso = format_utc_iso_timestamp(ist_row.last_read_at) if ist_row and ist_row.last_read_at else None
     if not principal.is_master_token:
         staff_states(db, principal.user_id, [conv.id], {conv.id: ist})
         last_read_at_iso = ist["last_read_at"]
-    context = conversation_context_map(db, [conv.id]).get(conv.id)
-    content_meta = message_content_map(db, [m.id for m in msgs])
-
-    from app.api.routes_desk import _apply_unresolved_send_capabilities, _desk_send_state
 
     unresolved, previous, reason, _, n_pending = _desk_send_state(db, conv)
     disp_ai_draft = str(ist.get("ai_draft_text") or "") if can_use_ai else ""
@@ -5517,7 +5665,7 @@ def get_conversation_messages_endpoint(
     )
     latest_msg_row = (
         db.query(Message.sender_origin, Message.created_at)
-        .filter(Message.conversation_id == conv.id)
+        .filter(Message.conversation_id == conv.id, Message.account_id == conv.account_id)
         .order_by(Message.created_at.desc(), Message.id.desc())
         .first()
     )
@@ -5532,39 +5680,13 @@ def get_conversation_messages_endpoint(
         else None
     )
 
-    from app.core.message_parity import (
-        build_resolved_reply_to,
-        default_message_sender_name,
-        extract_p1_public_fields,
-        extract_reply_preview_from_info,
-        extract_reply_ref_from_info,
-        resolve_reply_targets_for_messages,
-    )
-
-    def _resolve_msg_sender_name(m: Message, meta: MessageContent | None = None) -> str:
-        eff_meta = meta if meta is not None else content_meta.get(m.id)
-        return default_message_sender_name(
-            m,
-            eff_meta,
-            conv=conv,
-            context=context,
-            account_name=accounts_map.get(m.account_id) or conv_acc_name,
-            can_view_phone=can_view_phone,
-        )
-
-    from app.autosale.inbox_projection import build_thread_contract, channel_short_label
-    from app.connectors import ctdozlite
-    from app.core.desk_collab import ConversationAssignment, serialize_assignment
-    from app.core.desk_sync import get_latest_sync_cursor
-    from app.core.models import ExternalConnection
-
     conv_assignment_row = db.get(ConversationAssignment, conv.id)
-
     all_conns = db.query(ExternalConnection).all()
     contract = apply_principal_capabilities_to_contract(
         _apply_unresolved_send_capabilities(
             build_thread_contract(conv, conv_acc_obj, context, all_conns, stop_all_now),
-            has_unresolved_send=unresolved, unresolved_reason=reason,
+            has_unresolved_send=unresolved,
+            unresolved_reason=reason,
         ),
         principal,
     )
@@ -5578,97 +5700,16 @@ def get_conversation_messages_endpoint(
             native_v2 = bool(ctdozlite.supports_v2_api(linked))
             native_mode = "text" if linked.enabled else "disabled"
 
-    from app.autosale.inbox_media import message_media, restricted_text
-
-    resolved_replies = resolve_reply_targets_for_messages(
+    rendered_messages = _serialize_web_conversation_messages(
         db,
-        conversation_id=conv.id,
-        account_id=conv.account_id,
+        conv=conv,
         msgs=msgs,
-        meta_by_msg=content_meta,
+        msg_delivery_map=msg_delivery_map,
+        principal=principal,
+        accounts_map=accounts_map,
+        context=context,
+        can_quote_contract=bool(contract["capabilities"]["quote"]),
     )
-
-    def _resolve_reply_sender_name(pm: Message, pmc: MessageContent | None) -> str:
-        return default_message_sender_name(
-            pm,
-            pmc,
-            conv=conv,
-            context=context,
-            account_name=accounts_map.get(pm.account_id) or conv_acc_name,
-            can_view_phone=True,
-        )
-
-    rendered_messages: list[dict[str, Any]] = []
-    for m in msgs:
-        meta = content_meta.get(m.id)
-        m_urls, m_atts, m_info = message_media(meta, can_read_attachments)
-        raw_content = m.content_text or ""
-        raw_caption = meta.caption_text if meta else raw_content
-        if not can_view_phone:
-            raw_content = mask_phone_numbers(raw_content)
-            raw_caption = mask_phone_numbers(raw_caption)
-        raw_content = restricted_text(raw_content, can_read_attachments)
-        raw_caption = restricted_text(raw_caption, can_read_attachments)
-        raw_meta_dict: dict[str, Any] = {}
-        if meta is not None and meta.metadata_json:
-            try:
-                parsed_md = json.loads(meta.metadata_json)
-                if isinstance(parsed_md, dict):
-                    raw_meta_dict = parsed_md
-            except (TypeError, ValueError):
-                raw_meta_dict = {}
-        reply_ref = extract_reply_ref_from_info(raw_meta_dict)
-        is_zalo_conv = conv.channel_type == ChannelType.ZALO.value
-        reply_to_val = build_resolved_reply_to(
-            reply_ref,
-            resolved_replies.get(reply_ref) if reply_ref else None,
-            sender_name_resolver=_resolve_reply_sender_name,
-            can_view_phone=can_view_phone,
-            can_read_attachments=can_read_attachments,
-            reply_preview=extract_reply_preview_from_info(raw_meta_dict) if is_zalo_conv else None,
-        )
-        call_meta = (
-            m_info.get("call")
-            if (can_read_attachments and isinstance(m_info.get("call"), dict))
-            else None
-        )
-        row_out: dict[str, Any] = {
-            "id": m.id,
-            "external_msg_id": m.external_msg_id,
-            "sender_origin": m.sender_origin,
-            "sender_name": _resolve_msg_sender_name(m),
-            "can_quote": bool(
-                contract["capabilities"]["quote"]
-                and conv.external_thread_id.startswith("zalo:")
-                and m.id in content_meta
-                and content_meta[m.id].content_kind == "TEXT"
-                and raw_meta_dict.get("is_recalled") is not True
-                and m.external_msg_id.isdecimal()
-                and settings.ai_provider_mode != "heuristic_fallback"
-            ),
-            "content_text": raw_content,
-            "content_kind": meta.content_kind if meta else "TEXT",
-            "media_urls": m_urls,
-            "attachments": m_atts,
-            "call_metadata": call_meta,
-            "reply_to": reply_to_val,
-            "caption_text": raw_caption,
-            "sender_id": meta.sender_id if meta else None,
-            "created_at": format_utc_iso_timestamp(m.created_at),
-            "delivery_status": msg_delivery_map[m.id][0] if m.id in msg_delivery_map else None,
-            "delivery_error": msg_delivery_map[m.id][1] if m.id in msg_delivery_map else None,
-        }
-        cli_mid = raw_meta_dict.get("cli_msg_id")
-        if isinstance(cli_mid, str) and cli_mid.strip():
-            row_out["cli_msg_id"] = cli_mid.strip()
-        row_out.update(
-            extract_p1_public_fields(
-                raw_meta_dict,
-                can_view_phone=can_view_phone,
-                can_read_attachments=can_read_attachments,
-            )
-        )
-        rendered_messages.append(row_out)
 
     return {
         "ok": True,
@@ -5677,6 +5718,8 @@ def get_conversation_messages_endpoint(
         "conversation": {
             "id": conv.id,
             "customer_name": cust_display,
+            "crm_alias": crm_alias_display,
+            "avatar_url": native_group_avatar(context) if can_read_attachments else "",
             "external_thread_id": conv.external_thread_id,
             "channel_type": conv.channel_type,
             "channel_short": ch_short,
@@ -5690,7 +5733,7 @@ def get_conversation_messages_endpoint(
             "has_unresolved_send": unresolved,
             "previous_send_uncertain": previous,
             "unresolved_send_count": n_pending,
-            "last_message_id": msgs[-1].id if msgs and before is None and not (after and page["has_more"]) else None,
+            "last_message_id": msgs[-1].id if (msgs and is_at_latest) else None,
             "context_version": int(conv.context_version or 0),
             "source_tag": conv.source_tag,
             "lead_outcome": conv.lead_outcome,
@@ -5708,6 +5751,7 @@ def get_conversation_messages_endpoint(
             "ctdozlite_mode": native_mode,
             "ctdozlite_v2": native_v2,
             "peer_kind": context.peer_kind if context is not None else "PERSON",
+            "member_count": native_group_count(context),
             "thread_type": context.thread_type if context is not None else None,
             "native_thread_id": context.native_thread_id if context is not None else None,
             "peer_display_name": (
@@ -5722,6 +5766,143 @@ def get_conversation_messages_endpoint(
         },
         "messages": rendered_messages,
     }
+
+
+@router.get("/api/chat/{conversation_id}/messages")
+def get_conversation_messages_endpoint(
+    conversation_id: str,
+    response: Response,
+    limit: int = Query(default=100, ge=1, le=200),
+    before: str | None = Query(default=None),
+    after: str | None = Query(default=None),
+    overlap: int = Query(default=0, ge=0, le=100),
+    principal: DeskPrincipal = Depends(require_web_inbox_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store, private"
+    conv = get_authorized_conversation_for_principal(db, principal, conversation_id)
+    stop_all_now = is_stop_all_enabled(db)
+    conv_acc_obj = db.get(Account, conv.account_id)
+    msgs, msg_delivery_map, page = fetch_message_history(
+        db, conv, principal=principal, limit=limit, before=before, after=after, overlap=overlap,
+        account=conv_acc_obj, stop_all=stop_all_now,
+    )
+    return _build_web_conversation_history_response(
+        db,
+        conv=conv,
+        conv_acc_obj=conv_acc_obj,
+        principal=principal,
+        stop_all_now=stop_all_now,
+        msgs=msgs,
+        msg_delivery_map=msg_delivery_map,
+        page=page,
+        is_at_latest=bool(before is None and not (after and page["has_more"])),
+    )
+
+
+@router.post("/api/chat/{conversation_id}/messages/search")
+def search_conversation_messages_endpoint(
+    conversation_id: str,
+    payload: ConversationHistorySearchPayload,
+    response: Response,
+    principal: DeskPrincipal = Depends(require_web_inbox_post_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Bounded, read-only, ACL-scoped in-conversation history search via POST JSON."""
+    from app.api.routes_desk import _apply_unresolved_send_capabilities, _desk_send_state
+    from app.autosale.inbox_projection import build_thread_contract
+    from app.core.message_semantics import conversation_context_map
+    from app.core.models import ExternalConnection
+
+    response.headers["Cache-Control"] = "no-store, private"
+    conv = get_authorized_conversation_for_principal(db, principal, conversation_id)
+    stop_all_now = is_stop_all_enabled(db)
+    conv_acc_obj = db.get(Account, conv.account_id)
+    matches, msg_delivery_map, page = search_message_history(
+        db,
+        conv,
+        principal=principal,
+        query=payload.query,
+        cursor=payload.cursor,
+        limit=payload.limit,
+        scan_limit=payload.scan_limit,
+        account=conv_acc_obj,
+        stop_all=stop_all_now,
+    )
+
+    rendered_messages: list[dict[str, Any]] = []
+    if matches:
+        acc_ids = {conv.account_id} | {m.account_id for m in matches if m.account_id}
+        accounts_map = {
+            a.id: (a.name or a.id)
+            for a in db.query(Account).filter(Account.id.in_(list(acc_ids))).all()
+        }
+        context = conversation_context_map(db, [conv.id]).get(conv.id)
+        unresolved, _previous, reason, _, _n_pending = _desk_send_state(db, conv)
+        all_conns = db.query(ExternalConnection).all()
+        contract = apply_principal_capabilities_to_contract(
+            _apply_unresolved_send_capabilities(
+                build_thread_contract(conv, conv_acc_obj, context, all_conns, stop_all_now),
+                has_unresolved_send=unresolved,
+                unresolved_reason=reason,
+            ),
+            principal,
+        )
+        rendered_messages = _serialize_web_conversation_messages(
+            db,
+            conv=conv,
+            msgs=matches,
+            msg_delivery_map=msg_delivery_map,
+            principal=principal,
+            accounts_map=accounts_map,
+            context=context,
+            can_quote_contract=bool(contract["capabilities"]["quote"]),
+        )
+
+    return {
+        "ok": True,
+        "conversation_id": conv.id,
+        **page,
+        "messages": rendered_messages,
+    }
+
+
+@router.get("/api/chat/{conversation_id}/messages/around/{message_id}")
+def get_conversation_messages_around_endpoint(
+    conversation_id: str,
+    message_id: str,
+    response: Response,
+    before_limit: int = Query(default=40, ge=0, le=100),
+    after_limit: int = Query(default=40, ge=0, le=100),
+    principal: DeskPrincipal = Depends(require_web_inbox_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Read-only bounded context around a verified message ID with history-compatible cursors."""
+    response.headers["Cache-Control"] = "no-store, private"
+    conv = get_authorized_conversation_for_principal(db, principal, conversation_id)
+    stop_all_now = is_stop_all_enabled(db)
+    conv_acc_obj = db.get(Account, conv.account_id)
+    msgs, msg_delivery_map, page = fetch_message_history_around(
+        db,
+        conv,
+        principal=principal,
+        message_id=message_id,
+        before_limit=before_limit,
+        after_limit=after_limit,
+        account=conv_acc_obj,
+        stop_all=stop_all_now,
+    )
+    return _build_web_conversation_history_response(
+        db,
+        conv=conv,
+        conv_acc_obj=conv_acc_obj,
+        principal=principal,
+        stop_all_now=stop_all_now,
+        msgs=msgs,
+        msg_delivery_map=msg_delivery_map,
+        page=page,
+        is_at_latest=not bool(page["has_newer"]),
+    )
 
 
 @router.get("/api/leads/export-csv")
@@ -6585,7 +6766,7 @@ def serve_media_asset_file_endpoint(
         asset, full_path = resolve_desk_media_asset(db, asset_id)
     except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(status_code=404, detail="Media asset not found") from exc
-    headers = {"Cache-Control": "private, no-store"} if not principal.is_master_token else None
+    headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
     return FileResponse(path=str(full_path), media_type=asset.mime_type, headers=headers)
 
 
@@ -6605,7 +6786,7 @@ def serve_cached_inbound_media_file_endpoint(
         full_path, mime_type = resolve_cached_inbound_image_path(file_name)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Cached inbound media not found") from exc
-    headers = {"Cache-Control": "private, no-store"} if not principal.is_master_token else None
+    headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
     return FileResponse(path=str(full_path), media_type=mime_type, headers=headers)
 
 

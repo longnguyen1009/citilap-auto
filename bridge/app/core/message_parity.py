@@ -39,6 +39,8 @@ _CLI_MSG_ID_KEYS = (
 )
 _REPLY_REF_KEYS = ("replyToId", "reply_to_id", "reply_to")
 _RECALL_MSG_TYPES = frozenset({"chat.undo", "undo", "recall", "chat.recall"})
+_RECALL_BOOL_KEYS = ("is_recalled", "isRecalled", "recalled", "vanished", "is_undo", "undone")
+_RECALL_TS_KEYS = ("recalled_at", "recalledAt", "undone_at", "vanished_at")
 _MAX_CLI_ALIASES = 8
 _MAX_REACTIONS = 32
 _MAX_MENTIONS = 32
@@ -288,9 +290,47 @@ def extract_reply_preview_from_payload(
     }
 
 
+def _extract_recalled_at(info: Mapping[str, Any] | None) -> int | str | None:
+    if not isinstance(info, Mapping):
+        return None
+    for uk in _RECALL_TS_KEYS:
+        ts = _normalize_timestamp_scalar(info.get(uk))
+        if ts is not None:
+            return ts
+    return None
+
+
+def is_recalled_message_meta(
+    meta: MessageContent | None = None,
+    info: Mapping[str, Any] | None = None,
+    *,
+    content_kind: str | None = None,
+) -> bool:
+    """Shared predicate for whether THIS message (never a quoted parent) is recalled."""
+    eff_kind = content_kind if content_kind is not None else (meta.content_kind if meta is not None else None)
+    if isinstance(eff_kind, str) and eff_kind.strip().upper() == "RECALLED":
+        return True
+    eff_info = info if info is not None else _safe_json_dict(meta.metadata_json if meta is not None else None)
+    if not isinstance(eff_info, Mapping):
+        return False
+    for uk in _RECALL_BOOL_KEYS:
+        if eff_info.get(uk) is True:
+            return True
+    mtype = str(eff_info.get("msgType") or eff_info.get("msg_type") or "").strip().lower()
+    if mtype in _RECALL_MSG_TYPES:
+        return True
+    return _extract_recalled_at(eff_info) is not None
+
+
 def extract_reply_preview_from_info(info: Mapping[str, Any] | None) -> dict[str, str] | None:
     """Read bounded, sanitized native quote preview from stored `MessageContent.metadata_json`."""
-    if not isinstance(info, Mapping) or info.get("is_recalled") is True:
+    if not isinstance(info, Mapping):
+        return None
+    if (
+        is_recalled_message_meta(info=info)
+        or info.get("reply_to_recalled") is True
+        or info.get("reply_to_vanished") is True
+    ):
         return None
     raw_prev = info.get("reply_to_preview")
     if not isinstance(raw_prev, Mapping):
@@ -626,7 +666,7 @@ def extract_p1_message_metadata(
                     break
 
         if "is_recalled" not in p1:
-            for uk in ("is_recalled", "isRecalled", "recalled", "vanished", "is_undo", "undone"):
+            for uk in _RECALL_BOOL_KEYS:
                 if src.get(uk) is True:
                     p1["is_recalled"] = True
                     break
@@ -635,12 +675,10 @@ def extract_p1_message_metadata(
                 if mtype in _RECALL_MSG_TYPES:
                     p1["is_recalled"] = True
         if "recalled_at" not in p1:
-            for uk in ("recalled_at", "recalledAt", "undone_at", "vanished_at"):
-                ts = _normalize_timestamp_scalar(src.get(uk))
-                if ts is not None:
-                    p1["recalled_at"] = ts
-                    p1["is_recalled"] = True
-                    break
+            ts = _extract_recalled_at(src)
+            if ts is not None:
+                p1["recalled_at"] = ts
+                p1["is_recalled"] = True
 
         if "is_pinned" not in p1:
             for pk in ("is_pinned", "isPinned", "pinned"):
@@ -1015,7 +1053,7 @@ def build_resolved_reply_to(
 
     parent_msg, parent_meta = resolved
     parent_info = _safe_json_dict(parent_meta.metadata_json if parent_meta else None)
-    is_recalled = parent_info.get("is_recalled") is True
+    is_recalled = is_recalled_message_meta(parent_meta, parent_info)
     p_urls, p_atts, p_info = message_media(parent_meta, can_read_attachments)
 
     raw_sender = sender_name_resolver(parent_msg, parent_meta)
@@ -1082,44 +1120,48 @@ def extract_p1_public_fields(
     *,
     can_view_phone: bool = True,
     can_read_attachments: bool = True,
+    content_kind: str | None = None,
 ) -> dict[str, Any]:
     """Return optional P1 fields present in `metadata_json`, respecting ACL."""
-    if not isinstance(info, Mapping):
+    info_map = info if isinstance(info, Mapping) else {}
+    recalled = is_recalled_message_meta(info=info_map, content_kind=content_kind)
+    if not info_map and not recalled:
         return {}
     out: dict[str, Any] = {}
-    if can_read_attachments and not info.get("is_recalled") and info.get("sender_avatar_url"):
+    if can_read_attachments and not recalled and info_map.get("sender_avatar_url"):
         from app.core.message_semantics import safe_group_avatar
 
-        avatar = safe_group_avatar(info["sender_avatar_url"])
+        avatar = safe_group_avatar(info_map["sender_avatar_url"])
         if avatar:
             out["sender_avatar_url"] = avatar
-    if isinstance(info.get("reactions"), list):
+    if isinstance(info_map.get("reactions"), list):
         if can_view_phone:
-            out["reactions"] = info["reactions"]
+            out["reactions"] = info_map["reactions"]
         else:
             sanitized_r: list[dict[str, Any]] = []
-            for r in info["reactions"]:
+            for r in info_map["reactions"]:
                 if isinstance(r, dict):
                     rc = dict(r)
                     if isinstance(rc.get("sender_name"), str):
                         rc["sender_name"] = _mask_phones(rc["sender_name"])
                     sanitized_r.append(rc)
             out["reactions"] = sanitized_r
-    if info.get("is_edited") is True:
+    if info_map.get("is_edited") is True:
         out["is_edited"] = True
-        if info.get("edited_at") is not None:
-            out["edited_at"] = info["edited_at"]
-    if info.get("is_recalled") is True:
+        if info_map.get("edited_at") is not None:
+            out["edited_at"] = info_map["edited_at"]
+    if recalled:
         out["is_recalled"] = True
-        if info.get("recalled_at") is not None:
-            out["recalled_at"] = info["recalled_at"]
-    if isinstance(info.get("is_pinned"), bool):
-        out["is_pinned"] = info["is_pinned"]
-        if info.get("pinned_at") is not None:
-            out["pinned_at"] = info["pinned_at"]
-    if info.get("is_recalled") is not True and isinstance(info.get("media_metadata"), dict):
+        recalled_at = _extract_recalled_at(info_map)
+        if recalled_at is not None:
+            out["recalled_at"] = recalled_at
+    if isinstance(info_map.get("is_pinned"), bool):
+        out["is_pinned"] = info_map["is_pinned"]
+        if info_map.get("pinned_at") is not None:
+            out["pinned_at"] = info_map["pinned_at"]
+    if not recalled and isinstance(info_map.get("media_metadata"), dict):
         # Revalidate older persisted metadata at every REST and sync projection.
-        safe_mm = _normalize_media_metadata(info["media_metadata"], None) or {}
+        safe_mm = _normalize_media_metadata(info_map["media_metadata"], None) or {}
         if not can_read_attachments:
             for key in ("thumbnail_url", "file_name", "sticker_id", "album_layout"):
                 safe_mm.pop(key, None)
@@ -1132,12 +1174,12 @@ def extract_p1_public_fields(
                     safe_mm.pop("album_layout", None)
         if safe_mm:
             out["media_metadata"] = public_media_fields(safe_mm)
-    if info.get("is_recalled") is not True and isinstance(info.get("mentions"), list) and info["mentions"]:
+    if not recalled and isinstance(info_map.get("mentions"), list) and info_map["mentions"]:
         if can_view_phone:
-            out["mentions"] = info["mentions"]
+            out["mentions"] = info_map["mentions"]
         else:
             sanitized_m: list[dict[str, Any]] = []
-            for m_entry in info["mentions"]:
+            for m_entry in info_map["mentions"]:
                 if isinstance(m_entry, dict):
                     mc = dict(m_entry)
                     if isinstance(mc.get("display_name"), str):
@@ -1221,32 +1263,40 @@ def build_message_sync_payload(
 ) -> dict[str, Any]:
     """Build full-parity `message.created` / `message.updated` event payload (unredacted; ACL runs on delivery)."""
     urls_out, attachments_out, info = message_media(meta, True)
-    call_meta = info.get("call") if isinstance(info.get("call"), dict) else None
-    reply_ref = extract_reply_ref_from_info(info)
-    resolved_pair = (
-        resolve_single_reply_target(
-            db,
-            conversation_id=msg.conversation_id,
-            account_id=msg.account_id,
-            reply_ref=reply_ref,
+    recalled = is_recalled_message_meta(meta, info)
+    if recalled:
+        urls_out = []
+        attachments_out = []
+        call_meta = None
+        reply_ref = None
+        reply_to_val = None
+    else:
+        call_meta = info.get("call") if isinstance(info.get("call"), dict) else None
+        reply_ref = extract_reply_ref_from_info(info)
+        resolved_pair = (
+            resolve_single_reply_target(
+                db,
+                conversation_id=msg.conversation_id,
+                account_id=msg.account_id,
+                reply_ref=reply_ref,
+            )
+            if reply_ref
+            else None
         )
-        if reply_ref
-        else None
-    )
-    is_zalo = (
-        msg.channel_type == ChannelType.ZALO.value
-        or (conv is not None and conv.channel_type == ChannelType.ZALO.value)
-    )
-    reply_to_val = build_resolved_reply_to(
-        reply_ref,
-        resolved_pair,
-        sender_name_resolver=lambda pm, pmc: default_message_sender_name(
-            pm, pmc, conv=conv, context=context, account_name=account_name
-        ),
-        can_view_phone=True,
-        can_read_attachments=True,
-        reply_preview=extract_reply_preview_from_info(info) if is_zalo else None,
-    )
+        is_zalo = (
+            msg.channel_type == ChannelType.ZALO.value
+            or (conv is not None and conv.channel_type == ChannelType.ZALO.value)
+        )
+        reply_to_val = build_resolved_reply_to(
+            reply_ref,
+            resolved_pair,
+            sender_name_resolver=lambda pm, pmc: default_message_sender_name(
+                pm, pmc, conv=conv, context=context, account_name=account_name
+            ),
+            can_view_phone=True,
+            can_read_attachments=True,
+            reply_preview=extract_reply_preview_from_info(info) if is_zalo else None,
+        )
     sender_name = default_message_sender_name(
         msg, meta, conv=conv, context=context, account_name=account_name
     )
@@ -1266,8 +1316,8 @@ def build_message_sync_payload(
         "sender_id": meta.sender_id if meta else None,
         "sender_name": sender_name,
         "content_kind": meta.content_kind if meta else "TEXT",
-        "content_text": msg.content_text or "",
-        "caption_text": meta.caption_text if meta else "",
+        "content_text": _RECALLED_PLACEHOLDER if recalled else (msg.content_text or ""),
+        "caption_text": "" if recalled else (meta.caption_text if meta else ""),
         "media_urls": urls_out,
         "attachments": attachments_out,
         "call_metadata": call_meta,
@@ -1282,7 +1332,14 @@ def build_message_sync_payload(
         payload["cli_msg_id"] = cli_mid
     if conv is not None:
         payload["context_version"] = int(conv.context_version or 0)
-    payload.update(extract_p1_public_fields(info, can_view_phone=True, can_read_attachments=True))
+    payload.update(
+        extract_p1_public_fields(
+            info,
+            can_view_phone=True,
+            can_read_attachments=True,
+            content_kind=meta.content_kind if meta else None,
+        )
+    )
     if extra:
         for k, v in extra.items():
             if v is not None:

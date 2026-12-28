@@ -520,6 +520,11 @@
           <strong id="pk-active-name" style="font-size: 15px;">
             {% if conv_cards %}{{ conv_cards[0].display_customer_name or conv_cards[0].conv.external_thread_id }}{% else %}Chọn hội thoại{% endif %}
           </strong>
+          <span id="pk-crm-alias" class="badge badge-neutral" {% if not conv_cards or not conv_cards[0].crm_alias %}hidden{% endif %}>
+            {% if conv_cards and conv_cards[0].crm_alias %}CRM: {{ conv_cards[0].crm_alias }}{% endif %}
+          </span>
+          {% set init_group_count = conv_cards[0].member_count if (conv_cards and conv_cards[0].peer_kind == 'GROUP' and conv_cards[0].member_count) else none %}
+          <span id="pk-group-count" class="badge badge-info" {% if not init_group_count %}hidden{% endif %}>{% if init_group_count %}{{ init_group_count }} thành viên{% endif %}</span>
           <span id="pk-outside-filter" class="badge badge-warn" role="status" hidden>Ngoài bộ lọc</span>
           <span id="pk-active-channel" class="badge badge-info" {% if not conv_cards %}hidden{% endif %}>
             {% if conv_cards %}{{ conv_cards[0].channel_short }}{% endif %}
@@ -563,7 +568,7 @@
           Chưa đọc
         </button>
         <button type="button" id="pk-ai-suggest-btn" class="sr-only" hidden tabindex="-1">AI Gợi ý trả lời</button>
-        <button type="button" id="pk-find-toggle" class="btn btn-sm" aria-expanded="false" aria-controls="pk-find-panel" title="Tìm trong các tin đã tải">Tìm tin</button>
+        <button type="button" id="pk-find-toggle" class="btn btn-sm" aria-expanded="false" aria-controls="pk-find-panel" title="Tìm trong hội thoại (Ctrl+F)">Tìm tin</button>
         <button type="button" id="pk-toggle-crm-btn" class="btn btn-sm" aria-pressed="true" title="Thu gọn hoặc mở cột Hồ sơ & Copilot (Ctrl+])">
           ◫ Hồ sơ
         </button>
@@ -580,11 +585,14 @@
       Có tin đang gửi hoặc chưa rõ kết quả. Kiểm tra trên kênh gốc trước khi gửi lại.
     </div>
     <div id="pk-find-panel" hidden>
-      <input type="search" id="pk-find-query" aria-label="Tìm trong tin đã tải" placeholder="Tìm trong tin đã tải…">
+      <input type="search" id="pk-find-query" aria-label="Tìm trong hội thoại" placeholder="Tìm trong hội thoại…">
       <output id="pk-find-count" aria-live="polite"></output>
-      <button type="button" class="btn btn-sm" id="pk-find-prev" aria-label="Tin trước">↑</button>
-      <button type="button" class="btn btn-sm" id="pk-find-next" aria-label="Tin sau">↓</button>
+      <button type="button" class="btn btn-sm" id="pk-find-older" hidden>Tìm tiếp tin cũ</button>
+      <button type="button" class="btn btn-sm" id="pk-find-retry" hidden>Thử lại</button>
+      <button type="button" class="btn btn-sm" id="pk-find-prev" aria-label="Tin cũ hơn">↑</button>
+      <button type="button" class="btn btn-sm" id="pk-find-next" aria-label="Tin mới hơn">↓</button>
       <button type="button" class="btn btn-sm" id="pk-find-close" aria-label="Đóng tìm kiếm">×</button>
+      <span id="pk-find-status" class="pk-find-status" role="status" aria-live="polite" hidden></span>
     </div>
     <div class="pk-stream-stage">
       <div id="pk-pinned-bar" class="pk-pinned-bar" role="region" aria-label="Tin nhắn đã ghim" hidden></div>

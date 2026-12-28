@@ -27,7 +27,8 @@ def native(monkeypatch, db_session):
                                              "uin": state["uid"], "display_name": "Test"})
         if path == "/api/v1/threads":
             return httpx.Response(200, json={"threads": [
-                {"id": "222", "is_group": True, "name": "Nhóm A"},
+                {"id": "222", "is_group": True, "name": "Nhóm A", "member_count": 25,
+                 "group_avatar": "https://s120-ava-talk.zadn.vn/group/1.jpg"},
                 {"id": "333", "is_group": False, "name": "Khách"},
             ]})
         if path.endswith("/messages"):
@@ -240,6 +241,11 @@ def test_desk_push_and_rest_poll_share_receipt(native, db_session, api_client, a
     msg = db_session.query(Message).filter_by(external_msg_id="10222").one()
     data = api_client.get(f"/api/desk/v1/threads/{msg.conversation_id}/messages", headers=admin_headers).json()
     assert data["conversation"]["peer_kind"] == "GROUP"
+    assert data["conversation"]["member_count"] == 25
+    assert data["conversation"]["avatar_url"] == "https://s120-ava-talk.zadn.vn/group/1.jpg"
+    web = api_client.get(f"/api/chat/{msg.conversation_id}/messages", headers=admin_headers).json()
+    assert web["conversation"]["member_count"] == 25
+    assert web["conversation"]["peer_display_name"] == "Nhóm A"
     media = data["messages"][0]
     assert media["sender_id"] == "555" and media["caption_text"] == ""
     assert media["media_urls"] == ["https://photo.zdn.vn/a.jpg"] and media["reply_to"] == "10220"

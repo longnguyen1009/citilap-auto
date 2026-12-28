@@ -1,0 +1,202 @@
+"""Real inbox, intercepted history. No external network or channel writes."""
+import os
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+from test_inbox_r1_status import _seed_meta_conv, admin_headers as admin_headers, api_client as api_client
+
+STATIC = Path(__file__).parents[1] / "app/web/static"
+ORIGIN = "https://inbox.test"
+
+
+def photos(start, slots, *, sender_id="uid_test"):
+    result = []
+    for offset, slot in enumerate(slots):
+        uid = start + offset
+        url = f"{ORIGIN}/{uid}.jpg"
+        result.append(dict(
+            id=str(uid), sender_origin="CUSTOMER", sender_id=sender_id, sender_name="Test", external_msg_id=str(uid),
+            content_kind="IMAGE", caption_text="[Hình ảnh]", created_at=f"2026-12-28T10:00:{uid:02}Z",
+            content_text=f"[Hình ảnh]\r\n[Ảnh đính kèm: Zalo]({url}?legacy)",
+            attachments=[dict(kind="IMAGE", url=url)],
+            media_metadata=dict(album_layout=dict(id=str(start), index=slot, total=len(slots))),
+        ))
+    return result
+
+
+def test_album_and_history(api_client, admin_headers, db_session):
+    _, conv = _seed_meta_conv(db_session)
+    path = f"/api/chat/{conv.id}/messages"
+    html = api_client.get(f"/inbox?conv={conv.id}", headers=admin_headers)
+    assert html.status_code == 200
+    four = photos(2, [2, 1, 3, 0])
+    mixed = photos(8, [0, 1])
+    mixed[1]["sender_id"] = "uid_other"
+    mixed[1]["sender_name"] = "Someone else"
+    history = [dict(id="1", sender_origin="CUSTOMER", content_kind="TEXT", content_text="Đổi máy",
+                    created_at="2026-12-28T10:00:01Z"), *four[:2]]
+    latest = [*four[2:], *photos(6, [0, 0]), *mixed, *photos(10, range(5)), *photos(15, range(9))]
+    requests, errors = [], []
+
+    def handle(route):
+        req = route.request
+        u = urlsplit(req.url)
+        if not req.url.startswith(ORIGIN + "/"):
+            return route.abort()
+        requests.append((req.method, u.path))
+        if u.path == "/inbox":
+            return route.fulfill(body=html.content, content_type="text/html")
+        if u.path in ("/static/app.js", "/static/app.css"):
+            return route.fulfill(path=STATIC / Path(u.path).name)
+        if u.path.endswith(".jpg"):
+            if req.resource_type == "fetch":
+                return route.fulfill(body=u.path, content_type="image/jpeg")
+            return route.fulfill(body='<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"/>',
+                                 content_type="image/svg+xml")
+        if u.path == path:
+            older = parse_qs(u.query).get("before") == ["abc"]
+            return route.fulfill(json=dict(ok=True, conversation=dict(id=conv.id, peer_kind="GROUP",
+                                                                    member_count=25, peer_display_name="Test Group"),
+                                           messages=history if older else latest, has_more=not older,
+                                           next_cursor=None if older else "abc"))
+        if u.path == f"{path}/search" and req.method == "POST":
+            body = req.post_data_json or {}
+            q = str(body.get("query") or "").strip().lower()
+            hits = [history[0]] if "doi may" in q else []
+            return route.fulfill(
+                headers={"Cache-Control": "no-store, private"},
+                json=dict(
+                    ok=True,
+                    conversation_id=conv.id,
+                    query=body.get("query") or "",
+                    match_count=len(hits),
+                    scanned_count=len(history) + len(latest),
+                    has_more=False,
+                    next_cursor=None,
+                    delivery_updates={},
+                    messages=hits,
+                ),
+            )
+        if u.path == f"{path}/around/1" and req.method == "GET":
+            return route.fulfill(
+                headers={"Cache-Control": "no-store, private"},
+                json=dict(
+                    ok=True,
+                    conversation=dict(id=conv.id, peer_kind="GROUP", member_count=25, peer_display_name="Test Group"),
+                    around_message_id="1",
+                    messages=[*history, *latest],
+                    has_more=False,
+                    has_older=False,
+                    has_newer=False,
+                    next_cursor=None,
+                    older_cursor=None,
+                    newer_cursor=None,
+                    latest_cursor="cur_latest",
+                ),
+            )
+        return route.abort()
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, executable_path=os.environ.get("P03_CHROMIUM_PATH"))
+        page = browser.new_page()
+        page.add_init_script("""
+            window.saved = [];
+            window.showDirectoryPicker = async () => ({
+              getFileHandle: async name => ({
+                createWritable: async () => new WritableStream({
+                  write(bytes) { window.saved.push(new TextDecoder().decode(bytes)); }
+                })
+              })
+            });
+        """)
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.route("**/*", handle)
+        page.goto(f"{ORIGIN}/inbox?conv={conv.id}")
+        albums = page.locator(".pk-photo-album")
+        expect(albums).to_have_count(2)
+        assert not errors, errors
+        expect(page.locator("#pk-group-count")).to_have_text("25 thành viên")
+        expect(page.locator("#pk-active-name")).to_have_text("Test Group")
+        assert page.locator(".pk-msg-img-link[href*=legacy]").count() == 0
+        rows = albums.first.locator("img").evaluate_all("els => els.map(e => e.y)")
+        assert rows == [rows[0]] * 2 + [rows[-1]] * 3 and rows[0] < rows[-1]
+        expect(albums.last.locator("img")).to_have_count(9)
+        sizes = albums.last.locator("img").evaluate_all("els => els.map(e => [e.x,e.y,e.width,e.height])")
+        assert len({x for x,y,w,h in sizes}) == len({y for x,y,w,h in sizes}) == 3
+        assert all(w == h and w > 50 for x,y,w,h in sizes), sizes
+        page.locator("#pk-find-toggle").click(timeout=3000)
+        requests.clear()
+        page.locator("#pk-find-query").fill("doi may")
+        page.locator("#pk-find-query").press("Enter")
+        expect(page.locator("#pk-find-count")).to_have_text("1/1")
+        expect(page.locator(".pk-focus-hit")).to_have_attribute("data-msg-id", "1")
+        expect(albums).to_have_count(3)
+        rows = albums.first.locator("img").evaluate_all("els => els.map(e => e.y)")
+        assert rows == [rows[0]] * 2 + [rows[-1]] * 2 and rows[0] < rows[-1]
+        assert albums.first.locator(".pk-bubble").evaluate_all(
+            "els => els.map(e => e.dataset.msgId)") == ["5", "3", "2", "4"]
+        expect(page.locator("#pk-find-older")).to_be_hidden()
+        albums.first.get_by_role("button", name="Tải tất cả").click(timeout=3000)
+        page.wait_for_function("window.saved.length === 4", timeout=5000)
+        assert page.evaluate("window.saved") == ["/5.jpg", "/3.jpg", "/2.jpg", "/4.jpg"]
+        assert not errors
+        assert all(
+            method == "GET" or (method == "POST" and req_path == f"{path}/search")
+            for method, req_path in requests
+        ), requests
+        assert ("POST", f"{path}/search") in requests
+        assert ("GET", f"{path}/around/1") in requests
+        browser.close()
+
+
+def test_group_album_missing_uid_never_groups_by_name_or_time(api_client, admin_headers, db_session):
+    _, conv = _seed_meta_conv(db_session, conv_id="conv_p04_missing_uid")
+    path = f"/api/chat/{conv.id}/messages"
+    html = api_client.get(f"/inbox?conv={conv.id}", headers=admin_headers)
+    assert html.status_code == 200
+
+    missing_uid = photos(20, [0, 1], sender_id="")
+    whitespace_uid = photos(24, [0, 1], sender_id="   ")
+    valid_same_uid = photos(30, [0, 1], sender_id="uid_verified_1")
+    msgs = [*missing_uid, *whitespace_uid, *valid_same_uid]
+    errors = []
+
+    def handle(route):
+        req = route.request
+        u = urlsplit(req.url)
+        if not req.url.startswith(ORIGIN + "/"):
+            return route.abort()
+        if u.path == "/inbox":
+            return route.fulfill(body=html.content, content_type="text/html")
+        if u.path in ("/static/app.js", "/static/app.css"):
+            return route.fulfill(path=STATIC / Path(u.path).name)
+        if u.path.endswith(".jpg"):
+            return route.fulfill(
+                body='<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"/>',
+                content_type="image/svg+xml",
+            )
+        if u.path == path:
+            return route.fulfill(json=dict(
+                ok=True,
+                conversation=dict(id=conv.id, peer_kind="GROUP", member_count=10, peer_display_name="UID Test Group"),
+                messages=msgs,
+                has_more=False,
+                next_cursor=None,
+            ))
+        return route.abort()
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, executable_path=os.environ.get("P03_CHROMIUM_PATH"))
+        page = browser.new_page()
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.route("**/*", handle)
+        page.goto(f"{ORIGIN}/inbox?conv={conv.id}")
+        expect(page.locator(".pk-photo-album")).to_have_count(1)
+        assert page.locator(".pk-photo-album .pk-bubble").evaluate_all(
+            "els => els.map(e => e.dataset.msgId)"
+        ) == ["30", "31"]
+        for ungrouped_id in ("20", "21", "24", "25"):
+            assert page.locator(f'.pk-photo-album .pk-bubble[data-msg-id="{ungrouped_id}"]').count() == 0
+        assert not errors, errors
+        browser.close()

@@ -149,7 +149,13 @@ from app.core.engine import (
     release_account_lock,
 )
 from app.core.kpi import tag_conversation_sales_outcome
-from app.core.message_semantics import message_content_map, native_group_avatar
+from app.core.message_semantics import (
+    message_content_map,
+    native_group_avatar,
+    native_group_count,
+    native_group_crm_alias,
+    native_group_title,
+)
 from app.autosale.inbox_media import message_media, restricted_text
 from app.core.models import (
     Account,
@@ -407,6 +413,7 @@ class DeskAppointmentUpdateRequest(BaseModel):
 class DeskZaloPushMessage(BaseModel):
     senderAvatar: str | None = Field(default=None, max_length=512)
     groupAvatar: str | None = Field(default=None, max_length=512)
+    memberCount: int | None = Field(default=None, strict=True, gt=0, le=2**31 - 1)
     threadId: str = Field(..., min_length=1, max_length=64)
     threadName: str | None = None
     threadType: int = 0  # 0 = PERSON, 1 = GROUP
@@ -1150,7 +1157,8 @@ def desk_list_threads_endpoint(
             ),
             principal,
         )
-        raw_cust_name = c.customer_name or c.external_thread_id
+        raw_cust_name = native_group_title(contexts.get(c.id)) or c.customer_name or c.external_thread_id
+        raw_crm_alias = native_group_crm_alias(c, contexts.get(c.id))
         raw_last_text = format_thread_last_preview(
             matched_snippets.get(c.id) or ((last_m.content_text or "").strip() if last_m else ""),
             None if matched_snippets.get(c.id) else last_mc,
@@ -1158,17 +1166,20 @@ def desk_list_threads_endpoint(
         raw_ai_draft = str(ist.get("ai_draft_text") or "") if can_use_ai else ""
         if not can_view_phone:
             raw_cust_name = mask_phone_numbers(raw_cust_name)
+            raw_crm_alias = mask_phone_numbers(raw_crm_alias)
             raw_last_text = mask_phone_numbers(raw_last_text)
             raw_ai_draft = mask_phone_numbers(raw_ai_draft)
         rows.append(
             {
                 "id": c.id,
                 "customer_name": raw_cust_name,
+                "crm_alias": raw_crm_alias,
                 "external_thread_id": c.external_thread_id,
                 "channel_type": c.channel_type,
                 "channel_short": ch_short,
                 "is_pancake": is_pancake,
                 **contract,
+                "member_count": native_group_count(contexts.get(c.id)),
                 "avatar_url": native_group_avatar(contexts.get(c.id)) if principal.has_permission("read_attachments") else "",
                 "has_unresolved_send": unresolved,
                 "previous_send_uncertain": previous,
@@ -1311,18 +1322,11 @@ def _format_desk_messages(
         )
 
     def message_fields(msg: Message) -> dict[str, Any]:
+        from app.core.message_parity import is_recalled_message_meta
+
         meta = meta_by_msg.get(msg.id)
-        urls_out, attachments_out, info = message_media(meta, can_read_attachments)
         stamp = format_utc_iso_timestamp(msg.created_at)
         stamp_dt = normalize_utc_datetime(msg.created_at)
-        call_meta = (
-            info.get("call")
-            if (can_read_attachments and isinstance(info.get("call"), dict))
-            else None
-        )
-        raw_caption = restricted_text(meta.caption_text if meta else "", can_read_attachments)
-        if not can_view_phone:
-            raw_caption = mask_phone_numbers(raw_caption)
         raw_info_for_reply: dict[str, Any] = {}
         if meta is not None and meta.metadata_json:
             try:
@@ -1331,19 +1335,37 @@ def _format_desk_messages(
                     raw_info_for_reply = parsed_meta
             except (TypeError, ValueError):
                 raw_info_for_reply = {}
-        reply_ref = extract_reply_ref_from_info(raw_info_for_reply)
-        is_zalo_msg = (
-            (conv is not None and conv.channel_type == ChannelType.ZALO.value)
-            or msg.channel_type == ChannelType.ZALO.value
-        )
-        reply_to_val = build_resolved_reply_to(
-            reply_ref,
-            resolved_replies.get(reply_ref) if reply_ref else None,
-            sender_name_resolver=_sender_name_for,
-            can_view_phone=can_view_phone,
-            can_read_attachments=can_read_attachments,
-            reply_preview=extract_reply_preview_from_info(raw_info_for_reply) if is_zalo_msg else None,
-        )
+        recalled = is_recalled_message_meta(meta, raw_info_for_reply)
+        if recalled:
+            urls_out: list[str] = []
+            attachments_out: list[dict[str, Any]] = []
+            info: dict[str, Any] = {}
+            call_meta = None
+            raw_caption = ""
+            reply_to_val = None
+        else:
+            urls_out, attachments_out, info = message_media(meta, can_read_attachments)
+            call_meta = (
+                info.get("call")
+                if (can_read_attachments and isinstance(info.get("call"), dict))
+                else None
+            )
+            raw_caption = restricted_text(meta.caption_text if meta else "", can_read_attachments)
+            if not can_view_phone:
+                raw_caption = mask_phone_numbers(raw_caption)
+            reply_ref = extract_reply_ref_from_info(raw_info_for_reply)
+            is_zalo_msg = (
+                (conv is not None and conv.channel_type == ChannelType.ZALO.value)
+                or msg.channel_type == ChannelType.ZALO.value
+            )
+            reply_to_val = build_resolved_reply_to(
+                reply_ref,
+                resolved_replies.get(reply_ref) if reply_ref else None,
+                sender_name_resolver=_sender_name_for,
+                can_view_phone=can_view_phone,
+                can_read_attachments=can_read_attachments,
+                reply_preview=extract_reply_preview_from_info(raw_info_for_reply) if is_zalo_msg else None,
+            )
         out: dict[str, Any] = {
             "created_at": stamp,
             "created_at_iso": stamp,
@@ -1366,19 +1388,15 @@ def _format_desk_messages(
                 raw_info_for_reply,
                 can_view_phone=can_view_phone,
                 can_read_attachments=can_read_attachments,
+                content_kind=meta.content_kind if meta else None,
             )
         )
         return out
 
     def _is_recalled_msg(mid: str) -> bool:
-        mc = meta_by_msg.get(mid)
-        if mc is None or not mc.metadata_json:
-            return False
-        try:
-            parsed = json.loads(mc.metadata_json)
-            return isinstance(parsed, dict) and parsed.get("is_recalled") is True
-        except (TypeError, ValueError):
-            return False
+        from app.core.message_parity import is_recalled_message_meta
+
+        return is_recalled_message_meta(meta_by_msg.get(mid))
 
     return [
         {
@@ -1388,7 +1406,10 @@ def _format_desk_messages(
             "can_quote": bool(
                 contract["capabilities"]["quote"]
                 and m.id in meta_by_msg
-                and meta_by_msg[m.id].content_kind == "TEXT"
+                and (
+                    meta_by_msg[m.id].content_kind == "TEXT"
+                    or (meta_by_msg[m.id].content_kind == "IMAGE" and can_read_attachments)
+                )
                 and not _is_recalled_msg(m.id)
                 and m.external_msg_id.isdecimal()
             ),
@@ -1400,7 +1421,12 @@ def _format_desk_messages(
             ),
             "content_kind": meta_by_msg[m.id].content_kind if m.id in meta_by_msg else "TEXT",
             "content_text": (
-                restricted_text(mask_phone_numbers(m.content_text or "") if not can_view_phone else (m.content_text or ""), can_read_attachments)
+                "[Tin nhắn đã thu hồi]"
+                if _is_recalled_msg(m.id)
+                else restricted_text(
+                    mask_phone_numbers(m.content_text or "") if not can_view_phone else (m.content_text or ""),
+                    can_read_attachments,
+                )
             ),
             "created_at_vn": format_inbox_vn_timestamp(m.created_at),
             "delivery_status": msg_delivery_map[m.id][0] if m.id in msg_delivery_map else None,
@@ -1512,10 +1538,12 @@ def desk_thread_messages_endpoint(
         principal,
     )
 
-    conv_cust_name = conv.customer_name or conv.external_thread_id
+    conv_cust_name = native_group_title(context) or conv.customer_name or conv.external_thread_id
+    conv_crm_alias = native_group_crm_alias(conv, context)
     conv_ai_draft = str(ist.get("ai_draft_text") or "") if can_use_ai else ""
     if not can_view_phone:
         conv_cust_name = mask_phone_numbers(conv_cust_name)
+        conv_crm_alias = mask_phone_numbers(conv_crm_alias)
         conv_ai_draft = mask_phone_numbers(conv_ai_draft)
     scoped_allowed = set(principal.allowed_account_ids) if principal.account_scope_restricted else None
     customer_360 = build_authorized_customer_360(
@@ -1535,6 +1563,8 @@ def desk_thread_messages_endpoint(
         "conversation": {
             "id": conv.id,
             **contract,
+            "crm_alias": conv_crm_alias,
+            "member_count": native_group_count(context),
             "avatar_url": native_group_avatar(context) if can_read_attachments else "",
             "has_unresolved_send": unresolved,
             "previous_send_uncertain": previous,
@@ -2647,7 +2677,7 @@ def desk_serve_media_bytes_endpoint(
                 media_type="image/webp",
                 headers={
                     "X-Content-Type-Options": "nosniff",
-                    "Cache-Control": "private, max-age=31536000, immutable" if principal.is_master_token else "private, no-store",
+                    "Cache-Control": "private, no-store",
                     "ETag": f'"{asset.sha256_hex}:thumb360"',
                     "Content-Disposition": f'inline; filename="thumb360_{asset.id}.webp"',
                 },
@@ -2655,17 +2685,12 @@ def desk_serve_media_bytes_endpoint(
 
     disposition = "inline" if kind == "IMAGE" else "attachment"
     safe_dl_name = re.sub(r'[^A-Za-z0-9._-]+', "_", asset.file_name or "attachment")[:120] or "attachment"
-    cache_hdr = (
-        "private, max-age=31536000, immutable"
-        if asset.sha256_hex
-        else "private, max-age=3600"
-    )
     return FileResponse(
         path=str(full_path),
         media_type=asset.mime_type,
         headers={
             "X-Content-Type-Options": "nosniff",
-            "Cache-Control": cache_hdr if principal.is_master_token else "private, no-store",
+            "Cache-Control": "private, no-store",
             "ETag": f'"{asset.sha256_hex}"',
             "Content-Disposition": f'{disposition}; filename="{safe_dl_name}"',
         },
@@ -3396,7 +3421,8 @@ def desk_zalo_ensure_thread_endpoint(
         yield_until=yield_map.get(conv.id),
     )
     conv_tags = tags_by_conv.get(conv.id, [])
-    raw_cust_name = conv.customer_name or conv.external_thread_id
+    raw_cust_name = native_group_title(context) or conv.customer_name or conv.external_thread_id
+    raw_crm_alias = native_group_crm_alias(conv, context)
     raw_last_text = format_thread_last_preview(
         (last_m.content_text or "").strip() if last_m else "",
         last_mc,
@@ -3404,16 +3430,19 @@ def desk_zalo_ensure_thread_endpoint(
     raw_ai_draft = str(ist.get("ai_draft_text") or "") if can_use_ai else ""
     if not can_view_phone:
         raw_cust_name = mask_phone_numbers(raw_cust_name)
+        raw_crm_alias = mask_phone_numbers(raw_crm_alias)
         raw_last_text = mask_phone_numbers(raw_last_text)
         raw_ai_draft = mask_phone_numbers(raw_ai_draft)
     thread_row: dict[str, Any] = {
         "id": conv.id,
         "customer_name": raw_cust_name,
+        "crm_alias": raw_crm_alias,
         "external_thread_id": conv.external_thread_id,
         "channel_type": conv.channel_type,
         "channel_short": ch_short,
         "is_pancake": is_pancake,
         **contract,
+        "member_count": native_group_count(context),
         "avatar_url": native_group_avatar(context) if principal.has_permission("read_attachments") else "",
         "has_unresolved_send": unresolved,
         "previous_send_uncertain": previous,

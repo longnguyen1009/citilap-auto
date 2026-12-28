@@ -1355,10 +1355,12 @@ def ensure_thread_conversation(
                     orphan.external_thread_id = canonical
                     if not orphan.source_tag or orphan.source_tag.startswith("src:zalo:"):
                         orphan.source_tag = f"src:zalo:{conn.id}"
-                    if clean_name and (
-                        not orphan.customer_name
-                        or orphan.customer_name == clean_tid
-                        or orphan.customer_name.startswith(("Khach Zalo ", "Khách Zalo ", "Nhom Zalo "))
+                    from app.core.message_semantics import is_generated_zalo_placeholder_name
+
+                    if (
+                        clean_name
+                        and not is_generated_zalo_placeholder_name(clean_name, clean_tid, is_group=bool(is_group))
+                        and is_generated_zalo_placeholder_name(orphan.customer_name, clean_tid, is_group=bool(is_group))
                     ):
                         orphan.customer_name = clean_name
                     db.flush()
@@ -1606,6 +1608,8 @@ def poll_messages(conn: ExternalConnection, *, history: bool = False) -> dict[st
                 extracted = _extract_native_message_fields(msg)
                 items.append({
                     "threadId": tid, "threadName": thread.get("name"), "threadType": int(thread["is_group"]),
+                    **({"memberCount": thread.get("member_count"), "groupAvatar": thread.get("group_avatar")}
+                       if thread["is_group"] else {}),
                     "msgId": msg["msg_id"], "isSelf": msg["is_outgoing"], "ts": msg.get("ts"),
                     "senderId": msg.get("sender_id"), "senderName": msg.get("sender_name"),
                     **extracted,

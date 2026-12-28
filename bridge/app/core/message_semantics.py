@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.catalog.media import is_safe_external_https_url
-from app.core.models import ConversationContext, HandoffState, MessengerMode, MessageContent
+from app.core.models import Conversation, ConversationContext, HandoffState, MessengerMode, MessageContent
 
 
 URL_RE = re.compile(r"https?://\S+", re.I)
@@ -268,6 +268,96 @@ def safe_group_avatar(value: object, *, allow_reset: bool = False) -> str:
     return value if prefix and suffix else ""
 
 
+_GENERATED_ZALO_PLACEHOLDER_PREFIXES = (
+    "Khach Zalo ",
+    "Khách Zalo ",
+    "Kh?ch Zalo ",
+    "Nhom Zalo ",
+    "Nhóm Zalo ",
+    "Nh?m Zalo ",
+)
+
+
+def is_generated_zalo_placeholder_name(
+    name: str | None,
+    tid: str | None = None,
+    *,
+    is_group: bool = True,
+) -> bool:
+    """Return True only for exact system-generated Zalo placeholder shapes for `tid`.
+
+    Never matches broad prefixes so legitimate operator/source names such as
+    'Nhóm Zalo VIP CitiLap', 'Khách Zalo bảo hành', or names with an unrelated
+    numeric suffix are never hidden or overwritten.
+    """
+    raw = (name or "").strip()
+    if not raw:
+        return True
+    clean_tid = (tid or "").strip()
+    if not clean_tid:
+        return False
+    if raw == clean_tid:
+        return True
+    if is_group and raw in (f"Nhóm {clean_tid}", f"Nhom {clean_tid}"):
+        return True
+    suffixes = {clean_tid}
+    if len(clean_tid) >= 6:
+        suffixes.add(clean_tid[-6:])
+    for prefix in _GENERATED_ZALO_PLACEHOLDER_PREFIXES:
+        for suf in suffixes:
+            if raw == f"{prefix}{suf}":
+                return True
+    return False
+
+
+def native_group_title(ctx: ConversationContext | None) -> str:
+    """Use provider metadata only for display. Keep CRM aliases on the conversation."""
+    if ctx is None or ctx.peer_kind != "GROUP" or ctx.provider != "ctdozlite":
+        return ""
+    name = (ctx.display_name or "").strip()
+    if is_generated_zalo_placeholder_name(name, ctx.native_thread_id, is_group=True):
+        return ""
+    return name
+
+
+def native_group_auto_copied_name(ctx: ConversationContext | None) -> str:
+    if ctx is None or ctx.peer_kind != "GROUP":
+        return ""
+    try:
+        data = json.loads(ctx.evidence_json or "{}")
+    except ValueError:
+        return ""
+    val = data.get("autoCopiedCustomerName") if isinstance(data, dict) else None
+    return val.strip() if isinstance(val, str) and val.strip() else ""
+
+
+def native_group_crm_alias(conv: Conversation | None, ctx: ConversationContext | None) -> str:
+    """Return custom CRM alias when distinct from provider source title, auto-copied title, and placeholders."""
+    if conv is None or ctx is None or ctx.peer_kind != "GROUP":
+        return ""
+    raw = (conv.customer_name or "").strip()
+    if is_generated_zalo_placeholder_name(raw, ctx.native_thread_id, is_group=True):
+        return ""
+    source_title = native_group_title(ctx)
+    if source_title and raw.casefold() == source_title.casefold():
+        return ""
+    auto_copied = native_group_auto_copied_name(ctx)
+    if auto_copied and raw.casefold() == auto_copied.casefold():
+        return ""
+    return raw
+
+
+def native_group_count(ctx: ConversationContext | None) -> int | None:
+    if ctx is None or ctx.peer_kind != "GROUP" or ctx.provider != "ctdozlite":
+        return None
+    try:
+        data = json.loads(ctx.evidence_json or "{}")
+    except ValueError:
+        return None
+    count = data.get("memberCount") if isinstance(data, dict) else None
+    return count if type(count) is int and 0 < count <= 2**31 - 1 else None
+
+
 def native_group_avatar(ctx: ConversationContext | None) -> str:
     if ctx is None or ctx.peer_kind != "GROUP" or ctx.provider != "ctdozlite":
         return ""
@@ -295,9 +385,15 @@ def upsert_conversation_context(
         db.add(row)
     details = dict(evidence or {})
     if provider == "ctdozlite" and peer_kind == "GROUP" and row.native_thread_id == native_thread_id:
+        previous_count = native_group_count(row)
+        if previous_count:
+            details.setdefault("memberCount", previous_count)
         previous = native_group_avatar(row)
         if previous:
             details.setdefault("groupAvatar", previous)
+        previous_auto = native_group_auto_copied_name(row)
+        if previous_auto:
+            details.setdefault("autoCopiedCustomerName", previous_auto)
     row.peer_kind = peer_kind if peer_kind in {"PERSON", "GROUP", "COMMENT"} else "PERSON"
     row.thread_type = str(thread_type or "")[:32] or None
     row.native_thread_id = str(native_thread_id or "")[:256]
