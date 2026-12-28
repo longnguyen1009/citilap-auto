@@ -5,6 +5,7 @@ test process; normal preview launches never expose a debugging port.
 """
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import socket
@@ -41,6 +42,19 @@ def smoke() -> None:
     ]}
     errors: list[str] = []
     external_urls: list[str] = []
+    sentinel_hits: list[str] = []
+    class Sentinel(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            sentinel_hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"synthetic sentinel")
+        def log_message(self, *_args):
+            pass
+    sentinel = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Sentinel)
+    sentinel_worker = threading.Thread(target=sentinel.serve_forever, daemon=True)
+    sentinel_worker.start()
+    sentinel_url = f"http://127.0.0.1:{sentinel.server_port}/probe"
 
     def loaded(window, url: str) -> None:
         try:
@@ -59,8 +73,13 @@ def smoke() -> None:
                 report["native_initial_viewport"] = page.evaluate("({width:innerWidth,height:innerHeight})")
                 checks.append("Actual pywebview edgechromium host and loopback page")
                 external_requests: list[str] = []
+                sentinel_attempts: list[str] = []
                 def restrict_request(route):
-                    if route.request.url.startswith(url):
+                    if route.request.url == sentinel_url:
+                        # Intentional local-only probe: let native guard handle it.
+                        sentinel_attempts.append(route.request.url)
+                        route.continue_()
+                    elif route.request.url.startswith(url):
                         route.continue_()
                     else:
                         external_requests.append(route.request.url)
@@ -102,7 +121,30 @@ def smoke() -> None:
                 assert page.url == url
                 report["observed_external_handoffs"] = external_urls.copy()
                 assert external_urls == ["https://example.invalid/same", "https://example.invalid/popup"], external_urls
-                assert not external_requests, external_requests
+                # CDP can announce a navigation intent even if WebView2 cancels.
+                # The route firewall aborted it; prove actual no-network access
+                # independently with a disallowed second loopback listener.
+                assert set(external_requests) <= {"https://example.invalid/same", "https://example.invalid/popup"}, external_requests
+                report["cdp_cancelled_intents"] = external_requests.copy()
+                click_test_link("_self", sentinel_url)
+                page.wait_for_timeout(300)
+                assert page.url == url
+                assert not sentinel_hits
+                # Bypass CSP *only in this disposable test* so a fetch reaches
+                # native WebResourceRequested rather than failing in the renderer.
+                attempts_before_fetch = len(sentinel_attempts)
+                cdp = page.context.new_cdp_session(page)
+                try:
+                    cdp.send("Page.setBypassCSP", {"enabled": True})
+                    page.evaluate("(target)=>fetch(target,{mode:'no-cors',cache:'no-store',signal:AbortSignal.timeout(5000)}).catch(()=>null)", sentinel_url)
+                finally:
+                    cdp.send("Page.setBypassCSP", {"enabled": False})
+                    cdp.detach()
+                report["native_sentinel_attempts"] = len(sentinel_attempts)
+                report["native_sentinel_hits"] = len(sentinel_hits)
+                assert len(sentinel_attempts) > attempts_before_fetch, "No subresource probe reached the request boundary"
+                assert not sentinel_hits, "Disallowed resource reached the sentinel server"
+                assert external_urls == ["https://example.invalid/same", "https://example.invalid/popup"]
                 page.evaluate("document.querySelector('#ci-external-link')?.remove()")
                 checks.append("Native top-level and popup navigation isolated; mocked external browser handoff")
                 assert page.locator("#conversation-subtitle").inner_text().startswith("25 thành viên")
@@ -223,7 +265,12 @@ def smoke() -> None:
         finally:
             window.destroy()
 
-    run_webview(loaded, open_external=external_urls.append)
+    try:
+        run_webview(loaded, open_external=external_urls.append)
+    finally:
+        sentinel.shutdown()
+        sentinel.server_close()
+        sentinel_worker.join(timeout=3)
     report["errors"] = errors
     (capture / "native-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=True, indent=2), flush=True)

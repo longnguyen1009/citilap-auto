@@ -111,6 +111,14 @@ def navigation_destination(uri: str, trusted_url: str) -> str:
     return "browser"
 
 
+
+def resource_allowed(uri: str, trusted_url: str) -> bool:
+    """Only fixture URLs and originating local blob objects may load in the shell."""
+    return navigation_destination(uri, trusted_url) == "local" or (
+        uri.startswith("blob:" + trusted_url) and len(uri) > len("blob:" + trusted_url)
+    )
+
+
 def run_webview(
     on_started: Callable[..., None] | None = None,
     *,
@@ -157,6 +165,17 @@ def run_webview(
                 # Remove it so a popup cannot launch a file/custom OS scheme.
                 core.NewWindowRequested -= window.native.browser.on_new_window_request
                 core.NewWindowRequested += popup
+                # NavigationStarting cancels the page transition, but the
+                # browser can announce a request before cancellation. Deny
+                # non-fixture network resources independently at the native
+                # WebResourceRequested boundary, even if CSP is bypassed.
+                def restrict_resource(_sender, event):
+                    if not resource_allowed(str(event.Request.Uri), url):
+                        event.Response = core.Environment.CreateWebResourceResponse(
+                            None, 403, "Forbidden", "Cache-Control: no-store\r\nContent-Type: text/plain"
+                        )
+                # The pinned pywebview backend already installs an All filter.
+                core.WebResourceRequested += restrict_resource
             except Exception as exc:
                 errors.append(f"Cannot install popup boundary: {exc}")
             finally:

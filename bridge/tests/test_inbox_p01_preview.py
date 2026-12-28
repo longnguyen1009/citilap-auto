@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 import pytest
 from playwright.sync_api import sync_playwright
 
-from app.inbox_preview import ASSETS, navigation_destination, serve_preview
+from app.inbox_preview import ASSETS, navigation_destination, resource_allowed, serve_preview
 
 
 def test_fixture_contract_and_isolated_server() -> None:
@@ -56,6 +56,12 @@ def test_webview_navigation_boundary() -> None:
         "https://example.invalid/\\bad", "https://example.invalid/ bad",
     ):
         assert navigation_destination(target, trusted) == "block", target
+    assert resource_allowed(trusted + "fixture.json", trusted)
+    assert resource_allowed("blob:" + trusted + "00000000-0000-4000-8000-000000000001", trusted)
+    assert not resource_allowed("https://example.invalid/a", trusted)
+    assert not resource_allowed("http://127.0.0.1:49153/", trusted)
+    assert not resource_allowed("blob:http://127.0.0.1:49153/other", trusted)
+
 
 
 def test_browser_shared_ui_offline() -> None:
