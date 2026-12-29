@@ -7528,13 +7528,17 @@
         const bubble = ev.target.closest?.(".pk-bubble[data-msg-id]");
         const tools = bubble?.querySelector(".pk-message-tools");
         const cid = loadedConvId;
-        if (!tools || !cid || selectedConvId !== cid || (ev.shiftKey && ev.type === "contextmenu")) return;
-        const controls = [...tools.querySelectorAll("button, select.pk-react")];
+        if (!bubble || !cid || selectedConvId !== cid) return;
+        const selection = window.getSelection();
+        if ((ev.shiftKey && ev.type === "contextmenu")
+            || (selection && !selection.isCollapsed && selection.containsNode(bubble, true))) return;
+        const controls = tools ? [...tools.querySelectorAll("button, select.pk-react")] : [];
         controls.push(...bubble.querySelectorAll("[data-pk-save-file-url]"));
         if (!controls.some(el => !el.disabled)) return;
         ev.preventDefault();
         const menu = document.createElement("div");
         menu.className = "pk-context-tools";
+        menu.tabIndex = -1;
         menu.setAttribute("role", "group");
         menu.setAttribute("aria-label", "Thao tác tin nhắn");
         const owner = new AbortController();
@@ -7543,7 +7547,7 @@
         const valid = () => bubble.isConnected && pkMsgsBox.contains(bubble)
           && loadedConvId === cid && selectedConvId === cid;
         const observer = new MutationObserver(() => {
-          if (!valid() || !bubble.contains(tools) || controls.some(el => !bubble.contains(el))) dismiss();
+          if (!valid() || (tools && !bubble.contains(tools)) || controls.some(el => !bubble.contains(el))) dismiss();
         });
         const dismiss = (restore = false) => {
           if (owner.signal.aborted) return;
@@ -7551,7 +7555,7 @@
           observer.disconnect();
           menu.remove();
           dismissMenu = null;
-          if (restore && valid()) (bubble.contains(previous) ? previous : tools.querySelector(":enabled"))
+          if (restore && valid()) (bubble.contains(previous) ? previous : controls.find(el => !el.disabled))
             ?.focus({preventScroll: true});
         };
         dismissMenu = dismiss;
@@ -7593,13 +7597,13 @@
         pkMsgsBox.addEventListener("scroll", () => dismiss(), options);
         window.addEventListener("resize", () => dismiss(), options);
         window.addEventListener("blur", () => dismiss(), options);
-        menu.addEventListener("keydown", e => {
+        window.addEventListener("keydown", e => {
           if (e.key === "Escape") {
             e.preventDefault();
             e.stopPropagation();
             dismiss(true);
           }
-        }, options);
+        }, {...options, capture: true});
         menu.querySelector(":enabled").focus({preventScroll: true});
       };
       pkMsgsBox.addEventListener("contextmenu", openMessageMenu);

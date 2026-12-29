@@ -966,7 +966,10 @@ def test_p11_reply_web_browser_stale_non_current_poll_error_preserves_active_thr
         )
 
         # Switch to conv_b, set reply preview, open lightbox, type draft.
+        page.locator('.pk-bubble[data-msg-id="m_stale_a1"]').click(button="right")
+        expect(page.locator(".pk-context-tools")).to_be_visible()
         page.locator(f'[data-pk-conv-item="{conv_b.id}"]').click()
+        expect(page.locator(".pk-context-tools")).to_have_count(0)
         expect(page.locator(f'[data-pk-native-quote="{m_b_txt.id}"]')).to_be_visible(timeout=10000)
         page.locator(f'[data-pk-native-quote="{m_b_txt.id}"]').click()
         page.locator("#pk-live-reply-input").fill("Nháp B an toàn")
