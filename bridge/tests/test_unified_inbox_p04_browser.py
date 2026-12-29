@@ -151,6 +151,40 @@ def test_album_and_history(api_client, admin_headers, db_session):
         assert albums.first.locator(".pk-bubble").evaluate_all(
             "els => els.map(e => e.dataset.msgId)") == ["5", "3", "2", "4"]
         expect(page.locator("#pk-find-older")).to_be_hidden()
+        # Context actions must still address the cell, not its visual index or album head.
+        cell = albums.first.locator('.pk-bubble[data-msg-id="3"]')
+        menu = page.locator(".pk-context-tools")
+        copy = cell.locator('[data-pk-copy-img-msg-id="3"]')
+        for width, height in [(1280, 800), (1600, 900)]:
+            page.set_viewport_size({"width": width, "height": height})
+            cell.scroll_into_view_if_needed()
+            cell.click(button="right")
+            expect(menu).to_be_visible()
+            assert menu.evaluate("""el => {
+                const box = el.getBoundingClientRect();
+                const grid = document.querySelector(".pk-photo-album").getBoundingClientRect();
+                return box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth
+                    && (box.right <= grid.left || box.left >= grid.right);
+            }""")
+            page.keyboard.press("Escape")
+            expect(menu).to_have_count(0)
+            expect(page.locator("#pk-find-query")).to_be_visible()
+        copy.focus()
+        page.keyboard.press("Shift+F10")
+        expect(menu).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(copy).to_be_focused()
+        page.evaluate("""() => {
+            window.invoked = [];
+            document.addEventListener("click", e => {
+                const id = e.target.dataset.pkCopyImgMsgId;
+                if (id) { e.stopImmediatePropagation(); window.invoked.push(id); }
+            }, true);
+        }""")
+        cell.click(button="right")
+        menu.get_by_role("button", name="Sao chép ảnh", exact=True).click()
+        expect(menu).to_have_count(0)
+        assert page.evaluate("window.invoked") == ["3"]
         albums.first.get_by_role("button", name="Tải tất cả").click(timeout=3000)
         page.wait_for_function("window.saved.length === 4", timeout=5000)
         assert page.evaluate("window.saved") == [

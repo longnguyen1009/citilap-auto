@@ -5402,3 +5402,20 @@ dialog::backdrop {
   max-width: 80%;
   pointer-events: none;
 }
+
+
+/* Z01: keep the action panel outside the scrollport and the album grid. */
+.pk-context-tools {
+  position: fixed; z-index: 1600; box-sizing: border-box; display: grid; gap: 2px;
+  width: min(188px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto;
+  padding: 6px; border: 1px solid var(--border); border-radius: 12px;
+  background: var(--surface); color: var(--text); box-shadow: 0 8px 32px #13254229;
+}
+.pk-context-tools :is(button,select) {
+  min-width: 0; min-height: 34px; padding: 6px 10px; border-radius: 7px; overflow-wrap: anywhere;
+  border: 0; background: var(--surface); color: inherit; font: inherit; text-align: left;
+}
+.pk-context-tools :is(button,select):enabled:is(:hover,:focus-visible) {
+  outline: 1px solid var(--brand); outline-offset: -1px; color: var(--brand);
+}
+.pk-context-tools :disabled {opacity: .5}

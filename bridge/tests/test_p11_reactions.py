@@ -187,6 +187,17 @@ def test_z02_web_browser_reaction_confirmation_and_receipt(channel, db_session, 
         expect(picker).to_be_enabled()
         draft = page.locator("#pk-live-reply-input")
         draft.fill("Giữ bản nháp")
+        menu = page.locator(".pk-context-tools")
+        picker.click(button="right")
+        page.once("dialog", lambda dialog: dialog.dismiss())
+        menu.locator("select").select_option("😮")
+        expect(menu).to_have_count(0)
+        expect(draft).to_have_value("Giữ bản nháp")
+        assert not requests
+        picker.click(button="right")
+        expect(menu).to_be_visible()
+        draft.click()
+        expect(menu).to_have_count(0)
         page.once("dialog", lambda dialog: dialog.dismiss())
         picker.select_option("😢")
         assert not requests
@@ -202,6 +213,10 @@ def test_z02_web_browser_reaction_confirmation_and_receipt(channel, db_session, 
         expect(status).to_contain_text("đã thả")
         expect(picker).to_be_enabled()
         expect(draft).to_have_value("Giữ bản nháp")
+        picker.click(button="right")
+        expect(menu).to_be_visible()
+        picker.evaluate("el => el.closest('.pk-bubble').remove()")
+        expect(menu).to_have_count(0)
         assert len(requests) == 1
         assert not any("/mark-read" in u or "/human-reply" in u
                        for u in page.evaluate("() => window.__fetchLog.map(f => f.url)"))

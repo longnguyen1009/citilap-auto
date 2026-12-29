@@ -7520,6 +7520,92 @@
     };
 
     if (pkMsgsBox && typeof pkMsgsBox.addEventListener === "function") {
+      // Keep the original controls in the bubble. Proxies reuse their live permission,
+      // cancellation and confirmation handlers without moving a cell or duplicating IDs.
+      let dismissMenu = null;
+      const openMessageMenu = (ev) => {
+        dismissMenu?.();
+        const bubble = ev.target.closest?.(".pk-bubble[data-msg-id]");
+        const tools = bubble?.querySelector(".pk-message-tools");
+        const cid = loadedConvId;
+        if (!tools || !cid || selectedConvId !== cid || (ev.shiftKey && ev.type === "contextmenu")) return;
+        const controls = [...tools.querySelectorAll("button, select.pk-react")];
+        controls.push(...bubble.querySelectorAll("[data-pk-save-file-url]"));
+        if (!controls.some(el => !el.disabled)) return;
+        ev.preventDefault();
+        const menu = document.createElement("div");
+        menu.className = "pk-context-tools";
+        menu.setAttribute("role", "group");
+        menu.setAttribute("aria-label", "Thao tác tin nhắn");
+        const owner = new AbortController();
+        const options = {signal: owner.signal};
+        const previous = document.activeElement;
+        const valid = () => bubble.isConnected && pkMsgsBox.contains(bubble)
+          && loadedConvId === cid && selectedConvId === cid;
+        const observer = new MutationObserver(() => {
+          if (!valid() || !bubble.contains(tools) || controls.some(el => !bubble.contains(el))) dismiss();
+        });
+        const dismiss = (restore = false) => {
+          if (owner.signal.aborted) return;
+          owner.abort();
+          observer.disconnect();
+          menu.remove();
+          dismissMenu = null;
+          if (restore && valid()) (bubble.contains(previous) ? previous : tools.querySelector(":enabled"))
+            ?.focus({preventScroll: true});
+        };
+        dismissMenu = dismiss;
+        for (const source of controls) {
+          const select = source.tagName === "SELECT";
+          const item = document.createElement(select ? "select" : "button");
+          if (select) {
+            item.setAttribute("aria-label", source.getAttribute("aria-label"));
+            for (const opt of source.options) item.add(new Option(opt.text, opt.value));
+          } else {
+            item.type = "button";
+            item.textContent = source.textContent;
+            const file = source.getAttribute("data-pk-save-file-name");
+            if (file) item.textContent += " · " + file;
+          }
+          item.disabled = source.disabled;
+          item.addEventListener(select ? "change" : "click", () => {
+            dismiss();
+            if (!valid() || !bubble.contains(source) || source.disabled) return;
+            if (select) {
+              source.value = item.value;
+              source.dispatchEvent(new Event("change"));
+            } else source.click();
+          }, options);
+          menu.appendChild(item);
+        }
+        document.body.appendChild(menu);
+        const rect = (bubble.closest(".pk-photo-album") || bubble).getBoundingClientRect();
+        const w = menu.offsetWidth, h = menu.offsetHeight;
+        const anchor = bubble.getBoundingClientRect();
+        const x = rect.right + w + 16 <= innerWidth ? rect.right + 8
+          : rect.left >= w + 16 ? rect.left - w - 8 : ev.clientX || anchor.left;
+        menu.style.left = Math.max(8, Math.min(x, innerWidth - w - 8)) + "px";
+        menu.style.top = Math.max(8, Math.min(ev.clientY || anchor.top, innerHeight - h - 8)) + "px";
+        observer.observe(pkMsgsBox, {childList: true, subtree: true});
+        const outside = e => { if (!menu.contains(e.target)) dismiss(); };
+        document.addEventListener("pointerdown", outside, {...options, capture: true});
+        document.addEventListener("focusin", outside, options);
+        pkMsgsBox.addEventListener("scroll", () => dismiss(), options);
+        window.addEventListener("resize", () => dismiss(), options);
+        window.addEventListener("blur", () => dismiss(), options);
+        menu.addEventListener("keydown", e => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            dismiss(true);
+          }
+        }, options);
+        menu.querySelector(":enabled").focus({preventScroll: true});
+      };
+      pkMsgsBox.addEventListener("contextmenu", openMessageMenu);
+      pkMsgsBox.addEventListener("keydown", ev => {
+        if (ev.key === "ContextMenu" || (ev.shiftKey && ev.key === "F10")) openMessageMenu(ev);
+      });
       pkMsgsBox.addEventListener("click", (ev) => {
         const saveBtn = ev.target?.closest?.("[data-pk-save-file-url]");
         if (!saveBtn) return;
