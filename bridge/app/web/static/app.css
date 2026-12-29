@@ -3174,6 +3174,38 @@ dialog::backdrop {
   text-decoration: none;
 }
 
+#pk-forward {
+  width: min(440px, 92vw);
+  max-height: 85dvh;
+  padding: 20px;
+  border: 1px solid var(--border, #d1d5db);
+  border-radius: 14px;
+  color: var(--text, #182538);
+  background: var(--surface, #fff);
+  overflow-wrap: anywhere;
+}
+#pk-forward::backdrop { background: rgb(12 24 45 / 45%); }
+#pk-forward-target {
+  display: block;
+  width: 100%;
+  margin: 6px 0 16px;
+  padding: 9px;
+  background: var(--surface-subtle);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+#pk-forward-body {
+  margin-top: 10px;
+  padding: 12px;
+  max-height: 32dvh;
+  overflow: auto;
+  background: rgb(100 130 180 / 12%);
+  white-space: pre-wrap;
+  border-radius: 8px;
+}
+.pk-forward-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+
 .pk-lightbox-dialog {
   max-inline-size: min(920px, 94dvw);
   inline-size: min(920px, 94dvw);
