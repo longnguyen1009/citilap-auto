@@ -940,6 +940,7 @@
     if (prevRecalled || nextRecalled) {
       merged.is_recalled = true;
       merged.recalled = true;
+      merged.can_quote = false;
       merged.content_text = "";
       merged.caption_text = "";
       merged.attachments = [];
@@ -4144,26 +4145,156 @@
       if (pkReplyToIdInput) pkReplyToIdInput.value = "";
       if (pkReplyPreviewAuthor) pkReplyPreviewAuthor.textContent = "";
       if (pkReplyPreviewExcerpt) pkReplyPreviewExcerpt.textContent = "";
-      if (pkReplyPreviewBar) pkReplyPreviewBar.hidden = true;
+      if (pkReplyPreviewBar) {
+        pkReplyPreviewBar.hidden = true;
+        pkReplyPreviewBar.classList.remove("is-invalid");
+        pkReplyPreviewBar.removeAttribute("data-reply-invalid");
+      }
+      if (typeof syncComposerControls === "function") syncComposerControls();
     };
-    const setReplyToPreview = (target) => {
+    const invalidateActiveReplyTo = (convId, reason = "") => {
+      const targetConv = String(convId || selectedConvId || "");
+      if (!activeReplyTo) return;
+      if (activeReplyTo.convId && targetConv && activeReplyTo.convId !== targetConv) return;
+      const msg = String(reason || "").trim()
+        || "Tin nhắn gốc không còn hợp lệ để trả lời — hãy hủy trích dẫn trước khi gửi tin thường.";
+      activeReplyTo = {
+        convId: targetConv,
+        id: "",
+        sender_name: "",
+        excerpt: "",
+        invalid: true,
+        invalidReason: msg,
+      };
+      if (pkReplyToIdInput) pkReplyToIdInput.value = "";
+      if (pkReplyPreviewAuthor) pkReplyPreviewAuthor.textContent = "Không thể trả lời tin nhắn gốc";
+      if (pkReplyPreviewExcerpt) pkReplyPreviewExcerpt.textContent = msg;
+      if (pkReplyPreviewBar) {
+        pkReplyPreviewBar.hidden = false;
+        pkReplyPreviewBar.classList.add("is-invalid");
+        pkReplyPreviewBar.setAttribute("data-reply-invalid", "1");
+      }
+      if (typeof syncComposerControls === "function") syncComposerControls();
+    };
+    const resolveReplySenderLabel = (m, convMeta = loadedConvMeta) => {
+      const origin = m.sender_origin || "CUSTOMER";
+      const isGroupConv = Boolean(convMeta && convMeta.peer_kind === "GROUP");
+      const rawSenderName = (m.sender_name && String(m.sender_name).trim()) ? String(m.sender_name).trim() : "";
+      const senderId = (m.sender_id !== undefined && m.sender_id !== null) ? String(m.sender_id).trim() : "";
+      const groupDisplayName = isGroupConv && convMeta && convMeta.customer_name
+        ? String(convMeta.customer_name).trim()
+        : "";
+      const isPlaceholderGroupName = isGroupConv && origin === "CUSTOMER" && (
+        !rawSenderName
+        || rawSenderName === "Thành viên nhóm"
+        || rawSenderName === "Chưa xác định người gửi"
+        || (!senderId && groupDisplayName && rawSenderName === groupDisplayName)
+      );
+      const explicitSenderName = isPlaceholderGroupName ? "" : rawSenderName;
+      const fallbackCustomer = isGroupConv
+        ? "Thành viên nhóm"
+        : ((convMeta && convMeta.customer_name) || (pkNameEl ? pkNameEl.textContent : "") || "Khách");
+      const fallbackSale = (convMeta && convMeta.account_name) || "CitiLap";
+      return explicitSenderName
+        || (origin === "CUSTOMER" ? fallbackCustomer : origin === "AI" ? "Trợ lý AI" : fallbackSale)
+        || "Tin nhắn gốc";
+    };
+    const setReplyToPreview = (target, convId = selectedConvId) => {
       if (!target || !target.id) {
         clearReplyToPreview();
         return;
       }
-      const isRecalled = Boolean(target.is_recalled || target.recalled || String(target.content_kind || "").toUpperCase() === "RECALLED");
-      const excerpt = isRecalled
-        ? "Tin nhắn đã được thu hồi"
-        : formatInboxSnippetText(target.content_text || "", target);
+      if (
+        isMessageRecalledClient(target)
+        || isMessageDeletedClient(target)
+        || isMessageFailedDeliveryClient(target)
+        || target.can_quote === false
+      ) {
+        clearReplyToPreview();
+        return;
+      }
+      const excerpt = formatInboxSnippetText(target.content_text || "", target);
       activeReplyTo = {
+        selection: Symbol(),
+        convId: String(convId || selectedConvId || ""),
         id: String(target.id),
         sender_name: String(target.sender_name || "Tin nhắn gốc").trim() || "Tin nhắn gốc",
         excerpt,
+        invalid: false,
+        invalidReason: "",
       };
       if (pkReplyToIdInput) pkReplyToIdInput.value = activeReplyTo.id;
       if (pkReplyPreviewAuthor) pkReplyPreviewAuthor.textContent = `Đang trả lời ${activeReplyTo.sender_name}`;
       if (pkReplyPreviewExcerpt) pkReplyPreviewExcerpt.textContent = activeReplyTo.excerpt;
-      if (pkReplyPreviewBar) pkReplyPreviewBar.hidden = false;
+      if (pkReplyPreviewBar) {
+        pkReplyPreviewBar.hidden = false;
+        pkReplyPreviewBar.classList.remove("is-invalid");
+        pkReplyPreviewBar.removeAttribute("data-reply-invalid");
+      }
+      if (typeof syncComposerControls === "function") syncComposerControls();
+    };
+    const reconcileActiveReplyTo = (msgs, convMeta = loadedConvMeta) => {
+      if (!activeReplyTo) return;
+      if (activeReplyTo.convId && selectedConvId && activeReplyTo.convId !== selectedConvId) {
+        clearReplyToPreview();
+        return;
+      }
+      if (activeReplyTo.invalid === true) return;
+      const targetConv = activeReplyTo.convId || selectedConvId || "";
+      if (
+        convMeta
+        && (
+          convMeta.ctdozlite_mode === "disabled"
+          || convMeta.ctdozlite_mode === "text"
+          || (convMeta.source_refs && convMeta.source_refs.verified === false)
+        )
+      ) {
+        invalidateActiveReplyTo(
+          targetConv,
+          "Hội thoại không còn hỗ trợ trích dẫn — hãy hủy trích dẫn trước khi gửi tin thường.",
+        );
+        return;
+      }
+      const list = Array.isArray(msgs) ? msgs : [];
+      const fresh = list.find((m) => m && String(m.id || "") === activeReplyTo.id);
+      if (!fresh) {
+        if (!loadedHasMore && !isDetachedHistoryView && !loadedHasNewer && loadedConvId === targetConv) {
+          invalidateActiveReplyTo(
+            targetConv,
+            "Tin nhắn gốc không còn trong hội thoại — hãy hủy trích dẫn trước khi gửi tin thường.",
+          );
+        }
+        return;
+      }
+      if (isMessageRecalledClient(fresh)) {
+        invalidateActiveReplyTo(
+          targetConv,
+          "Tin nhắn gốc đã bị thu hồi — hãy hủy trích dẫn trước khi gửi tin thường.",
+        );
+        return;
+      }
+      if (
+        isMessageDeletedClient(fresh)
+        || isMessageFailedDeliveryClient(fresh)
+        || fresh.can_quote === false
+      ) {
+        invalidateActiveReplyTo(
+          targetConv,
+          "Tin nhắn gốc không còn hợp lệ để trả lời — hãy hủy trích dẫn trước khi gửi tin thường.",
+        );
+        return;
+      }
+      const nextSender = resolveReplySenderLabel(fresh, convMeta);
+      const nextExcerpt = formatInboxSnippetText(fresh.content_text || "", fresh);
+      if (activeReplyTo.sender_name !== nextSender || activeReplyTo.excerpt !== nextExcerpt) {
+        activeReplyTo = {
+          ...activeReplyTo,
+          sender_name: nextSender,
+          excerpt: nextExcerpt,
+        };
+        if (pkReplyPreviewAuthor) pkReplyPreviewAuthor.textContent = `Đang trả lời ${activeReplyTo.sender_name}`;
+        if (pkReplyPreviewExcerpt) pkReplyPreviewExcerpt.textContent = activeReplyTo.excerpt;
+      }
     };
     if (pkReplyPreviewCancel) {
       pkReplyPreviewCancel.addEventListener("click", () => {
@@ -4860,10 +4991,12 @@
       }
     };
     const handleSearchAccessDenied = (convId, status = 403) => {
+      if (status !== 401 && convId && convId !== selectedConvId) return;
       cancelConflictingHistoryOps({ cancelFind: true });
       cancelPendingCopyRead();
       cancelPendingMediaAction();
       closeLightboxForReset();
+      clearReplyToPreview();
       if (status === 401) {
         if (typeof clearLocalReplyDraftsCache === "function") {
           clearLocalReplyDraftsCache({ purgeAllStorage: true, invalidateSession: true });
@@ -6156,9 +6289,10 @@
       const ready = isConvReadyForSend(selectedConvId);
       const isSending = Boolean(selectedConvId) && sendingConvIds.has(selectedConvId);
       const isSuggesting = Boolean(selectedConvId) && aiSuggestInFlightConv === selectedConvId;
+      const hasInvalidReply = Boolean(activeReplyTo && activeReplyTo.invalid === true);
       if (pkReplyInput) pkReplyInput.disabled = !ready;
       if (pkSendBtn) {
-        pkSendBtn.disabled = !ready || isSending;
+        pkSendBtn.disabled = !ready || isSending || hasInvalidReply;
         if (isSending) {
           pkSendBtn.setAttribute("aria-busy", "true");
         } else {
@@ -6677,6 +6811,7 @@
     const renderMessagesIntoStream = (msgs, forceScroll = false, convMeta = null, { preserveScrollOnPrepend = false } = {}) => {
       if (!pkMsgsBox) return;
       const list = Array.isArray(msgs) ? msgs : [];
+      reconcileActiveReplyTo(list, convMeta);
       const prior = renderedMessages;
       const isGroupConv = Boolean(convMeta && convMeta.peer_kind === "GROUP");
       let samePrefix = prior && !preserveScrollOnPrepend && prior.length <= list.length &&
@@ -6687,6 +6822,7 @@
             m.sender_id === n.sender_id &&
             m.delivery_status === n.delivery_status && m.delivery_error === n.delivery_error &&
             m.content_text === n.content_text && m.content_kind === n.content_kind &&
+            Boolean(m.can_quote) === Boolean(n.can_quote) &&
             Boolean(m.is_recalled || m.recalled) === Boolean(n.is_recalled || n.recalled) &&
             Boolean(m.is_edited || m.edited) === Boolean(n.is_edited || n.edited) &&
             Boolean(m.is_pinned || m.pinned) === Boolean(n.is_pinned || n.pinned) &&
@@ -7042,7 +7178,7 @@
             replyBtn.title = "Trả lời trực tiếp tin nhắn này";
             replyBtn.addEventListener("click", () => {
               if (selectedConvId !== messageConv || !isConvReadyForSend(messageConv) || pkReplyInput.disabled) return;
-              setReplyToPreview({ ...m, sender_name: who });
+              setReplyToPreview({ ...m, sender_name: who }, messageConv);
               pkReplyInput.focus();
             });
             toolbar.appendChild(replyBtn);
@@ -7397,11 +7533,30 @@
             loadedConvId = "";
             loadedConvMeta = null;
             loadedMessages = [];
+            loadedHasMore = false;
+            loadedOldestCursor = "";
             loadedLatestCursor = "";
+            loadedHasNewer = false;
+            loadedNewerCursor = "";
+            isDetachedHistoryView = false;
+            searchTimelineAnchor = null;
+            quoteJumpReturn = null;
             olderLoadGen += 1;
+            newerLoadGen += 1;
+            historyReturnGen += 1;
             isLoadingOlder = false;
+            isLoadingNewer = false;
             historyRead?.abort();
+            newerRead?.abort();
+            returnRead?.abort();
+            findSearchRead?.abort();
+            findAroundRead?.abort();
+            cancelPendingCopyRead();
+            cancelPendingMediaAction();
+            closeLightboxForReset();
+            clearReplyToPreview();
             renderComposerSourceBadge(null, "");
+            if (typeof syncQuoteReturnUi === "function") syncQuoteReturnUi();
           }
           if (loadedConvId !== convId) {
             loadedConvMeta = null;
@@ -7987,6 +8142,17 @@
       ) {
         saved.versions = replyVersions(convId);
         persistDraftsToStorage();
+      }
+    };
+    const handleReplyFailure = (status, convId, selection, reason) => {
+      if (status === 401) {
+        handleSearchAccessDenied(convId, 401);
+        return;
+      }
+      if (!selection || selection !== activeReplyTo?.selection || selectedConvId !== convId) return;
+      if ([403, 404, 422].includes(status)) {
+        invalidateActiveReplyTo(convId, reason);
+        if (status === 422) loadSelectedConversation(convId, false);
       }
     };
     const saveCurrentDraft = (convId) => {
@@ -10319,6 +10485,10 @@
       const targetConvId = selectedConvId;
       if (!targetConvId || !isConvReadyForSend(targetConvId)) return;
       if (sendingConvIds.has(targetConvId)) return;
+      if (activeReplyTo && (activeReplyTo.invalid || !activeReplyTo.id || activeReplyTo.convId !== targetConvId)) {
+        showToast(activeReplyTo.invalidReason || "Tin nhắn gốc không còn hợp lệ để trả lời — hãy hủy trích dẫn trước khi gửi tin thường.");
+        return;
+      }
       if (replyMode === "private_reply" && !privateTargetId) {
         showToast("Chọn lại Nhắn riêng trên bình luận cần trả lời.");
         return;
@@ -10337,7 +10507,8 @@
       attachReplyVersions(fd, targetConvId);
       fd.set("reply_mode", replyMode || "comment");
       if (replyMode === "private_reply") fd.set("private_target_id", privateTargetId);
-      if (activeReplyTo && activeReplyTo.id) fd.set("reply_to_id", activeReplyTo.id);
+      const submittedSelection = activeReplyTo?.selection;
+      if (activeReplyTo) fd.set("reply_to_id", activeReplyTo.id);
       if (learnReply) fd.set("learn_reply", "true");
       if (learnReply && reason) fd.set("edit_reason", reason);
       if (draftInstruction) fd.set("draft_instruction", draftInstruction);
@@ -10384,7 +10555,7 @@
                 for (const mid of submittedMediaIds) inboxAttachedMedia.delete(mid);
                 syncInboxMediaTray();
                 closeSlashMenu();
-                clearReplyToPreview();
+                if (submittedSelection && submittedSelection === activeReplyTo?.selection) clearReplyToPreview();
                 saveCurrentDraft(targetConvId);
               }
             }
@@ -10419,6 +10590,7 @@
           showToast("Phản hồi máy chủ chưa xác nhận được trạng thái gửi — giữ nguyên bản nháp, vui lòng kiểm tra trước khi gửi lại.");
         } else {
           const errMsg = (data && typeof data === "object" && (data.detail || data.error)) || "";
+          handleReplyFailure(res?.status, targetConvId, submittedSelection, errMsg);
           showToast(errMsg ? `Gửi tin nhắn chưa thành công: ${errMsg}` : "Gửi tin nhắn chưa thành công — vui lòng thử lại.");
         }
       } catch (_) {
@@ -10577,6 +10749,10 @@
         if (!targetConvId || !pkReplyInput) return;
         if (!isConvReadyForSend(targetConvId)) return;
         if (sendingConvIds.has(targetConvId)) return;
+        if (activeReplyTo && (activeReplyTo.invalid || !activeReplyTo.id || activeReplyTo.convId !== targetConvId)) {
+          showToast(activeReplyTo.invalidReason || "Tin nhắn gốc không còn hợp lệ để trả lời — hãy hủy trích dẫn trước khi gửi tin thường.");
+          return;
+        }
         const submittedRawText = pkReplyInput.value;
         const text = submittedRawText.trim();
         const mediaCsv = pkMediaHidden ? pkMediaHidden.value.trim() : "";
@@ -10591,7 +10767,8 @@
         fd.set("reply_text", text);
         fd.set("media_asset_ids_csv", mediaCsv);
         attachReplyVersions(fd, targetConvId);
-        if (activeReplyTo && activeReplyTo.id) fd.set("reply_to_id", activeReplyTo.id);
+        const submittedSelection = activeReplyTo?.selection;
+        if (activeReplyTo) fd.set("reply_to_id", activeReplyTo.id);
         const opSaleName = getOperatorSaleName();
         if (opSaleName) fd.set("sender_name", opSaleName);
         try {
@@ -10637,7 +10814,7 @@
                 }
                 syncInboxMediaTray();
                 closeSlashMenu();
-                clearReplyToPreview();
+                if (submittedSelection && submittedSelection === activeReplyTo?.selection) clearReplyToPreview();
                 clearAiDraftBanner();
                 saveCurrentDraft(targetConvId);
               }
@@ -10667,6 +10844,7 @@
             showToast("Phản hồi máy chủ chưa xác nhận được trạng thái gửi — giữ nguyên bản nháp, vui lòng kiểm tra trước khi gửi lại.");
           } else {
             const errMsg = (data && typeof data === "object" && (data.detail || data.error)) || "";
+            handleReplyFailure(res?.status, targetConvId, submittedSelection, errMsg);
             showToast(errMsg ? `Gửi tin nhắn chưa thành công: ${errMsg}` : "Gửi tin nhắn chưa thành công — vui lòng thử lại.");
           }
         } catch (_) {

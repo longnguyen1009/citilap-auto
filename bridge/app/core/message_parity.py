@@ -40,7 +40,7 @@ _CLI_MSG_ID_KEYS = (
 _REPLY_REF_KEYS = ("replyToId", "reply_to_id", "reply_to")
 _RECALL_MSG_TYPES = frozenset({"chat.undo", "undo", "recall", "chat.recall"})
 _RECALL_BOOL_KEYS = ("is_recalled", "isRecalled", "recalled", "vanished", "is_undo", "undone")
-_RECALL_TS_KEYS = ("recalled_at", "recalledAt", "undone_at", "vanished_at")
+_RECALL_TS_KEYS = ("recalled_at", "recalledAt", "undone_at", "undoneAt", "vanished_at", "vanishedAt")
 _MAX_CLI_ALIASES = 8
 _MAX_REACTIONS = 32
 _MAX_MENTIONS = 32
@@ -320,6 +320,38 @@ def is_recalled_message_meta(
     if mtype in _RECALL_MSG_TYPES:
         return True
     return _extract_recalled_at(eff_info) is not None
+
+
+def resolve_outbound_quote_target(
+    db: Session,
+    *,
+    conv: Conversation,
+    reply_to_id: str | None,
+) -> Message | None:
+    """Resolve and validate a fresh outbound quote parent within `(conv.id, conv.account_id)`.
+
+    Fails closed (returns `None`) for blank/invalid IDs, foreign conversation/account rows,
+    missing metadata, non-TEXT messages (preserving existing image contract), any recalled/
+    vanished/undone/timestamped metadata alias via `is_recalled_message_meta`, or non-numeric
+    external message IDs. Uses `populate_existing=True` so stale session state cannot bypass
+    a concurrent recall or mutation.
+    """
+    clean_id = (reply_to_id or "").strip()
+    if not clean_id:
+        return None
+    parent = db.get(Message, clean_id, populate_existing=True)
+    meta = db.get(MessageContent, clean_id, populate_existing=True)
+    if (
+        parent is None
+        or parent.conversation_id != conv.id
+        or parent.account_id != conv.account_id
+        or meta is None
+        or meta.content_kind != "TEXT"
+        or is_recalled_message_meta(meta)
+        or not re.fullmatch(r"[0-9]{1,128}", parent.external_msg_id or "")
+    ):
+        return None
+    return parent
 
 
 def extract_reply_preview_from_info(info: Mapping[str, Any] | None) -> dict[str, str] | None:
