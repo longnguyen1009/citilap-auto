@@ -4201,6 +4201,248 @@
     const isMessageRecalledClient = (m) => Boolean(
       m && (m.is_recalled === true || m.recalled === true || String(m.content_kind || "").toUpperCase() === "RECALLED")
     );
+    const isMessageDeletedClient = (m) => Boolean(
+      m && (
+        m.is_deleted === true
+        || m.deleted === true
+        || Boolean(m.deleted_at)
+        || String(m.content_kind || "").toUpperCase() === "DELETED"
+      )
+    );
+    const isMessageFailedDeliveryClient = (m) => {
+      const ds = m && m.delivery_status ? String(m.delivery_status).toLowerCase() : "";
+      return ds === "blocked" || ds === "failed" || ds === "uncertain";
+    };
+    let copyReadGen = 0;
+    let copyRead = null;
+    const cancelPendingCopyRead = () => {
+      copyReadGen += 1;
+      copyRead?.abort();
+      copyRead = null;
+    };
+    const SENSITIVE_URL_PARAM_RE = /^(?:token|access[_-]?token|id[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?token|media[_-]?token|download[_-]?token|attachment[_-]?token|bearer|auth|authorization|x[_-]?auth[_-]?token|session|session[_-]?id|sessionid|sid|sig|signature|x[_-]?(?:amz|goog)[_-]?(?:signature|credential|security[_-]?token)|cookie|credential|credentials|secret|client[_-]?secret|api[_-]?key|apikey|key|zpw[_-]?sek|zpw[_-]?enk|jwt)$/i;
+    const PRIVATE_BRIDGE_API_PATH_RE = /^\/api\/(?:media|desk|chat|inbox|auth|admin|webhooks|internal)(?:\/|$)/i;
+    const AMP_ENTITY_RE = /&(?:amp|#0*38|#x0*26);/gi;
+    const normalizeAmpEntitiesForDetection = (raw) => {
+      let cur = String(raw || "");
+      for (let pass = 0; pass < 3; pass += 1) {
+        const next = cur.replace(AMP_ENTITY_RE, "&");
+        if (next === cur) break;
+        cur = next;
+      }
+      return cur;
+    };
+    const FBCDN_HOST_RE = /(?:^|\.)fbcdn\.net$/i;
+    const isAuthenticatedOrPrivateUrl = (rawUrl) => {
+      const s = String(rawUrl || "").trim();
+      if (!s) return true;
+      const detectStr = normalizeAmpEntitiesForDetection(s);
+      const baseOrigin = (typeof location !== "undefined" && location.origin && location.origin !== "null")
+        ? location.origin
+        : "https://local.invalid";
+      try {
+        const parsed = new URL(detectStr, baseOrigin);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return true;
+        if (parsed.username || parsed.password) return true;
+        if (parsed.origin === baseOrigin && PRIVATE_BRIDGE_API_PATH_RE.test(parsed.pathname)) {
+          return true;
+        }
+        const hasSensitiveKey = (queryStr) => {
+          if (!queryStr) return false;
+          for (const [k] of new URLSearchParams(queryStr).entries()) {
+            const baseKey = k.replace(/(?:\[[^\]]*\])+$/, "");
+            if (SENSITIVE_URL_PARAM_RE.test(baseKey)) return true;
+          }
+          return false;
+        };
+        if (hasSensitiveKey(parsed.search)) return true;
+        if (FBCDN_HOST_RE.test(parsed.hostname) && parsed.searchParams.has("oh") && parsed.searchParams.has("oe")) {
+          return true;
+        }
+        const hashPart = parsed.hash.replace(/^#/, "");
+        if (hashPart) {
+          const hashQuery = hashPart.includes("?") ? hashPart.slice(hashPart.indexOf("?") + 1) : hashPart;
+          if (hasSensitiveKey(hashQuery)) return true;
+        }
+        return false;
+      } catch (_) {
+        return true;
+      }
+    };
+    const ATTACHMENT_LABEL_RE = /^(?:Ảnh|Hình ảnh|Tệp|Video|Âm thanh|Sticker|Tin nhắn thoại)(?:\s+đính kèm|\s+từ\s+Zalo)?(?::.*)?$/i;
+    const processMarkdownLinksForCopy = (input) => {
+      if (input.indexOf("](") === -1) return input;
+      let out = "";
+      let i = 0;
+      const n = input.length;
+      while (i < n) {
+        if (input[i] !== "[") {
+          out += input[i];
+          i += 1;
+          continue;
+        }
+        const closeBracket = input.indexOf("]", i + 1);
+        if (closeBracket === -1) {
+          out += input.slice(i);
+          break;
+        }
+        if (input[closeBracket + 1] !== "(") {
+          out += input.slice(i, closeBracket + 1);
+          i = closeBracket + 1;
+          continue;
+        }
+        const nestedOpen = input.lastIndexOf("[", closeBracket - 1);
+        if (nestedOpen > i) {
+          out += input.slice(i, nestedOpen);
+          i = nestedOpen;
+          continue;
+        }
+        let j = closeBracket + 2;
+        let depth = 1;
+        let validUrl = true;
+        while (j < n && depth > 0) {
+          const ch = input[j];
+          if (/\s/.test(ch)) {
+            validUrl = false;
+            break;
+          }
+          if (ch === "(") depth += 1;
+          else if (ch === ")") depth -= 1;
+          j += 1;
+        }
+        if (depth !== 0) {
+          if (j >= n) {
+            out += input.slice(i);
+            break;
+          }
+          out += input.slice(i, closeBracket + 2);
+          i = closeBracket + 2;
+          continue;
+        }
+        if (!validUrl) {
+          out += input.slice(i, closeBracket + 2);
+          i = closeBracket + 2;
+          continue;
+        }
+        const rawLabel = input.slice(i + 1, closeBracket);
+        const rawUrl = input.slice(closeBracket + 2, j - 1);
+        const label = rawLabel.trim();
+        const url = rawUrl.trim();
+        let replacement = "";
+        if (ATTACHMENT_LABEL_RE.test(label)) {
+          replacement = "";
+        } else {
+          const linkPrefixMatch = /^Liên kết(?::\s*(.*))?$/i.exec(label);
+          const cleanLabel = linkPrefixMatch ? String(linkPrefixMatch[1] || "").trim() : label;
+          if (isAuthenticatedOrPrivateUrl(url)) {
+            replacement = cleanLabel;
+          } else if (!cleanLabel || cleanLabel === url) {
+            replacement = url;
+          } else {
+            replacement = `${cleanLabel} (${url})`;
+          }
+        }
+        if (replacement === "") {
+          const atLineStart = out.length === 0 || out.endsWith("\n");
+          const atLineEnd = j >= n || input[j] === "\n";
+          if (atLineStart && atLineEnd) {
+            if (j < n && input[j] === "\n") {
+              j += 1;
+            } else if (out.endsWith("\n")) {
+              out = out.slice(0, -1);
+            }
+          }
+        }
+        out += replacement;
+        i = j;
+      }
+      return out;
+    };
+    const RAW_URL_RE = /(?:https?:\/\/|(?<![A-Za-z0-9:/])\/\/|(?<![A-Za-z0-9_-])\/api\/(?:media|desk|chat|inbox|auth|admin|webhooks|internal)(?:\/|$))[^\s<>"']*/gi;
+    const splitTrailingUrlPunct = (raw) => {
+      let openP = 0;
+      let closeP = 0;
+      let openB = 0;
+      let closeB = 0;
+      for (let k = 0; k < raw.length; k += 1) {
+        const ch = raw[k];
+        if (ch === "(") openP += 1;
+        else if (ch === ")") closeP += 1;
+        else if (ch === "[") openB += 1;
+        else if (ch === "]") closeB += 1;
+      }
+      let end = raw.length;
+      while (end > 0) {
+        const last = raw[end - 1];
+        if (last === "." || last === "," || last === ";" || last === ":" || last === "!" || last === "?") {
+          end -= 1;
+          continue;
+        }
+        if (last === ")" && closeP > openP) {
+          closeP -= 1;
+          end -= 1;
+          continue;
+        }
+        if (last === "]" && closeB > openB) {
+          closeB -= 1;
+          end -= 1;
+          continue;
+        }
+        break;
+      }
+      return { url: raw.slice(0, end), trailing: raw.slice(end) };
+    };
+    const SINGLE_ATTACHMENT_MD_RE = /^(?:\[(?:Hình ảnh|Ảnh)\]\s*)?\[(?:Ảnh|Hình ảnh|Tệp|Video|Âm thanh|Sticker|Tin nhắn thoại)(?:\s+đính kèm|\s+từ\s+Zalo)?(?::[^\]]*)?\]\([^)\s]+\)$/i;
+    const hasCopyableTextHint = (msg) => {
+      if (!msg || typeof msg !== "object") return false;
+      const raw = typeof msg.content_text === "string" ? msg.content_text.trim() : "";
+      if (!raw || raw === "[Tệp đính kèm bị giới hạn quyền]") return false;
+      if (raw[0] === "[" && raw[raw.length - 1] === ")" && SINGLE_ATTACHMENT_MD_RE.test(raw)) {
+        return false;
+      }
+      return true;
+    };
+    const stripPrivateRawUrlsForCopy = (input) => {
+      let out = "";
+      let lastIdx = 0;
+      RAW_URL_RE.lastIndex = 0;
+      let match;
+      while ((match = RAW_URL_RE.exec(input)) !== null) {
+        const rawMatch = match[0];
+        const { url, trailing } = splitTrailingUrlPunct(rawMatch);
+        out += input.slice(lastIdx, match.index);
+        const endIdx = match.index + rawMatch.length;
+        if (isAuthenticatedOrPrivateUrl(url)) {
+          out += trailing;
+          if (!trailing) {
+            const prevIsSpace = out.endsWith(" ");
+            const nextCh = endIdx < input.length ? input[endIdx] : "";
+            if (prevIsSpace && (nextCh === "" || nextCh === "\n" || nextCh === " ")) {
+              out = out.slice(0, -1);
+            }
+          }
+        } else {
+          out += rawMatch;
+        }
+        lastIdx = endIdx;
+      }
+      out += input.slice(lastIdx);
+      return out;
+    };
+    const extractSafeCopyablePlainText = (msg) => {
+      if (!msg || typeof msg !== "object") return "";
+      if (isMessageRecalledClient(msg) || isMessageDeletedClient(msg)) return "";
+      let text = typeof msg.content_text === "string" ? msg.content_text : "";
+      if (!text.trim()) return "";
+
+      text = text.replace(/\r\n?/g, "\n");
+      text = text.replace(/^\s*\[(?:Hình ảnh|Ảnh)\]\s*(?=\[(?:Ảnh|Tệp|Video|Âm thanh|Sticker|Tin nhắn thoại))/i, "");
+      text = processMarkdownLinksForCopy(text);
+      text = text.replace(/(^|\n)[ \t]*\[Tệp đính kèm bị giới hạn quyền\][ \t]*(?=\n|$)/g, "$1");
+      text = text.replace(/\[Tệp đính kèm bị giới hạn quyền\]/g, "");
+      text = stripPrivateRawUrlsForCopy(text);
+      return text.trim() ? text : "";
+    };
     const doesMessageMatchQueryClient = (m, query) => {
       const q = foldText(query);
       if (!q || !m || isMessageRecalledClient(m)) return false;
@@ -4319,6 +4561,7 @@
     };
     const handleSearchAccessDenied = (convId, status = 403) => {
       cancelConflictingHistoryOps({ cancelFind: true });
+      cancelPendingCopyRead();
       if (status === 401) {
         if (typeof clearLocalReplyDraftsCache === "function") {
           clearLocalReplyDraftsCache({ purgeAllStorage: true, invalidateSession: true });
@@ -4352,6 +4595,95 @@
       syncComposerControls();
       syncQuoteReturnUi();
       syncFindUi();
+    };
+    const copyRevalidatedMessageText = async (convId, rawMsgId, triggerBtn) => {
+      const msgId = String(rawMsgId ?? "").trim();
+      if (!convId || !msgId || convId !== selectedConvId || loadedConvId !== convId) return;
+      copyReadGen += 1;
+      const myGen = copyReadGen;
+      copyRead?.abort();
+      copyRead = startRead();
+      if (triggerBtn) triggerBtn.disabled = true;
+      try {
+        const res = await fetch(
+          `/api/chat/${encodeURIComponent(convId)}/messages/around/${encodeURIComponent(msgId)}?before_limit=0&after_limit=0`,
+          { headers: { Accept: "application/json" }, cache: "no-store", signal: readSignal(copyRead) }
+        );
+        if (myGen !== copyReadGen || convId !== selectedConvId || loadedConvId !== convId) return;
+        if (res.status === 401 || res.status === 403) {
+          handleSearchAccessDenied(convId, res.status);
+          showToast(
+            res.status === 401
+              ? "Phiên đăng nhập đã hết hạn hoặc không hợp lệ — không thể sao chép."
+              : "Bạn không còn quyền xem hoặc sao chép tin nhắn trong hội thoại này."
+          );
+          return;
+        }
+        if (res.status === 404) {
+          showToast("Tin nhắn này không còn tồn tại để sao chép.");
+          return;
+        }
+        if (!res.ok) {
+          showToast("Không thể xác thực lại tin nhắn để sao chép. Vui lòng thử lại.");
+          return;
+        }
+        let data = null;
+        try {
+          data = await res.json();
+        } catch (_) {
+          if (myGen !== copyReadGen || convId !== selectedConvId || loadedConvId !== convId) return;
+          showToast("Dữ liệu tin nhắn không hợp lệ — chưa sao chép.");
+          return;
+        }
+        if (myGen !== copyReadGen || convId !== selectedConvId || loadedConvId !== convId) return;
+        if (!data || data.ok !== true || !data.conversation || String(data.conversation.id || "") !== convId) {
+          showToast("Dữ liệu tin nhắn không hợp lệ — chưa sao chép.");
+          return;
+        }
+        const freshList = Array.isArray(data.messages) ? data.messages : [];
+        const freshMsg = freshList.find(
+          (item) => item && item.id !== undefined && item.id !== null && String(item.id) === msgId
+        );
+        if (!freshMsg) {
+          showToast("Không xác minh được đúng tin nhắn cần sao chép.");
+          return;
+        }
+        if (isMessageRecalledClient(freshMsg)) {
+          showToast("Tin nhắn đã bị thu hồi — không thể sao chép.");
+          return;
+        }
+        if (isMessageDeletedClient(freshMsg)) {
+          showToast("Tin nhắn đã bị xóa — không thể sao chép.");
+          return;
+        }
+        if (isMessageFailedDeliveryClient(freshMsg)) {
+          showToast("Tin nhắn gửi không thành công — không thể sao chép.");
+          return;
+        }
+        const safeText = extractSafeCopyablePlainText(freshMsg);
+        if (!safeText) {
+          showToast("Tin nhắn không có nội dung văn bản để sao chép.");
+          return;
+        }
+        if (typeof navigator === "undefined" || !navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+          showToast("Trình duyệt không hỗ trợ sao chép vào bộ nhớ tạm.");
+          return;
+        }
+        if (myGen !== copyReadGen || convId !== selectedConvId || loadedConvId !== convId) return;
+        try {
+          await navigator.clipboard.writeText(safeText);
+          if (myGen !== copyReadGen || convId !== selectedConvId || loadedConvId !== convId) return;
+          showToast("Đã sao chép tin nhắn.");
+        } catch (_) {
+          if (myGen !== copyReadGen || convId !== selectedConvId || loadedConvId !== convId) return;
+          showToast("Không thể sao chép vào bộ nhớ tạm — trình duyệt đã từ chối quyền clipboard.");
+        }
+      } catch (_) {
+        if (myGen !== copyReadGen || convId !== selectedConvId || loadedConvId !== convId) return;
+        showToast("Không thể xác thực lại tin nhắn để sao chép. Vui lòng thử lại.");
+      } finally {
+        if (triggerBtn) triggerBtn.disabled = false;
+      }
     };
     const jumpToSearchMatch = async (index) => {
       if (!findPanel || findPanel.hidden) return;
@@ -5840,7 +6172,8 @@
         const dStatus = origin !== "CUSTOMER" && m.delivery_status ? String(m.delivery_status) : "";
         const dLabel = dStatus ? (deliveryStatusLabels[dStatus] || dStatus) : "";
         const hasErr = Boolean(dStatus && (dStatus === "blocked" || dStatus === "failed" || dStatus === "uncertain"));
-        const isRecalled = Boolean(m.is_recalled || m.recalled || String(m.content_kind || "").toUpperCase() === "RECALLED");
+        const isRecalled = isMessageRecalledClient(m);
+        const isDeleted = isMessageDeletedClient(m);
         const isEdited = Boolean(m.is_edited || m.edited || m.edited_at);
         const isPinned = Boolean(m.is_pinned || m.pinned);
 
@@ -6023,7 +6356,7 @@
           update();
           toolbar.appendChild(more);
         }
-        if (!isRecalled && !hasErr && pkReplyInput) {
+        if (!isRecalled && !isDeleted && !hasErr && pkReplyInput) {
           if (m.can_quote) {
             const replyBtn = document.createElement("button");
             replyBtn.type = "button";
@@ -6052,21 +6385,18 @@
             });
             toolbar.appendChild(quote);
           }
-          if (message.trim() && typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-            const copyBtn = document.createElement("button");
-            copyBtn.type = "button";
-            copyBtn.textContent = "Sao chép";
-            copyBtn.title = "Sao chép nội dung tin nhắn";
-            copyBtn.addEventListener("click", async () => {
-              try {
-                await navigator.clipboard.writeText(message);
-                showToast("Đã sao chép tin nhắn.");
-              } catch (_) {
-                showToast("Không thể sao chép tin nhắn.");
-              }
-            });
-            toolbar.appendChild(copyBtn);
-          }
+        }
+        const msgIdStr = (m.id !== undefined && m.id !== null) ? String(m.id).trim() : "";
+        if (!isRecalled && !isDeleted && !hasErr && msgIdStr && hasCopyableTextHint(m)) {
+          const copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.setAttribute("data-pk-copy-msg-id", msgIdStr);
+          copyBtn.textContent = "Sao chép";
+          copyBtn.title = "Sao chép nội dung tin nhắn";
+          copyBtn.addEventListener("click", () => {
+            copyRevalidatedMessageText(messageConv, msgIdStr, copyBtn);
+          });
+          toolbar.appendChild(copyBtn);
         }
         if (toolbar.children.length) bubble.appendChild(toolbar);
         if (hasErr) {
@@ -7196,6 +7526,7 @@
         returnRead?.abort();
         findSearchRead?.abort();
         findAroundRead?.abort();
+        cancelPendingCopyRead();
         isLoadingOlder = false;
         isLoadingNewer = false;
         olderLoadGen += 1;
