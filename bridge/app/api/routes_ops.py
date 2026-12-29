@@ -2787,16 +2787,21 @@ def send_human_reply_from_chat_ui_endpoint(
     if edit_reason and edit_reason not in EDIT_REASONS:
         raise HTTPException(status_code=400, detail="Invalid edit reason")
     zalo_reply_to = ""
+    clean_reply_to_id = ""
     if reply_to_id:
-        from app.core.models import MessageContent
+        from app.core.message_parity import resolve_outbound_quote_target
 
-        parent = db.get(Message, reply_to_id)
-        meta = db.get(MessageContent, reply_to_id)
-        if (not conv.external_thread_id.startswith("zalo:") or conv.channel_type != ChannelType.ZALO.value
-                or not parent or parent.conversation_id != conv.id or parent.account_id != conv.account_id
-                or not meta or meta.content_kind != "TEXT" or not re.fullmatch(r"[0-9]{1,128}", parent.external_msg_id)
-                or not reply_text.strip() or reply_mode != "default" or settings.ai_provider_mode == "heuristic_fallback"):
+        parent = resolve_outbound_quote_target(db, conv=conv, reply_to_id=reply_to_id)
+        if (
+            not conv.external_thread_id.startswith("zalo:")
+            or conv.channel_type != ChannelType.ZALO.value
+            or parent is None
+            or not reply_text.strip()
+            or reply_mode != "default"
+            or settings.ai_provider_mode == "heuristic_fallback"
+        ):
             raise HTTPException(422, "Không thể trích dẫn tin này trên Zalo.")
+        clean_reply_to_id = parent.id
         zalo_reply_to = parent.external_msg_id
     max_reply_media = 4
     raw_media_ids = [m.strip() for m in (media_asset_ids_csv or "").split(",") if m.strip()]
@@ -3083,7 +3088,7 @@ def send_human_reply_from_chat_ui_endpoint(
         approved_ai_draft=bool(original_draft_text.strip()),
         desk_media_ids=media_ids,
         desk_caption=(reply_text or "").strip(),
-        desk_reply_id=reply_to_id or "",
+        desk_reply_id=clean_reply_to_id,
         zalo_reply_to=zalo_reply_to,
         edit_reason=edit_reason,
         learn_customer_id=last_cust.id if learn_reply and last_cust and (

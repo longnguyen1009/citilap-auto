@@ -265,4 +265,20 @@ await check('Extended reply guards double-click, A->B switch, concurrent edits/m
     assert.equal(c.pkAiDraftBanner.hidden, true);
   }
 });
+await check('Late send results preserve a newly selected quote, even on the same message', async () => {
+  for (const extended of [false, true]) {
+    for (const status of [200, 403, 404, 422]) {
+      const {c, pending} = fixture({includeExtended: true});
+      c.activeReplyTo = {convId: 'A', id: 'parent', selection: Symbol()};
+      c.clearReplyToPreview = c.invalidateActiveReplyTo = () => {c.activeReplyTo = null;};
+      const request = extended ? c.submitExtendedHumanReply({clearComposerOnSuccess: true})
+        : c.submit({preventDefault() {}});
+      const newer = {...c.activeReplyTo, selection: Symbol()};
+      c.activeReplyTo = newer;
+      pending[0].resolve({...okJson({ok: status === 200, delivery_status: 'queued'}), status, ok: status === 200});
+      await request;
+      assert.equal(c.activeReplyTo, newer);
+    }
+  }
+});
 if (failures.length) process.exitCode = 1;

@@ -1237,11 +1237,17 @@ def test_p11_lightbox_switch_close_stale_finally_and_png_signature_mismatch(
         page.locator("#pk-lightbox-save-img").click()
         page.wait_for_function("() => typeof window.__mediaGateResolve === 'function'", timeout=5000)
 
+        # The browser queues close after open flips to false. Hold back its notification
+        # to force the response to win that race even on a slow test runner.
+        page.locator("#pk-image-lightbox").evaluate(
+            """dialog => dialog.addEventListener('close', e => e.stopImmediatePropagation(),
+                {capture: true, once: true})"""
+        )
         page.locator('#pk-image-lightbox button[type="submit"]').click()
         expect(page.locator("#pk-image-lightbox")).to_be_hidden()
 
         page.evaluate("() => { window.__mediaGateResolve(); window.__mediaGateUrl = ''; window.__mediaGateResolve = null; }")
-        page.wait_for_timeout(150)
+        expect(page.locator("#pk-lightbox-save-img")).to_be_enabled()
         assert page.evaluate("() => window.__savedFiles") == []
 
         # 3. MIME mismatch: JPEG bytes labeled image/png must be re-encoded to real PNG signature!

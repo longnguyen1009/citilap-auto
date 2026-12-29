@@ -1705,15 +1705,17 @@ def _dispatch_desk_send(
             if media_ids and not ctdozlite.supports_v2_api(linked):
                 raise HTTPException(status_code=422, detail="ctdozlite chỉ hỗ trợ gửi văn bản qua REST.")
     reply = ""
+    clean_reply_to_id = ""
     if payload.reply_to_id:
+        from app.core.message_parity import resolve_outbound_quote_target
+
         if media_ids:
             raise HTTPException(422, "Trích dẫn chỉ hỗ trợ tin văn bản.")
         _check_outbound_guard(db, conv, "quote")
-        parent = db.get(Message, payload.reply_to_id)
-        meta = db.get(MessageContent, payload.reply_to_id)
-        if (not raw_text or not parent or not meta or meta.content_kind != "TEXT" or parent.conversation_id != conv.id
-                or parent.account_id != conv.account_id or not re.fullmatch(r"[0-9]{1,128}", parent.external_msg_id)):
+        parent = resolve_outbound_quote_target(db, conv=conv, reply_to_id=payload.reply_to_id)
+        if not raw_text or parent is None:
             raise HTTPException(422, "Tin được trích dẫn không hợp lệ.")
+        clean_reply_to_id = parent.id
         reply = parent.external_msg_id
 
     attached_lines: list[str] = []
@@ -1783,7 +1785,7 @@ def _dispatch_desk_send(
             chatwoot_conversation_id=conv.chatwoot_conversation_id, customer_name=conv.customer_name,
             idempotency_key=request_key, request_digest=digest, zalo_reply_to=reply,
             catalog_snapshot=catalog_snapshot, policy_version=policy_version,
-            desk_media_ids=media_ids, desk_reply_id=payload.reply_to_id, desk_caption=raw_text,
+            desk_media_ids=media_ids, desk_reply_id=clean_reply_to_id, desk_caption=raw_text,
             staff_sender=principal, approved_ai_draft=bool(payload.approve_draft),
         )
     except IntegrityError:
