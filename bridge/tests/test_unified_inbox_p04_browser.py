@@ -14,7 +14,7 @@ def photos(start, slots, *, sender_id="uid_test"):
     result = []
     for offset, slot in enumerate(slots):
         uid = start + offset
-        url = f"{ORIGIN}/{uid}.jpg"
+        url = f"/api/media/files/p04_{uid}"
         result.append(dict(
             id=str(uid), sender_origin="CUSTOMER", sender_id=sender_id, sender_name="Test", external_msg_id=str(uid),
             content_kind="IMAGE", caption_text="[Hình ảnh]", created_at=f"2026-12-28T10:00:{uid:02}Z",
@@ -49,7 +49,7 @@ def test_album_and_history(api_client, admin_headers, db_session):
             return route.fulfill(body=html.content, content_type="text/html")
         if u.path in ("/static/app.js", "/static/app.css"):
             return route.fulfill(path=STATIC / Path(u.path).name)
-        if u.path.endswith(".jpg"):
+        if u.path.startswith("/api/media/files/p04_"):
             if req.resource_type == "fetch":
                 return route.fulfill(body=u.path, content_type="image/jpeg")
             return route.fulfill(body='<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"/>',
@@ -78,21 +78,35 @@ def test_album_and_history(api_client, admin_headers, db_session):
                     messages=hits,
                 ),
             )
-        if u.path == f"{path}/around/1" and req.method == "GET":
+        if u.path.startswith(f"{path}/around/") and req.method == "GET":
+            mid = u.path.rsplit("/", 1)[-1]
+            if mid == "1":
+                return route.fulfill(
+                    headers={"Cache-Control": "no-store, private"},
+                    json=dict(
+                        ok=True,
+                        conversation=dict(id=conv.id, peer_kind="GROUP", member_count=25, peer_display_name="Test Group"),
+                        around_message_id="1",
+                        messages=[*history, *latest],
+                        has_more=False,
+                        has_older=False,
+                        has_newer=False,
+                        next_cursor=None,
+                        older_cursor=None,
+                        newer_cursor=None,
+                        latest_cursor="cur_latest",
+                    ),
+                )
+            found = [m for m in [*history, *latest] if str(m.get("id")) == mid]
+            if not found:
+                return route.fulfill(status=404, json=dict(detail="Message not found"))
             return route.fulfill(
                 headers={"Cache-Control": "no-store, private"},
                 json=dict(
                     ok=True,
                     conversation=dict(id=conv.id, peer_kind="GROUP", member_count=25, peer_display_name="Test Group"),
-                    around_message_id="1",
-                    messages=[*history, *latest],
-                    has_more=False,
-                    has_older=False,
-                    has_newer=False,
-                    next_cursor=None,
-                    older_cursor=None,
-                    newer_cursor=None,
-                    latest_cursor="cur_latest",
+                    around_message_id=mid,
+                    messages=found,
                 ),
             )
         return route.abort()
@@ -139,7 +153,12 @@ def test_album_and_history(api_client, admin_headers, db_session):
         expect(page.locator("#pk-find-older")).to_be_hidden()
         albums.first.get_by_role("button", name="Tải tất cả").click(timeout=3000)
         page.wait_for_function("window.saved.length === 4", timeout=5000)
-        assert page.evaluate("window.saved") == ["/5.jpg", "/3.jpg", "/2.jpg", "/4.jpg"]
+        assert page.evaluate("window.saved") == [
+            "/api/media/files/p04_5",
+            "/api/media/files/p04_3",
+            "/api/media/files/p04_2",
+            "/api/media/files/p04_4",
+        ]
         assert not errors
         assert all(
             method == "GET" or (method == "POST" and req_path == f"{path}/search")
@@ -171,7 +190,7 @@ def test_group_album_missing_uid_never_groups_by_name_or_time(api_client, admin_
             return route.fulfill(body=html.content, content_type="text/html")
         if u.path in ("/static/app.js", "/static/app.css"):
             return route.fulfill(path=STATIC / Path(u.path).name)
-        if u.path.endswith(".jpg"):
+        if u.path.startswith("/api/media/files/p04_"):
             return route.fulfill(
                 body='<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"/>',
                 content_type="image/svg+xml",
