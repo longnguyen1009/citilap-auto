@@ -4,6 +4,7 @@ on:
     paths:
       - 'desk'
       - '.gitmodules'
+      - '.github/workflows/inbox-rust-baseline.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,9 +15,24 @@ jobs:
     env:
       CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      # This public repository has an unrelated legacy gitlink without a URL.
+      # actions/checkout's persist-credentials:false cleanup traverses every
+      # gitlink and fails before tests. Fetch the exact event commit without
+      # credentials; initialize only the declared Desk submodule below.
+      - name: Checkout exact event commit (public, no credentials)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git init .
+          if ($LASTEXITCODE -ne 0) { throw 'Git init failed' }
+          git remote add origin "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git"
+          if ($LASTEXITCODE -ne 0) { throw 'Git remote failed' }
+          git -c protocol.version=2 fetch --no-tags --depth=1 --no-recurse-submodules origin "$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { throw 'Exact commit fetch failed' }
+          git checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
+          $actual = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:GITHUB_SHA) { throw 'Unexpected checkout revision' }
       - run: git submodule update --init --depth 1 -- desk
       - working-directory: desk
         run: rustup show
