@@ -18,6 +18,16 @@ def relay_worker_prefix(user_id: str, session_id: str | None, uin: str) -> str:
     return f"desk_relay:{hashlib.sha256(identity.encode()).hexdigest()[:32]}:"
 
 
+ReactionIcon = Literal["👍", "❤️", "😆", "😮", "😢", "😠", "clear"]
+
+
+class RelayReaction(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    message_id: str = Field(pattern=r"^[1-9][0-9]{0,19}$")
+    client_id: str = Field(pattern=r"^[1-9][0-9]{0,19}$")
+    icon: ReactionIcon
+
+
 class RelayLeaseCommand(BaseModel):
     """Bridge-issued authoritative target and fencing generations, not a UI command."""
 
@@ -30,13 +40,17 @@ class RelayLeaseCommand(BaseModel):
     is_group: bool
     text: str
     attachments: list[dict[str, Any]]
+    reaction: RelayReaction | None = None
     worker_id: str = Field(pattern=r"^desk_relay:[0-9a-f]{32}:[0-9a-f]{32}$")
     task_lease_generation: Generation
     account_lock_generation: Generation
 
     @model_validator(mode="after")
     def validate_nonempty_payload(self):
-        if not self.text.strip() and not self.attachments:
+        if self.reaction is not None:
+            if self.text or self.attachments or not re.fullmatch(r"[1-9][0-9]{0,23}", self.raw_thread_id):
+                raise ValueError("Invalid reaction command")
+        elif not self.text.strip() and not self.attachments:
             raise ValueError("Relay command payload is empty")
         return self
 

@@ -50,6 +50,7 @@ from app.core.engine import (
     set_stop_all,
     stop_all_state,
 )
+from app.core import zalo_reactions
 from app.core.message_history import (
     _map_task_status_to_delivery,
     _resolve_account_inactive_reason,
@@ -2727,6 +2728,16 @@ def _send_private_comment_reply(
             db, account_id, owner, lock.lock_generation,
             fence_callback=lambda a, w, g: (a, w, g) == (account_id, owner, lock.lock_generation),
         )
+
+
+@router.post("/api/chat/{conversation_id}/messages/{message_id}/reaction")
+def web_react(
+    request: Request, conversation_id: str, message_id: str, payload: zalo_reactions.ReactionRequest,
+    principal: DeskPrincipal = Depends(require_web_inbox_read), db: Session = Depends(get_db),
+):
+    verify_admin_form_csrf(request, None)
+    return JSONResponse(zalo_reactions.enqueue(db, principal, conversation_id, message_id, payload),
+                        headers={"Cache-Control": "private, no-store"})
 
 
 @router.post("/api/chat/{conversation_id}/messages/{message_id}/forward")
@@ -5511,6 +5522,7 @@ def _serialize_web_conversation_messages(
     accounts_map: dict[str, str],
     context: Any,
     can_quote_contract: bool,
+    can_react: bool = False,
 ) -> list[dict[str, Any]]:
     from app.autosale.inbox_pro import format_utc_iso_timestamp
     from app.core.message_parity import (
@@ -5525,6 +5537,7 @@ def _serialize_web_conversation_messages(
     can_view_phone = principal.has_permission("view_phone")
     can_read_attachments = principal.has_permission("read_attachments")
     conv_acc_name = accounts_map.get(conv.account_id, conv.account_id)
+    reactions = zalo_reactions.latest(db, conv, [m.id for m in msgs])
     content_meta = message_content_map(db, [m.id for m in msgs])
     resolved_replies = resolve_reply_targets_for_messages(
         db,
@@ -5583,9 +5596,13 @@ def _serialize_web_conversation_messages(
             "external_msg_id": m.external_msg_id,
             "sender_origin": m.sender_origin,
             "sender_name": _resolve_msg_sender_name(m),
+            "can_react": bool(can_react and zalo_reactions.wire_ids(m, meta)
+                              and (can_read_attachments or meta.content_kind == "TEXT")),
+            "reaction_action": None if projected["is_recalled"] else zalo_reactions.state(reactions.get(m.id)),
             "can_forward_text": bool(
                 principal.has_permission("send") and conv.channel_type == ChannelType.ZALO.value
                 and conv.external_thread_id.startswith("zalo:")
+                and meta and (meta.media_urls_json or "[]").strip() == "[]"
                 and forwardable_text(m, projected, msg_delivery_map.get(m.id, (None, None))[0])
             ),
             "can_quote": bool(
@@ -5735,6 +5752,7 @@ def _build_web_conversation_history_response(
         accounts_map=accounts_map,
         context=context,
         can_quote_contract=bool(contract["capabilities"]["quote"]),
+        can_react=bool(contract["capabilities"].get("reaction")),
     )
 
     return {
@@ -5883,6 +5901,7 @@ def search_conversation_messages_endpoint(
             accounts_map=accounts_map,
             context=context,
             can_quote_contract=bool(contract["capabilities"]["quote"]),
+            can_react=bool(contract["capabilities"].get("reaction")),
         )
 
     return {

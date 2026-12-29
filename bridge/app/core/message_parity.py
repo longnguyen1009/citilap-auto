@@ -394,6 +394,22 @@ def _normalize_timestamp_scalar(val: Any) -> int | str | None:
     return None
 
 
+def _distinct_reactions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # Explicit actor records represent current state, not increments. Keep aggregate
+    # counts supplied by the provider and never infer identity from a display name.
+    result: list[dict[str, Any]] = []
+    actors: dict[str, int] = {}
+    for item in items:
+        actor = item.get("sender_id")
+        if actor:
+            if actor in actors:
+                result[actors[actor]] = item
+                continue
+            actors[actor] = len(result)
+        result.append(item)
+    return [item for item in result if item.get("count") != 0 and item["icon"] not in ("clear", "/-remove")]
+
+
 def _normalize_reactions(raw_val: Any) -> list[dict[str, Any]] | None:
     """Normalize explicit provider reactions into a bounded safe list of dicts."""
     if raw_val is None:
@@ -422,15 +438,15 @@ def _normalize_reactions(raw_val: Any) -> list[dict[str, Any]] | None:
                 sname = str(entry.get("sender_name") or entry.get("senderName") or "").strip()[:120]
                 if sname:
                     norm["sender_name"] = sname
-                users = entry.get("sender_ids") or entry.get("users")
+                users = entry.get("sender_ids") or entry.get("users") or entry.get("reactor_ids")
                 if isinstance(users, list):
                     clean_users = [u for u in (_clean_id_scalar(x) for x in users[:50]) if u]
                     if clean_users:
-                        norm["sender_ids"] = clean_users
+                        norm["sender_ids"] = list(dict.fromkeys(clean_users))
                 items.append(norm)
             elif isinstance(entry, str) and entry.strip():
                 items.append({"icon": entry.strip()[:32], "count": 1})
-        return items
+        return _distinct_reactions(items)
     if isinstance(raw_val, Mapping):
         for k, v in list(raw_val.items())[:_MAX_REACTIONS]:
             icon = str(k or "").strip()[:32]
@@ -440,8 +456,10 @@ def _normalize_reactions(raw_val: Any) -> list[dict[str, Any]] | None:
                 items.append({"icon": icon, "count": v})
             elif isinstance(v, list):
                 clean_users = [u for u in (_clean_id_scalar(x) for x in v[:50]) if u]
-                items.append({"icon": icon, "count": len(clean_users), "sender_ids": clean_users})
-        return items
+                clean_users = list(dict.fromkeys(clean_users))
+                if clean_users:
+                    items.append({"icon": icon, "count": len(clean_users), "sender_ids": clean_users})
+        return _distinct_reactions(items)
     return None
 
 
@@ -1166,12 +1184,13 @@ def extract_p1_public_fields(
         avatar = safe_group_avatar(info_map["sender_avatar_url"])
         if avatar:
             out["sender_avatar_url"] = avatar
-    if isinstance(info_map.get("reactions"), list):
+    if not recalled and isinstance(info_map.get("reactions"), list):
+        summaries = _normalize_reactions(info_map["reactions"]) or []
         if can_view_phone:
-            out["reactions"] = info_map["reactions"]
+            out["reactions"] = summaries
         else:
             sanitized_r: list[dict[str, Any]] = []
-            for r in info_map["reactions"]:
+            for r in summaries:
                 if isinstance(r, dict):
                     rc = dict(r)
                     if isinstance(rc.get("sender_name"), str):

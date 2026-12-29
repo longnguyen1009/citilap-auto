@@ -5379,3 +5379,26 @@ dialog::backdrop {
   position:absolute; top:0; left:0; margin:0; background:var(--surface); border-radius:6px;
   flex-wrap:wrap; max-width:100%; padding:2px;
 }
+
+.pk-message-tools:has(.pk-react) { flex-wrap: wrap; gap: 6px; }
+.pk-react {
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 5px;
+  max-width: 100%;
+}
+.pk-reaction-status { display: block; margin-block: 4px; font-size: 12px; }
+.pk-album-cell .pk-reaction-status {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  background: var(--surface);
+  color: var(--text);
+  padding: 2px 4px;
+  border-radius: 4px;
+  max-width: 80%;
+  pointer-events: none;
+}
