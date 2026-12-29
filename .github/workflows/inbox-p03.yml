@@ -16,6 +16,13 @@ on:
       - 'desk'
       - 'bridge/app/connectors/ctdozlite_supervisor.py'
       - 'bridge/app/web/static/app.js'
+      - 'bridge/app/web/static/app.css'
+      - 'bridge/app/api/routes_desk.py'
+      - 'bridge/app/api/routes_ui.py'
+      - 'bridge/app/core/message_semantics.py'
+      - 'bridge/app/connectors/ctdozlite.py'
+      - 'bridge/app/connectors/zalo_mcp.py'
+      - 'bridge/tests/test_unified_inbox_p04*.py'
       - 'bridge/app/web/templates/inbox.html'
       - 'bridge/tests/test_unified_inbox_p03*.py'
       - 'bridge/tests/test_migrations.py'
@@ -101,9 +108,12 @@ jobs:
       - if: runner.os == 'Windows'
         run: uv run --locked python -m playwright install chromium
       - run: node --check app/web/static/app.js
+      - run: node tests/check_inbox_state_races.mjs
+      - run: node tests/check_inbox_send_races.mjs
+      - run: node tests/test_inbox_web_zalo_parity.mjs
       - run: node --check app/web/inbox_p03/inbox.js
-      - run: uv run --locked ruff check tests/test_unified_inbox_p03_browser.py
-      - run: uv run --locked python -B -m pytest -q tests/test_unified_inbox_p03_browser.py
+      - run: uv run --locked ruff check tests/test_unified_inbox_p03_browser.py tests/test_unified_inbox_p04_browser.py
+      - run: uv run --locked python -B -m pytest -q tests/test_unified_inbox_p03_browser.py tests/test_unified_inbox_p04_browser.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
