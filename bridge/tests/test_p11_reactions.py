@@ -105,7 +105,7 @@ def test_z02_uncertain_stop_and_identity(channel, db_session, api_client, admin_
     assert lease(api_client, admin_headers) is None
 
 
-@pytest.mark.parametrize("change", ["recall", "revoke", "target"])
+@pytest.mark.parametrize("change", ["recall", "revoke", "target", "session"])
 def test_z02_dispatch_rechecks_sale_and_source(channel, db_session, api_client, admin_headers, change):
     conv, conn, msg, meta = channel
     url = f"/api/desk/v1/threads/{conv.id}/messages/{msg.id}/reaction"
@@ -119,7 +119,11 @@ def test_z02_dispatch_rechecks_sale_and_source(channel, db_session, api_client, 
                            json={"uin": "61001", "reaction_v1": True}).status_code == 403
     result = api_client.post(url, headers=headers, json=request())
     assert result.status_code == 200, result.text
-    if change == "recall":
+    if change == "session":
+        from app.core.desk_collab import revoke_all_user_sessions
+
+        assert revoke_all_user_sessions(db_session, user.id) == 1
+    elif change == "recall":
         meta.metadata_json = '{"cli_msg_id":"9222","recalledAt":123}'
     elif change == "target":
         meta.metadata_json = '{"cli_msg_id":"8888"}'
@@ -145,6 +149,11 @@ def test_actor_snapshots_deduplicate_without_counting_own_ack():
     assert "reactions" not in extract_p1_public_fields(
         {**state, "vanished": True}, can_read_attachments=True, can_view_phone=True,
     )
+    summary = {"icon": "❤️", "count": 2}
+    withdrawn = {"vanished": True, "reactions": [
+        summary, {"icon": "private", "count": 3}, {"icon": "👍", "count": 1, "sender_id": "7"},
+    ]}
+    assert extract_p1_public_fields(withdrawn, can_read_attachments=False, can_view_phone=False)["reactions"] == [summary]
     assert merge_p1_metadata(state, extract_p1_message_metadata({"reactions": []}))
     assert state["reactions"] == []
 
@@ -197,3 +206,21 @@ def test_z02_web_browser_reaction_confirmation_and_receipt(channel, db_session, 
         assert not any("/mark-read" in u or "/human-reply" in u
                        for u in page.evaluate("() => window.__fetchLog.map(f => f.url)"))
         browser.close()
+
+
+def test_z02_relay_capability_expires(channel, db_session, api_client, admin_headers, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.core import zalo_reactions
+
+    conv, conn, msg, _ = channel
+    lease(api_client, admin_headers)
+    stamp = json.loads(conn.health_json)["reaction_v1"]["at"]
+    clock = SimpleNamespace(time=lambda: stamp + 89)
+    monkeypatch.setattr(zalo_reactions, "time", clock)
+    assert zalo_reactions.relay_ready(conn)
+    clock.time = lambda: stamp + 90
+    assert not zalo_reactions.relay_ready(conn)
+    url = f"/api/desk/v1/threads/{conv.id}/messages/{msg.id}/reaction"
+    assert api_client.post(url, headers=admin_headers, json=request()).status_code == 409
+    assert db_session.query(Task).count() == 0

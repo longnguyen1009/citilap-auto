@@ -1184,9 +1184,16 @@ def extract_p1_public_fields(
         avatar = safe_group_avatar(info_map["sender_avatar_url"])
         if avatar:
             out["sender_avatar_url"] = avatar
-    if not recalled and isinstance(info_map.get("reactions"), list):
+    if isinstance(info_map.get("reactions"), list):
         summaries = _normalize_reactions(info_map["reactions"]) or []
-        if can_view_phone:
+        if recalled:
+            # Preserve explicit anonymous provider totals for legacy clients. Never expose
+            # actor records, custom labels or arbitrary strings on withdrawn messages.
+            totals = [r for r in summaries if set(r) == {"icon", "count"}
+                      and r["icon"] in ("👍", "❤️", "😆", "😮", "😢", "😠")]
+            if totals:
+                out["reactions"] = totals
+        elif can_view_phone:
             out["reactions"] = summaries
         else:
             sanitized_r: list[dict[str, Any]] = []
