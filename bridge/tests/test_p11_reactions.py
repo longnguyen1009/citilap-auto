@@ -187,6 +187,43 @@ def test_z02_web_browser_reaction_confirmation_and_receipt(channel, db_session, 
         expect(picker).to_be_enabled()
         draft = page.locator("#pk-live-reply-input")
         draft.fill("Giữ bản nháp")
+        menu = page.locator(".pk-context-tools")
+        assert picker.evaluate("""el => {
+            const content = el.closest(".pk-bubble").querySelector(".pk-bubble-content");
+            const selection = window.getSelection();
+            selection.selectAllChildren(content);
+            const event = new MouseEvent("contextmenu", {bubbles: true, cancelable: true});
+            const native = content.dispatchEvent(event) && selection.toString().includes("Tin gốc");
+            selection.removeAllRanges();
+            return native;
+        }""")
+        expect(menu).to_have_count(0)
+        picker.click(button="right")
+        menu.click(position={"x": 3, "y": 3})
+        page.keyboard.press("Escape")
+        expect(menu).to_have_count(0)
+        page.evaluate("""() => {
+            const row = document.createElement("div");
+            row.className = "pk-bubble";
+            row.dataset.msgId = "file_only";
+            row.innerHTML = '<button data-pk-save-file-url="/api/media/files/test">Save</button>';
+            document.querySelector("#pk-live-messages").appendChild(row);
+        }""")
+        file_row = page.locator('[data-msg-id="file_only"]')
+        file_row.dispatch_event("contextmenu")
+        expect(menu.get_by_role("button", name="Save")).to_be_visible()
+        file_row.evaluate("row => row.remove()")
+        expect(menu).to_have_count(0)
+        picker.click(button="right")
+        page.once("dialog", lambda dialog: dialog.dismiss())
+        menu.locator("select").select_option("😮")
+        expect(menu).to_have_count(0)
+        expect(draft).to_have_value("Giữ bản nháp")
+        assert not requests
+        picker.click(button="right")
+        expect(menu).to_be_visible()
+        draft.click()
+        expect(menu).to_have_count(0)
         page.once("dialog", lambda dialog: dialog.dismiss())
         picker.select_option("😢")
         assert not requests
@@ -202,6 +239,10 @@ def test_z02_web_browser_reaction_confirmation_and_receipt(channel, db_session, 
         expect(status).to_contain_text("đã thả")
         expect(picker).to_be_enabled()
         expect(draft).to_have_value("Giữ bản nháp")
+        picker.click(button="right")
+        expect(menu).to_be_visible()
+        picker.evaluate("el => el.closest('.pk-bubble').remove()")
+        expect(menu).to_have_count(0)
         assert len(requests) == 1
         assert not any("/mark-read" in u or "/human-reply" in u
                        for u in page.evaluate("() => window.__fetchLog.map(f => f.url)"))
