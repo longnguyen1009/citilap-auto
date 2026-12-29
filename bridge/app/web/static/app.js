@@ -4999,6 +4999,7 @@
       cancelPendingCopyRead();
       cancelPendingMediaAction();
       closeLightboxForReset();
+      resetForward();
       clearReplyToPreview();
       if (status === 401) {
         if (typeof clearLocalReplyDraftsCache === "function") {
@@ -6813,9 +6814,147 @@
       }
     }
 
+    const forwardDialog = $("#pk-forward");
+    let forwardState = null;
+    const resetForward = () => {
+      if (!forwardState) return;
+      forwardState.previewRead?.abort();
+      forwardState = null;
+      forwardDialog.close();
+      $("#pk-forward-target").replaceChildren();
+      $("#pk-forward-who").textContent = "";
+      $("#pk-forward-body").textContent = "";
+      $("#pk-forward-status").textContent = "";
+      $("#pk-forward-confirm").disabled = true;
+    };
+    const openForward = (source, message) => {
+      if (!forwardDialog || selectedConvId !== source || loadedConvId !== source || forwardState) return;
+      const select = $("#pk-forward-target");
+      select.disabled = false;
+      select.replaceChildren(new Option("Chọn hội thoại…", ""));
+      for (const row of pkConvList.querySelectorAll("[data-pk-conv-item]")) {
+        const id = row.getAttribute("data-pk-conv-item");
+        if (!id || id === source || (row.getAttribute("data-conv-channel") || "").toUpperCase() !== "ZALO") continue;
+        const name = row.getAttribute("data-conv-name") || id;
+        const account = row.getAttribute("data-conv-account") || "";
+        select.add(new Option(name + " · " + account + " · " + id, id));
+      }
+      if (select.length < 2) {
+        select.replaceChildren();
+        showToast("Chưa có hội thoại Zalo khác trong danh sách. Hãy mở rộng bộ lọc hoặc tải thêm.");
+        return;
+      }
+      forwardState = { source, message, pending: false };
+      $("#pk-forward-body").hidden = true;
+      $("#pk-forward-status").textContent = "Chọn đích để kiểm tra quyền và xem lại nội dung.";
+      forwardDialog.showModal();
+    };
+    if (forwardDialog) {
+      const select = $("#pk-forward-target");
+      const who = $("#pk-forward-who");
+      const body = $("#pk-forward-body");
+      const status = $("#pk-forward-status");
+      const confirm = $("#pk-forward-confirm");
+      const requestForward = async (send) => {
+        const state = forwardState;
+        if (!state || state.pending || !forwardDialog.open || selectedConvId !== state.source
+            || loadedConvId !== state.source) return;
+        const target = select.value;
+        if (send && (!state.ticket || state.target !== target)) return;
+        const generation = Symbol();
+        state.generation = generation;
+        confirm.disabled = true;
+        const fd = new FormData();
+        fd.set("csrf_token", pkCsrf);
+        fd.set("target_id", target);
+        if (send) {
+          state.pending = true;
+          select.disabled = true;
+          fd.set("confirmation", state.ticket);
+          status.textContent = "Đang gửi yêu cầu…";
+        } else {
+          state.previewRead?.abort();
+          state.previewRead = startRead();
+          state.ticket = "";
+          who.textContent = body.textContent = "";
+          body.hidden = true;
+          status.textContent = target ? "Đang kiểm tra…" : "Chọn người nhận.";
+          if (!target) return;
+        }
+        const current = () => forwardState === state && forwardDialog.open && state.generation === generation
+          && selectedConvId === state.source && loadedConvId === state.source && select.value === target;
+        try {
+          const path = "/api/chat/" + encodeURIComponent(state.source) + "/messages/"
+            + encodeURIComponent(state.message.id) + "/forward";
+          const res = await fetch(path, {
+            method: "POST", body: fd, cache: "no-store", redirect: "error",
+            signal: send ? undefined : readSignal(state.previewRead),
+          });
+          if (!current()) return;
+          if (res.status === 401) {
+            resetForward();
+            handleSearchAccessDenied(state.source, 401);
+            return;
+          }
+          const data = await res.json();
+          if (!current()) return;
+          if (!res.ok) {
+            if (res.status >= 500) throw new Error();
+            const error = typeof data.detail === "string" ? data.detail : "Không thể chuyển tiếp. Kiểm tra lại quyền và tin gốc.";
+            resetForward();
+            showToast(error);
+            return;
+          }
+          if (!send) {
+            const preview = data.preview;
+            if (!preview?.text || preview.target_id !== target || !data.confirmation) throw new Error();
+            who.textContent = (preview.group ? "Nhóm " : "Người nhận ") + preview.recipient + " · " + preview.account;
+            body.textContent = preview.text;
+            body.hidden = false;
+            state.target = target;
+            state.ticket = data.confirmation;
+            state.requestId = preview.client_request_id;
+            status.textContent = "Chỉ gửi phần văn bản hiển thị ở trên.";
+            confirm.disabled = false;
+            return;
+          }
+          if (!data.ok || data.conversation_id !== target || data.client_request_id !== state.requestId) throw new Error();
+          const labels = {
+            sent: "Đã gửi tin chuyển tiếp.",
+            queued: "Đã xếp hàng chuyển tiếp, chưa xác nhận gửi thành công.",
+            sending: "Đang gửi tin chuyển tiếp, chưa có xác nhận.",
+            blocked: "Chuyển tiếp bị chặn.",
+            failed: "Chuyển tiếp thất bại.",
+          };
+          if (!Object.hasOwn(labels, data.delivery_status)) throw new Error();
+          resetForward();
+          showToast(labels[data.delivery_status]);
+        } catch (_) {
+          if (!current()) return;
+          resetForward();
+          showToast(send ? "Chưa rõ kết quả. Kiểm tra hội thoại đích trước khi gửi lại. Mã " + state.requestId
+            : "Không tải được bản xem trước.");
+        }
+      };
+      select.addEventListener("change", () => requestForward(false));
+      confirm.addEventListener("click", () => requestForward(true));
+      const dismiss = () => {
+        if (forwardState?.pending) showToast("Yêu cầu đã gửi. Hãy kiểm tra hội thoại đích trước khi gửi lại.");
+        resetForward();
+      };
+      $("#pk-forward-cancel").addEventListener("click", dismiss);
+      forwardDialog.addEventListener("cancel", dismiss);
+      forwardDialog.addEventListener("close", () => { if (!forwardDialog.open) resetForward(); });
+    }
+
     const renderMessagesIntoStream = (msgs, forceScroll = false, convMeta = null, { preserveScrollOnPrepend = false } = {}) => {
       if (!pkMsgsBox) return;
       const list = Array.isArray(msgs) ? msgs : [];
+      if (forwardState && !forwardState.pending) {
+        const original = forwardState.message;
+        const current = list.find(m => m.id === original.id);
+        if (!current?.can_forward_text || current.content_text !== original.content_text) resetForward();
+      }
       reconcileActiveReplyTo(list, convMeta);
       const prior = renderedMessages;
       const isGroupConv = Boolean(convMeta && convMeta.peer_kind === "GROUP");
@@ -6827,6 +6966,7 @@
             m.sender_id === n.sender_id &&
             m.delivery_status === n.delivery_status && m.delivery_error === n.delivery_error &&
             m.content_text === n.content_text && m.content_kind === n.content_kind &&
+            Boolean(m.can_forward_text) === Boolean(n.can_forward_text) &&
             Boolean(m.can_quote) === Boolean(n.can_quote) &&
             Boolean(m.is_recalled || m.recalled) === Boolean(n.is_recalled || n.recalled) &&
             Boolean(m.is_edited || m.edited) === Boolean(n.is_edited || n.edited) &&
@@ -7205,6 +7345,14 @@
           }
         }
         const msgIdStr = (m.id !== undefined && m.id !== null) ? String(m.id).trim() : "";
+        if (!isRecalled && !isDeleted && !hasErr && msgIdStr && m.can_forward_text) {
+          const forward = document.createElement("button");
+          forward.type = "button";
+          forward.textContent = "Chuyển tiếp";
+          forward.setAttribute("data-pk-forward", msgIdStr);
+          forward.addEventListener("click", () => openForward(messageConv, m));
+          toolbar.appendChild(forward);
+        }
         if (!isRecalled && !isDeleted && !hasErr && msgIdStr && hasCopyableTextHint(m)) {
           const copyBtn = document.createElement("button");
           copyBtn.type = "button";
@@ -7559,6 +7707,7 @@
             cancelPendingCopyRead();
             cancelPendingMediaAction();
             closeLightboxForReset();
+            resetForward();
             clearReplyToPreview();
             renderComposerSourceBadge(null, "");
             if (typeof syncQuoteReturnUi === "function") syncQuoteReturnUi();
@@ -8381,6 +8530,7 @@
       if (countBadge) countBadge.hidden = true;
       const crmAliasBadge = $("#pk-crm-alias");
       if (crmAliasBadge) { crmAliasBadge.hidden = true; crmAliasBadge.textContent = ""; }
+      if (isSwitching) resetForward();
       selectedConvId = convId;
       markReadGen += 1;
       pendingAutoMarkReadConvId = autoMarkRead ? convId : "";

@@ -56,6 +56,7 @@ from app.core.message_history import (
     _sanitize_task_error_text,
     fetch_message_history,
     fetch_message_history_around,
+    forwardable_text,
     project_visible_message_content,
     search_message_history,
 )
@@ -2726,6 +2727,21 @@ def _send_private_comment_reply(
             db, account_id, owner, lock.lock_generation,
             fence_callback=lambda a, w, g: (a, w, g) == (account_id, owner, lock.lock_generation),
         )
+
+
+@router.post("/api/chat/{conversation_id}/messages/{message_id}/forward")
+def web_forward_text(
+    request: Request, conversation_id: str, message_id: str,
+    target_id: str = Form(..., min_length=1, max_length=64),
+    confirmation: str = Form("", max_length=160),
+    csrf_token: str | None = Form(None),
+    principal: DeskPrincipal = Depends(require_web_inbox_read),
+    db: Session = Depends(get_db),
+):
+    from app.api.routes_desk import forward_zalo_text
+
+    verify_admin_form_csrf(request, csrf_token)
+    return forward_zalo_text(db, principal, conversation_id, message_id, target_id, confirmation)
 
 
 @router.post("/api/chat/{conversation_id}/human-reply")
@@ -5567,6 +5583,11 @@ def _serialize_web_conversation_messages(
             "external_msg_id": m.external_msg_id,
             "sender_origin": m.sender_origin,
             "sender_name": _resolve_msg_sender_name(m),
+            "can_forward_text": bool(
+                principal.has_permission("send") and conv.channel_type == ChannelType.ZALO.value
+                and conv.external_thread_id.startswith("zalo:")
+                and forwardable_text(m, projected, msg_delivery_map.get(m.id, (None, None))[0])
+            ),
             "can_quote": bool(
                 can_quote_contract
                 and conv.external_thread_id.startswith("zalo:")

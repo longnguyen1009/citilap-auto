@@ -1651,6 +1651,18 @@
 </dialog>
 
 <!-- Lightbox xem ảnh phóng to ngay trong khung chat (Kiểu Javis OS) -->
+<dialog id="pk-forward" aria-labelledby="pk-forward-title">
+  <h3 id="pk-forward-title">Chuyển tiếp văn bản</h3>
+  <label for="pk-forward-target">Người nhận trong danh sách Zalo hiện tại</label>
+  <select id="pk-forward-target"></select>
+  <strong id="pk-forward-who"></strong>
+  <div id="pk-forward-body" dir="auto" hidden></div>
+  <p id="pk-forward-status" role="status"></p>
+  <div class="pk-forward-actions">
+    <button type="button" class="btn" id="pk-forward-cancel">Đóng</button>
+    <button type="button" class="btn btn-primary" id="pk-forward-confirm" disabled>Xác nhận chuyển tiếp</button>
+  </div>
+</dialog>
 <dialog id="pk-image-lightbox" class="pk-lightbox-dialog" closedby="any" aria-label="Xem ảnh phóng to">
   <div class="pk-lightbox-body">
     <div class="inline-row" style="justify-content: space-between; gap: 10px; inline-size: 100%;">

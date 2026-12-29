@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import re
 import time
@@ -18,7 +19,7 @@ from datetime import UTC, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy import select, update
 from sqlalchemy.engine import Connection, Engine
@@ -1626,6 +1627,131 @@ def desk_thread_messages_endpoint(
             can_read_attachments=can_read_attachments,
         ),
     }
+
+
+class ForwardTextRequest(BaseModel, extra="forbid"):
+    target_id: str = Field(min_length=1, max_length=64)
+    confirmation: str = Field(default="", max_length=160)
+
+
+@router.post("/threads/{conversation_id}/messages/{message_id}/forward")
+def desk_forward_text(
+    conversation_id: str, message_id: str, payload: ForwardTextRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation), db: Session = Depends(get_db),
+):
+    return forward_zalo_text(db, principal, conversation_id, message_id, payload.target_id, payload.confirmation)
+
+
+def forward_zalo_text(
+    db: Session, principal: DeskPrincipal, source_id: str, message_id: str,
+    target_id: str, confirmation: str,
+) -> JSONResponse:
+    """Preview first. A short-lived confirmation binds the visible text and both endpoints."""
+    from app.api.auth import require_admin_secret
+    from app.core.message_history import _build_message_delivery_map, forwardable_text, project_visible_message_content
+
+    ensure_principal_permission(principal, "view")
+    ensure_principal_permission(principal, "send")
+    if source_id == target_id:
+        raise HTTPException(422, "Chọn một hội thoại khác.")
+    headers = {"Cache-Control": "private, no-store"}
+    # Lock in stable order for concurrent forwards A -> B and B -> A.
+    threads = {
+        cid: _get_authorized_conversation(
+            db, principal, cid, with_for_update=bool(confirmation), populate_existing=True,
+        )
+        for cid in sorted((source_id, target_id))
+    }
+    source, target = threads[source_id], threads[target_id]
+    if any(c.channel_type != ChannelType.ZALO.value or not c.external_thread_id.startswith("zalo:")
+           for c in threads.values()):
+        raise HTTPException(422, "Chỉ hỗ trợ hội thoại Zalo.")
+    can_phone = principal.has_permission("view_phone")
+
+    def visible(value: str) -> str:
+        return value if can_phone else mask_phone_numbers(value)
+
+    def fresh(model, key):
+        return db.get(model, key, populate_existing=True, with_for_update=bool(confirmation))
+
+    msg = fresh(Message, message_id)
+    if (not msg or msg.conversation_id != source.id or msg.account_id != source.account_id
+            or msg.channel_type != source.channel_type):
+        raise HTTPException(404, "Không tìm thấy tin gốc.")
+    meta = fresh(MessageContent, msg.id)
+    if not meta or (meta.media_urls_json or "[]").strip() != "[]":
+        raise HTTPException(422, "Chỉ chuyển tiếp tin văn bản.")
+    projected = project_visible_message_content(
+        msg, meta, can_view_phone=can_phone, can_read_attachments=principal.has_permission("read_attachments"),
+    )
+    delivery = _build_message_delivery_map(
+        db, source, account=db.get(Account, source.account_id), stop_all=False,
+    ).get(msg.id, (None, None))[0]
+    text = forwardable_text(msg, projected, delivery)
+    if not text:
+        raise HTTPException(422, "Tin gốc không còn hợp lệ hoặc không phải văn bản thuần.")
+
+    _check_outbound_guard(db, target)
+    assignment = fresh(ConversationAssignment, target.id)
+    assigned = assignment.assigned_user_id if assignment else None
+    if (principal.role == "SALE" and not principal.is_master_token and assigned
+            and assigned != principal.user_id and target.handoff_state == HandoffState.HUMAN_ACTIVE.value):
+        raise HTTPException(409, "Hội thoại đích đang do đồng nghiệp khác phụ trách.")
+
+    now = int(time.time())
+    if confirmation:
+        match = re.fullmatch(r"([0-9]{10})\.([0-9a-f]{32})\.([0-9a-f]{64})", confirmation)
+        if not match or not 0 <= now - int(match[1]) <= 120:
+            raise HTTPException(409, "Xác nhận không hợp lệ hoặc đã hết hạn.")
+        issued, nonce = match[1], match[2]
+    else:
+        issued, nonce = str(now), uuid.uuid4().hex
+    request_id = "fwd_" + nonce
+    actor = [principal.user_id, principal.session_id, principal.auth_kind, principal.policy_version]
+    identity = ["forward-v1", actor, source_id, message_id, target_id]
+    digest = hashlib.sha256(json.dumps([identity, confirmation]).encode()).hexdigest()
+    if confirmation:
+        # Replay can read an existing result, never enqueue twice after a lost ACK.
+        replay = _replay_desk_task(db, target, f"desk:{target.id}:{request_id}", digest)
+        if replay:
+            return JSONResponse(replay, headers=headers)
+    ensure_no_unresolved_transport_send(db, target)
+
+    endpoints = {}
+    for conv in threads.values():
+        ctx = fresh(ConversationContext, conv.id)
+        account = db.get(Account, conv.account_id, populate_existing=True)
+        connection = fresh(ExternalConnection, conv.external_thread_id.split(":", 2)[1])
+        contract = _thread_contract(conv, account, ctx, [connection] if connection else [], False)
+        refs = contract["source_refs"]
+        if not refs["verified"] or not connection or not account:
+            raise HTTPException(409, "Không xác minh được tài khoản Zalo.")
+        name = native_group_title(ctx) or conv.customer_name or ""
+        if conv.id == target_id and not name.strip():
+            raise HTTPException(422, "Chưa xác định được tên người nhận.")
+        endpoints[conv.id] = {
+            "refs": refs, "external_id": connection.external_id, "name": name,
+            "handoff_version": conv.handoff_version, "context_version": conv.context_version,
+        }
+    recipient = endpoints[target.id]
+    refs = recipient["refs"]
+    preview = {
+        "target_id": target.id, "recipient": visible(recipient["name"]), "account": visible(refs["badge_text"]),
+        "group": refs["thread_type"] == "GROUP", "text": text, "client_request_id": request_id,
+    }
+    snapshot = [identity, issued, nonce, endpoints, assigned, msg.external_msg_id, msg.content_text, preview]
+    signature = hmac.new(require_admin_secret().encode(), json.dumps(snapshot).encode(), "sha256").hexdigest()
+    ticket = f"{issued}.{nonce}.{signature}"
+    if not confirmation:
+        return JSONResponse({"preview": preview, "confirmation": ticket}, headers=headers)
+    if not hmac.compare_digest(ticket, confirmation):
+        raise HTTPException(409, "Tin gốc hoặc đích đã thay đổi. Hãy kiểm tra và xác nhận lại.")
+    payload = DeskSendRequest(
+        text=text, client_request_id=request_id, sender_name=resolve_effective_sender_name(principal, "Sale"),
+        expected_context_version=target.context_version, expected_handoff_version=target.handoff_version,
+    )
+    result = _dispatch_desk_send(db, target.id, payload, digest, principal=principal)
+    return JSONResponse(result, headers=headers)
 
 
 @router.post("/threads/{conversation_id}/send")

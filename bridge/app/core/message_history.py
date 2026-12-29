@@ -79,6 +79,31 @@ def _mask_attachment_phones(attachments: list[dict[str, Any]]) -> list[dict[str,
     return masked
 
 
+def forwardable_text(
+    msg: Message, projected: dict[str, Any], delivery: str | None,
+) -> str:
+    """Only standalone text. Never relay private attachments, links or uncertain local sends."""
+    if delivery not in (None, "sent") or (msg.sender_origin != "CUSTOMER" and delivery != "sent"):
+        return ""
+    info = projected["raw_meta_dict"]
+    if (
+        projected["content_kind"] != "TEXT" or projected["is_recalled"]
+        or projected["attachments"] or projected["media_urls"]
+        or any(info.get(key) for key in (
+            "is_deleted", "isDeleted", "deleted", "deleted_at", "deletedAt",
+            "attachments", "media_urls", "media_metadata", "call",
+        ))
+    ):
+        return ""
+    text = projected["content_text"].strip()
+    if len(text) > 16000 or re.search(
+        r"(?i)://|//|/api/|www\.|(?:data|blob|file):|\[(?:ảnh|tệp) đính kèm|"
+        r"(?:token|signature|sig|authorization|api_key)\s*[:=]", text,
+    ):
+        return ""
+    return text
+
+
 def project_visible_message_content(
     msg: Message,
     meta: MessageContent | None,
