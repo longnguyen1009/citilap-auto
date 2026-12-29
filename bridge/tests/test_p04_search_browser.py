@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import pytest
 from playwright.sync_api import expect, sync_playwright
 from sqlalchemy import select
 from test_inbox_r1_status import admin_headers as admin_headers, api_client as api_client
@@ -575,6 +576,71 @@ def test_p04b_h1_return_refetches_fresh_authorized_state_handles_404_and_transie
         expect(page.locator('.pk-bubble[data-msg-id="h149"]')).to_be_visible()
         expect(page.locator("#pk-quote-return-btn")).to_be_hidden()
 
+        assert not errors, errors
+        assert not any("mark-read" in p or "/send" in p for _, p, _ in requests_log)
+        context.close()
+        browser.close()
+
+
+@pytest.mark.parametrize("endpoint", ["search", "before", "after"])
+def test_expired_session_purges_inbox_storage_on_history_reads(
+    api_client, admin_headers, db_session, endpoint,
+):
+    acc, conv = _seed_conv(db_session, "expired")
+    for i in range(150):
+        mid = f"r{i:03d}"
+        txt = "Tìm sâu r005_target" if i == 5 else f"Tin số #{i}"
+        _add_msg(db_session, conv, msg_id=mid, text=txt, created_at=BASE_STAMP + timedelta(seconds=i))
+    db_session.commit()
+
+    user, session, _tok = create_desk_user(
+        db_session, username="p04b_expired", display_name="Sale H2", role="SALE",
+        allowed_account_ids=[acc.id], explicit_account_scope=True,
+        permissions={"view": True, "send": False, "read_attachments": True, "view_phone": True, "ai": False},
+    )
+    assert session is not None
+    sale_cookie = issue_sale_session_cookie_value(session.id, settings.admin_api_token)
+    csrf_tok = issue_csrf_token(settings.admin_api_token)
+
+    requests_log: list[tuple[str, str, str]] = []
+    errors: list[str] = []
+    handle = _make_bridge_router(api_client, sale_cookie=sale_cookie, csrf_tok=csrf_tok, requests_log=requests_log)
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, executable_path=_chromium_executable())
+        context = browser.new_context(viewport={"width": 1280, "height": 800})
+        page = context.new_page()
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.route("**/*", handle)
+        page.goto(f"{ORIGIN}/inbox?conv={conv.id}")
+        expect(page.locator('.pk-bubble[data-msg-id="r149"]')).to_be_visible()
+        page.evaluate("""() => {
+            sessionStorage.setItem("citilap_inbox_drafts_v1:other", "reply");
+            sessionStorage.setItem("citilap_inbox_note_drafts_v1:other", "note");
+            localStorage.setItem("citilap_saved_views_other", "view");
+            sessionStorage.setItem("unrelated", "keep");
+        }""")
+        pattern = "**/messages/search" if endpoint == "search" else f"**/messages?{endpoint}=*"
+        page.route(pattern, lambda route: route.fulfill(status=401, body="{}"))
+        if endpoint == "before":
+            page.locator("[data-pk-load-older]").dispatch_event("click")
+        else:
+            page.locator("#pk-find-toggle").click()
+            page.locator("#pk-find-query").fill("r005_target")
+            page.locator("#pk-find-query").press("Enter")
+            if endpoint == "after":
+                expect(page.locator(".pk-focus-hit")).to_have_attribute("data-msg-id", "r005")
+                page.evaluate("""() => {
+                    const box = document.getElementById("pk-live-messages");
+                    box.scrollTop = box.scrollHeight;
+                }""")
+        expect(page.locator(".pk-bubble")).to_have_count(0)
+        assert page.evaluate("""() => [
+            sessionStorage.getItem("citilap_inbox_drafts_v1:other"),
+            sessionStorage.getItem("citilap_inbox_note_drafts_v1:other"),
+            localStorage.getItem("citilap_saved_views_other"),
+            sessionStorage.getItem("unrelated"),
+        ]""") == [None, None, None, "keep"]
         assert not errors, errors
         assert not any("mark-read" in p or "/send" in p for _, p, _ in requests_log)
         context.close()

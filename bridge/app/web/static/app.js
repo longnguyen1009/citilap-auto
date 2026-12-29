@@ -4530,7 +4530,7 @@
           );
           if (myGen !== findGeneration || convId !== selectedConvId || findPanel.hidden) return;
           if (res.status === 401 || res.status === 403) {
-            handleSearchAccessDenied(convId);
+            handleSearchAccessDenied(convId, res.status);
             return;
           }
           if (!res.ok) {
@@ -5346,7 +5346,7 @@
         );
         if (myGen !== olderLoadGen || targetConvId !== selectedConvId) return;
         if (res.status === 401 || res.status === 403) {
-          handleSearchAccessDenied(targetConvId);
+          handleSearchAccessDenied(targetConvId, res.status);
           return;
         }
         if (!res.ok) {
@@ -5392,7 +5392,7 @@
         );
         if (myGen !== newerLoadGen || targetConvId !== selectedConvId) return;
         if (res.status === 401 || res.status === 403) {
-          handleSearchAccessDenied(targetConvId);
+          handleSearchAccessDenied(targetConvId, res.status);
           return;
         }
         if (!res.ok) return;
