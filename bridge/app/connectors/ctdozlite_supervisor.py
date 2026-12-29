@@ -42,6 +42,12 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.connectors import ctdozlite
 from app.connectors.secrets_store import decrypt_secret, encrypt_secret
+from app.connectors.zalo_ownership import (
+    ZaloSessionOwnerKind,
+    classify_all_enabled_zalo_sessions,
+    classify_zalo_session_owner,
+    extract_strict_managed_binding,
+)
 from app.core.engine import is_stop_all_enabled
 from app.core.models import Account, AuditLog, ExternalConnection, SystemFlag, utcnow
 
@@ -374,32 +380,7 @@ def build_managed_child_env(
 
 def extract_valid_enrollment(conn: ExternalConnection | None) -> tuple[str, str, str, int, str] | None:
     """Return exact (conn_id, account_id, uin, port, generation) only when explicitly enrolled and intact."""
-    if conn is None or conn.connector_type != "zalo_ctdozlite" or not conn.enabled:
-        return None
-    uin = str(conn.external_id or "")
-    if not ctdozlite._is_valid_uin(uin):
-        return None
-    if conn.account_id != f"acc_zalo_{uin}":
-        return None
-    meta = ctdozlite._safe_meta_dict(conn.meta_json)
-    if meta.get("relay_mode") is True:
-        return None
-    port = meta.get("api_port")
-    if isinstance(port, bool) or not isinstance(port, int) or not (17890 <= port <= 17909):
-        return None
-    enrolled = meta.get(MANAGED_META_KEY)
-    if not isinstance(enrolled, dict) or enrolled.get("enrolled") is not True:
-        return None
-    if (
-        enrolled.get("connection_id") != conn.id
-        or enrolled.get("account_id") != conn.account_id
-        or enrolled.get("uin") != uin
-        or isinstance(enrolled.get("port"), bool)
-        or enrolled.get("port") != port
-    ):
-        return None
-    generation = str(enrolled.get("generation") or enrolled.get("enrolled_at") or "").strip()
-    return (conn.id, conn.account_id, uin, port, generation)
+    return extract_strict_managed_binding(conn)
 
 
 def extract_valid_reboot_recovery(
@@ -473,6 +454,9 @@ def enroll_managed_connection(
     if isinstance(port, bool) or not isinstance(port, int) or not (17890 <= port <= 17909):
         raise ctdozlite.NativeError("Cổng ctdozlite không hợp lệ.")
     ctdozlite.ensure_local_port_available(db, port, conn)
+    ownership = classify_zalo_session_owner(db, conn)
+    if ownership.owner_kind == ZaloSessionOwnerKind.BLOCKED:
+        raise ctdozlite.NativeError("Xung đột chủ phiên hoặc cấu hình kết nối Zalo không hợp lệ.")
 
     home = validate_safe_home(port)
     validate_managed_binary(home)
@@ -955,7 +939,8 @@ class ZaloProcessSupervisor:
         try:
             with session_factory() as db:
                 conn = db.get(ExternalConnection, conn_id, with_for_update=True)
-                if extract_valid_enrollment(conn) != binding:
+                ownership = classify_zalo_session_owner(db, conn)
+                if not ownership.allows_managed_supervisor or ownership.binding != binding:
                     return
                 assert conn is not None
                 health = ctdozlite._safe_meta_dict(conn.health_json)
@@ -1045,7 +1030,8 @@ class ZaloProcessSupervisor:
             if is_stop_all_enabled(db):
                 return False
             conn = db.get(ExternalConnection, conn_id)
-            if extract_valid_enrollment(conn) != binding:
+            ownership = classify_zalo_session_owner(db, conn)
+            if not ownership.allows_managed_supervisor or ownership.binding != binding:
                 return False
             assert conn is not None
             meta = ctdozlite._safe_meta_dict(conn.meta_json)
@@ -1073,16 +1059,12 @@ class ZaloProcessSupervisor:
         if not self._worker_mode or settings.bridge_process_role == "api_only":
             return {}
         with session_factory() as db:
-            rows = (
-                db.query(ExternalConnection)
-                .filter(ExternalConnection.connector_type == "zalo_ctdozlite")
-                .all()
-            )
-            enrolled_bindings: dict[str, tuple[str, str, str, int, str]] = {}
-            for row in rows:
-                binding = extract_valid_enrollment(row)
-                if binding is not None:
-                    enrolled_bindings[row.id] = binding
+            ownership_map = classify_all_enabled_zalo_sessions(db)
+            enrolled_bindings: dict[str, tuple[str, str, str, int, str]] = {
+                cid: ownership.binding
+                for cid, ownership in ownership_map.items()
+                if ownership.allows_managed_supervisor and ownership.binding is not None
+            }
 
         # Invalidate and stop any owned children whose enrollment or binding was revoked/changed.
         to_stop: list[ManagedChild] = []
@@ -1320,7 +1302,8 @@ class ZaloProcessSupervisor:
         # No live owned child: read DB state, hydrate persisted attempts/backoff, check boot & safety gates.
         with session_factory() as db:
             conn = db.get(ExternalConnection, conn_id)
-            if extract_valid_enrollment(conn) != binding:
+            ownership = classify_zalo_session_owner(db, conn)
+            if not ownership.allows_managed_supervisor or ownership.binding != binding:
                 with self._lock:
                     self._states.pop(conn_id, None)
                 return None
@@ -1843,7 +1826,8 @@ class ZaloProcessSupervisor:
                         host_id=current_host_id,
                     )
                 conn = db.get(ExternalConnection, conn_id)
-                if extract_valid_enrollment(conn) != binding:
+                ownership = classify_zalo_session_owner(db, conn)
+                if not ownership.allows_managed_supervisor or ownership.binding != binding:
                     with self._lock:
                         self._states.pop(conn_id, None)
                     return None

@@ -4575,6 +4575,16 @@ def desk_zalo_outbound_lease_endpoint(
     ).limit(2).all()
     if acc.id != f"acc_zalo_{uin}" or len(account_connections) != 1:
         return {"ok": True, "leased": None, "reason": "RELAY_ACCOUNT_AMBIGUOUS"}
+    from app.connectors.zalo_ownership import classify_zalo_session_owner
+
+    ownership = classify_zalo_session_owner(db, _conn)
+    if not ownership.allows_relay_lease or ownership.uin != uin or ownership.account_id != acc.id:
+        block_reason = (
+            ownership.reason
+            if ownership.reason and ownership.reason != "OK"
+            else "RELAY_OWNERSHIP_BLOCKED"
+        )
+        return {"ok": True, "leased": None, "reason": block_reason}
     if is_stop_all_enabled(db):
         return {"ok": True, "leased": None, "reason": "STOP_ALL"}
     if acc.status != AccountStatus.ACTIVE.value or acc.stop_flag:

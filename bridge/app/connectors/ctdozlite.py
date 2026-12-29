@@ -232,7 +232,9 @@ def _home(port: int) -> Path:
 
 
 def is_zalo_relay_mode_account(db: Session, account_id: str) -> bool:
-    """Return True when the account's enabled `zalo_ctdozlite` connection relays outbound sends to a remote Desk."""
+    """Return True when an enabled `zalo_ctdozlite` connection on `account_id` explicitly has `relay_mode=True`."""
+    from app.connectors.zalo_ownership import parse_strict_meta_json, parse_strict_relay_mode
+
     if not account_id:
         return False
     conns = (
@@ -245,7 +247,11 @@ def is_zalo_relay_mode_account(db: Session, account_id: str) -> bool:
         .all()
     )
     for conn in conns:
-        if bool(_safe_meta_dict(conn.meta_json).get("relay_mode")):
+        meta, meta_err = parse_strict_meta_json(conn.meta_json)
+        if meta_err is not None or meta is None:
+            continue
+        relay_mode, relay_err = parse_strict_relay_mode(meta)
+        if relay_err is None and relay_mode is True:
             return True
     return False
 
@@ -1488,6 +1494,8 @@ def ensure_thread_conversation(
 
 
 def _port(conn: ExternalConnection) -> int:
+    from app.connectors.zalo_ownership import parse_strict_meta_json, parse_strict_relay_mode
+
     if (
         conn is None
         or conn.connector_type != "zalo_ctdozlite"
@@ -1496,8 +1504,13 @@ def _port(conn: ExternalConnection) -> int:
         or not conn.enabled
     ):
         raise NativeError("Kết nối đã tắt hoặc sai tài khoản.")
-    meta = _safe_meta_dict(conn.meta_json)
-    if meta.get("relay_mode"):
+    meta, meta_err = parse_strict_meta_json(conn.meta_json)
+    if meta_err is not None or meta is None:
+        raise NativeError("Cấu hình chế độ kết nối Zalo không hợp lệ.")
+    relay_mode, relay_err = parse_strict_relay_mode(meta)
+    if relay_err is not None or relay_mode is None:
+        raise NativeError("Cấu hình chế độ kết nối Zalo không hợp lệ.")
+    if relay_mode is True:
         raise NativeError("Relay không sử dụng cổng Mini PC.")
     raw_port = meta.get("api_port")
     if isinstance(raw_port, bool) or not isinstance(raw_port, int) or not (17890 <= raw_port <= 17909):
@@ -1710,32 +1723,63 @@ def _ensure_live_ctdozlite_context(
 
 def dispatch_text(db: Session, conn: ExternalConnection, conv: Conversation, text: str, origin: str = "HUMAN") -> dict[str, Any]:
     from app.connectors import zalo_sent_ledger
+    from app.connectors.zalo_ownership import classify_zalo_session_owner
 
     ctx = _ensure_live_ctdozlite_context(db, conn, conv)
     if (not ctx or ctx.provider != "ctdozlite" or ctx.peer_kind not in ("PERSON", "GROUP")
             or conv.account_id != conn.account_id or conv.external_thread_id != f"zalo:{conn.id}:{ctx.native_thread_id}"
             or not text.strip() or len(text.encode()) > 16000):
         return {"ok": False, "error": "CTDOZLITE_INVALID_TARGET_OR_TEXT"}
+    ownership_pre = classify_zalo_session_owner(db, conn)
+    fresh_conn_pre = db.get(ExternalConnection, conn.id, populate_existing=True)
     acc_pre = db.get(Account, conv.account_id, populate_existing=True)
     if (
-        not acc_pre
+        not ownership_pre.allows_direct_http
+        or ownership_pre.port is None
+        or ownership_pre.account_id != conv.account_id
+        or fresh_conn_pre is None
+        or not acc_pre
         or acc_pre.stop_flag
         or acc_pre.status != AccountStatus.ACTIVE.value
         or is_stop_all_enabled(db)
-        or not conn.enabled
-        or conn.status != "CONNECTED"
-        or conn.connector_type != "zalo_ctdozlite"
+        or not fresh_conn_pre.enabled
+        or fresh_conn_pre.status != "CONNECTED"
+        or fresh_conn_pre.connector_type != "zalo_ctdozlite"
     ):
         return {"ok": False, "error": "CTDOZLITE_SEND_BLOCKED"}
     try:
-        port = _port(conn)
-        uid = str(conn.external_id)
+        port = _port(fresh_conn_pre)
+        uid = str(fresh_conn_pre.external_id)
+        expected_account_id = ownership_pre.account_id
+        if port != ownership_pre.port or uid != ownership_pre.uin:
+            return {"ok": False, "error": "CTDOZLITE_SEND_BLOCKED"}
         with _client(port) as client:
             _identity(client, uid)
-            db.refresh(conn)
-            acc = db.get(Account, conv.account_id, populate_existing=True)
-            if (port != _port(conn) or uid != conn.external_id or not acc or acc.stop_flag or acc.status != AccountStatus.ACTIVE.value or is_stop_all_enabled(db)
-                    or not conn.enabled or conn.status != "CONNECTED" or conn.connector_type != "zalo_ctdozlite"):
+            fresh_conn = db.get(ExternalConnection, conn.id, populate_existing=True)
+            fresh_conv = db.get(Conversation, conv.id, populate_existing=True)
+            ownership_post = classify_zalo_session_owner(db, fresh_conn)
+            acc = db.get(Account, expected_account_id, populate_existing=True)
+            if (
+                fresh_conn is None
+                or not ownership_post.allows_direct_http
+                or ownership_post.owner_kind != ownership_pre.owner_kind
+                or ownership_post.binding != ownership_pre.binding
+                or ownership_post.port != port
+                or ownership_post.uin != uid
+                or ownership_post.account_id != expected_account_id
+                or fresh_conv is None
+                or fresh_conv.account_id != expected_account_id
+                or fresh_conv.external_thread_id != f"zalo:{fresh_conn.id}:{ctx.native_thread_id}"
+                or port != _port(fresh_conn)
+                or uid != fresh_conn.external_id
+                or not acc
+                or acc.stop_flag
+                or acc.status != AccountStatus.ACTIVE.value
+                or is_stop_all_enabled(db)
+                or not fresh_conn.enabled
+                or fresh_conn.status != "CONNECTED"
+                or fresh_conn.connector_type != "zalo_ctdozlite"
+            ):
                 return {"ok": False, "error": "CTDOZLITE_SEND_BLOCKED"}
             tid = ctx.native_thread_id
             entry = zalo_sent_ledger.note(conn.id, tid, text=text, origin=origin)
@@ -1774,6 +1818,7 @@ def dispatch_file(
 ) -> dict[str, Any]:
     """Send a validated media/spec-card file via ctdozlite v2 `POST /api/v1/messages/send-file`."""
     from app.connectors import zalo_sent_ledger
+    from app.connectors.zalo_ownership import classify_zalo_session_owner
 
     ctx = _ensure_live_ctdozlite_context(db, conn, conv)
     if (
@@ -1786,7 +1831,16 @@ def dispatch_file(
         or len((caption or "").strip().encode("utf-8")) > 16000
     ):
         return {"ok": False, "error": "CTDOZLITE_INVALID_TARGET_OR_TEXT"}
-    if not supports_v2_api(conn):
+    ownership_pre = classify_zalo_session_owner(db, conn)
+    fresh_conn_pre = db.get(ExternalConnection, conn.id, populate_existing=True)
+    if (
+        fresh_conn_pre is None
+        or not ownership_pre.allows_direct_http
+        or ownership_pre.port is None
+        or ownership_pre.account_id != conv.account_id
+    ):
+        return {"ok": False, "error": "CTDOZLITE_SEND_BLOCKED"}
+    if not supports_v2_api(fresh_conn_pre):
         return {"ok": False, "error": "CTDOZLITE_V2_REQUIRED"}
     resolved = _validate_send_file_path(file_path)
     if resolved is None:
@@ -1797,32 +1851,47 @@ def dispatch_file(
         or acc_pre.stop_flag
         or acc_pre.status != AccountStatus.ACTIVE.value
         or is_stop_all_enabled(db)
-        or not conn.enabled
-        or conn.status != "CONNECTED"
-        or conn.connector_type != "zalo_ctdozlite"
+        or not fresh_conn_pre.enabled
+        or fresh_conn_pre.status != "CONNECTED"
+        or fresh_conn_pre.connector_type != "zalo_ctdozlite"
     ):
         return {"ok": False, "error": "CTDOZLITE_SEND_BLOCKED"}
     try:
-        port = _port(conn)
-        uid = str(conn.external_id)
+        port = _port(fresh_conn_pre)
+        uid = str(fresh_conn_pre.external_id)
+        expected_account_id = ownership_pre.account_id
+        if port != ownership_pre.port or uid != ownership_pre.uin:
+            return {"ok": False, "error": "CTDOZLITE_SEND_BLOCKED"}
         with _client(port) as client:
             status = _identity(client, uid)
             live_ver = parse_version_tuple(status.get("version"))
             if live_ver is None or live_ver < (0, 2, 0):
                 return {"ok": False, "error": "CTDOZLITE_V2_REQUIRED"}
-            db.refresh(conn)
-            acc = db.get(Account, conv.account_id, populate_existing=True)
+            fresh_conn = db.get(ExternalConnection, conn.id, populate_existing=True)
+            fresh_conv = db.get(Conversation, conv.id, populate_existing=True)
+            ownership_post = classify_zalo_session_owner(db, fresh_conn)
+            acc = db.get(Account, expected_account_id, populate_existing=True)
             if (
-                port != _port(conn)
-                or uid != conn.external_id
+                fresh_conn is None
+                or not ownership_post.allows_direct_http
+                or ownership_post.owner_kind != ownership_pre.owner_kind
+                or ownership_post.binding != ownership_pre.binding
+                or ownership_post.port != port
+                or ownership_post.uin != uid
+                or ownership_post.account_id != expected_account_id
+                or fresh_conv is None
+                or fresh_conv.account_id != expected_account_id
+                or fresh_conv.external_thread_id != f"zalo:{fresh_conn.id}:{ctx.native_thread_id}"
+                or port != _port(fresh_conn)
+                or uid != fresh_conn.external_id
                 or not acc
                 or acc.stop_flag
                 or acc.status != AccountStatus.ACTIVE.value
                 or is_stop_all_enabled(db)
-                or not conn.enabled
-                or conn.status != "CONNECTED"
-                or conn.connector_type != "zalo_ctdozlite"
-                or not supports_v2_api(conn)
+                or not fresh_conn.enabled
+                or fresh_conn.status != "CONNECTED"
+                or fresh_conn.connector_type != "zalo_ctdozlite"
+                or not supports_v2_api(fresh_conn)
             ):
                 return {"ok": False, "error": "CTDOZLITE_SEND_BLOCKED"}
             tid = ctx.native_thread_id
