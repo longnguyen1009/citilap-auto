@@ -432,6 +432,32 @@
     }
   }
 
+  const SAFE_BRIDGE_MEDIA_PATH_RE = /^\/api\/(?:media\/files\/[A-Za-z0-9_-]{1,64}|media\/inbound\/inb_[0-9a-f]{16}\.(?:jpg|jpeg|png|gif|webp)|desk\/v1\/media\/[A-Za-z0-9_-]{1,64}\/bytes|desk\/v1\/media\/inbound\/inb_[0-9a-f]{16}\.(?:jpg|jpeg|png|gif|webp))$/i;
+  function resolveSafeSameOriginBridgeMediaUrl(rawUrl) {
+    const s = String(rawUrl || "").trim();
+    if (!s) return "";
+    const baseOrigin = (typeof location !== "undefined" && location.origin && location.origin !== "null")
+      ? location.origin
+      : "https://local.invalid";
+    try {
+      const parsed = new URL(s, baseOrigin);
+      if (parsed.origin !== baseOrigin) return "";
+      if (parsed.username || parsed.password) return "";
+      if (!SAFE_BRIDGE_MEDIA_PATH_RE.test(parsed.pathname)) return "";
+      if (parsed.search) {
+        if (!/\/bytes$/i.test(parsed.pathname)) return "";
+        const keys = Array.from(parsed.searchParams.keys());
+        if (keys.length !== 1 || keys[0] !== "variant") return "";
+        const v = parsed.searchParams.get("variant");
+        if (v !== "thumb" && v !== "original") return "";
+      }
+      if (parsed.hash) return "";
+      return `${parsed.pathname}${parsed.search}`;
+    } catch (_) {
+      return "";
+    }
+  }
+
   function appendSafeMessageContent(container, rawContent, message = {}, { onImageLoad = null, pendingImages = null } = {}) {
     const msgKind = String(message.content_kind || "").toUpperCase();
     if (message.recalled || message.is_recalled || msgKind === "RECALLED") {
@@ -624,7 +650,8 @@
         imgWrap.addEventListener("click", (ev) => {
           if (typeof window.__openInboxLightbox === "function" && imgWrap.getAttribute("data-pk-lightbox-src")) {
             ev.preventDefault();
-            window.__openInboxLightbox(attUrl, imgAlt);
+            const ownerMsgId = imgWrap.closest?.(".pk-bubble")?.getAttribute("data-msg-id") || "";
+            window.__openInboxLightbox(attUrl, imgAlt, ownerMsgId);
           }
         });
         imgWrap.appendChild(imgEl);
@@ -693,6 +720,17 @@
           fileLink.className = "pk-att-link";
           fileLink.textContent = "Mở tệp ↗";
           card.append(nameEl, fileLink);
+          const safeSavePath = resolveSafeSameOriginBridgeMediaUrl(attUrl);
+          if (safeSavePath) {
+            const saveBtn = document.createElement("button");
+            saveBtn.type = "button";
+            saveBtn.className = "pk-att-link pk-att-save-btn";
+            saveBtn.setAttribute("data-pk-save-file-url", safeSavePath);
+            saveBtn.setAttribute("data-pk-save-file-name", fileSubName || fullLabel);
+            saveBtn.textContent = "Lưu tệp";
+            saveBtn.title = "Tải và lưu tệp đính kèm an toàn";
+            card.appendChild(saveBtn);
+          }
           container.appendChild(card);
         }
       }
@@ -849,6 +887,17 @@
           link.className = "pk-att-link";
           link.textContent = "Mở tệp ↗";
           card.appendChild(link);
+          const safeSavePath = resolveSafeSameOriginBridgeMediaUrl(url);
+          if (safeSavePath) {
+            const saveBtn = document.createElement("button");
+            saveBtn.type = "button";
+            saveBtn.className = "pk-att-link pk-att-save-btn";
+            saveBtn.setAttribute("data-pk-save-file-url", safeSavePath);
+            saveBtn.setAttribute("data-pk-save-file-name", fileName);
+            saveBtn.textContent = "Lưu tệp";
+            saveBtn.title = "Tải và lưu tệp đính kèm an toàn";
+            card.appendChild(saveBtn);
+          }
         }
         container.appendChild(card);
       }
@@ -4215,10 +4264,261 @@
     };
     let copyReadGen = 0;
     let copyRead = null;
+    let mediaActionGen = 0;
+    let mediaActionRead = null;
+    const activeControlOwner = new WeakMap();
+    const activeCopyControls = new Set();
+    const activeMediaControls = new Set();
+    const computeActionControlDisabled = (btn) => {
+      if (btn === pkLightboxCopyImg || btn === pkLightboxSaveImg) {
+        const cur = lightboxItems[lightboxIdx];
+        return !Boolean(cur && resolveSafeSameOriginBridgeMediaUrl(cur.src) && cur.msgId);
+      }
+      return false;
+    };
+    const acquireActionControl = (btn, ownerToken, poolSet, resetLabel = null) => {
+      if (!btn) return;
+      const prev = activeControlOwner.get(btn);
+      if (prev && prev.poolSet) prev.poolSet.delete(btn);
+      activeControlOwner.set(btn, { ownerToken, poolSet, resetLabel });
+      poolSet.add(btn);
+      btn.disabled = true;
+    };
+    const releaseActionControl = (btn, ownerToken) => {
+      if (!btn) return;
+      const entry = activeControlOwner.get(btn);
+      if (!entry || entry.ownerToken !== ownerToken) return;
+      activeControlOwner.delete(btn);
+      entry.poolSet.delete(btn);
+      if (entry.resetLabel !== null) btn.textContent = entry.resetLabel;
+      btn.disabled = computeActionControlDisabled(btn);
+    };
+    const releaseAllControlsInPool = (poolSet) => {
+      for (const btn of Array.from(poolSet)) {
+        const entry = activeControlOwner.get(btn);
+        activeControlOwner.delete(btn);
+        poolSet.delete(btn);
+        if (entry && entry.resetLabel !== null) btn.textContent = entry.resetLabel;
+        btn.disabled = computeActionControlDisabled(btn);
+      }
+    };
     const cancelPendingCopyRead = () => {
       copyReadGen += 1;
       copyRead?.abort();
       copyRead = null;
+      releaseAllControlsInPool(activeCopyControls);
+    };
+    const cancelPendingMediaAction = () => {
+      mediaActionGen += 1;
+      mediaActionRead?.abort();
+      mediaActionRead = null;
+      releaseAllControlsInPool(activeMediaControls);
+    };
+    const closeLightboxForReset = () => {
+      lightboxItems = [];
+      lightboxIdx = 0;
+      if (pkLightbox && pkLightbox.open && typeof pkLightbox.close === "function") {
+        pkLightbox.close();
+      }
+    };
+    const MAX_COPY_IMAGE_BYTES = 12 * 1024 * 1024;
+    const MAX_SAVE_FILE_BYTES = 25 * 1024 * 1024;
+    const MAX_COPY_IMAGE_DIM = 4096;
+    const MAX_COPY_IMAGE_PIXELS = 16777216;
+    const ALLOWED_COPY_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "image/avif"]);
+    const isPngSignature = (u8) => Boolean(
+      u8
+      && u8.byteLength >= 8
+      && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47
+      && u8[4] === 0x0d && u8[5] === 0x0a && u8[6] === 0x1a && u8[7] === 0x0a
+    );
+    const collectAuthorizedBridgeMediaUrls = (msg) => {
+      const urls = new Set();
+      let hasAccessDenied = false;
+      if (!msg || typeof msg !== "object") return { urls, hasAccessDenied };
+      if (Array.isArray(msg.attachments)) {
+        for (const att of msg.attachments) {
+          if (!att || typeof att !== "object") continue;
+          if (att.access_denied) {
+            hasAccessDenied = true;
+            continue;
+          }
+          for (const cand of [att.url, att.desk_url, att.thumb_url]) {
+            const safe = resolveSafeSameOriginBridgeMediaUrl(cand);
+            if (safe) urls.add(safe);
+          }
+        }
+      }
+      if (Array.isArray(msg.media_urls)) {
+        for (const cand of msg.media_urls) {
+          const safe = resolveSafeSameOriginBridgeMediaUrl(cand);
+          if (safe) urls.add(safe);
+        }
+      }
+      if (typeof msg.content_text === "string" && msg.content_text.includes("](")) {
+        for (const m of msg.content_text.matchAll(/\]\(([^)\s]+)\)/g)) {
+          const safe = resolveSafeSameOriginBridgeMediaUrl(m[1]);
+          if (safe) urls.add(safe);
+        }
+      }
+      return { urls, hasAccessDenied };
+    };
+    const readBoundedResponseBytes = async (res, maxBytes) => {
+      const clHeader = res.headers?.get?.("Content-Length");
+      if (clHeader !== null && clHeader !== undefined && String(clHeader).trim() !== "") {
+        const cl = Number(clHeader);
+        if (Number.isFinite(cl) && cl > maxBytes) {
+          throw new Error("TOO_LARGE");
+        }
+      }
+      if (res.body && typeof res.body.getReader === "function") {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let total = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || !value.byteLength) continue;
+            total += value.byteLength;
+            if (total > maxBytes) {
+              await reader.cancel().catch(() => {});
+              throw new Error("TOO_LARGE");
+            }
+            chunks.push(value);
+          }
+        } finally {
+          reader.releaseLock?.();
+        }
+        if (total === 0) throw new Error("EMPTY");
+        const out = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+          out.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        return out;
+      }
+      const ab = await res.arrayBuffer();
+      if (ab.byteLength > maxBytes) throw new Error("TOO_LARGE");
+      if (ab.byteLength === 0) throw new Error("EMPTY");
+      return new Uint8Array(ab);
+    };
+    const decodeAndConvertImageToPngBlob = async (bytes, mime) => {
+      const srcBlob = new Blob([bytes], { type: mime });
+      let bitmap = null;
+      let fallbackImg = null;
+      let fallbackUrl = "";
+      try {
+        let width = 0;
+        let height = 0;
+        if (typeof createImageBitmap === "function") {
+          bitmap = await createImageBitmap(srcBlob);
+          width = Number(bitmap.width || 0);
+          height = Number(bitmap.height || 0);
+        } else {
+          fallbackUrl = URL.createObjectURL(srcBlob);
+          fallbackImg = await new Promise((resolve, reject) => {
+            const im = new Image();
+            im.onload = () => resolve(im);
+            im.onerror = () => reject(new Error("DECODE_FAILED"));
+            im.src = fallbackUrl;
+          });
+          width = Number(fallbackImg.naturalWidth || fallbackImg.width || 0);
+          height = Number(fallbackImg.naturalHeight || fallbackImg.height || 0);
+        }
+        if (
+          !width
+          || !height
+          || width > MAX_COPY_IMAGE_DIM
+          || height > MAX_COPY_IMAGE_DIM
+          || width * height > MAX_COPY_IMAGE_PIXELS
+        ) {
+          throw new Error("DIM_EXCEEDED");
+        }
+        if (mime === "image/png" && isPngSignature(bytes)) {
+          return srcBlob;
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("CANVAS_UNAVAILABLE");
+        ctx.drawImage(bitmap || fallbackImg, 0, 0);
+        const pngBlob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+        if (!pngBlob || !pngBlob.size) throw new Error("ENCODE_FAILED");
+        if (pngBlob.size > MAX_COPY_IMAGE_BYTES) throw new Error("TOO_LARGE");
+        return pngBlob;
+      } finally {
+        if (bitmap && typeof bitmap.close === "function") bitmap.close();
+        if (fallbackUrl) URL.revokeObjectURL(fallbackUrl);
+      }
+    };
+    const sanitizeDownloadFilename = (rawName, contentType) => {
+      const base = String(rawName || "tep-dinh-kem")
+        .replace(/[/\\:*?"<>|\x00-\x1f]/g, "_")
+        .replace(/\.{2,}/g, ".")
+        .replace(/^\.+|\.+$/g, "")
+        .trim()
+        .slice(0, 120) || "tep-dinh-kem";
+      const mime = String(contentType || "").split(";")[0].trim().toLowerCase();
+      const extMap = {
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/webp": ".webp",
+        "image/gif": ".gif",
+        "image/avif": ".avif",
+        "application/pdf": ".pdf",
+        "text/plain": ".txt",
+      };
+      const expectedExt = extMap[mime] || "";
+      if (expectedExt && !/\.[A-Za-z0-9]{1,8}$/.test(base)) {
+        return `${base}${expectedExt}`;
+      }
+      return base;
+    };
+    const writeBytesToWritableSafely = async (writable, bytes, isStale) => {
+      if (!writable) throw new Error("writable");
+      if (isStale()) {
+        await writable.abort?.().catch(() => {});
+        return false;
+      }
+      if (typeof writable.write === "function") {
+        try {
+          await writable.write(bytes);
+          if (isStale()) {
+            await writable.abort?.().catch(() => {});
+            return false;
+          }
+          await writable.close();
+          return true;
+        } catch (writeErr) {
+          await writable.abort?.().catch(() => {});
+          throw writeErr;
+        }
+      }
+      if (typeof writable.getWriter === "function") {
+        const writer = writable.getWriter();
+        try {
+          if (isStale()) {
+            await writer.abort().catch(() => {});
+            return false;
+          }
+          await writer.write(bytes);
+          if (isStale()) {
+            await writer.abort().catch(() => {});
+            return false;
+          }
+          await writer.close();
+          return true;
+        } catch (writeErr) {
+          await writer.abort().catch(() => {});
+          throw writeErr;
+        } finally {
+          writer.releaseLock?.();
+        }
+      }
+      throw new Error("writable");
     };
     const SENSITIVE_URL_PARAM_RE = /^(?:token|access[_-]?token|id[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?token|media[_-]?token|download[_-]?token|attachment[_-]?token|bearer|auth|authorization|x[_-]?auth[_-]?token|session|session[_-]?id|sessionid|sid|sig|signature|x[_-]?(?:amz|goog)[_-]?(?:signature|credential|security[_-]?token)|cookie|credential|credentials|secret|client[_-]?secret|api[_-]?key|apikey|key|zpw[_-]?sek|zpw[_-]?enk|jwt)$/i;
     const PRIVATE_BRIDGE_API_PATH_RE = /^\/api\/(?:media|desk|chat|inbox|auth|admin|webhooks|internal)(?:\/|$)/i;
@@ -4562,6 +4862,8 @@
     const handleSearchAccessDenied = (convId, status = 403) => {
       cancelConflictingHistoryOps({ cancelFind: true });
       cancelPendingCopyRead();
+      cancelPendingMediaAction();
+      closeLightboxForReset();
       if (status === 401) {
         if (typeof clearLocalReplyDraftsCache === "function") {
           clearLocalReplyDraftsCache({ purgeAllStorage: true, invalidateSession: true });
@@ -4599,11 +4901,11 @@
     const copyRevalidatedMessageText = async (convId, rawMsgId, triggerBtn) => {
       const msgId = String(rawMsgId ?? "").trim();
       if (!convId || !msgId || convId !== selectedConvId || loadedConvId !== convId) return;
-      copyReadGen += 1;
+      cancelPendingCopyRead();
       const myGen = copyReadGen;
-      copyRead?.abort();
+      const ownerToken = Symbol("copyText");
       copyRead = startRead();
-      if (triggerBtn) triggerBtn.disabled = true;
+      acquireActionControl(triggerBtn, ownerToken, activeCopyControls);
       try {
         const res = await fetch(
           `/api/chat/${encodeURIComponent(convId)}/messages/around/${encodeURIComponent(msgId)}?before_limit=0&after_limit=0`,
@@ -4682,7 +4984,266 @@
         if (myGen !== copyReadGen || convId !== selectedConvId || loadedConvId !== convId) return;
         showToast("Không thể xác thực lại tin nhắn để sao chép. Vui lòng thử lại.");
       } finally {
-        if (triggerBtn) triggerBtn.disabled = false;
+        releaseActionControl(triggerBtn, ownerToken);
+      }
+    };
+    const revalidateAuthorizedMediaTarget = async (convId, msgId, safeMediaPath, signal, isStale, actionLabel) => {
+      const aroundRes = await fetch(
+        `/api/chat/${encodeURIComponent(convId)}/messages/around/${encodeURIComponent(msgId)}?before_limit=0&after_limit=0`,
+        { headers: { Accept: "application/json" }, cache: "no-store", redirect: "error", signal }
+      );
+      if (isStale()) return { ok: false, stale: true };
+      if (aroundRes.status === 401 || aroundRes.status === 403) {
+        handleSearchAccessDenied(convId, aroundRes.status);
+        showToast(
+          aroundRes.status === 401
+            ? `Phiên đăng nhập đã hết hạn hoặc không hợp lệ — không thể ${actionLabel}.`
+            : `Bạn không còn quyền xem hội thoại này — không thể ${actionLabel}.`
+        );
+        return { ok: false };
+      }
+      if (aroundRes.status === 404) {
+        showToast(`Tin nhắn này không còn tồn tại để ${actionLabel}.`);
+        return { ok: false };
+      }
+      if (!aroundRes.ok) {
+        showToast(`Không thể xác thực lại tin nhắn để ${actionLabel}. Vui lòng thử lại.`);
+        return { ok: false };
+      }
+      let data = null;
+      try {
+        data = await aroundRes.json();
+      } catch (_) {
+        if (isStale()) return { ok: false, stale: true };
+        showToast(`Dữ liệu tin nhắn không hợp lệ — chưa ${actionLabel}.`);
+        return { ok: false };
+      }
+      if (isStale()) return { ok: false, stale: true };
+      if (!data || data.ok !== true || !data.conversation || String(data.conversation.id || "") !== convId) {
+        showToast(`Dữ liệu tin nhắn không hợp lệ — chưa ${actionLabel}.`);
+        return { ok: false };
+      }
+      const freshList = Array.isArray(data.messages) ? data.messages : [];
+      const freshMsg = freshList.find(
+        (item) => item && item.id !== undefined && item.id !== null && String(item.id) === msgId
+      );
+      if (!freshMsg) {
+        showToast(`Không xác minh được đúng tin nhắn cần ${actionLabel}.`);
+        return { ok: false };
+      }
+      if (isMessageRecalledClient(freshMsg)) {
+        showToast(`Tin nhắn đã bị thu hồi — không thể ${actionLabel}.`);
+        return { ok: false };
+      }
+      if (isMessageDeletedClient(freshMsg)) {
+        showToast(`Tin nhắn đã bị xóa — không thể ${actionLabel}.`);
+        return { ok: false };
+      }
+      if (isMessageFailedDeliveryClient(freshMsg)) {
+        showToast(`Tin nhắn gửi không thành công — không thể ${actionLabel}.`);
+        return { ok: false };
+      }
+      const { urls, hasAccessDenied } = collectAuthorizedBridgeMediaUrls(freshMsg);
+      if (!urls.has(safeMediaPath)) {
+        if (hasAccessDenied) {
+          showToast(`Bạn không có quyền xem hoặc ${actionLabel} tệp đính kèm này.`);
+        } else {
+          showToast(`Không xác minh được nguồn tệp hợp lệ để ${actionLabel}.`);
+        }
+        return { ok: false };
+      }
+      return { ok: true, freshMsg };
+    };
+    const copyRevalidatedImage = async (convId, rawMsgId, rawMediaUrl, triggerBtn) => {
+      const msgId = String(rawMsgId ?? "").trim();
+      const safePath = resolveSafeSameOriginBridgeMediaUrl(rawMediaUrl);
+      if (!convId || !msgId || convId !== selectedConvId || loadedConvId !== convId) return;
+      if (!safePath) {
+        showToast("Chỉ hỗ trợ sao chép ảnh từ nguồn máy chủ nội bộ đã xác minh.");
+        return;
+      }
+      if (
+        typeof navigator === "undefined"
+        || !navigator.clipboard
+        || typeof navigator.clipboard.write !== "function"
+        || typeof ClipboardItem !== "function"
+      ) {
+        showToast("Trình duyệt không hỗ trợ sao chép ảnh vào bộ nhớ tạm (thiếu ClipboardItem).");
+        return;
+      }
+      cancelPendingMediaAction();
+      const myGen = mediaActionGen;
+      const ownerToken = Symbol("copyImage");
+      mediaActionRead = startRead();
+      const isStale = () => myGen !== mediaActionGen || convId !== selectedConvId || loadedConvId !== convId;
+      acquireActionControl(triggerBtn, ownerToken, activeMediaControls);
+      try {
+        const sig = readSignal(mediaActionRead);
+        const verified = await revalidateAuthorizedMediaTarget(convId, msgId, safePath, sig, isStale, "sao chép ảnh");
+        if (!verified.ok) return;
+        const imgRes = await fetch(safePath, {
+          cache: "no-store",
+          redirect: "error",
+          referrerPolicy: "no-referrer",
+          signal: sig,
+        });
+        if (isStale()) return;
+        if (imgRes.status === 401) {
+          handleSearchAccessDenied(convId, 401);
+          showToast("Phiên đăng nhập đã hết hạn hoặc không hợp lệ — không thể sao chép ảnh.");
+          return;
+        }
+        if (imgRes.status === 403) {
+          showToast("Bạn không có quyền sao chép tệp đính kèm này.");
+          return;
+        }
+        if (imgRes.status === 404) {
+          showToast("Tệp ảnh không còn tồn tại trên máy chủ.");
+          return;
+        }
+        if (!imgRes.ok) {
+          showToast("Không thể tải dữ liệu ảnh để sao chép. Vui lòng thử lại.");
+          return;
+        }
+        const mime = String(imgRes.headers?.get?.("Content-Type") || "").split(";")[0].trim().toLowerCase();
+        if (!ALLOWED_COPY_IMAGE_MIMES.has(mime)) {
+          showToast("Định dạng ảnh không được hỗ trợ để sao chép.");
+          return;
+        }
+        let bytes = null;
+        try {
+          bytes = await readBoundedResponseBytes(imgRes, MAX_COPY_IMAGE_BYTES);
+        } catch (sizeErr) {
+          if (isStale()) return;
+          if (sizeErr && sizeErr.message === "TOO_LARGE") {
+            showToast("Ảnh quá lớn để sao chép vào bộ nhớ tạm.");
+          } else {
+            showToast("Dữ liệu ảnh trống hoặc không hợp lệ.");
+          }
+          return;
+        }
+        if (isStale()) return;
+        let pngBlob = null;
+        try {
+          pngBlob = await decodeAndConvertImageToPngBlob(bytes, mime);
+        } catch (decErr) {
+          if (isStale()) return;
+          if (decErr && decErr.message === "DIM_EXCEEDED") {
+            showToast("Kích thước ảnh vượt quá giới hạn an toàn để sao chép.");
+          } else if (decErr && decErr.message === "TOO_LARGE") {
+            showToast("Ảnh quá lớn sau khi chuyển PNG để sao chép.");
+          } else {
+            showToast("Không thể giải mã ảnh hợp lệ để sao chép.");
+          }
+          return;
+        }
+        if (isStale()) return;
+        try {
+          await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+          if (isStale()) return;
+          showToast("Đã sao chép ảnh.");
+        } catch (_) {
+          if (isStale()) return;
+          showToast("Không thể sao chép ảnh vào bộ nhớ tạm — trình duyệt đã từ chối quyền clipboard.");
+        }
+      } catch (_) {
+        if (isStale()) return;
+        showToast("Không thể tải ảnh để sao chép. Vui lòng thử lại.");
+      } finally {
+        releaseActionControl(triggerBtn, ownerToken);
+      }
+    };
+    const saveRevalidatedMediaFile = async (convId, rawMsgId, rawMediaUrl, rawFileName, triggerBtn) => {
+      const msgId = String(rawMsgId ?? "").trim();
+      const safePath = resolveSafeSameOriginBridgeMediaUrl(rawMediaUrl);
+      if (!convId || !msgId || convId !== selectedConvId || loadedConvId !== convId) return;
+      if (!safePath) {
+        showToast("Chỉ hỗ trợ lưu tệp từ nguồn máy chủ nội bộ đã xác minh.");
+        return;
+      }
+      cancelPendingMediaAction();
+      const myGen = mediaActionGen;
+      const ownerToken = Symbol("saveFile");
+      mediaActionRead = startRead();
+      const isStale = () => myGen !== mediaActionGen || convId !== selectedConvId || loadedConvId !== convId;
+      acquireActionControl(triggerBtn, ownerToken, activeMediaControls);
+      try {
+        const sig = readSignal(mediaActionRead);
+        const verified = await revalidateAuthorizedMediaTarget(convId, msgId, safePath, sig, isStale, "lưu tệp");
+        if (!verified.ok) return;
+        const fileRes = await fetch(safePath, {
+          cache: "no-store",
+          redirect: "error",
+          referrerPolicy: "no-referrer",
+          signal: sig,
+        });
+        if (isStale()) return;
+        if (fileRes.status === 401) {
+          handleSearchAccessDenied(convId, 401);
+          showToast("Phiên đăng nhập đã hết hạn hoặc không hợp lệ — không thể lưu tệp.");
+          return;
+        }
+        if (fileRes.status === 403) {
+          showToast("Bạn không có quyền tải tệp đính kèm này.");
+          return;
+        }
+        if (fileRes.status === 404) {
+          showToast("Tệp đính kèm không còn tồn tại trên máy chủ.");
+          return;
+        }
+        if (!fileRes.ok) {
+          showToast("Không thể tải tệp đính kèm. Vui lòng thử lại.");
+          return;
+        }
+        const contentType = String(fileRes.headers?.get?.("Content-Type") || "").split(";")[0].trim().toLowerCase();
+        let bytes = null;
+        try {
+          bytes = await readBoundedResponseBytes(fileRes, MAX_SAVE_FILE_BYTES);
+        } catch (sizeErr) {
+          if (isStale()) return;
+          if (sizeErr && sizeErr.message === "TOO_LARGE") {
+            showToast("Tệp quá lớn vượt quá giới hạn tải an toàn.");
+          } else {
+            showToast("Dữ liệu tệp trống hoặc không hợp lệ.");
+          }
+          return;
+        }
+        if (isStale()) return;
+        const safeName = sanitizeDownloadFilename(rawFileName, contentType);
+        if (typeof window.showSaveFilePicker === "function") {
+          try {
+            const handle = await window.showSaveFilePicker({ suggestedName: safeName });
+            if (isStale()) return;
+            const writable = await handle.createWritable();
+            const committed = await writeBytesToWritableSafely(writable, bytes, isStale);
+            if (!committed || isStale()) return;
+            showToast(`Đã lưu tệp ${safeName}.`);
+          } catch (saveErr) {
+            if (isStale() || (saveErr && saveErr.name === "AbortError")) return;
+            showToast("Không thể lưu tệp — kiểm tra quyền ghi thư mục.");
+          }
+          return;
+        }
+        const blob = new Blob([bytes], { type: contentType || "application/octet-stream" });
+        const blobUrl = URL.createObjectURL(blob);
+        try {
+          const a = document.createElement("a");
+          a.href = blobUrl;
+          a.download = safeName;
+          a.rel = "noopener noreferrer";
+          a.style.display = "none";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        } finally {
+          setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+        }
+        showToast(`Đã lưu tệp ${safeName}.`);
+      } catch (_) {
+        if (isStale()) return;
+        showToast("Không thể tải tệp đính kèm. Vui lòng thử lại.");
+      } finally {
+        releaseActionControl(triggerBtn, ownerToken);
       }
     };
     const jumpToSearchMatch = async (index) => {
@@ -5278,6 +5839,24 @@
       }
     };
 
+    let pkLightboxCopyImg = null;
+    let pkLightboxSaveImg = null;
+    if (pkLightbox && pkLightboxRaw && pkLightboxRaw.parentElement) {
+      pkLightboxCopyImg = document.createElement("button");
+      pkLightboxCopyImg.type = "button";
+      pkLightboxCopyImg.id = "pk-lightbox-copy-img";
+      pkLightboxCopyImg.className = "btn btn-sm";
+      pkLightboxCopyImg.textContent = "Sao chép ảnh";
+      pkLightboxRaw.before(pkLightboxCopyImg);
+
+      pkLightboxSaveImg = document.createElement("button");
+      pkLightboxSaveImg.type = "button";
+      pkLightboxSaveImg.id = "pk-lightbox-save-img";
+      pkLightboxSaveImg.className = "btn btn-sm";
+      pkLightboxSaveImg.textContent = "Lưu ảnh";
+      pkLightboxRaw.before(pkLightboxSaveImg);
+    }
+
     const syncLightboxView = () => {
       if (!pkLightbox || !pkLightboxImg || !lightboxItems.length) return;
       const safeIdx = ((lightboxIdx % lightboxItems.length) + lightboxItems.length) % lightboxItems.length;
@@ -5292,36 +5871,78 @@
       if (pkLightboxRaw) pkLightboxRaw.href = cur.src;
       if (pkLightboxPrev) pkLightboxPrev.hidden = lightboxItems.length <= 1;
       if (pkLightboxNext) pkLightboxNext.hidden = lightboxItems.length <= 1;
+      const canVerifyMedia = Boolean(resolveSafeSameOriginBridgeMediaUrl(cur.src) && cur.msgId);
+      if (pkLightboxCopyImg) {
+        pkLightboxCopyImg.disabled = !canVerifyMedia;
+        pkLightboxCopyImg.title = canVerifyMedia
+          ? "Sao chép ảnh (dữ liệu PNG an toàn)"
+          : "Chỉ hỗ trợ sao chép ảnh từ nguồn máy chủ nội bộ đã xác minh.";
+      }
+      if (pkLightboxSaveImg) {
+        pkLightboxSaveImg.disabled = !canVerifyMedia;
+        pkLightboxSaveImg.title = canVerifyMedia
+          ? "Lưu ảnh an toàn từ máy chủ"
+          : "Chỉ hỗ trợ lưu ảnh từ nguồn máy chủ nội bộ đã xác minh.";
+      }
     };
 
     if (pkLightbox) {
-      window.__openInboxLightbox = (src, alt) => {
+      pkLightbox.addEventListener("close", () => {
+        cancelPendingMediaAction();
+      });
+      window.__openInboxLightbox = (src, alt, msgId = "") => {
         if (!pkMsgsBox || typeof pkMsgsBox.querySelectorAll !== "function") return;
+        cancelPendingMediaAction();
         const anchors = Array.from(pkMsgsBox.querySelectorAll("[data-pk-lightbox-src]"));
         lightboxItems = anchors
           .map((a) => ({
             src: a.getAttribute("data-pk-lightbox-src") || "",
             alt: a.getAttribute("data-pk-lightbox-alt") || "Ảnh đính kèm",
+            msgId: a.closest?.(".pk-bubble")?.getAttribute("data-msg-id") || "",
           }))
           .filter((x) => Boolean(x.src));
         if (!lightboxItems.length && src) {
-          lightboxItems = [{ src, alt: alt || "Ảnh đính kèm" }];
+          lightboxItems = [{ src, alt: alt || "Ảnh đính kèm", msgId: String(msgId || "") }];
         }
-        const foundIdx = lightboxItems.findIndex((x) => x.src === src);
+        const wantedMsgId = String(msgId || "");
+        let foundIdx = wantedMsgId
+          ? lightboxItems.findIndex((x) => x.msgId === wantedMsgId && x.src === src)
+          : -1;
+        if (foundIdx < 0) foundIdx = lightboxItems.findIndex((x) => x.src === src);
+        if (foundIdx < 0 && src) {
+          lightboxItems.push({ src, alt: alt || "Ảnh đính kèm", msgId: wantedMsgId });
+          foundIdx = lightboxItems.length - 1;
+        }
         lightboxIdx = foundIdx >= 0 ? foundIdx : 0;
         syncLightboxView();
         if (typeof pkLightbox.showModal === "function" && !pkLightbox.open) {
           pkLightbox.showModal();
         }
       };
+      if (pkLightboxCopyImg) {
+        pkLightboxCopyImg.addEventListener("click", () => {
+          const cur = lightboxItems[lightboxIdx];
+          if (!cur) return;
+          copyRevalidatedImage(selectedConvId, cur.msgId, cur.src, pkLightboxCopyImg);
+        });
+      }
+      if (pkLightboxSaveImg) {
+        pkLightboxSaveImg.addEventListener("click", () => {
+          const cur = lightboxItems[lightboxIdx];
+          if (!cur) return;
+          saveRevalidatedMediaFile(selectedConvId, cur.msgId, cur.src, cur.alt || "anh-dinh-kem", pkLightboxSaveImg);
+        });
+      }
       if (pkLightboxPrev) {
         pkLightboxPrev.addEventListener("click", () => {
+          cancelPendingMediaAction();
           lightboxIdx -= 1;
           syncLightboxView();
         });
       }
       if (pkLightboxNext) {
         pkLightboxNext.addEventListener("click", () => {
+          cancelPendingMediaAction();
           lightboxIdx += 1;
           syncLightboxView();
         });
@@ -5339,10 +5960,12 @@
           if (pkLightbox.open) {
             if (ev.key === "ArrowLeft" && lightboxItems.length > 1) {
               ev.preventDefault();
+              cancelPendingMediaAction();
               lightboxIdx -= 1;
               syncLightboxView();
             } else if (ev.key === "ArrowRight" && lightboxItems.length > 1) {
               ev.preventDefault();
+              cancelPendingMediaAction();
               lightboxIdx += 1;
               syncLightboxView();
             }
@@ -5895,38 +6518,85 @@
       }
     };
 
-    async function saveAlbum(button, links) {
-      button.disabled = true;
+    async function saveAlbum(button, entries) {
+      const albumConvId = selectedConvId;
+      if (!albumConvId || loadedConvId !== albumConvId) return;
+      const safeEntries = [];
+      for (const entry of (Array.isArray(entries) ? entries : [])) {
+        const msgId = String(entry?.msgId || "").trim();
+        const safePath = resolveSafeSameOriginBridgeMediaUrl(entry?.src || "");
+        if (!msgId || !safePath) {
+          showToast("Chỉ hỗ trợ lưu album từ nguồn máy chủ nội bộ đã xác minh.");
+          return;
+        }
+        safeEntries.push({ msgId, safePath });
+      }
+      if (!safeEntries.length) return;
+      cancelPendingMediaAction();
+      const myGen = mediaActionGen;
+      const ownerToken = Symbol("saveAlbum");
+      mediaActionRead = startRead();
+      const sig = readSignal(mediaActionRead);
+      const isStale = () => (
+        myGen !== mediaActionGen
+        || albumConvId !== selectedConvId
+        || loadedConvId !== albumConvId
+        || !button.isConnected
+      );
+      acquireActionControl(button, ownerToken, activeMediaControls, "Tải tất cả");
       let saved = 0;
       try {
         const folder = await window.showDirectoryPicker({ mode: "readwrite" });
+        if (isStale()) return;
         const prefix = "Zalo-" + Date.now();
-        for (const link of links) {
-          if (!button.isConnected) return;
-          if (!link) throw new Error("unavailable");
-          const response = await fetch(link.href, {
+        for (const { msgId, safePath } of safeEntries) {
+          if (isStale()) return;
+          const verified = await revalidateAuthorizedMediaTarget(
+            albumConvId,
+            msgId,
+            safePath,
+            sig,
+            isStale,
+            "lưu album"
+          );
+          if (!verified.ok) return;
+          const response = await fetch(safePath, {
             cache: "no-store",
             redirect: "error",
             referrerPolicy: "no-referrer",
+            signal: sig,
           });
-          if (response.status === 401 || response.status === 403) {
+          if (isStale()) return;
+          if (response.status === 401) {
+            handleSearchAccessDenied(albumConvId, 401);
+            showToast("Phiên đăng nhập đã hết hạn hoặc không hợp lệ — không thể tải album.");
+            return;
+          }
+          if (response.status === 403) {
             showToast("Bạn không có quyền tải tệp đính kèm.");
             return;
           }
-          if (!response.ok || !response.body) throw new Error("image");
-          const ext = (response.headers.get("Content-Type") || "").split(";")[0].split("/")[1];
-          if (!["jpeg","png","webp","gif","avif"].includes(ext)) throw new Error("format");
+          if (!response.ok) throw new Error("image");
+          const mime = (response.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
+          if (!ALLOWED_COPY_IMAGE_MIMES.has(mime)) throw new Error("format");
+          const ext = mime.split("/")[1];
+          const bytes = await readBoundedResponseBytes(response, MAX_SAVE_FILE_BYTES);
+          if (isStale()) return;
           const name = prefix + "-" + String(saved + 1).padStart(2, "0") + "." + ext;
           const file = await folder.getFileHandle(name, { create: true });
-          await response.body.pipeTo(await file.createWritable());
-          button.textContent = ++saved + "/" + links.length;
+          if (isStale()) return;
+          const writable = await file.createWritable();
+          const committed = await writeBytesToWritableSafely(writable, bytes, isStale);
+          if (!committed || isStale()) return;
+          button.textContent = ++saved + "/" + safeEntries.length;
         }
-        showToast("Đã lưu " + saved + " ảnh.");
+        if (!isStale()) showToast("Đã lưu " + saved + " ảnh.");
       } catch (err) {
-        if (err.name !== "AbortError") showToast("Đã lưu " + saved + "/" + links.length + " ảnh. Kiểm tra quyền thư mục và nguồn ảnh.");
+        if (!isStale() && err && err.name !== "AbortError") {
+          showToast("Đã lưu " + saved + "/" + safeEntries.length + " ảnh. Kiểm tra quyền thư mục và nguồn ảnh.");
+        }
       } finally {
-        button.disabled = false;
-        button.textContent = "Tải tất cả";
+        releaseActionControl(button, ownerToken);
       }
     }
     function isStableGroupSenderId(val) {
@@ -5973,7 +6643,14 @@
           button.type = "button";
           button.className = "btn btn-sm";
           button.textContent = "Tải tất cả";
-          button.addEventListener("click", () => saveAlbum(button, cells.map(cell => cell.querySelector(".pk-msg-img-link"))));
+          const albumEntries = cells.map(cell => {
+            const link = cell.querySelector(".pk-msg-img-link");
+            return {
+              msgId: cell.getAttribute("data-msg-id") || "",
+              src: link?.getAttribute("data-pk-lightbox-src") || link?.getAttribute("href") || "",
+            };
+          });
+          button.addEventListener("click", () => saveAlbum(button, albumEntries));
           header.appendChild(button);
         }
         album.appendChild(header);
@@ -6398,6 +7075,26 @@
           });
           toolbar.appendChild(copyBtn);
         }
+        if (!isRecalled && !isDeleted && !hasErr && msgIdStr && typeof txt.querySelectorAll === "function") {
+          const renderedImgs = Array.from(txt.querySelectorAll(".pk-msg-img-link[data-pk-lightbox-src]"));
+          if (renderedImgs.length === 1) {
+            const safeImgPath = resolveSafeSameOriginBridgeMediaUrl(
+              renderedImgs[0].getAttribute("data-pk-lightbox-src")
+            );
+            if (safeImgPath) {
+              const copyImgBtn = document.createElement("button");
+              copyImgBtn.type = "button";
+              copyImgBtn.setAttribute("data-pk-copy-img-msg-id", msgIdStr);
+              copyImgBtn.setAttribute("data-pk-copy-img-src", safeImgPath);
+              copyImgBtn.textContent = "Sao chép ảnh";
+              copyImgBtn.title = "Sao chép ảnh (dữ liệu PNG an toàn)";
+              copyImgBtn.addEventListener("click", () => {
+                copyRevalidatedImage(messageConv, msgIdStr, safeImgPath, copyImgBtn);
+              });
+              toolbar.appendChild(copyImgBtn);
+            }
+          }
+        }
         if (toolbar.children.length) bubble.appendChild(toolbar);
         if (hasErr) {
           const stNote = document.createElement("div");
@@ -6443,6 +7140,16 @@
     };
 
     if (pkMsgsBox && typeof pkMsgsBox.addEventListener === "function") {
+      pkMsgsBox.addEventListener("click", (ev) => {
+        const saveBtn = ev.target?.closest?.("[data-pk-save-file-url]");
+        if (!saveBtn) return;
+        const bubble = saveBtn.closest(".pk-bubble");
+        const msgId = bubble?.getAttribute("data-msg-id") || "";
+        const fileUrl = saveBtn.getAttribute("data-pk-save-file-url") || "";
+        const fileName = saveBtn.getAttribute("data-pk-save-file-name") || "tep-dinh-kem";
+        if (!msgId || !fileUrl) return;
+        saveRevalidatedMediaFile(selectedConvId, msgId, fileUrl, fileName, saveBtn);
+      });
       pkMsgsBox.addEventListener("scroll", () => {
         if ((!findPanel || findPanel.hidden) && (pkMsgsBox.scrollTop || 0) < 48 && loadedHasMore && loadedOldestCursor && !isLoadingOlder) {
           loadOlderMessages();
@@ -7527,6 +8234,8 @@
         findSearchRead?.abort();
         findAroundRead?.abort();
         cancelPendingCopyRead();
+        cancelPendingMediaAction();
+        closeLightboxForReset();
         isLoadingOlder = false;
         isLoadingNewer = false;
         olderLoadGen += 1;

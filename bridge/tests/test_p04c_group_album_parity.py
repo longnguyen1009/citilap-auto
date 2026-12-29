@@ -281,7 +281,7 @@ def _album_photos(
     out = []
     for offset, slot in enumerate(slots):
         mid = str(start_id + offset)
-        url = f"{ORIGIN}/{mid}.jpg"
+        url = f"/api/media/files/alb_{mid}"
         out.append({
             "id": mid,
             "external_msg_id": mid,
@@ -351,7 +351,7 @@ def test_p04c_f02_f03_f04_web_browser_group_header_albums_quote_middle_and_acl_d
             return route.fulfill(body=html.content, content_type="text/html")
         if u.path in ("/static/app.js", "/static/app.css"):
             return route.fulfill(path=STATIC / Path(u.path).name)
-        if u.path.endswith(".jpg"):
+        if u.path.startswith("/api/media/files/alb_"):
             if req.resource_type == "fetch":
                 if state["deny_download"]:
                     return route.fulfill(status=403, json={"detail": "PERMISSION_DENIED:read_attachments"})
@@ -359,6 +359,20 @@ def test_p04c_f02_f03_f04_web_browser_group_header_albums_quote_middle_and_acl_d
             return route.fulfill(
                 body='<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"/>',
                 content_type="image/svg+xml",
+            )
+        if u.path.startswith(f"{path}/around/") and req.method == "GET":
+            mid = u.path.rsplit("/", 1)[-1]
+            all_msgs = [*older_page, *latest_page]
+            found = [m for m in all_msgs if str(m.get("id")) == mid]
+            if not found:
+                return route.fulfill(status=404, json={"detail": "Message not found"})
+            return route.fulfill(
+                headers={"Cache-Control": "no-store, private"},
+                json={
+                    "ok": True,
+                    "conversation": {"id": conv.id},
+                    "messages": found,
+                },
             )
         if u.path == path:
             older = parse_qs(u.query).get("before") == ["cur_old"]
@@ -419,7 +433,7 @@ def test_p04c_f02_f03_f04_web_browser_group_header_albums_quote_middle_and_acl_d
         assert f03_rows == [f03_rows[0]] * 2 + [f03_rows[-1]] * 2 and f03_rows[0] < f03_rows[-1]
         third_cell = f03_album.locator(".pk-bubble").nth(2)
         expect(third_cell).to_have_attribute("data-msg-id", "302")
-        expect(third_cell.locator(".pk-msg-img-link")).to_have_attribute("href", f"{ORIGIN}/302.jpg")
+        expect(third_cell.locator(".pk-msg-img-link")).to_have_attribute("href", "/api/media/files/alb_302")
 
         # Quoting 3rd cell targets ID 302 without sending!
         third_cell.locator('[data-pk-native-quote="302"]').click(force=True)
@@ -456,7 +470,12 @@ def test_p04c_f02_f03_f04_web_browser_group_header_albums_quote_middle_and_acl_d
         state["deny_download"] = False
         albums.nth(1).get_by_role("button", name="Tải tất cả").click()
         page.wait_for_function("window.saved.length === 4", timeout=5000)
-        assert page.evaluate("window.saved") == ["/300.jpg", "/301.jpg", "/302.jpg", "/303.jpg"]
+        assert page.evaluate("window.saved") == [
+            "/api/media/files/alb_300",
+            "/api/media/files/alb_301",
+            "/api/media/files/alb_302",
+            "/api/media/files/alb_303",
+        ]
 
         assert not errors, errors
         assert not any("mark-read" in p or "/send" in p for _, p in requests_log)
