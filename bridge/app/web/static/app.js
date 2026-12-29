@@ -4400,6 +4400,9 @@
     const activeControlOwner = new WeakMap();
     const activeCopyControls = new Set();
     const activeMediaControls = new Set();
+    // HTMLDialogElement.open changes synchronously, before the queued close event.
+    const isClosedLightboxAction = (btn) => Boolean(btn && !pkLightbox?.open
+      && (btn === pkLightboxCopyImg || btn === pkLightboxSaveImg));
     const computeActionControlDisabled = (btn) => {
       if (btn === pkLightboxCopyImg || btn === pkLightboxSaveImg) {
         const cur = lightboxItems[lightboxIdx];
@@ -5208,7 +5211,8 @@
       const myGen = mediaActionGen;
       const ownerToken = Symbol("copyImage");
       mediaActionRead = startRead();
-      const isStale = () => myGen !== mediaActionGen || convId !== selectedConvId || loadedConvId !== convId;
+      const isStale = () => myGen !== mediaActionGen || convId !== selectedConvId
+        || loadedConvId !== convId || isClosedLightboxAction(triggerBtn);
       acquireActionControl(triggerBtn, ownerToken, activeMediaControls);
       try {
         const sig = readSignal(mediaActionRead);
@@ -5298,7 +5302,8 @@
       const myGen = mediaActionGen;
       const ownerToken = Symbol("saveFile");
       mediaActionRead = startRead();
-      const isStale = () => myGen !== mediaActionGen || convId !== selectedConvId || loadedConvId !== convId;
+      const isStale = () => myGen !== mediaActionGen || convId !== selectedConvId
+        || loadedConvId !== convId || isClosedLightboxAction(triggerBtn);
       acquireActionControl(triggerBtn, ownerToken, activeMediaControls);
       try {
         const sig = readSignal(mediaActionRead);
@@ -6021,7 +6026,7 @@
 
     if (pkLightbox) {
       pkLightbox.addEventListener("close", () => {
-        cancelPendingMediaAction();
+        if (Array.from(activeMediaControls).some(isClosedLightboxAction)) cancelPendingMediaAction();
       });
       window.__openInboxLightbox = (src, alt, msgId = "") => {
         if (!pkMsgsBox || typeof pkMsgsBox.querySelectorAll !== "function") return;
