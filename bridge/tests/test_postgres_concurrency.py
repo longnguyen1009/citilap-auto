@@ -1929,6 +1929,93 @@ def test_pg_sales_order_draft_concurrent_confirm_idempotency(
         assert sorted([r1.status, r2.status]) == ["CONFIRMED_LOCAL", "DRAFT"]
 
 
+def test_pg_desk_sync_broadcast_no_nested_pool_deadlock_on_single_connection_pool(monkeypatch):
+    """
+    Deterministic regression test for QueuePool self-deadlock on PG16:
+    `_flush_pg_safe_broadcasts` must run in `after_transaction_end` (after SQLAlchemy has
+    returned the session's connection to the pool), never inside `after_commit`/`after_rollback`
+    while the session still holds connection #1. On a 1-connection pool (`pool_size=1,
+    max_overflow=0`), a nested checkout deadlocks deterministically until `pool_timeout`.
+    """
+    from app.core import desk_sync
+
+    pg_url = _validated_postgres_test_url()
+    schema_name = f"citilap_pgtest_1conn_{uuid.uuid4().hex[:10]}"
+    admin_engine = create_engine(pg_url, future=True, pool_pre_ping=True, connect_args={"connect_timeout": 3})
+    try:
+        with admin_engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except OperationalError:
+        admin_engine.dispose()
+        pytest.skip("PostgreSQL test server unreachable.")
+
+    with admin_engine.begin() as conn:
+        conn.execute(text(f'CREATE SCHEMA "{schema_name}"'))
+
+    single_engine = create_engine(
+        pg_url,
+        future=True,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=2,
+        connect_args={"connect_timeout": 3},
+    )
+
+    @event.listens_for(single_engine, "connect")
+    def _set_schema(dbapi_conn: Any, _rec: Any) -> None:
+        cur = dbapi_conn.cursor()
+        try:
+            cur.execute(f'SET search_path TO "{schema_name}"')
+        finally:
+            cur.close()
+        if not getattr(dbapi_conn, "autocommit", False):
+            dbapi_conn.commit()
+
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(desk_sync, "_publish_event_dict", lambda ev: published.append(dict(ev)))
+
+    try:
+        desk_sync.DeskSyncBase.metadata.create_all(bind=single_engine)
+        Factory = sessionmaker(bind=single_engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+        with Factory() as db:
+            ev = desk_sync.record_desk_sync_event(
+                db,
+                event_type="message.created",
+                account_id="acc_1conn",
+                conversation_id="conv_1conn",
+                entity_id="msg_1conn",
+                payload={"ok": True},
+            )
+            assert ev is not None
+            # Must NOT self-deadlock on the 1-connection pool, and must emit MVCC-safe broadcast.
+            db.commit()
+
+        assert len(published) == 1
+        assert published[0]["conversation_id"] == "conv_1conn"
+        assert published[0]["event_type"] == "message.created"
+
+        # Rollback path must also never self-deadlock on the 1-connection pool.
+        with Factory() as db:
+            desk_sync.record_desk_sync_event(
+                db,
+                event_type="message.created",
+                account_id="acc_1conn",
+                conversation_id="conv_1conn_rb",
+                entity_id="msg_1conn_rb",
+                payload={"ok": False},
+            )
+            db.rollback()
+
+        assert len(published) == 1
+    finally:
+        single_engine.dispose()
+        with admin_engine.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
+        admin_engine.dispose()
+
+
+
 
 
 

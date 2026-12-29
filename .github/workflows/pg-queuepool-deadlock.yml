@@ -1,0 +1,76 @@
+name: PostgreSQL 16 QueuePool self-deadlock verification
+on:
+  pull_request:
+    paths:
+      - 'bridge/app/core/desk_sync.py'
+      - 'bridge/tests/test_postgres_concurrency.py'
+      - '.github/workflows/pg-queuepool-deadlock.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pg16-queuepool-deadlock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: fixture-only
+          POSTGRES_DB: citilap_test_pg_pool
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fixture -d citilap_test_pg_pool"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    defaults:
+      run:
+        working-directory: bridge
+    env:
+      CITILAP_RUN_POSTGRES_TESTS: "1"
+      CITILAP_TEST_POSTGRES_URL: postgresql+psycopg://fixture:fixture-only@127.0.0.1:5432/citilap_test_pg_pool
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked --group dev
+      - run: uv run --locked ruff check app/core/desk_sync.py tests/test_postgres_concurrency.py
+      - name: Run targeted QueuePool deadlock and 100-customer load tests on PG16
+        run: >-
+          uv run --locked python -B -m pytest -q -rs
+          --junitxml=pg-pool-targeted.xml
+          tests/test_postgres_concurrency.py::test_pg_parallel_inbox_100_customers
+          tests/test_postgres_concurrency.py::test_pg_desk_sync_broadcast_no_nested_pool_deadlock_on_single_connection_pool
+      - name: Assert targeted JUnit XML (exact 2 tests, 0 skipped/failed/errors)
+        run: >-
+          uv run --locked python -c
+          "import xml.etree.ElementTree as E;
+          s=list(E.parse('pg-pool-targeted.xml').getroot().iter('testsuite'));
+          assert s
+          and sum(int(x.attrib.get('tests',0)) for x in s)==2
+          and not any(int(x.attrib.get('skipped',0)) for x in s)
+          and not any(int(x.attrib.get('failures',0)) for x in s)
+          and not any(int(x.attrib.get('errors',0)) for x in s),
+          'Targeted PG16 QueuePool evidence incomplete'"
+      - name: Run full 40-test PG16 concurrency and P0.3 regression suite
+        run: >-
+          uv run --locked python -B -m pytest -q -rs
+          --junitxml=pg-pool-full.xml
+          tests/test_postgres_concurrency.py
+          tests/test_unified_inbox_p03_postgres.py
+      - name: Assert full PG16 JUnit XML (exact 40 tests, 0 skipped/failed/errors)
+        run: >-
+          uv run --locked python -c
+          "import xml.etree.ElementTree as E;
+          s=list(E.parse('pg-pool-full.xml').getroot().iter('testsuite'));
+          assert s
+          and sum(int(x.attrib.get('tests',0)) for x in s)==40
+          and not any(int(x.attrib.get('skipped',0)) for x in s)
+          and not any(int(x.attrib.get('failures',0)) for x in s)
+          and not any(int(x.attrib.get('errors',0)) for x in s),
+          'Full PG16 regression evidence incomplete'"
