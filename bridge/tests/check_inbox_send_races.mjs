@@ -20,6 +20,7 @@ function fixture({includeExtended = false} = {}) {
   const sendingConvIds = new Set();
   const convDrafts = new Map();
   const c = {
+    loadedConvMeta: {context_version: 2, handoff_version: 1}, activeReplyTo: null, clearReplyToPreview() {},
     selectedConvId: 'A', loadedConvId: 'A', privateTargetId: 'm1', commentReplyMode: 'comment', pkCsrf: 'test', FormData,
     sendingConvIds, convDrafts, toasts,
     pkReplyInput: {value: 'draft A', disabled: false, focus() {}},
@@ -60,6 +61,10 @@ function fixture({includeExtended = false} = {}) {
     fetch(url) {return new Promise(resolve => pending.push({url, resolve}));},
   };
   vm.createContext(c);
+  const versions = source.indexOf('const replyVersions =');
+  const draft = source.indexOf('const saveCurrentDraft =', versions);
+  assert(versions > 0 && draft > versions);
+  vm.runInContext(source.slice(versions, draft), c);
   vm.runInContext(source.slice(start, end).replace(/\n    }\s*$/, ''), c);
   if (includeExtended) {
     vm.runInContext(

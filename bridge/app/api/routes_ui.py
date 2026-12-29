@@ -983,7 +983,13 @@ def inbox_chatwoot_hub_page(
     from app.core.desk_collab import list_saved_views, normalize_server_origin
     from app.core.engine import is_stop_all_enabled
     from app.core.models import QuickReplyShortcut
-    from app.core.message_semantics import conversation_context_map
+    from app.core.message_semantics import (
+        conversation_context_map,
+        native_group_avatar,
+        native_group_count,
+        native_group_crm_alias,
+        native_group_title,
+    )
 
     search_q = q.strip()
     from app.autosale.inbox_media import restricted_text
@@ -1149,12 +1155,14 @@ def inbox_chatwoot_hub_page(
             yield_until=yield_map.get(c.id),
         )
         sem = context_map.get(c.id)
-        disp_cust_name = c.customer_name or c.external_thread_id
+        disp_cust_name = native_group_title(sem) or c.customer_name or c.external_thread_id
+        disp_crm_alias = native_group_crm_alias(c, sem)
         disp_last_text = matched_snippets.get(c.id) or ((last_m.content_text or "").strip() if last_m else "")
         disp_ai_draft = str(ist.get("ai_draft_text") or "") if can_use_ai else ""
         disp_order_code = c.order_code or ""
         if not can_view_phone:
             disp_cust_name = mask_phone_numbers(disp_cust_name)
+            disp_crm_alias = mask_phone_numbers(disp_crm_alias)
             disp_last_text = mask_phone_numbers(disp_last_text)
             disp_ai_draft = mask_phone_numbers(disp_ai_draft)
             disp_order_code = mask_phone_numbers(disp_order_code)
@@ -1162,6 +1170,9 @@ def inbox_chatwoot_hub_page(
             {
                 "conv": c,
                 "display_customer_name": disp_cust_name,
+                "crm_alias": disp_crm_alias,
+                "member_count": native_group_count(sem),
+                "avatar_url": native_group_avatar(sem) if can_read_attachments else "",
                 "display_order_code": disp_order_code,
                 "account_name": accounts_map.get(c.account_id, c.account_id or ""),
                 "last_message_text": restricted_text(disp_last_text, can_read_attachments),

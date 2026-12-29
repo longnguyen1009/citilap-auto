@@ -59,7 +59,19 @@ function makeEl(tag = 'div', attrs = {}) {
     replaceChildren(...nodes) {this.children = [...nodes];},
     append(...nodes) {this.children.push(...nodes);},
     appendChild(n) {this.children.push(n); return n;},
-    querySelector() {return null;},
+    querySelector(sel) {
+      const m = String(sel || '').match(/\[data-msg-id="([^"]+)"\]/);
+      if (!m) return null;
+      const stack = [...this.children];
+      while (stack.length) {
+        const node = stack.shift();
+        if (!node || typeof node !== 'object') continue;
+        if (typeof node.getAttribute === 'function' && node.getAttribute('data-msg-id') === m[1]) return node;
+        if (Array.isArray(node.children) && node.children.length) stack.push(...node.children);
+      }
+      return null;
+    },
+    scrollIntoView() {},
     focus() {},
     requestSubmit() {return this.dispatch('submit', {preventDefault() {}});},
   };
@@ -77,9 +89,22 @@ function okJson(payload) {
   return {ok: true, async json() {return payload;}};
 }
 
-function buildHarness() {
+function buildHarness({actorId = 'sale_a', origin = 'http://127.0.0.1:8080'} = {}) {
   const pending = [];
   const toasts = [];
+  const docListeners = new Map();
+  const timers = new Map();
+  let nextTimerId = 1;
+  const sessionStore = Object.create(null);
+  const sessionStorageStub = new Proxy(sessionStore, {
+    get(target, prop) {
+      if (prop === 'getItem') return (k) => (Object.prototype.hasOwnProperty.call(target, String(k)) ? target[String(k)] : null);
+      if (prop === 'setItem') return (k, v) => { target[String(k)] = String(v); };
+      if (prop === 'removeItem') return (k) => { delete target[String(k)]; };
+      if (prop === 'clear') return () => { for (const k of Object.keys(target)) delete target[k]; };
+      return target[prop];
+    },
+  });
 
   const convRowA = makeEl('div', {'data-pk-conv-item': 'A', 'data-conv-name': 'Khach A', 'data-conv-handoff': 'HUMAN_ACTIVE'});
   const convRowB = makeEl('div', {'data-pk-conv-item': 'B', 'data-conv-name': 'Khach B', 'data-conv-handoff': 'HUMAN_ACTIVE'});
@@ -93,7 +118,11 @@ function buildHarness() {
     ...Object.fromEntries(['find-panel','find-query','find-toggle','find-count','find-next',
       'find-prev','find-close','customer-facts','fact-values','safe-enter','stock-reply']
       .map(id => ['#pk-' + id, makeEl('div')])),
-    '#pancake-inbox-root': makeEl('section', {'data-csrf': 'csrf_test', 'data-selected-conv': 'A'}),
+    '#pancake-inbox-root': makeEl('section', {
+      'data-csrf': 'csrf_test',
+      'data-selected-conv': 'A',
+      ...(actorId ? {'data-actor-id': actorId} : {}),
+    }),
     '#pk-conv-list': makeEl('div'),
     '#pk-active-name': makeEl('strong'),
     '#pk-active-channel': makeEl('span'),
@@ -145,16 +174,23 @@ function buildHarness() {
     activeElement: null,
     createElement(tag) {return makeEl(tag);},
     createTextNode(text) {return {nodeType: 3, textContent: String(text)};},
+    querySelector() {return null;},
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
   };
 
-  const windowStub = {location: {href: ''}};
+  const windowStub = {location: {href: origin ? `${origin}/inbox` : '', origin}, sessionStorage: sessionStorageStub};
   const ctx = {
     $: (sel) => byId[sel] || null,
     $$: (sel, root) => sel === '.pk-bubble' ? root.children.filter(n => String(n.className).includes('pk-bubble ')) : lists[sel] || [],
     document: documentStub,
     window: windowStub,
+    sessionStorage: sessionStorageStub,
     localStorage: {getItem() {return '';}, setItem() {}},
     CSS: {escape: (s) => s},
+    AbortController,
     FormData,
     URL,
     URLSearchParams,
@@ -165,6 +201,14 @@ function buildHarness() {
     Object,
     String,
     crypto: {randomUUID: () => 'tab_qa_1'},
+    setTimeout(fn) {
+      const id = nextTimerId++;
+      timers.set(id, fn);
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
     setInterval() {return 0;},
     showToast(msg) {toasts.push(msg);},
     fetch(url, opts) {
@@ -179,6 +223,13 @@ function buildHarness() {
     for (let i = 0; i < 6; i += 1) await Promise.resolve();
   }
 
+  async function flushTimers() {
+    const callbacks = [...timers.values()];
+    timers.clear();
+    for (const fn of callbacks) fn();
+    await flushMicrotasks();
+  }
+
   function findReq(substr) {
     const idx = pending.findIndex((p) => p.url.includes(substr));
     assert(idx >= 0, `Expected pending fetch matching "${substr}", got: ${pending.map(p => p.url).join(', ')}`);
@@ -187,7 +238,7 @@ function buildHarness() {
 
   return {
     byId, btnSelectA, btnSelectB, convRowA, convRowB, handoffHuman, handoffDraft, tagVip,
-    pending, toasts, windowStub, flushMicrotasks, findReq,
+    pending, toasts, windowStub, sessionStore, flushMicrotasks, flushTimers, findReq,
   };
 }
 
@@ -212,9 +263,54 @@ await check('Find Vietnamese text and isolate customer facts and send preference
   assert.deepEqual(el('fact-values').children.map(n => n.textContent), ['25tr','Y7000 2024']);
   await el('fact-values').children[1].dispatch('click');
   assert.equal(el('find-query').value, 'Y7000 2024');
+  assert.equal(el('find-count').textContent, 'Đang tìm…');
+  const reqChip = h.findReq('/api/chat/A/messages/search');
+  assert.equal(reqChip.opts.method, 'POST');
+  assert.equal(reqChip.opts.cache, 'no-store');
+  assert.equal(JSON.parse(reqChip.opts.body).query, 'Y7000 2024');
+  reqChip.resolve(okJson({
+    ok: true, conversation_id: 'A', query: 'Y7000 2024',
+    messages: [{id: '2', sender_origin: 'CUSTOMER', content_text: 'Tầm 25tr nhé, Y7000 2024'}],
+    next_cursor: null, has_more: false,
+  }));
+  await h.flushMicrotasks();
+  const reqAroundChip = h.findReq('/api/chat/A/messages/around/2');
+  assert.equal(reqAroundChip.opts.cache, 'no-store');
+  reqAroundChip.resolve(okJson({
+    ok: true, conversation: {id: 'A', handoff_state: 'HUMAN_ACTIVE'},
+    messages: [
+      {id: '1', sender_origin: 'AI', content_text: 'R7000P 2021 giá 18tr'},
+      {id: '2', sender_origin: 'CUSTOMER', content_text: 'Tầm 25tr nhé, Y7000 2024'},
+    ],
+    has_older: false, has_newer: false,
+  }));
+  await h.flushMicrotasks();
   assert.equal(el('find-count').textContent, '1/1');
   el('find-query').value = 'tam 25tr';
   await el('find-query').dispatch('input');
+  assert.equal(el('find-count').textContent, 'Đang tìm…');
+  await h.flushTimers();
+  const reqInput = h.findReq('/api/chat/A/messages/search');
+  assert.equal(reqInput.opts.method, 'POST');
+  assert.equal(reqInput.opts.cache, 'no-store');
+  assert.equal(JSON.parse(reqInput.opts.body).query, 'tam 25tr');
+  reqInput.resolve(okJson({
+    ok: true, conversation_id: 'A', query: 'tam 25tr',
+    messages: [{id: '2', sender_origin: 'CUSTOMER', content_text: 'Tầm 25tr nhé, Y7000 2024'}],
+    next_cursor: null, has_more: false,
+  }));
+  await h.flushMicrotasks();
+  const reqAroundInput = h.findReq('/api/chat/A/messages/around/2');
+  assert.equal(reqAroundInput.opts.cache, 'no-store');
+  reqAroundInput.resolve(okJson({
+    ok: true, conversation: {id: 'A', handoff_state: 'HUMAN_ACTIVE'},
+    messages: [
+      {id: '1', sender_origin: 'AI', content_text: 'R7000P 2021 giá 18tr'},
+      {id: '2', sender_origin: 'CUSTOMER', content_text: 'Tầm 25tr nhé, Y7000 2024'},
+    ],
+    has_older: false, has_newer: false,
+  }));
+  await h.flushMicrotasks();
   assert.equal(el('find-count').textContent, '1/1');
   el('safe-enter').checked = true;
   let prevented = false;
@@ -665,6 +761,34 @@ await check('Switch A->B ignores stale mark-read A and server stale=true keeps u
   mrB.resolve(okJson({ok: true, conversation_id: 'B', is_unread: true, unread_count: 2, marked_read: false, stale: true}));
   await h.flushMicrotasks();
   assert(h.convRowB.classList.contains('is-unread'));
+});
+
+await check('Fail-closed draft storage refuses persistence when actor or origin is missing', async () => {
+  const h = buildHarness({actorId: ''});
+  h.findReq('/api/chat/A/messages').resolve(okJson({
+    ok: true,
+    conversation: {id: 'A', customer_name: 'Khach A', handoff_state: 'HUMAN_ACTIVE', ai_draft_text: ''},
+    messages: [{id: 'mA1', sender_origin: 'CUSTOMER', content_text: 'Hi A'}],
+  }));
+  h.findReq('/api/chat/A/crm-extras').resolve(okJson({ok: true, tags: [], notes: []}));
+  await h.flushMicrotasks();
+
+  h.byId['#pk-live-reply-input'].value = 'nhap khong duoc luu';
+  await h.byId['#pk-live-reply-input'].dispatch('input');
+  assert.deepEqual(Object.keys(h.sessionStore), []);
+
+  h.btnSelectB.onclick();
+  h.findReq('/api/chat/B/messages').resolve(okJson({
+    ok: true,
+    conversation: {id: 'B', customer_name: 'Khach B', handoff_state: 'HUMAN_ACTIVE', ai_draft_text: ''},
+    messages: [{id: 'mB1', sender_origin: 'CUSTOMER', content_text: 'Hi B'}],
+  }));
+  h.findReq('/api/chat/B/crm-extras').resolve(okJson({ok: true, tags: [], notes: []}));
+  await h.flushMicrotasks();
+
+  h.btnSelectA.onclick();
+  assert.equal(h.byId['#pk-live-reply-input'].value, '');
+  assert.deepEqual(Object.keys(h.sessionStore), []);
 });
 
 if (failures.length) process.exitCode = 1;

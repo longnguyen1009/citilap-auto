@@ -446,6 +446,13 @@
       ? message.media_metadata
       : {};
     let text = rawContent || "";
+    // One indexed photo can have both a legacy Markdown URL and a cached Bridge asset.
+    const photo = message.attachments?.length === 1 && message.attachments[0];
+    if (metaObj.album_layout && message.content_kind === "IMAGE" && photo &&
+        (photo.access_denied || [photo.url, photo.desk_url, photo.thumb_url].some(u => typeof u === "string" && isSafeAttachmentUrl(u))) &&
+        /^\s*\[(?:Hình ảnh|Ảnh)\]\s*\[Ảnh đính kèm:[^\]]+\]\([^)\s]+\)\s*$/.test(text)) {
+      text = "";
+    }
     const seen = new Set(Array.from(text.matchAll(/\]\(([^)\s]+)\)/g), m => m[1]));
     const attachments = Array.isArray(message.attachments) ? message.attachments : [];
     const sortedAttachments = attachments.some((a) => a && typeof a === "object" && Number.isInteger(a.album_index))
@@ -3942,10 +3949,14 @@
     const pkQuoteReturnBtn = $("#pk-quote-return-btn");
     const pkPinnedBar = $("#pk-pinned-bar");
     let quoteJumpReturn = null;
+    let searchTimelineAnchor = null;
     let isComposerComposing = false;
     const syncQuoteReturnUi = () => {
       if (!pkQuoteReturnBtn) return;
-      pkQuoteReturnBtn.hidden = !(quoteJumpReturn && quoteJumpReturn.convId === selectedConvId);
+      pkQuoteReturnBtn.hidden = !(
+        (quoteJumpReturn && quoteJumpReturn.convId === selectedConvId)
+        || (searchTimelineAnchor && searchTimelineAnchor.convId === selectedConvId)
+      );
     };
     const pkReplyPreviewBar = $("#pk-reply-preview-bar");
     const pkReplyPreviewAuthor = $("#pk-reply-preview-author");
@@ -4063,8 +4074,16 @@
     let loadedHasMore = false;
     let loadedOldestCursor = "";
     let loadedLatestCursor = "";
+    let loadedHasNewer = false;
+    let loadedNewerCursor = "";
+    let isDetachedHistoryView = false;
     let isLoadingOlder = false;
+    let isLoadingNewer = false;
     let olderLoadGen = 0;
+    let newerLoadGen = 0;
+    let historyReturnGen = 0;
+    let newerRead = null;
+    let returnRead = null;
     let markReadGen = 0;
     let pendingAutoMarkReadConvId = "";
     let deferredMarkReadConvId = "";
@@ -4147,58 +4166,560 @@
     const lite = pkRoot.getAttribute("data-layout") === "lite";
 
     const findPanel = $("#pk-find-panel");
+    const findOlder = $("#pk-find-older");
+    const findRetry = $("#pk-find-retry");
+    const findStatus = $("#pk-find-status");
+    const findCountEl = $("#pk-find-count");
+    const findPrevBtn = $("#pk-find-prev");
+    const findNextBtn = $("#pk-find-next");
     const findQuery = $("#pk-find-query");
     const facts = $("#pk-customer-facts");
     const stockReply = $("#pk-stock-reply");
     const safeEnter = $("#pk-safe-enter");
-    let matches = [];
-    let currentMatch = -1;
-    const foldText = text => String(text || "").normalize("NFD")
-      .replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/đ/g, "d");
-    const showMatch = (index, jump) => {
-      matches[currentMatch]?.classList.remove("pk-focus-hit");
-      currentMatch = matches.length ? (index + matches.length) % matches.length : -1;
-      $("#pk-find-count").textContent = (currentMatch + 1) + "/" + matches.length;
-      $("#pk-find-prev").disabled = $("#pk-find-next").disabled = !matches.length;
-      const hit = matches[currentMatch];
-      if (!hit) return;
-      hit.classList.add("pk-focus-hit");
-      if (jump) {
-        const more = hit.querySelector?.(".pk-read-toggle");
-        if (more?.getAttribute("aria-expanded") === "false") more.click();
-        const rect = hit.getBoundingClientRect();
-        const stream = pkMsgsBox.getBoundingClientRect();
-        pkMsgsBox.scrollTop += rect.top - stream.top - Math.max(0, (stream.height - rect.height) / 2);
+    const FIND_MAX_AUTO_PAGES = 12;
+    let findGeneration = 0;
+    let findDebounceTimer = null;
+    let findSearchRead = null;
+    let findAroundRead = null;
+    const createEmptyFindState = () => ({
+      convId: "",
+      query: "",
+      results: [],
+      currentIndex: -1,
+      currentRemoved: false,
+      nextCursor: null,
+      hasMore: false,
+      scannedTotal: 0,
+      loading: false,
+      error: "",
+      retryAction: "",
+      statusNote: "",
+    });
+    let findState = createEmptyFindState();
+    const foldText = text => String(text || "").replace(/[đĐ]/g, "d").normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/\s+/g, " ").trim();
+    const isMessageRecalledClient = (m) => Boolean(
+      m && (m.is_recalled === true || m.recalled === true || String(m.content_kind || "").toUpperCase() === "RECALLED")
+    );
+    const doesMessageMatchQueryClient = (m, query) => {
+      const q = foldText(query);
+      if (!q || !m || isMessageRecalledClient(m)) return false;
+      const parts = [
+        m.content_text,
+        m.caption_text,
+        m.sender_name,
+        m.media_metadata?.file_name,
+        ...(Array.isArray(m.attachments)
+          ? m.attachments
+              .filter(a => a && !a.access_denied && a.kind !== "MEDIA_STATUS")
+              .flatMap(a => [a.file_name, a.name])
+          : []),
+      ];
+      return parts.some(val => foldText(val).includes(q));
+    };
+    const clearFindFocusHighlight = () => {
+      if (!pkMsgsBox) return;
+      for (const b of $$(".pk-bubble.pk-focus-hit", pkMsgsBox)) {
+        b.classList.remove("pk-focus-hit");
       }
     };
-    const searchStream = (jump = false) => {
+    const captureCurrentTimelineAnchor = (convId) => {
+      if (!pkMsgsBox) return null;
+      const streamTop = typeof pkMsgsBox.getBoundingClientRect === "function"
+        ? Number(pkMsgsBox.getBoundingClientRect().top || 0)
+        : 0;
+      let anchorMsgId = "";
+      let anchorRelTop = 0;
+      if (typeof pkMsgsBox.getBoundingClientRect === "function") {
+        for (const bubble of $$(".pk-bubble", pkMsgsBox)) {
+          const rect = bubble.getBoundingClientRect();
+          if (rect.bottom >= streamTop + 2) {
+            anchorMsgId = bubble.dataset?.msgId || bubble.getAttribute("data-msg-id") || "";
+            anchorRelTop = rect.top - streamTop;
+            break;
+          }
+        }
+      }
+      return {
+        convId,
+        scrollTop: Number(pkMsgsBox.scrollTop || 0),
+        anchorMsgId,
+        anchorRelTop,
+        wasAtLatest: !isDetachedHistoryView,
+      };
+    };
+    const cancelConflictingHistoryOps = ({ cancelFind = true } = {}) => {
+      loadingConvGen += 1;
+      olderLoadGen += 1;
+      newerLoadGen += 1;
+      historyReturnGen += 1;
+      activeRead?.abort();
+      historyRead?.abort();
+      newerRead?.abort();
+      returnRead?.abort();
+      isLoadingConv = false;
+      isLoadingOlder = false;
+      isLoadingNewer = false;
+      if (cancelFind) {
+        if (findDebounceTimer) {
+          clearTimeout(findDebounceTimer);
+          findDebounceTimer = null;
+        }
+        findGeneration += 1;
+        findSearchRead?.abort();
+        findAroundRead?.abort();
+        findState.loading = false;
+      }
+      const olderBtn = pkMsgsBox?.querySelector?.("[data-pk-load-older]");
+      if (olderBtn) olderBtn.disabled = false;
+      if (pkQuoteReturnBtn) pkQuoteReturnBtn.disabled = false;
+    };
+    const syncFindUi = () => {
       if (!findPanel) return;
-      const id = matches[currentMatch]?.dataset.msgId;
-      for (const hit of matches) hit.classList.remove("pk-focus-hit");
-      const q = foldText(findQuery.value.trim());
-      const hits = new Set(q ? loadedMessages.filter(m => foldText(m.content_text).includes(q)).map(m => String(m.id)) : []);
-      matches = q ? $$(".pk-bubble", pkMsgsBox).filter(b => hits.has(b.dataset.msgId)) : [];
-      const retained = jump ? -1 : matches.findIndex(b => b.dataset.msgId === id);
-      showMatch(retained < 0 ? matches.length - 1 : retained, jump);
+      const total = findState.results.length;
+      const hasQuery = Boolean(findQuery && findQuery.value.trim());
+      const hasUnvisitedTarget = total > 0 && (findState.currentIndex < 0 || findState.currentRemoved);
+      if (findCountEl) {
+        if (findState.loading) {
+          findCountEl.textContent = findState.scannedTotal > 0
+            ? `Đang tìm… (${findState.scannedTotal} tin)`
+            : "Đang tìm…";
+        } else if (findState.error) {
+          findCountEl.textContent = "Lỗi tìm kiếm";
+        } else if (!hasQuery) {
+          findCountEl.textContent = "";
+        } else if (total > 0) {
+          const pos = (!findState.currentRemoved && findState.currentIndex >= 0) ? findState.currentIndex + 1 : 0;
+          findCountEl.textContent = `${pos}/${total}${findState.hasMore ? "+" : ""}`;
+        } else if (findState.hasMore) {
+          findCountEl.textContent = "0+";
+        } else {
+          findCountEl.textContent = "0/0";
+        }
+      }
+      if (findPrevBtn && findNextBtn) {
+        const navDisabled = findState.loading || (!total && !findState.hasMore);
+        findPrevBtn.disabled = navDisabled || (!hasUnvisitedTarget && total <= 1 && !findState.hasMore);
+        findNextBtn.disabled = navDisabled || !total || (!hasUnvisitedTarget && total <= 1);
+      }
+      if (findOlder) {
+        findOlder.hidden = !hasQuery || !findState.hasMore || !findState.nextCursor;
+        findOlder.disabled = findState.loading;
+      }
+      if (findRetry) {
+        findRetry.hidden = !findState.error || findState.loading;
+        findRetry.disabled = findState.loading;
+      }
+      if (findStatus) {
+        const msg = findState.error || findState.statusNote || "";
+        findStatus.textContent = msg;
+        findStatus.classList.toggle("is-error", Boolean(findState.error));
+        findStatus.hidden = !msg;
+      }
+    };
+    const handleSearchAccessDenied = (convId, status = 403) => {
+      cancelConflictingHistoryOps({ cancelFind: true });
+      if (status === 401) {
+        if (typeof clearLocalReplyDraftsCache === "function") {
+          clearLocalReplyDraftsCache({ purgeAllStorage: true, invalidateSession: true });
+        }
+        if (typeof clearLocalNoteDraftsCache === "function") clearLocalNoteDraftsCache();
+        if (typeof clearLocalSavedViewsCache === "function") clearLocalSavedViewsCache();
+      } else if (convId) {
+        if (typeof deniedDraftConvIds !== "undefined") deniedDraftConvIds.add(convId);
+        if (typeof clearLocalReplyDraftsCache === "function") {
+          clearLocalReplyDraftsCache({ onlyConvId: convId });
+        }
+      }
+      loadedConvId = "";
+      loadedConvMeta = null;
+      loadedMessages = [];
+      loadedHasMore = false;
+      loadedOldestCursor = "";
+      loadedLatestCursor = "";
+      loadedHasNewer = false;
+      loadedNewerCursor = "";
+      isDetachedHistoryView = false;
+      searchTimelineAnchor = null;
+      quoteJumpReturn = null;
+      findState = createEmptyFindState();
+      findState.convId = convId;
+      findState.error = "Bạn không còn quyền xem hội thoại này.";
+      findState.retryAction = "";
+      renderComposerSourceBadge(null, "");
+      clearAiDraftBanner();
+      renderStreamStatusMessage("Bạn không còn quyền xem hội thoại này.", { isError: true });
+      syncComposerControls();
+      syncQuoteReturnUi();
+      syncFindUi();
+    };
+    const jumpToSearchMatch = async (index) => {
+      if (!findPanel || findPanel.hidden) return;
+      const convId = selectedConvId;
+      if (!convId || !findState.results.length) return;
+      const safeIndex = Math.max(0, Math.min(index, findState.results.length - 1));
+      const target = findState.results[safeIndex];
+      const targetId = target && target.id !== undefined && target.id !== null ? String(target.id) : "";
+      if (!targetId) return;
+
+      if (!searchTimelineAnchor || searchTimelineAnchor.convId !== convId) {
+        searchTimelineAnchor = captureCurrentTimelineAnchor(convId);
+      }
+
+      cancelConflictingHistoryOps({ cancelFind: false });
+      findState.currentIndex = safeIndex;
+      findState.currentRemoved = false;
+      findState.error = "";
+      findState.retryAction = "";
+      findState.loading = true;
+      syncFindUi();
+
+      const myGen = findGeneration;
+      findAroundRead?.abort();
+      findAroundRead = startRead();
+      try {
+        const res = await fetch(
+          `/api/chat/${encodeURIComponent(convId)}/messages/around/${encodeURIComponent(targetId)}?before_limit=40&after_limit=40`,
+          { headers: { Accept: "application/json" }, cache: "no-store", signal: readSignal(findAroundRead) }
+        );
+        if (myGen !== findGeneration || convId !== selectedConvId) return;
+        if (res.status === 401 || res.status === 403) {
+          handleSearchAccessDenied(convId, res.status);
+          return;
+        }
+        if (res.status === 404) {
+          findState.results.splice(safeIndex, 1);
+          findState.currentIndex = findState.results.length ? safeIndex - 1 : -1;
+          findState.currentRemoved = true;
+          findState.loading = false;
+          findState.statusNote = "Tin nhắn này không còn tồn tại trong hội thoại.";
+          clearFindFocusHighlight();
+          syncFindUi();
+          return;
+        }
+        if (!res.ok) {
+          findState.loading = false;
+          findState.error = "Không thể mở tin nhắn đã chọn. Vui lòng thử lại.";
+          findState.retryAction = "jump";
+          syncFindUi();
+          return;
+        }
+        const data = await res.json();
+        if (myGen !== findGeneration || convId !== selectedConvId) return;
+        if (!data || data.ok !== true || !data.conversation || String(data.conversation.id || "") !== convId) {
+          findState.loading = false;
+          findState.error = "Dữ liệu lịch sử không hợp lệ. Vui lòng thử lại.";
+          findState.retryAction = "jump";
+          syncFindUi();
+          return;
+        }
+
+        const windowMsgs = Array.isArray(data.messages) ? data.messages : [];
+        loadedConvId = convId;
+        loadedConvMeta = data.conversation;
+        loadedMessages = windowMsgs;
+        loadedHasMore = Boolean(data.has_older ?? data.has_more);
+        loadedOldestCursor = data.older_cursor || data.next_cursor || "";
+        loadedHasNewer = Boolean(data.has_newer);
+        loadedNewerCursor = data.newer_cursor || "";
+        isDetachedHistoryView = Boolean(data.has_newer);
+        if (!isDetachedHistoryView && data.latest_cursor) {
+          loadedLatestCursor = String(data.latest_cursor);
+        }
+
+        let targetRemoved = false;
+        const freshTarget = windowMsgs.find(m => m && String(m.id) === targetId) || null;
+        if (!freshTarget) {
+          findState.results.splice(safeIndex, 1);
+          findState.currentIndex = findState.results.length ? safeIndex - 1 : -1;
+          findState.currentRemoved = true;
+          findState.statusNote = "Tin nhắn này không còn tồn tại trong hội thoại.";
+          targetRemoved = true;
+        } else if (isMessageRecalledClient(freshTarget)) {
+          findState.results.splice(safeIndex, 1);
+          findState.currentIndex = findState.results.length ? safeIndex - 1 : -1;
+          findState.currentRemoved = true;
+          findState.statusNote = "Tin nhắn này đã bị thu hồi.";
+          targetRemoved = true;
+        } else if (!doesMessageMatchQueryClient(freshTarget, findState.query)) {
+          findState.results.splice(safeIndex, 1);
+          findState.currentIndex = findState.results.length ? safeIndex - 1 : -1;
+          findState.currentRemoved = true;
+          findState.statusNote = "Tin nhắn này đã được chỉnh sửa.";
+          targetRemoved = true;
+        } else {
+          findState.results[safeIndex] = freshTarget;
+          findState.currentRemoved = false;
+          findState.statusNote = "";
+        }
+
+        findState.loading = false;
+        renderMessagesIntoStream(loadedMessages, false, loadedConvMeta);
+        clearFindFocusHighlight();
+        if (freshTarget) {
+          focusBubbleElement(targetId);
+          if (targetRemoved) clearFindFocusHighlight();
+        }
+        syncQuoteReturnUi();
+        syncFindUi();
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (myGen !== findGeneration || convId !== selectedConvId) return;
+        findState.loading = false;
+        findState.error = "Lỗi kết nối khi mở tin nhắn. Vui lòng thử lại.";
+        findState.retryAction = "jump";
+        syncFindUi();
+      }
+    };
+    const runServerHistorySearch = async ({ append = false, autoJump = true } = {}) => {
+      if (!findPanel || findPanel.hidden || !findQuery) return;
+      const convId = selectedConvId;
+      const rawQuery = findQuery.value.trim();
+      if (!convId || !rawQuery) {
+        findState = createEmptyFindState();
+        clearFindFocusHighlight();
+        syncFindUi();
+        return;
+      }
+
+      if (findDebounceTimer) {
+        clearTimeout(findDebounceTimer);
+        findDebounceTimer = null;
+      }
+      const myGen = ++findGeneration;
+      findSearchRead?.abort();
+      findAroundRead?.abort();
+
+      if (!append || findState.convId !== convId || findState.query !== rawQuery) {
+        findState = createEmptyFindState();
+        findState.convId = convId;
+        findState.query = rawQuery;
+      }
+      findState.loading = true;
+      findState.error = "";
+      findState.retryAction = "";
+      findState.statusNote = "";
+      syncFindUi();
+
+      const seenIds = new Set(findState.results.map(m => String(m.id)));
+      const prevLen = findState.results.length;
+      let addedCount = 0;
+
+      for (let step = 0; step < FIND_MAX_AUTO_PAGES; step += 1) {
+        const cursorToSend = findState.nextCursor;
+        findSearchRead = startRead();
+        try {
+          const res = await fetch(
+            `/api/chat/${encodeURIComponent(convId)}/messages/search`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json",
+                ...(pkCsrf ? { "X-CSRF-Token": pkCsrf } : {}),
+              },
+              cache: "no-store",
+              signal: readSignal(findSearchRead),
+              body: JSON.stringify({
+                query: rawQuery,
+                cursor: cursorToSend,
+                limit: 20,
+                scan_limit: 400,
+              }),
+            }
+          );
+          if (myGen !== findGeneration || convId !== selectedConvId || findPanel.hidden) return;
+          if (res.status === 401 || res.status === 403) {
+            handleSearchAccessDenied(convId, res.status);
+            return;
+          }
+          if (!res.ok) {
+            findState.loading = false;
+            findState.error = "Không thể tìm kiếm lịch sử. Vui lòng thử lại.";
+            findState.retryAction = append ? "append" : "search";
+            syncFindUi();
+            return;
+          }
+          const data = await res.json();
+          if (myGen !== findGeneration || convId !== selectedConvId || findPanel.hidden) return;
+          if (!data || data.ok !== true || String(data.conversation_id || "") !== convId) {
+            findState.loading = false;
+            findState.error = "Phản hồi tìm kiếm không hợp lệ. Vui lòng thử lại.";
+            findState.retryAction = append ? "append" : "search";
+            syncFindUi();
+            return;
+          }
+          findState.scannedTotal += Number(data.scanned_count || 0);
+          findState.hasMore = Boolean(data.has_more);
+          findState.nextCursor = data.next_cursor || null;
+          for (const m of (Array.isArray(data.messages) ? data.messages : [])) {
+            if (!m || m.id === undefined || m.id === null) continue;
+            const sid = String(m.id);
+            if (!seenIds.has(sid)) {
+              seenIds.add(sid);
+              findState.results.push(m);
+              addedCount += 1;
+            }
+          }
+          if (addedCount > 0) break;
+          if (!findState.hasMore || !findState.nextCursor || findState.nextCursor === cursorToSend) break;
+          syncFindUi();
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+          if (myGen !== findGeneration || convId !== selectedConvId || findPanel.hidden) return;
+          findState.loading = false;
+          findState.error = "Lỗi kết nối khi tìm kiếm. Vui lòng thử lại.";
+          findState.retryAction = append ? "append" : "search";
+          syncFindUi();
+          return;
+        }
+      }
+
+      if (myGen !== findGeneration || convId !== selectedConvId || findPanel.hidden) return;
+      findState.loading = false;
+      if (addedCount > 0 && autoJump) {
+        const targetIdx = append ? prevLen : 0;
+        await jumpToSearchMatch(targetIdx);
+        return;
+      }
+      if (findState.results.length === 0) {
+        clearFindFocusHighlight();
+        findState.statusNote = findState.hasMore
+          ? `Chưa thấy kết quả trong ${findState.scannedTotal} tin gần nhất. Bấm "Tìm tiếp tin cũ" để tìm sâu hơn.`
+          : "Không tìm thấy tin nhắn phù hợp.";
+      } else if (append && addedCount === 0) {
+        findState.statusNote = findState.hasMore
+          ? `Chưa thấy thêm kết quả (đã quét ${findState.scannedTotal} tin). Bấm "Tìm tiếp tin cũ" để tiếp tục.`
+          : "Đã tìm hết toàn bộ lịch sử hội thoại.";
+      }
+      syncFindUi();
+    };
+    const navigateFindResults = async (delta) => {
+      if (!findPanel || findPanel.hidden || findState.loading) return;
+      const rawQuery = (findQuery?.value || "").trim();
+      if (!rawQuery) return;
+      if (findState.query !== rawQuery || (!findState.results.length && !findState.hasMore)) {
+        await runServerHistorySearch({ append: false, autoJump: true });
+        return;
+      }
+      if (!findState.results.length && findState.hasMore) {
+        await runServerHistorySearch({ append: true, autoJump: true });
+        return;
+      }
+      const len = findState.results.length;
+      if (findState.currentIndex < 0) {
+        if (delta > 0) {
+          await jumpToSearchMatch(0);
+        } else {
+          await jumpToSearchMatch(len - 1);
+        }
+        return;
+      }
+      if (findState.currentRemoved && delta < 0) {
+        await jumpToSearchMatch(Math.min(findState.currentIndex, len - 1));
+        return;
+      }
+      const nextIdx = findState.currentIndex + delta;
+      if (delta > 0 && nextIdx >= len && findState.hasMore && findState.nextCursor) {
+        await runServerHistorySearch({ append: true, autoJump: true });
+        return;
+      }
+      const wrapped = ((nextIdx % len) + len) % len;
+      await jumpToSearchMatch(wrapped);
     };
     const toggleFind = open => {
       if (!findPanel) return;
+      if (findDebounceTimer) {
+        clearTimeout(findDebounceTimer);
+        findDebounceTimer = null;
+      }
+      findGeneration += 1;
+      findSearchRead?.abort();
+      findAroundRead?.abort();
       findPanel.hidden = !open;
-      $("#pk-find-toggle").setAttribute("aria-expanded", String(open));
-      if (open) findQuery.focus();
-      else findQuery.value = "";
-      searchStream();
+      $("#pk-find-toggle")?.setAttribute("aria-expanded", String(open));
+      if (open) {
+        findQuery?.focus();
+        findQuery?.select?.();
+      } else {
+        if (findQuery) findQuery.value = "";
+        findState = createEmptyFindState();
+        clearFindFocusHighlight();
+      }
+      syncFindUi();
     };
     if (findPanel) {
-      $("#pk-find-toggle").addEventListener("click", () => toggleFind(findPanel.hidden));
-      $("#pk-find-close").addEventListener("click", () => toggleFind(false));
-      $("#pk-find-prev").addEventListener("click", () => showMatch(currentMatch - 1, true));
-      $("#pk-find-next").addEventListener("click", () => showMatch(currentMatch + 1, true));
-      findQuery.addEventListener("input", () => searchStream(true));
-      findQuery.addEventListener("keydown", e => {
+      findPanel.hidden = true;
+      findOlder?.addEventListener("click", () => runServerHistorySearch({ append: true, autoJump: true }));
+      findRetry?.addEventListener("click", () => {
+        if (findState.retryAction === "return") {
+          restoreSearchTimelineAnchor();
+        } else if (findState.retryAction === "jump" && findState.currentIndex >= 0) {
+          jumpToSearchMatch(findState.currentIndex);
+        } else {
+          runServerHistorySearch({
+            append: findState.retryAction === "append" && Boolean(findState.nextCursor),
+            autoJump: true,
+          });
+        }
+      });
+      $("#pk-find-toggle")?.addEventListener("click", () => toggleFind(findPanel.hidden));
+      $("#pk-find-close")?.addEventListener("click", () => toggleFind(false));
+      findPrevBtn?.addEventListener("click", () => navigateFindResults(1));
+      findNextBtn?.addEventListener("click", () => navigateFindResults(-1));
+      findQuery?.addEventListener("input", () => {
+        if (findDebounceTimer) {
+          clearTimeout(findDebounceTimer);
+          findDebounceTimer = null;
+        }
+        findGeneration += 1;
+        findSearchRead?.abort();
+        findAroundRead?.abort();
+        const raw = findQuery.value.trim();
+        if (!raw) {
+          findState = createEmptyFindState();
+          clearFindFocusHighlight();
+          syncFindUi();
+          return;
+        }
+        findState = createEmptyFindState();
+        findState.convId = selectedConvId;
+        findState.query = raw;
+        findState.loading = true;
+        syncFindUi();
+        const scheduledGen = findGeneration;
+        const scheduledConv = selectedConvId;
+        findDebounceTimer = setTimeout(() => {
+          findDebounceTimer = null;
+          if (scheduledGen !== findGeneration || scheduledConv !== selectedConvId || findPanel.hidden) return;
+          runServerHistorySearch({ append: false, autoJump: true });
+        }, 180);
+      });
+      findQuery?.addEventListener("keydown", e => {
         if (e.isComposing) return;
-        if (e.key === "Escape") { toggleFind(false); $("#pk-find-toggle").focus(); }
-        if (e.key === "Enter") { e.preventDefault(); showMatch(currentMatch + (e.shiftKey ? 1 : -1), true); }
+        if (e.key === "Escape") { toggleFind(false); $("#pk-find-toggle")?.focus(); return; }
+        if (e.key === "Enter") {
+          e.preventDefault();
+          const hadPendingDebounce = Boolean(findDebounceTimer);
+          if (findDebounceTimer) {
+            clearTimeout(findDebounceTimer);
+            findDebounceTimer = null;
+          }
+          const raw = findQuery.value.trim();
+          if (!raw) return;
+          if (hadPendingDebounce || findState.query !== raw || (findState.results.length === 0 && !findState.loading)) {
+            runServerHistorySearch({ append: false, autoJump: true });
+          } else {
+            navigateFindResults(e.shiftKey ? -1 : 1);
+          }
+        }
+      });
+      document.addEventListener("keydown", e => {
+        if (e.isComposing || e.altKey || e.shiftKey || !(e.ctrlKey || e.metaKey)) return;
+        if (String(e.key || "").toLowerCase() !== "f") return;
+        if (document.querySelector("dialog[open]") || !selectedConvId) return;
+        e.preventDefault();
+        toggleFind(true);
       });
     }
     const renderFacts = messages => {
@@ -4218,10 +4739,8 @@
           chip.textContent = term;
           chip.addEventListener("click", () => {
             toggleFind(true);
-            findQuery.value = term;
-            searchStream(true);
-            const idx = matches.findIndex(b => b.dataset.msgId === String(msg.id));
-            if (idx >= 0) showMatch(idx, true);
+            if (findQuery) findQuery.value = term;
+            runServerHistorySearch({ append: false, autoJump: true });
           });
           values.appendChild(chip);
         }
@@ -4826,6 +5345,10 @@
           { headers: { Accept: "application/json" }, cache: "no-store", signal: readSignal(historyRead) }
         );
         if (myGen !== olderLoadGen || targetConvId !== selectedConvId) return;
+        if (res.status === 401 || res.status === 403) {
+          handleSearchAccessDenied(targetConvId, res.status);
+          return;
+        }
         if (!res.ok) {
           showToast("Không thể tải thêm tin nhắn cũ.");
           return;
@@ -4850,6 +5373,45 @@
           const current = pkMsgsBox.querySelector("[data-pk-load-older]");
           if (current) current.disabled = false;
         }
+      }
+    };
+
+    const loadNewerMessages = async () => {
+      const targetConvId = selectedConvId;
+      const cursor = loadedNewerCursor;
+      if (!targetConvId || !cursor || !isDetachedHistoryView || isLoadingNewer || loadedConvId !== targetConvId) return;
+      newerLoadGen += 1;
+      const myGen = newerLoadGen;
+      isLoadingNewer = true;
+      newerRead?.abort();
+      newerRead = startRead();
+      try {
+        const res = await fetch(
+          `/api/chat/${encodeURIComponent(targetConvId)}/messages?after=${encodeURIComponent(cursor)}`,
+          { headers: { Accept: "application/json" }, cache: "no-store", signal: readSignal(newerRead) }
+        );
+        if (myGen !== newerLoadGen || targetConvId !== selectedConvId) return;
+        if (res.status === 401 || res.status === 403) {
+          handleSearchAccessDenied(targetConvId, res.status);
+          return;
+        }
+        if (!res.ok) return;
+        const data = await res.json();
+        if (myGen !== newerLoadGen || targetConvId !== selectedConvId) return;
+        if (!data || data.ok !== true || !data.conversation || String(data.conversation.id || "") !== targetConvId) return;
+        loadedMessages = mergeMessagesById(loadedMessages, data.messages || [], "poll");
+        loadedHasNewer = Boolean(data.has_more);
+        loadedNewerCursor = data.has_more ? (data.next_cursor || data.latest_cursor || "") : "";
+        isDetachedHistoryView = loadedHasNewer;
+        if (!isDetachedHistoryView && data.latest_cursor) {
+          loadedLatestCursor = String(data.latest_cursor);
+        }
+        isLoadingNewer = false;
+        renderMessagesIntoStream(loadedMessages, false, loadedConvMeta);
+      } catch (_) {
+        /* keep current detached history window intact */
+      } finally {
+        if (myGen === newerLoadGen) isLoadingNewer = false;
       }
     };
 
@@ -4960,6 +5522,8 @@
     };
 
     const isLatestMessageVisible = () => {
+      if (findPanel && !findPanel.hidden) return false;
+      if (isDetachedHistoryView) return false;
       if (document.hidden) return false;
       if (typeof document.hasFocus === "function" && !document.hasFocus()) return false;
       if (inMobileList()) return false;
@@ -4999,6 +5563,108 @@
       }
     };
 
+    async function saveAlbum(button, links) {
+      button.disabled = true;
+      let saved = 0;
+      try {
+        const folder = await window.showDirectoryPicker({ mode: "readwrite" });
+        const prefix = "Zalo-" + Date.now();
+        for (const link of links) {
+          if (!button.isConnected) return;
+          if (!link) throw new Error("unavailable");
+          const response = await fetch(link.href, {
+            cache: "no-store",
+            redirect: "error",
+            referrerPolicy: "no-referrer",
+          });
+          if (response.status === 401 || response.status === 403) {
+            showToast("Bạn không có quyền tải tệp đính kèm.");
+            return;
+          }
+          if (!response.ok || !response.body) throw new Error("image");
+          const ext = (response.headers.get("Content-Type") || "").split(";")[0].split("/")[1];
+          if (!["jpeg","png","webp","gif","avif"].includes(ext)) throw new Error("format");
+          const name = prefix + "-" + String(saved + 1).padStart(2, "0") + "." + ext;
+          const file = await folder.getFileHandle(name, { create: true });
+          await response.body.pipeTo(await file.createWritable());
+          button.textContent = ++saved + "/" + links.length;
+        }
+        showToast("Đã lưu " + saved + " ảnh.");
+      } catch (err) {
+        if (err.name !== "AbortError") showToast("Đã lưu " + saved + "/" + links.length + " ảnh. Kiểm tra quyền thư mục và nguồn ảnh.");
+      } finally {
+        button.disabled = false;
+        button.textContent = "Tải tất cả";
+      }
+    }
+    function isStableGroupSenderId(val) {
+      const s = String(val || "").trim();
+      return Boolean(s) && !["0", "-1", "unknown", "null"].includes(s.toLowerCase());
+    }
+    function groupPhotoBubbles(list, from, group) {
+      if (!list.some(m => m.media_metadata?.album_layout)) return;
+      const elements = new Map($$(".pk-bubble", pkMsgsBox).map(el => [el.dataset.msgId, el]));
+      for (let i = from; i < list.length; i++) {
+        const first = list[i], layout = first.media_metadata?.album_layout;
+        const n = layout?.total;
+        if (!layout?.id || !Number.isInteger(n) || n < 2 || i + n > list.length) continue;
+        const firstSenderId = String(first.sender_id || "").trim();
+        if (group && first.sender_origin === "CUSTOMER" && !isStableGroupSenderId(firstSenderId)) continue;
+        const cells = [], seen = new Set(), externalIds = new Set();
+        const valid = list.slice(i, i+n).every(m => {
+          const a = m.media_metadata?.album_layout, cell = elements.get(String(m.id));
+          const body = (m.content_text || "").replace(/\[Ảnh đính kèm:[^\]]+\]\([^)\s]+\)/g, "").trim();
+          const curSenderId = String(m.sender_id || "").trim();
+          const extId = String(m.external_msg_id || "").trim();
+          if ((body && !["[Hình ảnh]", "[Ảnh]"].includes(body)) ||
+              cell?.querySelector(".pk-quote-row,.pk-bubble-delivery-note,.pk-msg-badges,.pk-read-toggle") ||
+              (cells.length && cell.previousElementSibling !== elements.get(String(list[i + seen.size - 1].id))) ||
+              a?.id !== layout.id || a.total !== n || !Number.isInteger(a.index) || a.index < 0 ||
+              a.index >= n || cells[a.index] || seen.has(m.id) || (extId && externalIds.has(extId)) ||
+              !cell || m.reply_to || m.is_recalled ||
+              m.content_kind !== "IMAGE" || m.sender_origin !== first.sender_origin ||
+              curSenderId !== firstSenderId || cell.querySelectorAll(".pk-msg-img-link").length !== 1 ||
+              (m.caption_text && !["[Hình ảnh]", "[Ảnh]"].includes(m.caption_text.trim()))) return false;
+          if (group && m.sender_origin === "CUSTOMER" && !isStableGroupSenderId(curSenderId)) return false;
+          seen.add(m.id);
+          if (extId) externalIds.add(extId);
+          cells[a.index] = cell;
+          return true;
+        });
+        if (!valid) continue;
+        const album = document.createElement("section"), header = document.createElement("div");
+        album.className = "pk-photo-album" + (first.sender_origin === "CUSTOMER" ? "" : " outgoing");
+        header.className = "pk-album-heading";
+        header.textContent = (group && first.sender_name ? first.sender_name + " · " : "") + n + " ảnh";
+        if (typeof window.showDirectoryPicker === "function") {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "btn btn-sm";
+          button.textContent = "Tải tất cả";
+          button.addEventListener("click", () => saveAlbum(button, cells.map(cell => cell.querySelector(".pk-msg-img-link"))));
+          header.appendChild(button);
+        }
+        album.appendChild(header);
+        elements.get(String(first.id)).before(album);
+        // Keep the row order in sync with Desk photo_album_layout::album_row_plan.
+        const cols = n >= 10 ? 4 : 3;
+        const remainder = n % cols;
+        const rows = n === 3 ? [1, 2] : remainder === 1 ? [2, cols - 1] : remainder ? [remainder] : [];
+        if (cols === 4) album.classList.add("large");
+        let slot = 0;
+        while (slot < n) {
+          const width = rows.shift() || cols;
+          for (let col = 0; col < width; col++) {
+            const cell = cells[slot++];
+            cell.classList.add("pk-album-cell", "row-of-" + width);
+            if (n > 4 && width < cols) cell.classList.add("wide");
+            album.appendChild(cell);
+          }
+        }
+        i += n - 1;
+      }
+    }
+
     const renderMessagesIntoStream = (msgs, forceScroll = false, convMeta = null, { preserveScrollOnPrepend = false } = {}) => {
       if (!pkMsgsBox) return;
       const list = Array.isArray(msgs) ? msgs : [];
@@ -5020,6 +5686,7 @@
             JSON.stringify(m.mentions) === JSON.stringify(n.mentions) &&
             JSON.stringify(m.media_urls) === JSON.stringify(n.media_urls) &&
             JSON.stringify(m.attachments) === JSON.stringify(n.attachments) &&
+            m.caption_text === n.caption_text && m.external_msg_id === n.external_msg_id &&
             JSON.stringify(m.media_metadata) === JSON.stringify(n.media_metadata) &&
             JSON.stringify(m.call_metadata) === JSON.stringify(n.call_metadata));
         });
@@ -5028,7 +5695,8 @@
           if (!m || (m.reply_to === undefined && m.reply_to_id === undefined)) return false;
           return JSON.stringify(normalizeReplyTo(m, prior)) !== JSON.stringify(normalizeReplyTo(m, list));
         });
-        if (quoteChangedInPrior) samePrefix = false;
+        if (quoteChangedInPrior || (prior.length && list[prior.length]?.media_metadata?.album_layout?.id &&
+            prior[prior.length-1].media_metadata?.album_layout?.id === list[prior.length].media_metadata.album_layout.id)) samePrefix = false;
       }
       if (samePrefix && prior.length === list.length) {
         if (forceScroll) pkMsgsBox.scrollTop = pkMsgsBox.scrollHeight;
@@ -5108,7 +5776,7 @@
       const syncJumpLatestUi = () => {
         if (!pkJumpLatestBtn || !pkMsgsBox) return;
         const dist = (pkMsgsBox.scrollHeight || 0) - (pkMsgsBox.scrollTop || 0) - (pkMsgsBox.clientHeight || 0);
-        const hidden = list.length === 0 || dist <= 160;
+        const hidden = list.length === 0 || (!isDetachedHistoryView && dist <= 160);
         pkJumpLatestBtn.hidden = hidden;
         if (hidden) {
           unseenNewCount = 0;
@@ -5411,6 +6079,7 @@
           stNote.title = m.delivery_error || dLabel;
           bubble.appendChild(stNote);
         }
+        txt.classList.add("pk-bubble-content");
         pkMsgsBox.appendChild(bubble);
 
         if (dayLabel) prevDayLabel = dayLabel;
@@ -5421,6 +6090,7 @@
         prevEpochMs = epochMs;
         prevHasErr = hasErr;
       }
+      groupPhotoBubbles(list, appendFrom, isGroupConv);
       for (const image of pendingImageLayouts) {
         if (image.getBoundingClientRect) {
           image.setAttribute("data-prev-layout-h", String(image.getBoundingClientRect().height));
@@ -5438,20 +6108,22 @@
         if (addedCount > 0) unseenNewCount += addedCount;
       }
       renderFacts(list);
-      if (findPanel && !findPanel.hidden) searchStream();
       syncJumpLatestUi();
       syncQuoteReturnUi();
     };
 
     if (pkMsgsBox && typeof pkMsgsBox.addEventListener === "function") {
       pkMsgsBox.addEventListener("scroll", () => {
-        if ((pkMsgsBox.scrollTop || 0) < 48 && loadedHasMore && loadedOldestCursor && !isLoadingOlder) {
+        if ((!findPanel || findPanel.hidden) && (pkMsgsBox.scrollTop || 0) < 48 && loadedHasMore && loadedOldestCursor && !isLoadingOlder) {
           loadOlderMessages();
         }
+        const dist = (pkMsgsBox.scrollHeight || 0) - (pkMsgsBox.scrollTop || 0) - (pkMsgsBox.clientHeight || 0);
+        if (isDetachedHistoryView && loadedHasNewer && loadedNewerCursor && !isLoadingNewer && dist < 48) {
+          loadNewerMessages();
+        }
         if (pkJumpLatestBtn) {
-          const dist = (pkMsgsBox.scrollHeight || 0) - (pkMsgsBox.scrollTop || 0) - (pkMsgsBox.clientHeight || 0);
-          pkJumpLatestBtn.hidden = dist <= 160;
-          if (dist <= 160) {
+          pkJumpLatestBtn.hidden = !isDetachedHistoryView && dist <= 160;
+          if (!isDetachedHistoryView && dist <= 160) {
             unseenNewCount = 0;
             pkJumpLatestBtn.textContent = "↓ Tin nhắn mới nhất";
           }
@@ -5459,19 +6131,156 @@
         maybeFlushDeferredMarkRead();
       });
     }
+    const restoreSearchTimelineAnchor = async () => {
+      if (!searchTimelineAnchor || searchTimelineAnchor.convId !== selectedConvId || !pkMsgsBox) return;
+      const anchor = searchTimelineAnchor;
+      const convId = anchor.convId;
+      cancelConflictingHistoryOps({ cancelFind: true });
+      const myReturnGen = historyReturnGen;
+      if (pkQuoteReturnBtn) pkQuoteReturnBtn.disabled = true;
+      returnRead = startRead();
+      const fetchJson = async (url) => {
+        const res = await fetch(url, {
+          headers: { Accept: "application/json" },
+          cache: "no-store",
+          signal: readSignal(returnRead),
+        });
+        if (myReturnGen !== historyReturnGen || convId !== selectedConvId) return { aborted: true };
+        if (res.status === 401 || res.status === 403) return { denied: true, status: res.status };
+        if (res.status === 404) return { notFound: true };
+        if (!res.ok) return { error: true, status: res.status };
+        const data = await res.json();
+        if (myReturnGen !== historyReturnGen || convId !== selectedConvId) return { aborted: true };
+        if (!data || data.ok !== true || !data.conversation || String(data.conversation.id || "") !== convId) {
+          return { error: true };
+        }
+        return { ok: true, data };
+      };
+      try {
+        let usedAround = false;
+        let outcome = null;
+        if (anchor.anchorMsgId) {
+          usedAround = true;
+          outcome = await fetchJson(
+            `/api/chat/${encodeURIComponent(convId)}/messages/around/${encodeURIComponent(anchor.anchorMsgId)}?before_limit=50&after_limit=50`
+          );
+          if (outcome.notFound) {
+            usedAround = false;
+            outcome = await fetchJson(`/api/chat/${encodeURIComponent(convId)}/messages?limit=100`);
+          }
+        } else {
+          outcome = await fetchJson(`/api/chat/${encodeURIComponent(convId)}/messages?limit=100`);
+        }
+        if (!outcome || outcome.aborted) return;
+        if (outcome.denied) {
+          handleSearchAccessDenied(convId, outcome.status);
+          return;
+        }
+        if (!outcome.ok) {
+          if (findPanel && !findPanel.hidden) {
+            findState.error = "Không thể tải lại vị trí cũ. Vui lòng thử lại.";
+            findState.retryAction = "return";
+            syncFindUi();
+          } else {
+            showToast("Không thể tải lại vị trí cũ. Vui lòng thử lại.");
+          }
+          return;
+        }
+
+        const data = outcome.data;
+        searchTimelineAnchor = null;
+        quoteJumpReturn = null;
+        findState = createEmptyFindState();
+        loadedConvId = convId;
+        loadedConvMeta = data.conversation;
+        loadedMessages = Array.isArray(data.messages) ? data.messages : [];
+        if (usedAround) {
+          loadedHasMore = Boolean(data.has_older ?? data.has_more);
+          loadedOldestCursor = data.older_cursor || data.next_cursor || "";
+          loadedHasNewer = Boolean(data.has_newer);
+          loadedNewerCursor = data.newer_cursor || "";
+          isDetachedHistoryView = Boolean(data.has_newer);
+          if (!isDetachedHistoryView && data.latest_cursor) {
+            loadedLatestCursor = String(data.latest_cursor);
+          }
+        } else {
+          loadedHasMore = Boolean(data.has_more);
+          loadedOldestCursor = data.next_cursor || "";
+          loadedHasNewer = false;
+          loadedNewerCursor = "";
+          isDetachedHistoryView = false;
+          if (data.latest_cursor) {
+            loadedLatestCursor = String(data.latest_cursor);
+          }
+        }
+        syncQuoteReturnUi();
+        syncFindUi();
+        renderMessagesIntoStream(loadedMessages, false, loadedConvMeta);
+        clearFindFocusHighlight();
+        syncComposerControls();
+        if (usedAround && anchor.anchorMsgId) {
+          const targetBubble = $$(".pk-bubble", pkMsgsBox).find(
+            b => (b.dataset?.msgId || b.getAttribute("data-msg-id")) === String(anchor.anchorMsgId)
+          );
+          if (targetBubble && typeof targetBubble.getBoundingClientRect === "function") {
+            const rect = targetBubble.getBoundingClientRect();
+            const stream = pkMsgsBox.getBoundingClientRect();
+            pkMsgsBox.scrollTop += (rect.top - stream.top) - Number(anchor.anchorRelTop || 0);
+          } else {
+            pkMsgsBox.scrollTop = Math.max(0, anchor.scrollTop || 0);
+          }
+        } else {
+          pkMsgsBox.scrollTop = Math.max(0, anchor.scrollTop || 0);
+        }
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (myReturnGen !== historyReturnGen || convId !== selectedConvId) return;
+        if (findPanel && !findPanel.hidden) {
+          findState.error = "Lỗi kết nối khi quay lại vị trí cũ. Vui lòng thử lại.";
+          findState.retryAction = "return";
+          syncFindUi();
+        } else {
+          showToast("Lỗi kết nối khi quay lại vị trí cũ. Vui lòng thử lại.");
+        }
+      } finally {
+        if (myReturnGen === historyReturnGen && pkQuoteReturnBtn) {
+          pkQuoteReturnBtn.disabled = false;
+        }
+      }
+    };
     if (pkJumpLatestBtn && pkMsgsBox) {
       pkJumpLatestBtn.addEventListener("click", () => {
+        if (isDetachedHistoryView && selectedConvId) {
+          cancelConflictingHistoryOps({ cancelFind: true });
+          isDetachedHistoryView = false;
+          loadedHasNewer = false;
+          loadedNewerCursor = "";
+          loadedLatestCursor = "";
+          loadedMessages = [];
+          searchTimelineAnchor = null;
+          quoteJumpReturn = null;
+          findState = createEmptyFindState();
+          syncQuoteReturnUi();
+          syncFindUi();
+          loadSelectedConversation(selectedConvId, true, { autoMarkRead: false });
+          return;
+        }
         pkMsgsBox.scrollTop = pkMsgsBox.scrollHeight || 0;
         unseenNewCount = 0;
         pkJumpLatestBtn.textContent = "↓ Tin nhắn mới nhất";
         pkJumpLatestBtn.hidden = true;
         quoteJumpReturn = null;
+        searchTimelineAnchor = null;
         syncQuoteReturnUi();
         maybeFlushDeferredMarkRead();
       });
     }
     if (pkQuoteReturnBtn && pkMsgsBox) {
       pkQuoteReturnBtn.addEventListener("click", () => {
+        if (searchTimelineAnchor && searchTimelineAnchor.convId === selectedConvId) {
+          restoreSearchTimelineAnchor();
+          return;
+        }
         const ret = quoteJumpReturn;
         quoteJumpReturn = null;
         syncQuoteReturnUi();
@@ -5516,6 +6325,7 @@
 
     const loadSelectedConversation = async (convId, forceScroll = false, { autoMarkRead = false } = {}) => {
       if (!convId) return;
+      if (isDetachedHistoryView && !forceScroll && loadedConvId === convId) return;
       loadingConvGen += 1;
       const myGen = loadingConvGen;
       const readAtStart = markReadGen;
@@ -5534,6 +6344,18 @@
         });
         if (myGen !== loadingConvGen || convId !== selectedConvId) return;
         if (!res.ok) {
+          if (res.status === 401) {
+            if (typeof clearLocalReplyDraftsCache === "function") {
+              clearLocalReplyDraftsCache({ purgeAllStorage: true, invalidateSession: true });
+            }
+            if (typeof clearLocalNoteDraftsCache === "function") clearLocalNoteDraftsCache();
+            if (typeof clearLocalSavedViewsCache === "function") clearLocalSavedViewsCache();
+          } else if (res.status === 403) {
+            if (typeof deniedDraftConvIds !== "undefined") deniedDraftConvIds.add(convId);
+            if (typeof clearLocalReplyDraftsCache === "function") {
+              clearLocalReplyDraftsCache({ onlyConvId: convId });
+            }
+          }
           if ([401, 403, 404].includes(res.status)) {
             loadedConvId = "";
             loadedConvMeta = null;
@@ -5582,6 +6404,7 @@
         const c = data.conversation;
         const retId = c.id !== undefined && c.id !== null ? String(c.id) : "";
         if (retId !== convId) return;
+        deniedDraftConvIds.delete(convId);
         loadedConvId = convId;
         loadedConvMeta = c;
         if (!loadedMessages.length && !data.delta) {
@@ -5591,7 +6414,20 @@
         if (data.messages?.length) loadedMessages = mergeMessagesById(loadedMessages, data.messages, "poll");
         loadedMessages = reconcileDeliveryUpdates(loadedMessages, data.delivery_updates);
         if (data.latest_cursor) loadedLatestCursor = String(data.latest_cursor);
-        if (pkNameEl) pkNameEl.textContent = c.customer_name || convId;
+        const isGroup = c.peer_kind === "GROUP";
+        const groupCount = $("#pk-group-count");
+        if (groupCount) {
+          groupCount.hidden = !isGroup;
+          groupCount.textContent = isGroup && Number.isSafeInteger(c.member_count) && c.member_count > 0
+            ? c.member_count + " thành viên" : "Chưa đồng bộ số thành viên";
+        }
+        const crmAliasEl = $("#pk-crm-alias");
+        if (crmAliasEl) {
+          const aliasText = String(c.crm_alias || "").trim();
+          crmAliasEl.hidden = !aliasText;
+          crmAliasEl.textContent = aliasText ? "CRM: " + aliasText : "";
+        }
+        if (pkNameEl) pkNameEl.textContent = c.customer_name || (isGroup && c.peer_display_name) || convId;
         if (pkChannelEl && c.channel_short) {
           pkChannelEl.textContent = c.channel_short;
           pkChannelEl.hidden = false;
@@ -5775,10 +6611,14 @@
     let slashCandidates = [];
     let slashHighlightIdx = 0;
 
-    const DRAFT_STORAGE_KEY = "citilap_inbox_drafts_v1";
+    const LEGACY_UNSCOPED_DRAFT_KEY = "citilap_inbox_drafts_v1";
+    const DRAFT_STORAGE_PREFIX = "citilap_inbox_drafts_v1:";
+    const DRAFT_SCOPE_META_KEY = "citilap_inbox_drafts_scope_v1";
     const MAX_PERSISTED_DRAFTS = 25;
     const MAX_DRAFT_TEXT_CHARS = 100000;
     const MAX_DRAFT_MEDIA_ITEMS = 4;
+    let replyDraftsAuthInvalidated = false;
+    const deniedDraftConvIds = new Set();
 
     const getDraftSessionStorage = () => {
       try {
@@ -5795,6 +6635,95 @@
         /* sessionStorage unavailable; fall back to in-memory Map */
       }
       return null;
+    };
+
+    const getReplyDraftScope = () => {
+      const actor = String(pkRoot.getAttribute("data-actor-id") || "").trim();
+      if (!actor) return null;
+      const origin = (typeof window !== "undefined" && window.location && window.location.origin)
+        ? String(window.location.origin).trim()
+        : String(pkRoot.getAttribute("data-server-origin") || "").trim();
+      if (!origin) return null;
+      return `${origin}::${actor}`;
+    };
+
+    const getReplyDraftStorageKey = () => {
+      const scope = getReplyDraftScope();
+      return scope ? `${DRAFT_STORAGE_PREFIX}${scope}` : null;
+    };
+
+    const getAccountIdForConv = (convId) => {
+      const cid = String(convId || "").trim();
+      if (!cid) return "";
+      if (loadedConvId === cid && loadedConvMeta && loadedConvMeta.account_id) {
+        return String(loadedConvMeta.account_id).trim();
+      }
+      const row = typeof findConvRow === "function" ? findConvRow(cid) : null;
+      if (row) {
+        const acc = String(row.getAttribute("data-conv-account-id") || "").trim();
+        if (acc) return acc;
+      }
+      return "";
+    };
+
+    const removeAllReplyDraftStorageKeys = (st) => {
+      if (!st) return;
+      try {
+        st.removeItem(LEGACY_UNSCOPED_DRAFT_KEY);
+        for (const k of Object.keys(st)) {
+          if (k === LEGACY_UNSCOPED_DRAFT_KEY || k.startsWith(DRAFT_STORAGE_PREFIX)) {
+            st.removeItem(k);
+          }
+        }
+      } catch (_) {
+        /* ignore storage errors */
+      }
+    };
+
+    const clearReplyComposerDom = () => {
+      commentReplyMode = "comment";
+      privateTargetId = "";
+      if (pkReplyInput) pkReplyInput.value = "";
+      inboxAttachedMedia.clear();
+      if (typeof syncInboxMediaTray === "function") syncInboxMediaTray();
+      if (typeof closeSlashMenu === "function") closeSlashMenu();
+    };
+
+    const clearLocalReplyDraftsCache = ({
+      purgeAllStorage = false,
+      onlyConvId = null,
+      invalidateSession = false,
+    } = {}) => {
+      const st = getDraftSessionStorage();
+      if (invalidateSession) {
+        replyDraftsAuthInvalidated = true;
+      }
+      if (onlyConvId) {
+        const cleanCid = String(onlyConvId).trim();
+        convDrafts.delete(cleanCid);
+        if (selectedConvId === cleanCid) {
+          clearReplyComposerDom();
+        }
+        if (st && !replyDraftsAuthInvalidated) {
+          persistDraftsToStorage();
+        }
+        return;
+      }
+      convDrafts.clear();
+      clearReplyComposerDom();
+      if (st) {
+        if (purgeAllStorage || invalidateSession) {
+          removeAllReplyDraftStorageKeys(st);
+        } else {
+          const key = getReplyDraftStorageKey();
+          try {
+            st.removeItem(LEGACY_UNSCOPED_DRAFT_KEY);
+            if (key) st.removeItem(key);
+          } catch (_) {
+            /* ignore */
+          }
+        }
+      }
     };
 
     const isSafeDraftMediaUrl = (rawUrl) => {
@@ -5837,49 +6766,98 @@
           }
         }
         if (!text && mediaOut.length === 0) continue;
-        draftsObj[cid] = { text, media: mediaOut, privateTargetId: draft.privateTargetId, versions: draft.versions };
+        const accountId = String(draft.accountId || getAccountIdForConv(cid) || "").trim();
+        draftsObj[cid] = {
+          text,
+          media: mediaOut,
+          privateTargetId: draft.privateTargetId,
+          versions: draft.versions,
+          accountId,
+        };
       }
-      return { v: 1, drafts: draftsObj };
+      return { v: 2, scope: getReplyDraftScope(), drafts: draftsObj };
     };
 
     const persistDraftsToStorage = () => {
       const st = getDraftSessionStorage();
       if (!st) return;
       try {
+        st.removeItem(LEGACY_UNSCOPED_DRAFT_KEY);
+      } catch (_) {
+        /* ignore */
+      }
+      if (replyDraftsAuthInvalidated) return;
+      const storageKey = getReplyDraftStorageKey();
+      if (!storageKey) return;
+      try {
         if (convDrafts.size === 0) {
-          st.removeItem(DRAFT_STORAGE_KEY);
+          st.removeItem(storageKey);
           return;
         }
         const recentEntries = Array.from(convDrafts.entries()).slice(-MAX_PERSISTED_DRAFTS);
         const payload = buildPersistedDraftPayload(recentEntries);
         if (Object.keys(payload.drafts).length === 0) {
-          st.removeItem(DRAFT_STORAGE_KEY);
+          st.removeItem(storageKey);
           return;
         }
-        st.setItem(DRAFT_STORAGE_KEY, JSON.stringify(payload));
+        st.setItem(storageKey, JSON.stringify(payload));
       } catch (_) {
         // QuotaExceededError or restricted storage: try keeping only active conversation draft, else stay in-memory
         try {
           if (selectedConvId && convDrafts.has(selectedConvId)) {
             const activePayload = buildPersistedDraftPayload([[selectedConvId, convDrafts.get(selectedConvId)]]);
             if (Object.keys(activePayload.drafts).length > 0) {
-              st.setItem(DRAFT_STORAGE_KEY, JSON.stringify(activePayload));
+              st.setItem(storageKey, JSON.stringify(activePayload));
               return;
             }
           }
-          st.removeItem(DRAFT_STORAGE_KEY);
+          st.removeItem(storageKey);
         } catch (_ignored) {
           /* stay in-memory cleanly */
         }
       }
     };
 
-    const loadPersistedDrafts = () => {
+    const enforceReplyDraftScopeBeforeLoad = () => {
       const st = getDraftSessionStorage();
-      if (!st) return;
+      const scope = getReplyDraftScope();
+      if (!st) return false;
+      try {
+        st.removeItem(LEGACY_UNSCOPED_DRAFT_KEY);
+      } catch (_) {
+        /* ignore */
+      }
+      if (!scope) {
+        removeAllReplyDraftStorageKeys(st);
+        convDrafts.clear();
+        return false;
+      }
+      try {
+        const prevScope = st.getItem(DRAFT_SCOPE_META_KEY);
+        if (prevScope && prevScope !== scope) {
+          removeAllReplyDraftStorageKeys(st);
+          convDrafts.clear();
+          clearLocalNoteDraftsCache();
+          clearLocalSavedViewsCache();
+        }
+        st.setItem(DRAFT_SCOPE_META_KEY, scope);
+      } catch (_) {
+        return false;
+      }
+      return true;
+    };
+
+    const loadPersistedDrafts = () => {
+      convDrafts.clear();
+      if (replyDraftsAuthInvalidated) return;
+      if (!enforceReplyDraftScopeBeforeLoad()) return;
+      const st = getDraftSessionStorage();
+      const storageKey = getReplyDraftStorageKey();
+      const expectedScope = getReplyDraftScope();
+      if (!st || !storageKey || !expectedScope) return;
       let raw = null;
       try {
-        raw = st.getItem(DRAFT_STORAGE_KEY);
+        raw = st.getItem(storageKey);
       } catch (_) {
         return;
       }
@@ -5889,7 +6867,7 @@
         parsed = JSON.parse(raw);
       } catch (_) {
         try {
-          st.removeItem(DRAFT_STORAGE_KEY);
+          st.removeItem(storageKey);
         } catch (_ignored) {
           /* ignore */
         }
@@ -5899,13 +6877,14 @@
         !parsed
         || typeof parsed !== "object"
         || Array.isArray(parsed)
-        || parsed.v !== 1
+        || parsed.v !== 2
+        || parsed.scope !== expectedScope
         || !parsed.drafts
         || typeof parsed.drafts !== "object"
         || Array.isArray(parsed.drafts)
       ) {
         try {
-          st.removeItem(DRAFT_STORAGE_KEY);
+          st.removeItem(storageKey);
         } catch (_ignored) {
           /* ignore */
         }
@@ -5931,7 +6910,14 @@
           }
         }
         if (!text && mediaPairs.length === 0) continue;
-        convDrafts.set(cleanCid, { text, media: mediaPairs, privateTargetId: entry.privateTargetId, versions: entry.versions });
+        const accountId = typeof entry.accountId === "string" ? entry.accountId.trim().slice(0, 128) : "";
+        convDrafts.set(cleanCid, {
+          text,
+          media: mediaPairs,
+          privateTargetId: entry.privateTargetId,
+          versions: entry.versions,
+          accountId,
+        });
         loadedCount += 1;
       }
     };
@@ -5954,22 +6940,32 @@
       if (selectedConvId !== convId) return;
       const saved = convDrafts.get(convId);
       await loadSelectedConversation(convId, false);
-      if (saved && selectedConvId === convId && convDrafts.get(convId) === saved && replyVersions(convId)) {
+      if (
+        !replyDraftsAuthInvalidated
+        && !deniedDraftConvIds.has(convId)
+        && saved
+        && selectedConvId === convId
+        && convDrafts.get(convId) === saved
+        && replyVersions(convId)
+      ) {
         saved.versions = replyVersions(convId);
         persistDraftsToStorage();
       }
     };
     const saveCurrentDraft = (convId) => {
-      if (!convId) return;
+      if (!convId || replyDraftsAuthInvalidated || deniedDraftConvIds.has(convId) || !getReplyDraftStorageKey()) {
+        return;
+      }
       const text = pkReplyInput ? pkReplyInput.value : "";
       const media = Array.from(inboxAttachedMedia.entries());
       if (!text && media.length === 0) {
         convDrafts.delete(convId);
       } else {
         const versions = convDrafts.get(convId)?.versions || replyVersions(convId);
+        const accountId = getAccountIdForConv(convId) || convDrafts.get(convId)?.accountId || "";
         convDrafts.delete(convId);
         const target = commentReplyMode === "private_reply" ? privateTargetId : null;
-        convDrafts.set(convId, { text, media, privateTargetId: target, versions });
+        convDrafts.set(convId, { text, media, privateTargetId: target, versions, accountId });
         while (convDrafts.size > MAX_PERSISTED_DRAFTS) {
           const oldestKey = convDrafts.keys().next().value;
           if (oldestKey === undefined) break;
@@ -6043,7 +7039,17 @@
     };
 
     const restoreDraftForConv = (convId) => {
-      const saved = convId ? convDrafts.get(convId) : null;
+      if (replyDraftsAuthInvalidated || !convId || deniedDraftConvIds.has(convId)) {
+        clearReplyComposerDom();
+        return;
+      }
+      let saved = convDrafts.get(convId) || null;
+      const currentAcc = getAccountIdForConv(convId);
+      if (saved && saved.accountId && currentAcc && saved.accountId !== currentAcc) {
+        convDrafts.delete(convId);
+        persistDraftsToStorage();
+        saved = null;
+      }
       commentReplyMode = saved?.privateTargetId != null ? "private_reply" : "comment";
       privateTargetId = typeof saved?.privateTargetId === "string" ? saved.privateTargetId : "";
       if (pkReplyInput) {
@@ -6163,6 +7169,10 @@
         }
         renderAiActivityBar(null);
       }
+      const countBadge = $("#pk-group-count");
+      if (countBadge) countBadge.hidden = true;
+      const crmAliasBadge = $("#pk-crm-alias");
+      if (crmAliasBadge) { crmAliasBadge.hidden = true; crmAliasBadge.textContent = ""; }
       selectedConvId = convId;
       markReadGen += 1;
       pendingAutoMarkReadConvId = autoMarkRead ? convId : "";
@@ -6175,9 +7185,22 @@
         loadedHasMore = false;
         loadedOldestCursor = "";
         loadedLatestCursor = "";
+        loadedHasNewer = false;
+        loadedNewerCursor = "";
+        isDetachedHistoryView = false;
+        searchTimelineAnchor = null;
+        quoteJumpReturn = null;
+        syncQuoteReturnUi();
         historyRead?.abort();
+        newerRead?.abort();
+        returnRead?.abort();
+        findSearchRead?.abort();
+        findAroundRead?.abort();
         isLoadingOlder = false;
+        isLoadingNewer = false;
         olderLoadGen += 1;
+        newerLoadGen += 1;
+        historyReturnGen += 1;
         renderedMessages = null;
         aiSuggestGen += 1;
         aiSuggestInFlightConv = "";
@@ -9275,6 +10298,7 @@
         if (res && (res.status === 401 || res.status === 403)) {
           clearLocalSavedViewsCache();
           clearLocalNoteDraftsCache();
+          clearLocalReplyDraftsCache({ purgeAllStorage: true, invalidateSession: res.status === 401 });
         }
         if (res && res.ok) {
           let data = null;
@@ -9681,6 +10705,7 @@
           if (prevScope && prevScope !== scope) {
             clearLocalSavedViewsCache();
             clearLocalNoteDraftsCache();
+            clearLocalReplyDraftsCache({ purgeAllStorage: true });
           }
           window.localStorage.setItem(SAVED_VIEWS_META_KEY, scope);
         }
@@ -9972,6 +10997,12 @@
           if (noteRes.status === 401 || noteRes.status === 403) {
             clearLocalNoteDraftsCache();
             clearLocalSavedViewsCache();
+            if (noteRes.status === 401) {
+              clearLocalReplyDraftsCache({ purgeAllStorage: true, invalidateSession: true });
+            } else if (noteConvId) {
+              deniedDraftConvIds.add(noteConvId);
+              clearLocalReplyDraftsCache({ onlyConvId: noteConvId });
+            }
             showToast("Phiên đăng nhập không hợp lệ hoặc bị thu hồi.");
             return;
           }

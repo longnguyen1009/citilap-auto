@@ -180,12 +180,16 @@ def test_p1_avatar_host_push_sale_access_and_refresh(db_session: Session, monkey
         for i, (avatar, expected) in enumerate(updates):
             item = dict(threadId="50001", threadType=1, threadName="Demo" if i < 2 else "Renamed",
                         groupAvatar=avatar, msgId=f"9010{i}", text="Test", senderName="Member")
+            if i in (0, 4):
+                item["memberCount"] = 25 + i
             response = client.post("/api/desk/v1/zalo/events", headers={"X-Admin-Token": "offline-avatar"},
                                    json={"uin": "9010021", "messages": [item]})
             assert response.status_code == 200, response.text
             assert response.json()["acked_msg_ids"] == [item["msgId"]]
             row = client.get("/api/desk/v1/threads", headers={"X-Admin-Token": "offline-avatar"}).json()["threads"][0]
             assert row["avatar_url"] == expected
+            assert row["member_count"] == (25 if i < 4 else 29)
+            assert row["customer_name"] == item["threadName"]
         ensure = "/api/desk/v1/zalo/ensure-thread"
         payload = {"uin": "9010021", "thread_id": "50001", "is_group": True, "thread_name": "Renamed"}
         host = client.post(ensure, headers={"X-Admin-Token": "offline-avatar"}, json=payload)
@@ -212,7 +216,8 @@ def test_p1_avatar_host_push_sale_access_and_refresh(db_session: Session, monkey
         fastapi_app.dependency_overrides.pop(get_db, None)
 
 
-def test_p1_same_scope_three_pages_counts_order_and_group_identity(db_session: Session):
+def test_p1_same_scope_three_pages_counts_order_and_group_identity(db_session: Session, monkeypatch):
+    monkeypatch.setattr(settings, "admin_api_token", "offline-p1-scope")
     acc, conn = _seed_zalo_env(db_session, uin="9010019", account_name="Demo P1")
     hidden, _ = _seed_zalo_env(db_session, uin="9010020", account_name="Hidden P1")
     token, _ = _create_restricted_sale_token(

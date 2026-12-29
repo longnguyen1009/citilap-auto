@@ -53,7 +53,8 @@ from app.core.models import (
     utcnow,
 )
 from app.core.message_semantics import (
-    classify_message_content, native_group_avatar, normalize_thread_kind, safe_group_avatar,
+    classify_message_content, is_generated_zalo_placeholder_name, native_group_auto_copied_name,
+    native_group_avatar, native_group_count, normalize_thread_kind, safe_group_avatar,
     upsert_conversation_context, upsert_message_content,
 )
 from app.db import SessionLocal
@@ -2571,8 +2572,6 @@ def sync_zalo_messages_to_inbox(
     from datetime import datetime
 
     latest_customer_text_by_conv: dict[str, tuple[str, datetime | None, str | None]] = {}
-    placeholder_prefixes = ("Khach Zalo ", "Khách Zalo ", "Nhom Zalo ")
-    upgrade_prefixes = ("Khach Zalo ", "Khách Zalo ", "Kh?ch Zalo ", "Nhom Zalo ")
     expected_provider = "ctdozlite" if native else "zalo"
 
     for item, tid, mid in work_items:
@@ -2659,11 +2658,13 @@ def sync_zalo_messages_to_inbox(
             display_name = thread_name or f"Khach Zalo {tid[-6:]}"
         else:
             display_name = sender_name or thread_name or f"Khach Zalo {tid[-6:]}"
-        group_placeholder = f"Nhóm {tid}"
-        is_placeholder_display = display_name.startswith(placeholder_prefixes) or (
-            is_group and display_name in (tid, group_placeholder)
+        is_placeholder_display = is_generated_zalo_placeholder_name(display_name, tid, is_group=is_group)
+        prev_source_title = (
+            (existing_ctx.display_name or "").strip()
+            if (existing_ctx is not None and existing_ctx.peer_kind == peer_kind and existing_ctx.native_thread_id == tid)
+            else ""
         )
-
+        auto_copied_name = ""
         if conv is None:
             init_ho = HandoffState.HUMAN_ACTIVE.value
             if not native and not is_self and acc_obj is not None:
@@ -2687,21 +2688,36 @@ def sync_zalo_messages_to_inbox(
             db.add(conv)
             db.flush()
             conv_by_ext_thread[ext_thread] = conv
-        elif display_name and not is_placeholder_display and (
-            not conv.customer_name
-            or conv.customer_name == tid
-            or (is_group and conv.customer_name == group_placeholder)
-            or conv.customer_name.startswith(upgrade_prefixes)
+            if is_group and not is_placeholder_display:
+                auto_copied_name = conv.customer_name
+        elif display_name and not is_placeholder_display and is_generated_zalo_placeholder_name(
+            conv.customer_name, tid, is_group=is_group
         ):
             conv.customer_name = display_name[:200]
+            if is_group:
+                auto_copied_name = conv.customer_name
+        elif (
+            is_group
+            and existing_ctx is not None
+            and not native_group_auto_copied_name(existing_ctx)
+            and bool(prev_source_title)
+            and not is_generated_zalo_placeholder_name(prev_source_title, tid, is_group=True)
+            and (conv.customer_name or "").strip().casefold() == prev_source_title.casefold()
+        ):
+            auto_copied_name = (conv.customer_name or "").strip()
 
         avatar = (
             safe_group_avatar(item.get("groupAvatar"), allow_reset=True)
-            if native and is_group and allow_desk_push else ""
+            if native and is_group and (allow_desk_push or raw_messages is None) else ""
         )
+        count = item.get("memberCount") if native and is_group else None
+        if type(count) is not int or not 0 < count <= 2**31 - 1:
+            count = None
         avatar_update = "" if avatar.endswith("/default") else avatar
         needs_ctx_upsert = (
             existing_ctx is None
+            or (bool(auto_copied_name) and auto_copied_name != native_group_auto_copied_name(existing_ctx))
+            or (count is not None and count != native_group_count(existing_ctx))
             or (bool(avatar) and avatar_update != native_group_avatar(existing_ctx))
             or existing_ctx.peer_kind != peer_kind
             or existing_ctx.provider != expected_provider
@@ -2720,12 +2736,18 @@ def sync_zalo_messages_to_inbox(
                 peer_kind=peer_kind,
                 thread_type=thread_type_str,
                 native_thread_id=tid,
-                display_name=display_name,
+                display_name=(
+                    existing_ctx.display_name if is_placeholder_display and native and is_group
+                    and existing_ctx and existing_ctx.native_thread_id == tid and existing_ctx.peer_kind == "GROUP"
+                    and existing_ctx.display_name else display_name
+                ),
                 provider=expected_provider,
                 evidence={
                     "threadType": raw_thread_type if raw_thread_type is not None else thread_type_str,
                     "threadName": thread_name,
                     **({"groupAvatar": avatar_update} if avatar else {}),
+                    **({"memberCount": count} if count is not None else {}),
+                    **({"autoCopiedCustomerName": auto_copied_name} if auto_copied_name else {}),
                 },
             )
             ctx_by_conv_id[conv.id] = existing_ctx
