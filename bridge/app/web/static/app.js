@@ -941,6 +941,9 @@
       merged.is_recalled = true;
       merged.recalled = true;
       merged.can_quote = false;
+      merged.can_react = false;
+      merged.reactions = [];
+      merged.reaction_action = null;
       merged.content_text = "";
       merged.caption_text = "";
       merged.attachments = [];
@@ -6814,6 +6817,83 @@
       }
     }
 
+    const reactionRequests = new Set();
+    const reactionLocked = action => ["PENDING", "LEASED", "SENDING", "UNCERTAIN", "QUARANTINED_RESTORE"]
+      .includes(action?.status);
+    const reactionLabel = action => {
+      const icon = action.icon === "clear" ? "gỡ cảm xúc" : action.icon;
+      switch (action.status) {
+        case "SUCCEEDED": return "Nick gửi đã " + (action.icon === "clear" ? icon : "thả " + icon);
+        case "PENDING": case "LEASED": case "SENDING": return "Đang chờ " + icon;
+        case "UNCERTAIN": case "QUARANTINED_RESTORE": return "Chưa rõ kết quả " + icon + " · Không gửi lại";
+        default: return "Không thực hiện được " + icon;
+      }
+    };
+    const sendReaction = async (cid, msg, icon, trigger) => {
+      if (!cid || selectedConvId !== cid || loadedConvId !== cid || !loadedConvMeta || !msg.can_react
+          || !trigger.isConnected || reactionLocked(msg.reaction_action) || reactionRequests.has(msg.id)) return;
+      const meta = loadedConvMeta;
+      const request = {
+        icon, request_id: crypto.getRandomValues(new Uint32Array(4)).join("-").padEnd(16, "0"),
+        previous_task_id: msg.reaction_action?.task_id || "",
+        expected_handoff_version: meta.handoff_version, expected_context_version: meta.context_version,
+      };
+      reactionRequests.add(msg.id);
+      trigger.disabled = true;
+      const current = () => selectedConvId === cid && loadedConvId === cid;
+      try {
+        const response = await fetch("/api/chat/" + encodeURIComponent(cid) + "/messages/"
+          + encodeURIComponent(msg.id) + "/reaction", {
+          method: "POST", headers: {"Content-Type": "application/json", "X-CSRF-Token": pkCsrf},
+          cache: "no-store", redirect: "error", body: JSON.stringify(request),
+        });
+        if (!current()) return;
+        if (response.status === 401 || response.status === 403) {
+          handleSearchAccessDenied(cid, response.status);
+          return;
+        }
+        const result = await response.json();
+        if (!current()) return;
+        if (response.status >= 500) throw new Error();
+        if (!response.ok) {
+          showToast(typeof result.detail === "string" ? result.detail : "Không thể gửi cảm xúc.");
+        } else if (result.task_id && result.icon === icon && result.status) {
+          showToast(reactionLabel(result));
+        } else throw new Error();
+      } catch (_) {
+        if (current()) showToast("Chưa rõ kết quả cảm xúc. Kiểm tra trước khi gửi lại.");
+      } finally {
+        reactionRequests.delete(msg.id);
+        if (current()) {
+          loadedLatestCursor = "";
+          await loadSelectedConversation(cid, false, {autoMarkRead: false});
+          if (current() && trigger.isConnected) trigger.disabled = false;
+        }
+      }
+    };
+    const addReactionPicker = (toolbar, cid, msg) => {
+      const picker = document.createElement("select");
+      picker.className = "pk-react";
+      picker.dataset.reactionFor = msg.id;
+      picker.setAttribute("aria-label", "Cảm xúc Zalo");
+      picker.add(new Option("Cảm xúc", ""));
+      for (const icon of ["👍", "❤️", "😆", "😮", "😢", "😠", "clear"]) {
+        picker.add(new Option(icon === "clear" ? "Gỡ cảm xúc" : icon, icon));
+      }
+      picker.disabled = reactionLocked(msg.reaction_action) || reactionRequests.has(msg.id);
+      picker.addEventListener("change", () => {
+        const icon = picker.value;
+        picker.value = "";
+        if (!icon || !loadedConvMeta) return;
+        const nick = loadedConvMeta.source_refs?.badge_text || loadedConvMeta.account_name;
+        const verb = icon === "clear" ? "Gỡ cảm xúc" : "Thả " + icon;
+        if (window.confirm(verb + " bằng " + nick + " trong " + loadedConvMeta.customer_name + "?")) {
+          sendReaction(cid, msg, icon, picker);
+        }
+      });
+      toolbar.appendChild(picker);
+    };
+
     const forwardDialog = $("#pk-forward");
     let forwardState = null;
     const resetForward = () => {
@@ -6966,6 +7046,8 @@
             m.sender_id === n.sender_id &&
             m.delivery_status === n.delivery_status && m.delivery_error === n.delivery_error &&
             m.content_text === n.content_text && m.content_kind === n.content_kind &&
+            Boolean(m.can_react) === Boolean(n.can_react) &&
+            JSON.stringify(m.reaction_action) === JSON.stringify(n.reaction_action) &&
             Boolean(m.can_forward_text) === Boolean(n.can_forward_text) &&
             Boolean(m.can_quote) === Boolean(n.can_quote) &&
             Boolean(m.is_recalled || m.recalled) === Boolean(n.is_recalled || n.recalled) &&
@@ -7277,7 +7359,13 @@
           bubble.appendChild(badgesWrap);
         }
 
-        if (Array.isArray(m.reactions) && m.reactions.length > 0) {
+        if (!isRecalled && !isDeleted && m.reaction_action) {
+          const status = document.createElement("small");
+          status.className = "pk-reaction-status";
+          status.textContent = reactionLabel(m.reaction_action);
+          bubble.appendChild(status);
+        }
+        if (!isRecalled && !isDeleted && Array.isArray(m.reactions) && m.reactions.length > 0) {
           const reactWrap = document.createElement("div");
           reactWrap.className = "pk-msg-reactions";
           for (const r of m.reactions) {
@@ -7345,6 +7433,9 @@
           }
         }
         const msgIdStr = (m.id !== undefined && m.id !== null) ? String(m.id).trim() : "";
+        if (!isRecalled && !isDeleted && !hasErr && msgIdStr && m.can_react) {
+          addReactionPicker(toolbar, messageConv, m);
+        }
         if (!isRecalled && !isDeleted && !hasErr && msgIdStr && m.can_forward_text) {
           const forward = document.createElement("button");
           forward.type = "button";

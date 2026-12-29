@@ -850,6 +850,7 @@ _SEND_CAPABILITY_KEYS = (
     "private_reply",
     "approve_draft",
     "quote",
+    "reaction",
 )
 
 

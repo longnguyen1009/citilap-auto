@@ -2605,7 +2605,8 @@ def sync_zalo_messages_to_inbox(
             item_p1_gate.get("is_recalled") is True
             or item_p1_gate.get("is_edited") is True
             or isinstance(item_p1_gate.get("is_pinned"), bool)
-            or (isinstance(item_p1_gate.get("reactions"), list) and len(item_p1_gate["reactions"]) > 0)
+            or (owner is not None and isinstance(item_p1_gate.get("reactions"), list))
+            or bool(item_p1_gate.get("reactions"))
         )
         if not text and not has_out_of_order_p1_event and not (
             owner and _item_has_late_enrichment_payload(item, known_sender=known_senders.get(mid))

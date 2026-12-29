@@ -97,6 +97,8 @@ def build_thread_contract(
     connections: list[ExternalConnection],
     stopped: bool,
 ) -> dict[str, Any]:
+    from app.core.zalo_reactions import relay_ready
+
     route = resolve_conversation_inbox_type(conv)
     prefix, _, tail = conv.external_thread_id.partition(":")
     ref, _, peer = tail.partition(":")
@@ -286,7 +288,10 @@ def build_thread_contract(
             "private_reply": text and prefix == "meta_cmt",
             "approve_draft": approve_draft,
             "quote": text and prefix == "zalo" and not native and settings.ai_provider_mode != "heuristic_fallback",
-            "reaction": False,
+            "reaction": bool(
+                text and native and relay_ready(conn) and ctx and ctx.peer_kind in ("PERSON", "GROUP")
+                and ctx.native_thread_id == peer and re.fullmatch(r"[1-9][0-9]{0,23}", peer)
+            ),
             "read_receipt": read_receipt,
             "call": False,
         },

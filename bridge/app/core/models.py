@@ -101,6 +101,7 @@ class TaskType(StrEnum):
     GROUP_REPLY_CHECK = "GROUP_REPLY_CHECK"
     PAGE_POST = "PAGE_POST"
     MESSENGER_SEND = "MESSENGER_SEND"
+    ZALO_REACTION = "ZALO_REACTION"
 
 
 class TaskStatus(StrEnum):

@@ -1169,6 +1169,8 @@ def lease_next_task(
     if has_sched_table:
         not_due_subq = select(TaskSchedule.task_id).where(TaskSchedule.due_at > now_utc)
         conditions.append(~Task.id.in_(not_due_subq))
+    if not allowed_types or TaskType.ZALO_REACTION.value not in allowed_types:
+        conditions.append(Task.type != TaskType.ZALO_REACTION.value)
     if allowed_types:
         conditions.append(Task.type.in_(allowed_types))
     if only_task_id is not None:
@@ -1484,6 +1486,12 @@ def authorize_dispatch(
         )
         session.commit()
         return False, reason
+
+    if task.type == TaskType.ZALO_REACTION.value:
+        from app.core.zalo_reactions import reaction_still_authorized
+
+        if not worker_id.startswith("desk_relay:") or not conv or not reaction_still_authorized(session, conv, task):
+            return cancel_stale("REACTION_TARGET_OR_ACCESS_CHANGED")
 
     # 4. Conversation-scoped AI gate (R3-01, R4-03)
     if task.conversation_id:

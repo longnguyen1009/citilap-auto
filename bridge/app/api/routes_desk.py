@@ -75,6 +75,7 @@ from app.autosale.inbox_projection import (
 from app.autosale.spec_card import generate_spec_card_png, validate_persona_id
 from app.catalog.adapter import CatalogStatus
 from app.config import settings
+from app.core import zalo_reactions
 from app.connectors import ctdozlite
 from app.connectors.meta_graph import (
     reconcile_fanpage_uncertain_tasks_with_recorded_receipts,
@@ -559,12 +560,15 @@ class DeskZaloAutoBindRequest(BaseModel):
 
 
 class DeskZaloRelayLeaseRequest(BaseModel):
+    reaction_v1: bool = Field(default=False, strict=True)
     uin: str = Field(..., min_length=1, max_length=32)
     lease_seconds: int = Field(default=45, ge=15, le=180)
 
 
 class DeskZaloRelayCompleteRequest(RelayReceipt):
     """Compatibility name for the v1 receipt endpoint."""
+
+    reaction_ack: bool = Field(default=False, strict=True)
 
 
 
@@ -1290,6 +1294,7 @@ def _format_desk_messages(
         resolve_reply_targets_for_messages,
     )
 
+    reactions = zalo_reactions.latest(db, conv, [m.id for m in msgs]) if db and conv else {}
     resolved_replies = (
         resolve_reply_targets_for_messages(
             db,
@@ -1381,6 +1386,12 @@ def _format_desk_messages(
             "source_provider": info.get("source_provider") or contract["source_refs"]["provider"],
             "raw_ref": {"message_id": msg.id, "external_msg_id": msg.external_msg_id},
         }
+        if not recalled:
+            out["reaction_action"] = zalo_reactions.state(reactions.get(msg.id))
+            out["can_react"] = bool(
+                contract["capabilities"].get("reaction") and zalo_reactions.wire_ids(msg, meta)
+                and (can_read_attachments or meta.content_kind == "TEXT")
+            )
         cli_mid = raw_info_for_reply.get("cli_msg_id")
         if isinstance(cli_mid, str) and cli_mid.strip():
             out["cli_msg_id"] = cli_mid.strip()
@@ -1627,6 +1638,14 @@ def desk_thread_messages_endpoint(
             can_read_attachments=can_read_attachments,
         ),
     }
+
+
+@router.post("/threads/{conversation_id}/messages/{message_id}/reaction")
+def desk_react(
+    conversation_id: str, message_id: str, payload: zalo_reactions.ReactionRequest,
+    principal: DeskPrincipal = Depends(require_desk_mutation), db: Session = Depends(get_db),
+):
+    return zalo_reactions.enqueue(db, principal, conversation_id, message_id, payload)
 
 
 class ForwardTextRequest(BaseModel, extra="forbid"):
@@ -4516,7 +4535,7 @@ def _relay_task_has_payload(task: Task) -> bool:
 def _relay_task_matches_connection(
     db: Session, task: Task, conn: ExternalConnection, account_id: str,
 ) -> bool:
-    if task.account_id != account_id or task.type != TaskType.MESSENGER_SEND.value:
+    if task.account_id != account_id or task.type not in (TaskType.MESSENGER_SEND.value, TaskType.ZALO_REACTION.value):
         return False
     try:
         parsed = json.loads(task.payload_json or "{}")
@@ -4527,6 +4546,10 @@ def _relay_task_matches_connection(
     conv = db.get(Conversation, task.conversation_id) if task.conversation_id else None
     if conv is None or conv.account_id != account_id or conv.channel_type != ChannelType.ZALO.value:
         return False
+    if task.type == TaskType.ZALO_REACTION.value:
+        parsed = parsed.get("target")
+        if not isinstance(parsed, dict) or parsed.get("uin") != conn.external_id or not parsed.get("external_thread_id"):
+            return False
     target = str(parsed.get("external_thread_id") or conv.external_thread_id or "").strip()
     parts = target.split(":", 2)
     return bool(
@@ -4557,6 +4580,10 @@ def desk_zalo_outbound_lease_endpoint(
     if acc.status != AccountStatus.ACTIVE.value or acc.stop_flag:
         return {"ok": True, "leased": None, "reason": "ACCOUNT_PAUSED"}
 
+    types = [TaskType.MESSENGER_SEND.value]
+    if payload.reaction_v1:
+        zalo_reactions.observe_relay(db, _conn)
+        types.append(TaskType.ZALO_REACTION.value)
     acc_id = acc.id
     # One fresh owner per lease prevents same-device concurrent polling from
     # renewing an active dispatch's fence and issuing another task.
@@ -4574,14 +4601,17 @@ def desk_zalo_outbound_lease_endpoint(
         return {"ok": True, "leased": None, "reason": "ACCOUNT_BUSY_OR_STOPPED"}
 
     def _relay_task_matches_conn(task: Task) -> bool:
-        return _relay_task_has_payload(task) and _relay_task_matches_connection(db, task, _conn, acc_id)
+        return (
+            (task.type == TaskType.ZALO_REACTION.value or _relay_task_has_payload(task))
+            and _relay_task_matches_connection(db, task, _conn, acc_id)
+        )
 
     leased = lease_next_task(
         db,
         acc_id,
         worker_id,
         lease_seconds=payload.lease_seconds,
-        allowed_types=[TaskType.MESSENGER_SEND.value],
+        allowed_types=types,
         can_lease=_relay_task_matches_conn,
         candidate_limit=32,
     )
@@ -4627,6 +4657,15 @@ def desk_zalo_outbound_lease_endpoint(
         sem = db.get(ConversationContext, conv.id)
         is_group = bool(sem is not None and sem.peer_kind == "GROUP")
 
+    reaction = None
+    if task.type == TaskType.ZALO_REACTION.value:
+        # Use the exact snapshot checked under the dispatch fence, never a subsequently rebound peer.
+        target = t_payload["target"]
+        raw_tid = target["external_thread_id"].split(":", 2)[2]
+        is_group = target["is_group"]
+        reaction = {**target["ids"], "icon": t_payload["icon"]}
+        t_payload = {}
+
     raw_text = str(t_payload.get("text") or "")
     clean_text = re.sub(r"\n?\[Ảnh đính kèm:[^\]]*\]", "", raw_text).strip()
     attachments: list[dict[str, Any]] = []
@@ -4655,6 +4694,7 @@ def desk_zalo_outbound_lease_endpoint(
 
     try:
         command = RelayLeaseCommand(
+            reaction=reaction,
             task_id=task.id,
             conversation_id=task.conversation_id or "",
             account_id=acc_id,
@@ -4679,7 +4719,7 @@ def desk_zalo_outbound_lease_endpoint(
             db, acc_id, worker_id, acc_lock.lock_generation, fence_callback=lambda *_: True
         )
         return {"ok": True, "leased": None, "reason": "RELAY_CONTRACT_INVALID"}
-    return {"ok": True, "leased": command.model_dump()}
+    return {"ok": True, "leased": command.model_dump(exclude_none=True)}
 
 
 
@@ -4692,7 +4732,7 @@ def desk_zalo_outbound_complete_endpoint(
     """Commit receipt or UNCERTAIN/FAILED outcome for a relayed Zalo task and release AccountLock."""
     uin, _conn, acc = _resolve_unique_zalo_conn_for_relay(db, payload.uin, principal)
     receipt = payload.external_msg_id.strip()
-    if payload.outcome == "SUCCEEDED" and not receipt:
+    if payload.outcome == "SUCCEEDED" and not receipt and not payload.reaction_ack:
         raise HTTPException(
             status_code=422,
             detail="Cần mã tin nhắn Zalo gốc khi xác nhận gửi thành công.",
@@ -4707,6 +4747,9 @@ def desk_zalo_outbound_complete_endpoint(
         or not task.lease_owner.startswith(prefix)
         or task.lease_generation != payload.task_lease_generation
     ):
+        raise HTTPException(409, "RELAY_RECEIPT_MISMATCH")
+    is_reaction = task.type == TaskType.ZALO_REACTION.value
+    if payload.reaction_ack != (is_reaction and payload.outcome == "SUCCEEDED") or (is_reaction and receipt):
         raise HTTPException(409, "RELAY_RECEIPT_MISMATCH")
     worker_id = task.lease_owner
     try:
@@ -4730,6 +4773,14 @@ def desk_zalo_outbound_complete_endpoint(
         payload.account_lock_generation,
         fence_callback=lambda *_: True,
     )
+
+    if is_reaction:
+        mid = _parse_task_payload(done_task.payload_json)["mid"]
+        record_desk_sync_event(
+            db, event_type="reaction.updated", conversation_id=done_task.conversation_id, account_id=acc.id,
+            entity_id=mid, source="desk_zalo_relay", payload={"message_id": mid, "refresh_required": True}, commit=True,
+        )
+        return {"ok": True, "task_id": done_task.id, "status": done_task.status}
 
     record_desk_sync_event(
         db,
