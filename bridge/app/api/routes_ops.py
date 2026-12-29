@@ -8342,6 +8342,17 @@ def system_observability_endpoint(
     return build_observability_snapshot(db)
 
 
+@router.get("/api/system/connectors/status")
+def system_connectors_status_endpoint(
+    _auth: str = Depends(require_admin_read),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Admin-only read-only connector operational status (P0.5B)."""
+    from app.core.connector_status import build_admin_connector_status
+
+    return build_admin_connector_status(db)
+
+
 @router.get("/api/system/canary-17b-preflight")
 def system_canary_17b_preflight_endpoint(
     marker: str = "",

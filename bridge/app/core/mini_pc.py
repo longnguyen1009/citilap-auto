@@ -84,15 +84,60 @@ _push: OrderedDict[str, dict[str, Any]] = OrderedDict()
 def record_push(connection_id: str, received: datetime, timing: dict[str, Any], acked: bool) -> None:
     """Keep only timestamps and numeric stages, never payloads or identifiers of messages."""
     stages = {k: timing.get(k) for k in ("lock_wait_ms", "tx_hold_ms", "commit_ms", "total_ms")}
+    received_iso = received.isoformat()
+    ack_iso = utcnow().isoformat() if acked else None
     with _lock:
         previous = _push.pop(connection_id, {})
+        acked_samples = list(previous.get("acked_samples") or ())
+        pending_samples = list(previous.get("pending_samples") or ())
+        if acked:
+            acked_samples.append({
+                "received_at": received_iso,
+                "ack_ready_at": ack_iso,
+                "stages": dict(stages),
+            })
+            if len(acked_samples) > 16:
+                acked_samples = acked_samples[-16:]
+        else:
+            pending_samples.append({"received_at": received_iso})
+            if len(pending_samples) > 16:
+                pending_samples = pending_samples[-16:]
         _push[connection_id] = {
-            "received_at": max(received.isoformat(), previous.get("received_at", "")),
-            "ack_ready_at": utcnow().isoformat() if acked else previous.get("ack_ready_at"),
+            "received_at": max(received_iso, previous.get("received_at", "")),
+            "ack_ready_at": ack_iso if acked else previous.get("ack_ready_at"),
             "stages": stages,
+            "acked_samples": acked_samples,
+            "pending_samples": pending_samples,
         }
         if len(_push) > 256:
             _push.popitem(last=False)
+
+
+def get_host_push_snapshot() -> dict[str, dict[str, Any]]:
+    """Return a thread-safe shallow copy of bounded in-memory Desk host push samples."""
+    with _lock:
+        return {
+            cid: {
+                "received_at": entry.get("received_at"),
+                "ack_ready_at": entry.get("ack_ready_at"),
+                "stages": dict(entry.get("stages") or {}),
+                "acked_samples": [
+                    {
+                        "received_at": s.get("received_at"),
+                        "ack_ready_at": s.get("ack_ready_at"),
+                        "stages": dict(s.get("stages") or {}),
+                    }
+                    for s in (entry.get("acked_samples") or ())
+                    if isinstance(s, dict)
+                ],
+                "pending_samples": [
+                    {"received_at": s.get("received_at")}
+                    for s in (entry.get("pending_samples") or ())
+                    if isinstance(s, dict)
+                ],
+            }
+            for cid, entry in _push.items()
+        }
 
 
 _scan_lock = Lock()
@@ -155,7 +200,16 @@ def enrich_admin_snapshot(db: Session, snapshot: dict[str, Any]) -> None:
     snapshot["process_role"] = settings.bridge_process_role
     with _lock:
         for conn in snapshot["connections"]:
-            conn["host_push"] = _push.get(conn["id"])
+            raw_push = _push.get(conn["id"])
+            conn["host_push"] = (
+                {
+                    "received_at": raw_push.get("received_at"),
+                    "ack_ready_at": raw_push.get("ack_ready_at"),
+                    "stages": dict(raw_push.get("stages") or {}),
+                }
+                if isinstance(raw_push, dict)
+                else None
+            )
             conn["queue_alert"] = (conn["oldest_queue_age_seconds"] or 0) >= settings.sale_handoff_sla_seconds
     snapshot["queue"]["age_alert"] = (
         snapshot["queue"]["oldest_queue_age_seconds"] or 0
