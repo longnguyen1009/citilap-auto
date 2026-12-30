@@ -891,7 +891,7 @@ class ZaloProcessSupervisor:
         self._terminate_child(st.child)
         return True
 
-    def stop_all_owned(self) -> None:
+    def stop_all_owned(self, session_factory: Any | None = None) -> None:
         """Stop all child processes owned by this supervisor instance."""
         with self._lock:
             states = list(self._states.values())
@@ -899,6 +899,36 @@ class ZaloProcessSupervisor:
         for st in states:
             if st.child is not None:
                 self._terminate_child(st.child)
+                if session_factory is not None:
+                    self._record_confirmed_shutdown(session_factory, st.child)
+
+    def _record_confirmed_shutdown(self, session_factory: Any, child: ManagedChild) -> None:
+        """Retire only our own confirmed exit. Unknown children retain the same-boot fence."""
+        try:
+            if child.process.poll() is None:
+                return
+            with session_factory() as db:
+                conn = db.get(ExternalConnection, child.conn_id, with_for_update=True)
+                if conn is None or classify_zalo_session_owner(db, conn).binding != child.binding:
+                    return
+                health = ctdozlite._safe_meta_dict(conn.health_json)
+                snap = health.get(HEALTH_SUPERVISOR_KEY)
+                if (
+                    not isinstance(snap, dict)
+                    or snap.get("owner_instance_id") != self._instance_id
+                    or snap.get("launch_id") != child.launch_id
+                    or snap.get("binding_generation") != child.binding[4]
+                    or snap.get("port") != child.port
+                    or snap.get("state") not in ("CONNECTED", "STARTING")
+                ):
+                    return
+                snap["shutdown_from_connected"] = snap["state"] == "CONNECTED"
+                snap.update(state="STOPPED", reason="CHILD_EXITED", owner_instance_id="", launch_id="",
+                            checked_at=self._wall_clock())
+                conn.health_json = json.dumps(health)
+                db.commit()
+        except Exception:
+            logger.warning("Could not confirm managed shutdown in Bridge")
 
     def get_owned_child(self, conn_id: str) -> ManagedChild | None:
         with self._lock:
@@ -992,6 +1022,7 @@ class ZaloProcessSupervisor:
             "recovered_boot_id": st.recovered_boot_id,
             "recovery_mode": st.recovery_mode,
             "owner_instance_id": owner_instance_id if owner_instance_id is not None else "",
+            "launch_id": st.child.launch_id if st.child and owner_instance_id else "",
             "checked_at": now_wall,
         }
         if not persist:
@@ -1005,6 +1036,7 @@ class ZaloProcessSupervisor:
             st.recovered_at,
             eff_boot,
             snapshot["owner_instance_id"],
+            snapshot["launch_id"],
         )
         should_write = (
             sig != st.last_persisted_sig
@@ -1154,6 +1186,13 @@ class ZaloProcessSupervisor:
         prev_reason = str(persisted_sup.get("reason") or "")
         if prev_state == "CONNECTED":
             return True
+        if prev_state == "STOPPED" and prev_reason == "CHILD_EXITED":
+            return (
+                persisted_sup.get("shutdown_from_connected") is True
+                and bool(last_boot_id)
+                and last_clear_boot_id == last_boot_id
+                and persisted_sup.get("boot_id") == last_boot_id
+            )
         if (
             prev_state == "STARTING"
             and prev_reason == "REBOOT_STAGGER_WAIT"
@@ -1700,6 +1739,7 @@ class ZaloProcessSupervisor:
                     state="STARTING",
                     reason="LISTENER_STARTING",
                     now_mono=now_mono,
+                    owner_instance_id=self._instance_id,
                 )
             if ms == "STARTING":
                 return self._record_snapshot(
@@ -1708,6 +1748,7 @@ class ZaloProcessSupervisor:
                     state="STARTING",
                     reason="LISTENER_STARTING",
                     now_mono=now_mono,
+                    owner_instance_id=self._instance_id,
                 )
             return self._record_snapshot(
                 session_factory,
@@ -1725,6 +1766,7 @@ class ZaloProcessSupervisor:
                 state="STARTING",
                 reason="STARTING_UP",
                 now_mono=now_mono,
+                owner_instance_id=self._instance_id,
             )
         return self._record_snapshot(
             session_factory,

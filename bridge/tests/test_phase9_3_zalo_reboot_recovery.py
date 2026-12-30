@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
@@ -218,7 +219,8 @@ def test_explicit_reboot_opt_in_auth_csrf_no_implicit_upgrade_and_no_secrets(
     assert REBOOT_META_KEY not in json.loads(conn.meta_json)[MANAGED_META_KEY]
 
 
-def test_cold_boot_vs_same_boot_two_supervisors_and_stagger(db_session, tmp_path, monkeypatch):
+@pytest.mark.parametrize("graceful", [False, True])
+def test_cold_boot_vs_same_boot_two_supervisors_and_stagger(db_session, tmp_path, monkeypatch, graceful):
     db = db_session
     ensure_desk_sync_tables(db)
     _setup_local_fork(tmp_path, monkeypatch)
@@ -313,6 +315,16 @@ def test_cold_boot_vs_same_boot_two_supervisors_and_stagger(db_session, tmp_path
     clock.advance(12)
     res1_ok = sup1.reconcile_tick(factory)
     assert res1_ok["conn_ctdo_9311"]["state"] == "CONNECTED"
+    if graceful:
+        sup1.stop_all_owned(factory)
+        assert all(p.terminated for p in spawned_w1)
+        db.expire_all()
+        snap = json.loads(db.get(ExternalConnection, "conn_ctdo_9311").health_json)[HEALTH_SUPERVISOR_KEY]
+        assert snap["state"] == "STOPPED" and snap["shutdown_from_connected"] is True
+        for invalid in ({"shutdown_from_connected": False}, {"boot_id": "other"}, {"reason": "UNKNOWN"}):
+            assert not sup1._is_cold_boot_prior_clear(
+                {**snap, **invalid}, last_clear_boot_id=boot["id"], last_boot_id=boot["id"],
+            )
 
     # Case B: Genuine cold reboot -> boot marker changes to boot_2, ports/locks are free.
     boot["id"] = "winboot:boot_2"

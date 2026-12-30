@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
@@ -187,6 +188,94 @@ def _make_png_bytes() -> bytes:
         b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
         b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
     )
+
+
+@pytest.mark.parametrize("action, conflict_at", [("poll", 0), ("poll", 1), ("poll", 2), ("read", 0), ("read", 1)])
+def test_receive_owner_conflict(db_session, monkeypatch, action, conflict_at):
+    meta = {"api_port": 17893, "api_version": "0.2.0", "supports_v2_api": True, "offset": 3}
+    conn = _seed_conn(db_session, conn_id="receive", uin="401001", meta=meta)
+    conv = _seed_conv(db_session, conn)
+    db_session.commit()
+    calls = []
+
+    def conflict():
+        _seed_conn(db_session, conn_id="relay", uin="401001", meta={"relay_mode": True})
+        db_session.commit()
+
+    def handler(request):
+        assert request.method == "GET"
+        calls.append(request.url.path)
+        if request.url.path == "/threads":
+            return httpx.Response(200, json={"threads": []})
+        assert request.url.path == "/status"
+        if calls.count("/status") == conflict_at:
+            conflict()
+        return httpx.Response(200, json={"app": "ctdozlite", "uin": "401001", "logged_in": True, "version": "0.2.1"})
+
+    monkeypatch.setattr(ctdozlite, "_client", lambda port: httpx.Client(
+        base_url="http://127.0.0.1/", transport=httpx.MockTransport(handler),
+    ))
+    if not conflict_at:
+        conflict()
+    if action == "poll":
+        with pytest.raises(ctdozlite.NativeError, match="CTDOZLITE_OWNER_"):
+            ctdozlite.poll_messages(conn, history=True)
+        assert json.loads(conn.meta_json) == meta
+    else:
+        assert ctdozlite.mark_read(db_session, conn, conv, msg_id="123") == {
+            "ok": False, "error": "CTDOZLITE_READ_BLOCKED",
+        }
+    assert calls == [[], ["/status"], ["/status", "/threads", "/status"]][conflict_at]
+
+
+def test_native_history_audit_scopes_owner_and_counts_without_writes(db_session, tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from app.core.models import Message, MessageContent
+    from scripts.native_history_audit import audit
+
+    monkeypatch.setattr(settings, "connectors_state_dir", str(tmp_path))
+    folder = tmp_path / "ctdozlite" / "17890" / "accounts"
+    folder.mkdir(parents=True)
+    path = folder / "101001_history.db"
+    with closing(sqlite3.connect(path)) as native:
+        native.executescript("""
+            CREATE TABLE storage_meta(key TEXT, value TEXT);
+            INSERT INTO storage_meta VALUES ('owner_uin','101001');
+            CREATE TABLE threads(thread_id TEXT, is_group INTEGER);
+            INSERT INTO threads VALUES ('222001',0),('333',1);
+            CREATE TABLE messages(thread_id TEXT,msg_id TEXT,sender_id TEXT,is_outgoing INTEGER);
+            INSERT INTO messages VALUES ('222001','11','22',0),('333','12','33',0),('333','13','44',1);
+        """)
+    conn = _seed_conn(db_session, conn_id="audit", uin="101001", meta={
+        "api_port": 17890, "managed_supervisor": {
+            "enrolled": True, "generation": "gen", "connection_id": "audit",
+            "account_id": "acc_zalo_101001", "uin": "101001", "port": 17890,
+        },
+    })
+    other = _seed_conn(db_session, conn_id="other", uin="101002", meta={"api_port": 17891})
+    for row, mid in [(conn, "11"), (other, "12")]:
+        conv = _seed_conv(db_session, row)
+        db_session.add(Message(id=mid, external_msg_id=mid, account_id=row.account_id,
+                               channel_type=ChannelType.ZALO.value, conversation_id=conv.id))
+        db_session.flush()
+        db_session.add(MessageContent(message_id=mid, sender_id="99"))
+    db_session.commit()
+    before = path.read_bytes()
+    counts = audit(db_session, 17890)
+    assert counts["matched"] == counts["sender_conflict"] == 1
+    assert counts["missing"] == counts["missing_group"] == 2
+    assert counts["missing_in"] == counts["missing_out"] == 1
+    assert audit(db_session, 17890) == counts
+    assert path.read_bytes() == before and db_session.query(Message).count() == 2
+    with pytest.raises(ValueError, match="managed owner"):
+        audit(db_session, 17891)
+    with closing(sqlite3.connect(path)) as native:
+        native.execute("UPDATE storage_meta SET value='101002'")
+        native.commit()
+    with pytest.raises(ValueError, match="Wrong history owner"):
+        audit(db_session, 17890)
 
 
 def test_ownership_classification_matrix_and_stale_contradictory_cases(db_session):
@@ -440,8 +529,9 @@ def test_ownership_classification_matrix_and_stale_contradictory_cases(db_sessio
     db_session.rollback()
 
 
+@pytest.mark.parametrize("scenario", ["relay", "shutdown", "stale_launch", "unconfirmed"])
 def test_supervisor_gui_absent_managed_tick_transition_conflict_no_duplicate_no_foreign_kill(
-    db_session, tmp_path, monkeypatch
+    db_session, tmp_path, monkeypatch, scenario
 ):
     """GUI-absent managed tick spawns once, stops ONLY its own child on relay conflict, and never kills foreign PIDs."""
     _prepare_local_binary(tmp_path, monkeypatch)
@@ -513,6 +603,25 @@ def test_supervisor_gui_absent_managed_tick_transition_conflict_no_duplicate_no_
     r2 = sup.reconcile_tick(sf)
     assert r2[c_managed.id]["state"] == "CONNECTED"
     assert len(spawned) == 1
+
+    if scenario != "relay":
+        child = sup.get_owned_child(c_managed.id)
+        assert child is not None
+        if scenario == "stale_launch":
+            child.launch_id = "not-current"
+        elif scenario == "unconfirmed":
+            monkeypatch.setattr(spawned[0], "poll", lambda: None)
+        sup.stop_all_owned(sf)
+        assert spawned[0].terminated and not foreign_proc.terminated
+        clock.advance(5)
+        resumed = sup.reconcile_tick(sf)[c_managed.id]
+        if scenario == "shutdown":
+            assert resumed["state"] == "STARTING" and len(spawned) == 2
+            assert sup.reconcile_tick(sf)[c_managed.id]["state"] == "CONNECTED"
+            assert len(spawned) == 2
+        else:
+            assert resumed["reason"] == "SAME_BOOT_CHILD_RUNNING" and len(spawned) == 1
+        return
 
     # Introduce conflicting enabled relay row on same account/UIN (local+relay split).
     with sf() as s2:

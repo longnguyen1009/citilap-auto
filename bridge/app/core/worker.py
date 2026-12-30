@@ -2831,13 +2831,13 @@ class BackgroundWorkerManager:
             zalo_live_pool.stop_all()
         except Exception:
             pass
-        try:
-            self.zalo_supervisor.stop_all_owned()
-        except Exception:
-            pass
         t = self._omni_thread
         if t is not None and t.is_alive():
             t.join(timeout=2.0)
+        try:
+            self.zalo_supervisor.stop_all_owned(db_mod.SessionLocal)
+        except Exception:
+            pass
         t_out = self._omni_outbound_thread
         if t_out is not None and t_out.is_alive():
             t_out.join(timeout=2.0)

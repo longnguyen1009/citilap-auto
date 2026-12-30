@@ -24,7 +24,7 @@ from urllib.parse import unquote, urlsplit
 
 import httpx
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from app.config import REPO_ROOT, settings
 from app.connectors.secrets_store import decrypt_secret, encrypt_secret
@@ -1519,10 +1519,24 @@ def _port(conn: ExternalConnection) -> int:
 
 
 def poll_messages(conn: ExternalConnection, *, history: bool = False) -> dict[str, Any]:
+    from app.connectors.zalo_ownership import classify_zalo_session_owner
+
+    port = _port(conn)
+    db = object_session(conn)
+    if db is None:
+        raise NativeError("CTDOZLITE_OWNER_REQUIRED")
+    owner = classify_zalo_session_owner(db, conn)
+    if (
+        not owner.allows_direct_http or owner.port != port
+        or owner.uin != conn.external_id or owner.account_id != conn.account_id
+    ):
+        raise NativeError("CTDOZLITE_OWNER_CONFLICT")
     items: list[dict[str, Any]] = []
     unread_watermarks: dict[str, str] = {}
-    with _client(_port(conn)) as client:
-        status = _identity(client, str(conn.external_id))
+    with _client(port) as client:
+        status = _identity(client, owner.uin)
+        if classify_zalo_session_owner(db, conn) != owner:
+            raise NativeError("CTDOZLITE_OWNER_CHANGED")
         ver_meta = _status_version_meta(status)
         cur_meta = _safe_meta_dict(conn.meta_json)
         first_page = _json(client.get("threads?limit=500"))
@@ -1628,7 +1642,9 @@ def poll_messages(conn: ExternalConnection, *, history: bool = False) -> dict[st
                     **extracted,
                 })
         # Always validate identity after polling (including empty items) before mutating version metadata or offset.
-        _identity(client, str(conn.external_id))
+        _identity(client, owner.uin)
+        if classify_zalo_session_owner(db, conn) != owner:
+            raise NativeError("CTDOZLITE_OWNER_CHANGED")
         updated_meta = dict(cur_meta)
         meta_dirty = False
         if (
@@ -1954,6 +1970,8 @@ def mark_read(
     msg_id: str = "",
 ) -> dict[str, Any]:
     """Best-effort Zalo read receipt via ctdozlite v2 `POST /api/v1/threads/{tid}/read` under `AccountLock`."""
+    from app.connectors.zalo_ownership import classify_zalo_session_owner
+
     try:
         if not supports_v2_api(conn):
             return {"ok": False, "error": "CTDOZLITE_V2_REQUIRED"}
@@ -1989,6 +2007,12 @@ def mark_read(
         port = _port(conn)
         uid = str(conn.external_id)
         account_id = str(conv.account_id)
+        owner = classify_zalo_session_owner(db, conn)
+        if (
+            not owner.allows_direct_http or owner.port != port
+            or owner.uin != uid or owner.account_id != account_id
+        ):
+            return {"ok": False, "error": "CTDOZLITE_READ_BLOCKED"}
         conn_id = str(conn.id)
         conv_id = str(conv.id)
     except (NativeError, httpx.HTTPError, OSError, ValueError):
@@ -2012,6 +2036,7 @@ def mark_read(
         conv_locked = db.get(Conversation, conv_id, populate_existing=True)
         if (
             conn_locked is None
+            or classify_zalo_session_owner(db, conn_locked) != owner
             or conv_locked is None
             or conv_locked.channel_type != ChannelType.ZALO.value
             or conv_locked.account_id != account_id
@@ -2060,6 +2085,7 @@ def mark_read(
             if (
                 not lock_still_valid
                 or fresh_conn is None
+                or classify_zalo_session_owner(db, fresh_conn) != owner
                 or fresh_conv is None
                 or fresh_ctx is None
                 or port != _port(fresh_conn)
