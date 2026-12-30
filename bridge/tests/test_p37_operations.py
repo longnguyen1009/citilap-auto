@@ -93,6 +93,8 @@ def test_admin_disk_usage_and_unknown(db_session, tmp_path, monkeypatch):
     assert storage["media_asset_bytes"] == 0 and storage["media_folder_bytes"] == 7
     assert storage["volume_total_bytes"] == storage["volume_used_bytes"] == 100
     assert storage["volume_free_bytes"] == 0
+    assert storage["media_min_free_bytes"] == settings.media_min_free_bytes
+    assert storage["media_thumb_budget_bytes"] == settings.media_thumb_budget_bytes
     assert str(root) not in str(storage)
     monkeypatch.setattr(mini_pc.shutil, "disk_usage", lambda path: pytest.fail("scoped disk access"))
     assert "storage" not in snapshot(allowed_account_ids=("acc_sale_1",))
@@ -261,6 +263,13 @@ def test_encrypted_restore_offline(db_session, tmp_path, monkeypatch):
             assert is_stop_all_enabled(clone)
             assert clone.get(Message, "m37").content_text == "synthetic history"
             assert desk_media.resolve_desk_media_asset(clone, asset_id)[1].read_bytes() == _image()
+            assert not (isolated / "thumbs").exists()
+            restored_asset = clone.get(MediaAsset, asset_id)
+            assert restored_asset is not None
+            thumb = desk_media.ensure_image_thumbnail(
+                isolated, restored_asset.sha256_hex, source_path=isolated / filename,
+            )
+            assert thumb and thumb.is_file() and thumb.parent == isolated / "thumbs"
             assert clone.get(Task, "UNCERTAIN").status == "UNCERTAIN"
             assert clone.query(Task).filter_by(status="QUARANTINED_RESTORE").count() == 3
         with Session(engine) as reopened:

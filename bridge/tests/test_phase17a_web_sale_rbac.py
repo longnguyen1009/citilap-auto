@@ -313,12 +313,25 @@ def test_p34_two_sales_share_authorized_original_and_thumb_until_revoked(db_sess
         assert upload.status_code == 403
         assert asset not in upload.text
         update_desk_user_policy(db_session, data["user_a"].id, allowed_account_ids=[data["acc_b"]])
+        original = client.get(paths[0], headers=a)
+        etag = original.headers["etag"]
+        first = client.get(paths[0], headers={**a, "Range": "bytes=0-15"})
+        assert first.status_code == 206
+        assert first.headers["content-range"] == f"bytes 0-15/{len(original.content)}"
+        resume = {"Range": "bytes=16-", "If-Range": etag}
+        second = client.get(paths[0], headers={**a, **resume})
+        assert second.status_code == 206 and first.content + second.content == original.content
+        stale = client.get(paths[0], headers={**a, **resume, "If-Range": '"other"'})
+        assert stale.status_code == 200 and stale.content == original.content
+        assert client.get(paths[0], headers={**a, "Range": "bytes=9999999-"}).status_code == 416
         for path in paths:
             left, right = (client.get(path, headers=h) for h in (a, b))
             assert left.status_code == right.status_code == 200
             assert left.content == right.content
             assert "no-store" in left.headers["cache-control"]
         update_desk_user_policy(db_session, data["user_a"].id, permissions={"view": True})
+        assert client.get(paths[0], headers={**a, **resume}).status_code == 403
+        assert client.get(paths[0], headers={**b, **resume}).status_code == 206
         for path in paths:
             assert client.get(path, headers=a).status_code == 403
             assert client.get(path, headers=b).status_code == 200

@@ -19,7 +19,7 @@ from datetime import UTC, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy import select, update
 from sqlalchemy.engine import Connection, Engine
@@ -2688,6 +2688,8 @@ async def desk_upload_image(
     try:
         asset = await run_in_threadpool(save_uploaded_media_asset, db, folder_id="", raw_bytes=bytes(data),
                                         title="Ảnh đính kèm")
+    except OSError as exc:
+        raise HTTPException(507, "Không thể lưu ảnh trên máy chủ.") from exc
     except ValueError as exc:
         raise HTTPException(422, "Ảnh không hợp lệ. Chọn ảnh PNG, JPEG hoặc WebP.") from exc
     return {
@@ -2794,10 +2796,10 @@ def desk_serve_media_bytes_endpoint(
     variant: Literal["original", "thumb"] = Query(default="original"),
     principal: DeskPrincipal = Depends(require_desk_read),
     db: Session = Depends(get_db),
-) -> FileResponse:
+) -> Response:
     """Serve durable stored media/file bytes (or WebP 360px thumbnail) behind Desk fail-closed auth."""
     from app.autosale.inbox_pro import get_media_library_dir
-    from app.core.desk_media import ensure_image_thumbnail
+    from app.core.desk_media import ensure_image_thumbnail, render_thumbnail
 
     ensure_principal_permission(principal, "view")
     ensure_principal_permission(principal, "read_attachments")
@@ -2818,17 +2820,28 @@ def desk_serve_media_bytes_endpoint(
             asset.sha256_hex,
             source_path=full_path,
         )
-        if thumb_path is not None:
-            return FileResponse(
-                path=str(thumb_path),
-                media_type="image/webp",
-                headers={
-                    "X-Content-Type-Options": "nosniff",
-                    "Cache-Control": "private, no-store",
-                    "ETag": f'"{asset.sha256_hex}:thumb360"',
-                    "Content-Disposition": f'inline; filename="thumb360_{asset.id}.webp"',
-                },
-            )
+        # Snapshot the small derivative before another worker evicts it.
+        try:
+            preview = thumb_path.read_bytes() if thumb_path is not None else None
+        except OSError:
+            preview = None
+        if not preview:
+            try:
+                preview = render_thumbnail(full_path.read_bytes())
+            except OSError as exc:
+                raise HTTPException(404, "Media asset not found") from exc
+        if not preview:
+            raise HTTPException(422, "Không thể tạo ảnh thu nhỏ.")
+        return Response(
+            content=preview,
+            media_type="image/webp",
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, no-store",
+                "ETag": f'"{asset.sha256_hex}:thumb360"',
+                "Content-Disposition": f'inline; filename="thumb360_{asset.id}.webp"',
+            },
+        )
 
     disposition = "inline" if kind == "IMAGE" else "attachment"
     safe_dl_name = re.sub(r'[^A-Za-z0-9._-]+', "_", asset.file_name or "attachment")[:120] or "attachment"

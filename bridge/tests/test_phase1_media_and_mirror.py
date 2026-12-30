@@ -1,4 +1,4 @@
-"""Phase 1 offline tests: WebP 360px thumbnails, immutable media headers, and CDN mirror."""
+"""Offline tests for WebP 360px thumbnails, private media headers and CDN mirror."""
 from __future__ import annotations
 
 import io
@@ -50,6 +50,67 @@ def _make_client(db_session: Session) -> TestClient:
     return TestClient(app)
 
 
+def test_p07_budget_eviction_rebuild_and_disk_reserve(db_session, monkeypatch, tmp_path):
+    import errno
+    from app.core.desk_media import resolve_desk_media_asset
+    from app.core.models import MediaAsset
+
+    root = tmp_path / "vault"
+    monkeypatch.setattr(settings, "media_library_dir", str(root))
+    raw = _png_bytes(40, 40)
+    first, _, _ = save_durable_media_blob(db_session, raw_bytes=raw)
+    thumb = ensure_image_thumbnail(root, first.sha256_hex)
+    assert thumb
+    unrelated = thumb.parent / "keep.webp"
+    unrelated.write_bytes(b"unrelated")
+    monkeypatch.setattr(settings, "media_thumb_budget_bytes", thumb.stat().st_size + 32)
+    second, _, _ = save_durable_media_blob(db_session, raw_bytes=_png_bytes(41, 41))
+    assert not thumb.exists() and unrelated.read_bytes() == b"unrelated"
+    assert ensure_image_thumbnail(root, second.sha256_hex)
+    _, source = resolve_desk_media_asset(db_session, first.id)
+    assert source.read_bytes() == raw
+    assert ensure_image_thumbnail(root, first.sha256_hex, source_path=source) == thumb
+    monkeypatch.setattr(settings, "media_min_free_bytes", 1 << 60)
+    assert save_durable_media_blob(db_session, raw_bytes=raw)[2] is True
+    with pytest.raises(OSError) as error:
+        save_durable_media_blob(db_session, raw_bytes=_png_bytes(42, 42))
+    assert error.value.errno == errno.ENOSPC
+    assert not list(root.glob("*.tmp"))
+    assert db_session.query(MediaAsset).count() == 2
+
+
+def test_p07_reclaim_only_generated_thumbs_before_original_write(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from app.core import media_storage
+
+    cache = tmp_path / "thumbs"
+    cache.mkdir()
+    generated = cache / ("thumb360_" + "a" * 32 + ".webp")
+    generated.write_bytes(b"12345678")
+    other = cache / "user.webp"
+    other.write_bytes(b"keep")
+    monkeypatch.setattr(settings, "media_min_free_bytes", 10)
+    monkeypatch.setattr(media_storage, "shutil", SimpleNamespace(
+        disk_usage=lambda _: SimpleNamespace(free=8 if generated.exists() else 16),
+    ))
+    target = tmp_path / "new.png"
+    media_storage.publish_media(tmp_path / ".stage", target, b"1234")
+    assert target.read_bytes() == b"1234" and not generated.exists()
+    assert other.read_bytes() == b"keep"
+
+
+def test_p07_attachment_variants_are_exact():
+    from app.core.desk_sync import _sanitize_attachment_entry
+
+    base = "/api/desk/v1/media/med_x/bytes"
+    for variant in ("thumb", "original"):
+        url = f"{base}?variant={variant}"
+        assert _sanitize_attachment_entry({"url": base, "thumb_url": url})["thumb_url"] == url
+    for query in ("thumb&token=test", "thumb#x", "thumb/../x", "other"):
+        entry = _sanitize_attachment_entry({"url": base, "thumb_url": f"{base}?variant={query}"})
+        assert entry and "thumb_url" not in entry
+
+
 def test_p34_content_integrity_repair_enospc_and_restart(db_session, monkeypatch, tmp_path):
     from app.core.desk_media import resolve_desk_media_asset
 
@@ -84,7 +145,7 @@ def test_p34_content_integrity_repair_enospc_and_restart(db_session, monkeypatch
     assert path.read_bytes() == raw
 
 
-def test_webp_thumbnail_generation_and_immutable_headers(
+def test_webp_thumbnail_generation_and_private_headers(
     db_session: Session,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -114,13 +175,17 @@ def test_webp_thumbnail_generation_and_immutable_headers(
         r_thumb = client.get(f"/api/desk/v1/media/{asset.id}/bytes?variant=thumb", headers=headers)
         assert r_thumb.status_code == 200
         assert r_thumb.headers["content-type"] == "image/webp"
-        assert "immutable" in r_thumb.headers["cache-control"]
+        assert r_thumb.headers["cache-control"] == "private, no-store"
         assert r_thumb.headers["etag"] == f'"{asset.sha256_hex}:thumb360"'
+        thumb_path.unlink()
+        monkeypatch.setattr(settings, "media_thumb_budget_bytes", 0)
+        uncached = client.get(f"/api/desk/v1/media/{asset.id}/bytes?variant=thumb", headers=headers)
+        assert uncached.content == r_thumb.content and not thumb_path.exists()
 
         r_orig = client.get(f"/api/desk/v1/media/{asset.id}/bytes?variant=original", headers=headers)
         assert r_orig.status_code == 200
         assert r_orig.headers["content-type"] == "image/png"
-        assert "immutable" in r_orig.headers["cache-control"]
+        assert r_orig.headers["cache-control"] == "private, no-store"
         assert r_orig.headers["etag"] == f'"{asset.sha256_hex}"'
 
         r_list = client.get("/api/desk/v1/media/assets", headers=headers)

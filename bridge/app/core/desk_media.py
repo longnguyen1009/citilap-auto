@@ -20,6 +20,7 @@ from app.autosale.inbox_pro import (
     resolve_media_asset_path,
 )
 from app.config import settings
+from app.core.media_storage import publish_media
 from app.core.models import MediaAsset, MediaFolder, Message, MessageContent, utcnow
 
 MAX_DESK_FILE_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB max durable blob
@@ -265,8 +266,7 @@ def save_durable_media_blob(
         if tmp_path.parent != media_dir:
             raise ValueError("Invalid temporary media path.")
         try:
-            tmp_path.write_bytes(raw_bytes)
-            os.replace(tmp_path, dest_path)
+            publish_media(tmp_path, dest_path, raw_bytes)
         finally:
             tmp_path.unlink(missing_ok=True)
 
@@ -417,6 +417,22 @@ def principal_can_access_inbound_media(db: Session, principal: Any, file_name: s
     )
 
 
+def render_thumbnail(src_bytes: bytes, max_dim: int = THUMB_MAX_DIM) -> bytes | None:
+    try:
+        with Image.open(io.BytesIO(src_bytes)) as opened:
+            img = ImageOps.exif_transpose(opened)
+            has_alpha = img.mode in ("RGBA", "LA") or (
+                img.mode == "P" and "transparency" in img.info
+            )
+            converted = img.convert("RGBA" if has_alpha else "RGB")
+            converted.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            out_buf = io.BytesIO()
+            converted.save(out_buf, format="WEBP", quality=THUMB_WEBP_QUALITY, method=4)
+            return out_buf.getvalue()
+    except (OSError, ValueError, Image.DecompressionBombError, KeyError):
+        return None
+
+
 def ensure_image_thumbnail(
     media_dir: Path,
     sha256_hex: str,
@@ -430,7 +446,7 @@ def ensure_image_thumbnail(
     if len(clean_sha) < 16 or not re.fullmatch(r"[0-9a-f]+", clean_sha):
         return None
     thumbs_dir = media_dir.resolve() / "thumbs"
-    if thumbs_dir.is_symlink() or thumbs_dir.resolve().parent != media_dir.resolve():
+    if thumbs_dir.is_symlink() or thumbs_dir.is_junction() or thumbs_dir.resolve().parent != media_dir.resolve():
         return None
     try:
         thumbs_dir.mkdir(parents=True, exist_ok=True)
@@ -448,6 +464,10 @@ def ensure_image_thumbnail(
             with Image.open(thumb_path) as cached:
                 if cached.format == "WEBP" and max(cached.size) <= max_dim:
                     cached.load()
+                    try:
+                        os.utime(thumb_path, follow_symlinks=False)
+                    except (OSError, NotImplementedError):
+                        pass
                     return thumb_path
         except (OSError, ValueError, Image.DecompressionBombError):
             pass
@@ -463,28 +483,14 @@ def ensure_image_thumbnail(
     if not src_bytes:
         return None
 
-    try:
-        with Image.open(io.BytesIO(src_bytes)) as opened:
-            img = ImageOps.exif_transpose(opened)
-            has_alpha = img.mode in ("RGBA", "LA") or (
-                img.mode == "P" and "transparency" in img.info
-            )
-            converted = img.convert("RGBA" if has_alpha else "RGB")
-            converted.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-            out_buf = io.BytesIO()
-            converted.save(out_buf, format="WEBP", quality=THUMB_WEBP_QUALITY, method=4)
-            webp_bytes = out_buf.getvalue()
-    except Exception:
-        return None
-
+    webp_bytes = render_thumbnail(src_bytes, max_dim)
     if not webp_bytes:
         return None
     tmp_path = (thumbs_dir / f".{thumb_name}.{uuid.uuid4().hex[:8]}.tmp").resolve()
     if tmp_path.parent != thumbs_dir:
         return None
     try:
-        tmp_path.write_bytes(webp_bytes)
-        os.replace(tmp_path, thumb_path)
+        publish_media(tmp_path, thumb_path, webp_bytes, thumbnail=True)
     except OSError:
         return None
     finally:

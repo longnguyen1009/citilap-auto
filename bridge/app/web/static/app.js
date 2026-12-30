@@ -500,6 +500,7 @@
     const richNonImageItems = [];
     let hasAccessDeniedAtt = false;
 
+    const previews = new Map();
     for (const item of media) {
       if (!item || typeof item !== "object") continue;
       if (item.kind === "MEDIA_STATUS") {
@@ -512,6 +513,9 @@
       }
       const kind = String(item.kind || item.type || message.content_kind || "").toUpperCase();
       const url = [item.url, item.desk_url, item.thumb_url].find(u => typeof u === "string" && isSafeAttachmentUrl(u));
+      if (url && item.thumb_url && resolveSafeSameOriginBridgeMediaUrl(item.thumb_url).endsWith("?variant=thumb")) {
+        previews.set(url, item.thumb_url);
+      }
       if (kind === "CALL") {
         richNonImageItems.push({ kind: "CALL", item, url: url || "" });
         continue;
@@ -631,7 +635,7 @@
         imgWrap.setAttribute("data-pk-lightbox-src", attUrl);
         imgWrap.setAttribute("data-pk-lightbox-alt", imgAlt);
         const imgEl = document.createElement("img");
-        imgEl.src = attUrl;
+        imgEl.src = previews.get(attUrl) || attUrl;
         imgEl.alt = imgAlt;
         imgEl.width = 320;
         imgEl.height = 240;
@@ -4454,6 +4458,8 @@
     const closeLightboxForReset = () => {
       lightboxItems = [];
       lightboxIdx = 0;
+      pkLightboxImg?.removeAttribute("src");
+      pkLightboxRaw?.removeAttribute("href");
       if (pkLightbox && pkLightbox.open && typeof pkLightbox.close === "function") {
         pkLightbox.close();
       }
@@ -5187,6 +5193,7 @@
       if (!urls.has(safeMediaPath)) {
         if (hasAccessDenied) {
           showToast(`Bạn không có quyền xem hoặc ${actionLabel} tệp đính kèm này.`);
+          return { ok: false, attachmentsDenied: true };
         } else {
           showToast(`Không xác minh được nguồn tệp hợp lệ để ${actionLabel}.`);
         }
@@ -6029,7 +6036,41 @@
     };
 
     if (pkLightbox) {
+      let viewerTimer = null;
+      let viewerCheck = null;
+      const checkViewerAccess = async () => {
+        const cur = lightboxItems[lightboxIdx];
+        const conv = selectedConvId;
+        const path = resolveSafeSameOriginBridgeMediaUrl(cur?.src);
+        if (!pkLightbox.open || !cur?.msgId || !path || viewerCheck) return;
+        const controller = new AbortController();
+        viewerCheck = controller;
+        const stale = () => !pkLightbox.open || conv !== selectedConvId
+          || lightboxItems[lightboxIdx] !== cur || viewerCheck !== controller;
+        const timeout = setTimeout(() => controller.abort(), 8000);
+        let attachmentsDenied = false;
+        try {
+          const result = await revalidateAuthorizedMediaTarget(conv, cur.msgId, path, controller.signal, stale, "xem ảnh");
+          if (result.ok || stale()) return;
+          attachmentsDenied = result.attachmentsDenied === true;
+        } catch (_) {
+          if (stale()) return;
+        } finally {
+          clearTimeout(timeout);
+          if (viewerCheck === controller) viewerCheck = null;
+        }
+        cancelPendingMediaAction();
+        closeLightboxForReset();
+        for (const anchor of pkMsgsBox.querySelectorAll("[data-pk-lightbox-src]")) {
+          if (attachmentsDenied || anchor.getAttribute("data-pk-lightbox-src") === cur.src) anchor.remove();
+        }
+      };
       pkLightbox.addEventListener("close", () => {
+        if (pkLightbox.open) return;
+        clearInterval(viewerTimer);
+        viewerTimer = null;
+        viewerCheck?.abort();
+        viewerCheck = null;
         if (Array.from(activeMediaControls).some(isClosedLightboxAction)) cancelPendingMediaAction();
       });
       window.__openInboxLightbox = (src, alt, msgId = "") => {
@@ -6059,6 +6100,7 @@
         syncLightboxView();
         if (typeof pkLightbox.showModal === "function" && !pkLightbox.open) {
           pkLightbox.showModal();
+          if (viewerTimer === null) viewerTimer = setInterval(checkViewerAccess, 10000);
         }
       };
       if (pkLightboxCopyImg) {

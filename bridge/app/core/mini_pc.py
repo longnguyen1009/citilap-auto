@@ -194,6 +194,8 @@ def enrich_admin_snapshot(db: Session, snapshot: dict[str, Any]) -> None:
         size = db.scalar(text("SELECT pg_database_size(current_database())"))
     snapshot["storage"] = {
         **_media_storage(),
+        "media_min_free_bytes": settings.media_min_free_bytes,
+        "media_thumb_budget_bytes": settings.media_thumb_budget_bytes,
         "database_bytes": size,
         "media_asset_bytes": db.scalar(select(func.sum(MediaAsset.size_bytes))) or 0,
     }

@@ -6765,6 +6765,8 @@ async def upload_media_assets_endpoint(
             )
         except ValueError as exc:
             errors.append(f"{f.filename}: {exc}")
+        except OSError:
+            errors.append("Không đủ dung lượng hoặc không thể lưu ảnh trên máy chủ.")
 
     return {"ok": len(uploaded) > 0, "uploaded": uploaded, "errors": errors}
 

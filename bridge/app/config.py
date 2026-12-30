@@ -136,6 +136,8 @@ class Settings(BaseSettings):
     profiles_base_dir: str = str(Path(__file__).resolve().parents[2] / "data" / "profiles")
     media_cache_dir: str = str(Path(__file__).resolve().parents[2] / "data" / "media_cache")
     media_library_dir: str = ""
+    media_min_free_bytes: int = Field(default=512 * 1024 * 1024, ge=0)
+    media_thumb_budget_bytes: int = Field(default=256 * 1024 * 1024, ge=0)
     desk_sync_event_retention: int = Field(default=5000, ge=10, le=100000)
     # Advisory only: an observed catch-up window target never overrides the row cap.
     desk_sync_retention_target_hours: int = Field(default=0, ge=0, le=168)

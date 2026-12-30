@@ -1259,6 +1259,18 @@ def test_p11_lightbox_switch_close_stale_finally_and_png_signature_mismatch(
         assert out_bytes.startswith(b"\x89PNG\r\n\x1a\n")
         assert out_bytes != jpeg_disguised_as_png
 
+        # The conversation remains readable, but attachment access is withdrawn mid-view.
+        page.route("**/messages/around/m_lb_int?*", lambda route: route.fulfill(json={
+            "ok": True, "conversation": {"id": conv.id},
+            "messages": [{"id": "m_lb_int", "attachments": [{"access_denied": True}]}],
+        }))
+        page.locator('.pk-bubble[data-msg-id="m_lb_int"] .pk-msg-img-link').click()
+        expect(page.locator("#pk-image-lightbox")).to_be_visible()
+        expect(page.locator("#pk-image-lightbox")).to_be_hidden(timeout=15000)
+        assert page.locator("#pk-lightbox-img").get_attribute("src") is None
+        assert page.locator("#pk-lightbox-open-raw").get_attribute("href") is None
+        assert page.locator(".pk-bubble [data-pk-lightbox-src]").count() == 0
+
         assert not errors, errors
         assert not any("mark-read" in p or "/send" in p for _, p, _ in requests_log), requests_log
         context.close()

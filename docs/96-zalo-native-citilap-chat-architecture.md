@@ -225,5 +225,6 @@ Không dùng kiểm tra source thay cho kết quả test, không dùng test API 
 | Mốc / ca | Bridge / Desk | Môi trường và quyền | Kỳ vọng | Quan sát và bằng chứng | Kết luận / việc còn lại |
 |---|---|---|---|---|---|
 | P0.5 / F09 | fdbb5c2 + thay đổi cục bộ / fbe7929e | Host thật, một tài khoản, chưa có hai Sale | Một chủ phiên, đóng Desk vẫn nhận tin, không gửi lại | [Biên bản 99 và thống kê trước ghi](99-f09-host-native-audit.md) | Đạt một phần. Chưa mở ghi bù hoặc triển khai. |
+| P0.7 / F06 | 7b13165 / fbe7929 + thay đổi cục bộ | Hai Sale giả, Chrome, Desk và HTTP loopback | Thu hồi quyền, tải tiếp và dựng lại cache | [Biên bản 100](100-p07-media-cache.md) | Chờ hai máy Sale qua LAN và phục hồi PostgreSQL cô lập. |
 
 Tài liệu mô tả thiết kế và tiêu chí hoàn thành. Việc merge mã chỉ cập nhật nguồn. Trạng thái mở thử và triển khai vẫn chờ nghiệm thu riêng.

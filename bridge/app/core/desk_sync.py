@@ -848,7 +848,7 @@ def _sanitize_desk_attachment_url(raw_url: Any) -> str | None:
 
     if _re.fullmatch(r"/api/media/files/[A-Za-z0-9_-]{1,64}", clean):
         return clean
-    if _re.fullmatch(r"/api/desk/v1/media/[A-Za-z0-9_-]{1,64}/bytes", clean):
+    if _re.fullmatch(r"/api/desk/v1/media/[A-Za-z0-9_-]{1,64}/bytes(?:\?variant=(?:thumb|original))?", clean):
         return clean
     if _re.fullmatch(r"/api/desk/v1/media/inbound/inb_[0-9a-f]{16}\.(?:jpg|png|gif|webp)", clean):
         return clean

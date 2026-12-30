@@ -9,7 +9,6 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import os
 import re
 import threading
 import unicodedata
@@ -569,8 +568,9 @@ def save_uploaded_media_asset(
     if tmp_path.parent != media_dir:
         raise ValueError("Invalid temporary media path.")
     try:
-        tmp_path.write_bytes(raw_bytes)
-        os.replace(tmp_path, dest_path)
+        from app.core.media_storage import publish_media
+
+        publish_media(tmp_path, dest_path, raw_bytes)
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -3865,8 +3865,9 @@ def cache_inbound_remote_image(
     if tmp_dest.parent != cache_dir:
         return None, "Đường dẫn tạm cache không hợp lệ."
     try:
-        tmp_dest.write_bytes(bytes(buf))
-        os.replace(tmp_dest, dest)
+        from app.core.media_storage import publish_media
+
+        publish_media(tmp_dest, dest, bytes(buf))
     except OSError:
         return None, "Không thể lưu ảnh trên máy chủ."
     finally:
