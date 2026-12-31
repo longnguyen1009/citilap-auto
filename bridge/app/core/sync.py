@@ -408,6 +408,7 @@ def handle_chatwoot_message_webhook(
                     **({"desk_media_ids": desk_media_ids, "desk_caption": desk_caption} if desk_media_ids else {}),
                     **({"desk_digest": request_digest} if request_digest else {}),
                     **({"zalo_reply_to": zalo_reply_to} if zalo_reply_to else {}),
+                    **({"desk_reply_id": desk_reply_id} if desk_reply_id else {}),
                     **({"learn_customer_id": learn_customer_id, "edit_reason": edit_reason} if learn_customer_id else {}),
                 }
             ),

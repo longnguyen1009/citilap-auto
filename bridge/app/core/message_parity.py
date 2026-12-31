@@ -345,6 +345,7 @@ def resolve_outbound_quote_target(
         parent is None
         or parent.conversation_id != conv.id
         or parent.account_id != conv.account_id
+        or parent.channel_type != conv.channel_type
         or meta is None
         or meta.content_kind != "TEXT"
         or is_recalled_message_meta(meta)
@@ -352,6 +353,33 @@ def resolve_outbound_quote_target(
     ):
         return None
     return parent
+
+
+def queued_quote_valid(
+    db: Session, conv: Conversation | None, account_id: str, payload: Mapping[str, Any],
+) -> bool:
+    """Bind both IDs to the original peer. Legacy jobs recover the local ID from the outgoing row."""
+    external = payload.get("zalo_reply_to")
+    local = payload.get("local_message_id")
+    if (not conv or conv.channel_type != ChannelType.ZALO.value or conv.account_id != account_id
+            or conv.external_thread_id != payload.get("external_thread_id")
+            or not isinstance(external, str) or not external
+            or not isinstance(local, str) or not local):
+        return False
+    outgoing = db.get(Message, local, populate_existing=True)
+    meta = db.get(MessageContent, local, populate_existing=True)
+    if (not outgoing or outgoing.conversation_id != conv.id or outgoing.account_id != account_id
+            or outgoing.channel_type != conv.channel_type or not meta):
+        return False
+    try:
+        info = json.loads(meta.metadata_json)
+    except (TypeError, ValueError):
+        return False
+    ref = info.get("reply_to_id") if isinstance(info, dict) else None
+    if not isinstance(ref, str) or ref != payload.get("desk_reply_id", ref):
+        return False
+    parent = resolve_outbound_quote_target(db, conv=conv, reply_to_id=ref)
+    return bool(parent and parent.external_msg_id == external and parent.id != local)
 
 
 def extract_reply_preview_from_info(info: Mapping[str, Any] | None) -> dict[str, str] | None:

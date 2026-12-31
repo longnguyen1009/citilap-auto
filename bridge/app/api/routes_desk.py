@@ -15,13 +15,13 @@ import json
 import re
 import time
 import uuid
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -96,6 +96,7 @@ from app.core.desk_collab import (
     claim_conversation_for_principal,
     clear_saved_views_for_user,
     compute_team_kpi_report,
+    sales_conversation_filters,
     create_desk_user,
     create_saved_view,
     delete_saved_view,
@@ -1284,7 +1285,10 @@ def _format_desk_messages(
     account_name: str = "",
     can_view_phone: bool = True,
     can_read_attachments: bool = True,
+    can_send: bool = False,
 ) -> list[dict[str, Any]]:
+    from app.core.message_history import forwardable_text, project_visible_message_content
+
     from app.core.message_parity import (
         build_resolved_reply_to,
         default_message_sender_name,
@@ -1388,6 +1392,14 @@ def _format_desk_messages(
         }
         if not recalled:
             out["reaction_action"] = zalo_reactions.state(reactions.get(msg.id))
+            out["can_forward_text"] = bool(
+                can_send and conv and conv.channel_type == ChannelType.ZALO.value
+                and conv.external_thread_id.startswith("zalo:") and meta and meta.content_kind == "TEXT"
+                and (meta.media_urls_json or "[]").strip() == "[]"
+                and forwardable_text(msg, project_visible_message_content(
+                    msg, meta, can_view_phone=can_view_phone, can_read_attachments=can_read_attachments,
+                ), msg_delivery_map.get(msg.id, (None, None))[0])
+            )
             out["can_react"] = bool(
                 contract["capabilities"].get("reaction") and zalo_reactions.wire_ids(msg, meta)
                 and (can_read_attachments or meta.content_kind == "TEXT")
@@ -1630,6 +1642,7 @@ def desk_thread_messages_endpoint(
             meta_by_msg,
             msg_delivery_map,
             contract,
+            can_send=principal.has_permission("send"),
             db=db,
             conv=conv,
             context=context,
@@ -1638,6 +1651,38 @@ def desk_thread_messages_endpoint(
             can_read_attachments=can_read_attachments,
         ),
     }
+
+
+@router.get("/threads/{conversation_id}/messages/{message_id}/copy")
+def desk_copy_text(
+    conversation_id: str, message_id: str,
+    principal: DeskPrincipal = Depends(require_desk_read), db: Session = Depends(get_db),
+) -> JSONResponse:
+    from app.core.message_history import _build_message_delivery_map, project_visible_message_content
+
+    ensure_principal_permission(principal, "view")
+    conv = _get_authorized_conversation(db, principal, conversation_id, populate_existing=True)
+    msg = db.get(Message, message_id, populate_existing=True)
+    if (not msg or msg.conversation_id != conv.id or msg.account_id != conv.account_id
+            or msg.channel_type != conv.channel_type or conv.channel_type != ChannelType.ZALO.value):
+        raise HTTPException(404, "Không tìm thấy tin nhắn.")
+    meta = db.get(MessageContent, message_id, populate_existing=True)
+    projected = project_visible_message_content(
+        msg, meta, can_view_phone=principal.has_permission("view_phone"),
+        can_read_attachments=principal.has_permission("read_attachments"),
+    )
+    info = projected["raw_meta_dict"]
+    delivery = _build_message_delivery_map(
+        db, conv, account=db.get(Account, conv.account_id), stop_all=False,
+    ).get(msg.id, (None, None))[0]
+    text = (projected["content_text"] if projected["content_kind"] == "TEXT"
+            else projected["caption_text"] or projected["content_text"])
+    if (not meta or projected["is_recalled"] or not text.strip()
+            or delivery in ("blocked", "cancelled", "failed", "uncertain")
+            or any(info.get(k) for k in ("is_deleted", "isDeleted", "deleted", "deleted_at", "deletedAt"))):
+        raise HTTPException(409, "Tin không còn khả dụng.")
+    return JSONResponse({"conversation_id": conv.id, "message_id": msg.id, "text": text},
+                        headers={"Cache-Control": "private, no-store"})
 
 
 @router.post("/threads/{conversation_id}/messages/{message_id}/reaction")
@@ -1909,6 +1954,9 @@ def _dispatch_desk_send(
     prior_state = db.get(ConversationInboxState, conv.id, populate_existing=True)
     prior_ai_draft_text = (prior_state.ai_draft_text or "").strip() if prior_state else ""
     if payload.approve_draft:
+        from app.autosale.inbox_control import effective_ai_policy
+        from app.autosale.inbox_pro import customer_opted_out
+
         state = prior_state
         if (conv.handoff_state != HandoffState.AI_DRAFT.value
                 or payload.expected_handoff_version != conv.handoff_version
@@ -1916,6 +1964,9 @@ def _dispatch_desk_send(
                 or not state or not state.ai_draft_text or state.ai_draft_context_version != conv.context_version
                 or state.ai_draft_text.strip() != raw_text or media_ids or reply):
             raise HTTPException(409, "Nháp hoặc quyền trả lời đã thay đổi.")
+        ai_policy = effective_ai_policy(db, conv.account_id)
+        if ai_policy.profile == "warranty" or not ai_policy.allow_draft or customer_opted_out(db, conv.id):
+            raise HTTPException(409, "Hồ sơ kênh hoặc trạng thái khách đang chặn duyệt nháp AI.")
         _check_outbound_guard(db, conv, "approve_draft")
 
     clean_sender = re.sub(r"[:|\r\n]+", " ", (payload.sender_name or "Sale").strip())[:48] or "Sale"
@@ -3661,6 +3712,7 @@ def desk_zalo_ensure_thread_endpoint(
             meta_by_msg,
             msg_delivery_map,
             contract,
+            can_send=principal.has_permission("send"),
             db=db,
             conv=conv,
             context=context,
@@ -3919,12 +3971,19 @@ def desk_sse_stream_endpoint(
 
             if clean_once:
                 return
+            # Events already committed before subscription have no future bus
+            # hint. Drain the rest of the replay before waiting for a heartbeat.
+            catch_up = bool(replay_meta.get("has_more"))
             while True:
-                try:
-                    async with asyncio.timeout(15):
-                        evt = await q.receive()
-                except TimeoutError:
+                if catch_up:
+                    catch_up = False
                     evt = None
+                else:
+                    try:
+                        async with asyncio.timeout(15):
+                            evt = await q.receive()
+                    except TimeoutError:
+                        evt = None
                 # Bus delivery can be reordered, coalesced or dropped. Only the durable
                 # log can advance the client cursor. Heartbeats recover a lost final hint.
                 hint = evt.get("cursor") if evt is not None else None
@@ -4444,9 +4503,30 @@ def desk_clear_saved_views_endpoint(
     return {"ok": True, "cleared": cleared, "views": []}
 
 
+def _sales_report_scope(
+    principal: DeskPrincipal, account_id: str, created_from: datetime | None, created_before: datetime | None,
+) -> tuple[tuple[str, ...] | None, datetime | None, datetime | None]:
+    allowed = principal.allowed_account_ids if principal.account_scope_restricted else None
+    if account_id.strip():
+        ensure_principal_account_access(principal, account_id.strip())
+        allowed = (account_id.strip(),)
+    if any(t is not None and t.utcoffset() is None for t in (created_from, created_before)):
+        raise HTTPException(status_code=422, detail="Mốc thời gian phải kèm múi giờ.")
+    if created_from and created_before and created_from >= created_before:
+        raise HTTPException(status_code=422, detail="Mốc kết thúc phải sau mốc bắt đầu.")
+    return (
+        allowed,
+        created_from.astimezone(UTC) if created_from else None,
+        created_before.astimezone(UTC) if created_before else None,
+    )
+
+
 @router.get("/export/threads")
 def desk_export_threads_endpoint(
     account_id: str = "",
+    before_id: str = "",
+    created_from: datetime | None = None,
+    created_before: datetime | None = None,
     limit: int = Query(default=200, ge=1, le=1000),
     principal: DeskPrincipal = Depends(require_desk_read),
     db: Session = Depends(get_db),
@@ -4454,17 +4534,21 @@ def desk_export_threads_endpoint(
     """Export scoped conversation summaries; requires explicit `export` permission."""
     ensure_principal_permission(principal, "view")
     ensure_principal_permission(principal, "export")
-    if account_id.strip():
-        ensure_principal_account_access(principal, account_id.strip())
+    scope = _sales_report_scope(principal, account_id, created_from, created_before)
     can_view_phone = principal.has_permission("view_phone")
-    stmt = select(Conversation).order_by(Conversation.created_at.desc(), Conversation.id.desc())
-    if principal.account_scope_restricted:
-        if not principal.allowed_account_ids:
-            return {"ok": True, "count": 0, "rows": []}
-        stmt = stmt.where(Conversation.account_id.in_(list(principal.allowed_account_ids)))
-    if account_id.strip():
-        stmt = stmt.where(Conversation.account_id == account_id.strip())
-    convs = db.scalars(stmt.limit(limit)).all()
+    stmt = select(Conversation).where(*sales_conversation_filters(*scope)).order_by(
+        Conversation.created_at.desc(), Conversation.id.desc(),
+    )
+    if before_id.strip():
+        anchor = db.scalar(stmt.where(Conversation.id == before_id.strip()))
+        if anchor is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy mốc xuất dữ liệu.")
+        stmt = stmt.where(or_(
+            Conversation.created_at < anchor.created_at,
+            and_(Conversation.created_at == anchor.created_at, Conversation.id < anchor.id),
+        ))
+    page = db.scalars(stmt.limit(limit + 1)).all()
+    convs = page[:limit]
     rows = [
         {
             "id": c.id,
@@ -4475,11 +4559,12 @@ def desk_export_threads_endpoint(
             ),
             "handoff_state": c.handoff_state,
             "lead_outcome": c.lead_outcome or "",
-            "order_code": c.order_code or "",
+            "order_code": (c.order_code or "") if can_view_phone else mask_phone_numbers(c.order_code or ""),
         }
         for c in convs
     ]
-    return {"ok": True, "count": len(rows), "rows": rows}
+    return {"ok": True, "count": len(rows), "rows": rows,
+            "next_before_id": convs[-1].id if len(page) > limit else None}
 
 
 @router.post("/routing/escalate-now")
@@ -4495,12 +4580,20 @@ def desk_routing_escalate_now_endpoint(
 
 @router.get("/kpi/team")
 def desk_team_kpi_endpoint(
+    account_id: str = "",
+    created_from: datetime | None = None,
+    created_before: datetime | None = None,
     principal: DeskPrincipal = Depends(require_desk_read),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     require_desk_owner_or_admin(principal)
-    allowed = principal.allowed_account_ids if principal.account_scope_restricted else None
-    return compute_team_kpi_report(db, allowed_account_ids=allowed)
+    ensure_principal_permission(principal, "view")
+    allowed, start, end = _sales_report_scope(principal, account_id, created_from, created_before)
+    report = compute_team_kpi_report(db, allowed_account_ids=allowed, created_from=start, created_before=end)
+    if not principal.has_permission("view_phone"):
+        for sale in report["sales"]:
+            sale["display_name"] = mask_phone_numbers(sale["display_name"])
+    return report
 
 
 def _resolve_unique_zalo_conn_for_relay(
@@ -5026,12 +5119,14 @@ def desk_sales_installment_endpoint(
 @router.get("/threads/{conversation_id}/sales-context")
 def desk_thread_sales_context_endpoint(
     conversation_id: str,
+    response: Response,
     principal: DeskPrincipal = Depends(require_desk_read),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Authorized in-context order drafts, verified warranty info, and internal appointments."""
     from app.autosale.sales_tools import get_authorized_sales_context
 
+    response.headers["Cache-Control"] = "no-store, private"
     ensure_principal_permission(principal, "view")
     conv = _get_authorized_conversation(db, principal, conversation_id, populate_existing=True)
     ctx = get_authorized_sales_context(

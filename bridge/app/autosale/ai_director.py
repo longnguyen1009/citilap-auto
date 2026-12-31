@@ -70,6 +70,7 @@ from app.core.models import (
     FacebookGroup,
     HandoffState,
     Message,
+    MessengerMode,
     SenderOrigin,
     SyncState,
     utcnow,
@@ -378,6 +379,24 @@ TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
 }
 
 
+_ACCOUNT_SCOPED_TOOLS_REQUIRE_EXPLICIT_ACCOUNT: frozenset[str] = frozenset(
+    {
+        "draft_proactive_outreach",
+    }
+)
+
+_TARGET_ENTITY_ARG_BY_TOOL: dict[str, str] = {
+    "draft_proactive_outreach": "source_id",
+    "fan_out_multi_sale_post": "post_id",
+    "generate_spec_card": "sku",
+    "meta_page_read_posts_comments": "post_id",
+    "meta_page_reply_or_post": "target_id",
+    "zalo_send_message_safe": "thread_id",
+    "pancake_read_messages": "conversation_id",
+    "pancake_reply_safe": "conversation_id",
+}
+
+
 def validate_tool_invocation(tool_name: Any, arguments: Any) -> tuple[str, dict[str, Any]]:
     """
     Shared trust-boundary validator for all AI Director tool invocations
@@ -397,6 +416,14 @@ def validate_tool_invocation(tool_name: Any, arguments: Any) -> tuple[str, dict[
         detail = f"{loc}: {msg}" if loc else msg
         raise ValueError(f"INVALID_ARGUMENTS:{detail}") from exc
     return tool_name, validated.model_dump()
+
+
+def _outreach_stopped_before_write(db: Session) -> bool:
+    # SQLite ignores FOR SHARE. A zero-row UPDATE reserves the writer
+    # without changing any account, through the draft transaction's end.
+    if db.get_bind().dialect.name == "sqlite":
+        db.execute(update(Account).where(False).values(stop_flag=Account.stop_flag))
+    return is_stop_all_enabled(db, for_share=True)
 
 
 class AISalesDirector:
@@ -1022,13 +1049,44 @@ class AISalesDirector:
                         return {"ok": False, "error": f"CONVERSATION_CLOSED:{src_conv.lead_outcome}"}
                     if src_conv.handoff_state == HandoffState.HUMAN_ACTIVE.value:
                         return {"ok": False, "error": "CONVERSATION_HUMAN_ACTIVE"}
+                    if src_conv.handoff_state == HandoffState.WAITING_HUMAN.value:
+                        return {"ok": False, "error": "CONVERSATION_WAITING_HUMAN"}
+                    if acc.messenger_mode == MessengerMode.HUMAN_ONLY.value:
+                        return {"ok": False, "error": "ACCOUNT_HUMAN_ONLY"}
                     if src_conv.account_id != account_id:
                         return {"ok": False, "error": f"ACCOUNT_MISMATCH:{src_conv.account_id}!={account_id}"}
 
-                    from app.autosale.inbox_pro import customer_opted_out, customer_sales_facts
+                    from app.autosale.inbox_control import (
+                        effective_ai_policy,
+                        evaluate_verified_customer_ai_ownership,
+                        is_anyone_typing_on_conversation,
+                    )
+                    from app.autosale.inbox_pro import (
+                        customer_opted_out,
+                        customer_sales_facts,
+                        is_conversation_human_yielding,
+                    )
+                    from app.core.models import ConversationContext
 
+                    if src_conv.channel_type == ChannelType.TIKTOK.value:
+                        return {"ok": False, "error": "CHANNEL_UNSUPPORTED:TIKTOK"}
+                    conv_ctx = db.get(ConversationContext, src_conv.id, populate_existing=True)
+                    if conv_ctx is not None and conv_ctx.peer_kind == "GROUP":
+                        return {"ok": False, "error": "GROUP_THREAD_UNSUPPORTED"}
+                    ai_policy = effective_ai_policy(db, account_id)
+                    if ai_policy.profile == "warranty" or not ai_policy.allow_draft:
+                        return {"ok": False, "error": "INBOX_POLICY_WARRANTY_BLOCKED"}
                     if customer_opted_out(db, src_conv.id) or customer_sales_facts(db, src_conv.id).get("opt_out"):
                         return {"ok": False, "error": "CUSTOMER_OPT_OUT"}
+                    if is_anyone_typing_on_conversation(src_conv.id):
+                        return {"ok": False, "error": "CONVERSATION_HUMAN_TYPING"}
+                    if is_conversation_human_yielding(db, src_conv.id, cleanup_expired=False):
+                        return {"ok": False, "error": "CONVERSATION_HUMAN_YIELDING"}
+                    peer_block, _peer_cid = evaluate_verified_customer_ai_ownership(
+                        db, src_conv, read_only=True
+                    )
+                    if peer_block is not None:
+                        return {"ok": False, "error": f"CONVERSATION_PEER_OWNER_ACTIVE:{peer_block}"}
 
                     dedup_source_id = f"br:ai_outreach:{src_conv.id}:{item.sku}"
                     existing_draft = (
@@ -1048,6 +1106,52 @@ class AISalesDirector:
                             "deduplicated": True,
                             "draft_only": True,
                         }
+
+                    # Claiming a decision does not lock its source. Serialize the
+                    # final check with the insert, after catalog and consent reads.
+                    if _outreach_stopped_before_write(db):
+                        return {"ok": False, "error": "STOP_ALL_ACTIVE", "blocked_by_stop_all": True}
+                    allowed_account = db.scalar(
+                        select(Account.id).where(
+                            Account.id == account_id,
+                            Account.status == AccountStatus.ACTIVE.value,
+                            Account.stop_flag.is_(False),
+                            Account.messenger_mode.in_([MessengerMode.AI_DRAFT.value, MessengerMode.AI_AUTO.value]),
+                        ).with_for_update(read=True)
+                    )
+                    if allowed_account is None:
+                        return {"ok": False, "error": "OUTREACH_ACCOUNT_BLOCKED"}
+                    allowed_thread = db.scalar(
+                        select(Conversation.id).where(
+                            Conversation.id == source_id,
+                            Conversation.account_id == account_id,
+                            Conversation.external_thread_id == src_conv.external_thread_id,
+                            Conversation.handoff_version == src_conv.handoff_version,
+                            Conversation.context_version == src_conv.context_version,
+                            Conversation.handoff_state.in_([
+                                HandoffState.AI_AUTO.value, HandoffState.AI_DRAFT.value,
+                                HandoffState.READY_FOR_AI.value,
+                            ]),
+                            Conversation.lead_outcome == src_conv.lead_outcome,
+                        ).with_for_update(read=True)
+                    )
+                    if allowed_thread is None:
+                        return {"ok": False, "error": "OUTREACH_STALE_CONTEXT"}
+                    # Re-check policy, opt-out, typing, yield, and peer ownership under write lock
+                    ai_policy_final = effective_ai_policy(db, account_id)
+                    if ai_policy_final.profile == "warranty" or not ai_policy_final.allow_draft:
+                        return {"ok": False, "error": "INBOX_POLICY_WARRANTY_BLOCKED"}
+                    if customer_opted_out(db, src_conv.id):
+                        return {"ok": False, "error": "CUSTOMER_OPT_OUT"}
+                    if is_anyone_typing_on_conversation(src_conv.id):
+                        return {"ok": False, "error": "CONVERSATION_HUMAN_TYPING"}
+                    if is_conversation_human_yielding(db, src_conv.id, cleanup_expired=False):
+                        return {"ok": False, "error": "CONVERSATION_HUMAN_YIELDING"}
+                    peer_block_final, _peer_cid_final = evaluate_verified_customer_ai_ownership(
+                        db, src_conv, read_only=True
+                    )
+                    if peer_block_final is not None:
+                        return {"ok": False, "error": f"CONVERSATION_PEER_OWNER_ACTIVE:{peer_block_final}"}
 
                     # Keep original thread and handoff_state untouched!
                     db.add(
@@ -1076,13 +1180,36 @@ class AISalesDirector:
                 # Source is a DiscoveredPost (no real Messenger thread yet):
                 # Enforce account binding & PERSONAL active account; NEVER create synthetic AI_AUTO!
                 assert src_post is not None
+                from app.autosale.inbox_control import effective_ai_policy
+
                 if acc.channel_type != ChannelType.PERSONAL.value:
                     return {"ok": False, "error": f"ACCOUNT_CHANNEL_NOT_PERSONAL:{acc.channel_type}"}
+                if acc.messenger_mode == MessengerMode.HUMAN_ONLY.value:
+                    return {"ok": False, "error": "ACCOUNT_HUMAN_ONLY"}
+                post_policy = effective_ai_policy(db, account_id)
+                if post_policy.profile == "warranty" or not post_policy.allow_draft:
+                    return {"ok": False, "error": "INBOX_POLICY_WARRANTY_BLOCKED"}
                 if src_post.assigned_account_id and src_post.assigned_account_id != account_id:
                     return {
                         "ok": False,
                         "error": f"POST_ACCOUNT_MISMATCH:{src_post.assigned_account_id}!={account_id}",
                     }
+                if _outreach_stopped_before_write(db):
+                    return {"ok": False, "error": "STOP_ALL_ACTIVE", "blocked_by_stop_all": True}
+                allowed_post_account = db.scalar(
+                    select(Account.id).where(
+                        Account.id == account_id,
+                        Account.channel_type == ChannelType.PERSONAL.value,
+                        Account.status == AccountStatus.ACTIVE.value,
+                        Account.stop_flag.is_(False),
+                        Account.messenger_mode.in_([MessengerMode.AI_DRAFT.value, MessengerMode.AI_AUTO.value]),
+                    ).with_for_update(read=True)
+                )
+                if allowed_post_account is None:
+                    return {"ok": False, "error": "OUTREACH_ACCOUNT_BLOCKED"}
+                post_policy_final = effective_ai_policy(db, account_id)
+                if post_policy_final.profile == "warranty" or not post_policy_final.allow_draft:
+                    return {"ok": False, "error": "INBOX_POLICY_WARRANTY_BLOCKED"}
                 ext_thread = f"draft_post:{src_post.id}"
                 conv = (
                     db.query(Conversation)
@@ -1909,6 +2036,8 @@ class AISalesDirector:
         )
         tool_name = row.tool_name
         raw_payload = row.payload_json
+        row_account_id = (row.account_id or "").strip() or None
+        row_target_entity_id = (row.target_entity_id or "").strip() or None
         if db.in_transaction() and not (db.new or db.dirty or db.deleted):
             db.rollback()
 
@@ -1921,36 +2050,75 @@ class AISalesDirector:
             res: dict[str, Any] = {"ok": False, "error": "INVALID_DECISION_PAYLOAD:must_be_json_object"}
             final_status = "FAILED"
         else:
+            binding_error: str | None = None
+            valid_tool: str | None = None
+            validated_args: dict[str, Any] | None = None
             try:
-                tool_res = self.execute_tool(
-                    db,
-                    tool_name=tool_name,
-                    arguments=args,
-                    autonomy_level="FULL_AUTO",
-                )
-            except Exception as exc:
-                # Claim EXECUTING is already committed; rollback only clears any poisoned session state.
-                try:
-                    db.rollback()
-                except Exception:
-                    pass
-                res = {"ok": False, "error": f"TOOL_EXECUTION_ERROR:{type(exc).__name__}:{exc}"}
-                final_status = "UNCERTAIN"
+                valid_tool, validated_args = validate_tool_invocation(tool_name, args)
+            except ValueError as exc:
+                binding_error = str(exc)
+
+            if binding_error is None and valid_tool is not None and validated_args is not None:
+                if valid_tool in _ACCOUNT_SCOPED_TOOLS_REQUIRE_EXPLICIT_ACCOUNT:
+                    raw_acc = args.get("account_id")
+                    if not isinstance(raw_acc, str) or not raw_acc.strip():
+                        binding_error = "DECISION_ACCOUNT_MISSING:account_id"
+                    elif row_account_id is None:
+                        binding_error = "DECISION_ACCOUNT_UNSCOPED"
+                    elif str(validated_args.get("account_id") or "").strip() != row_account_id:
+                        binding_error = (
+                            f"DECISION_ACCOUNT_MISMATCH:{row_account_id}!={validated_args.get('account_id')}"
+                        )
+                elif row_account_id is not None and "account_id" in validated_args:
+                    bound_acc = str(validated_args.get("account_id") or "").strip()
+                    if not bound_acc:
+                        binding_error = "DECISION_ACCOUNT_MISSING:account_id"
+                    elif bound_acc != row_account_id:
+                        binding_error = f"DECISION_ACCOUNT_MISMATCH:{row_account_id}!={bound_acc}"
+
+            if binding_error is None and valid_tool is not None and validated_args is not None:
+                target_key = _TARGET_ENTITY_ARG_BY_TOOL.get(valid_tool)
+                if row_target_entity_id is not None and target_key is not None:
+                    bound_target = str(validated_args.get(target_key) or "").strip()
+                    if not bound_target:
+                        binding_error = f"DECISION_TARGET_MISSING:{target_key}"
+                    elif bound_target != row_target_entity_id:
+                        binding_error = f"DECISION_TARGET_MISMATCH:{row_target_entity_id}!={bound_target}"
+
+            if binding_error is not None or valid_tool is None or validated_args is None:
+                res = {"ok": False, "error": binding_error or "INVALID_DECISION_PAYLOAD"}
+                final_status = "FAILED"
             else:
-                if not isinstance(tool_res, dict):
-                    res = {"ok": False, "error": "INVALID_TOOL_OUTPUT:must_be_dict"}
-                    final_status = "FAILED"
-                elif tool_res.get("ok") is True:
-                    res = tool_res
-                    final_status = "APPROVED"
-                elif tool_res.get("uncertain") is True or str(tool_res.get("error") or "").startswith(
-                    "TOOL_EXECUTION_ERROR:"
-                ):
-                    res = tool_res
+                try:
+                    tool_res = self.execute_tool(
+                        db,
+                        tool_name=valid_tool,
+                        arguments=validated_args,
+                        autonomy_level="FULL_AUTO",
+                    )
+                except Exception as exc:
+                    # Claim EXECUTING is already committed; rollback only clears any poisoned session state.
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    res = {"ok": False, "error": f"TOOL_EXECUTION_ERROR:{type(exc).__name__}:{exc}"}
                     final_status = "UNCERTAIN"
                 else:
-                    res = tool_res
-                    final_status = "FAILED"
+                    if not isinstance(tool_res, dict):
+                        res = {"ok": False, "error": "INVALID_TOOL_OUTPUT:must_be_dict"}
+                        final_status = "FAILED"
+                    elif tool_res.get("ok") is True:
+                        res = tool_res
+                        final_status = "APPROVED"
+                    elif tool_res.get("uncertain") is True or str(tool_res.get("error") or "").startswith(
+                        "TOOL_EXECUTION_ERROR:"
+                    ):
+                        res = tool_res
+                        final_status = "UNCERTAIN"
+                    else:
+                        res = tool_res
+                        final_status = "FAILED"
 
         db.execute(
             update(AIAgentDecision)

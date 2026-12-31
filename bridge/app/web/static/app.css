@@ -5380,7 +5380,9 @@ dialog::backdrop {
   flex-wrap:wrap; max-width:100%; padding:2px;
 }
 
-.pk-message-tools:has(.pk-react) { flex-wrap: wrap; gap: 6px; }
+.pk-message-tools:has(.pk-react, [data-pk-private]) { flex-wrap: wrap; gap: 6px; }
+.pk-pinned-bar select { max-width: 48%; min-width: 0; font-size: 12px; }
+.pk-bubble.is-private-hidden button { background: transparent; color: inherit; border: 0; cursor: pointer; }
 .pk-react {
   background: var(--surface);
   color: var(--text);

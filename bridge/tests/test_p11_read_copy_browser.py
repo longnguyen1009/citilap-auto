@@ -212,7 +212,8 @@ def _make_bridge_router(
                 content_type="application/json",
             )
 
-        if u.path == "/api/inbox/conversations-live":
+        # Periodic inbox refresh must retain the seeded threads during delayed actions.
+        if u.path in ("/api/inbox/conversations-live", "/api/inbox/live"):
             res = api_client.get(path_with_q, headers=_cookie_headers())
             return route.fulfill(
                 status=res.status_code,
@@ -220,8 +221,6 @@ def _make_bridge_router(
                 body=res.content,
                 content_type="application/json",
             )
-        if u.path == "/api/inbox/live":
-            return route.fulfill(status=200, json={"ok": True, "conversations": []})
 
         return route.abort()
 
@@ -232,6 +231,11 @@ def test_p11_copy_readonly_revalidates_edit_phone_acl_and_strips_auth_urls_witho
     api_client, admin_headers, db_session,
 ):
     acc, conv = _seed_conv(db_session, "ro")
+    from app.autosale.inbox_projection import build_thread_contract
+
+    contract = build_thread_contract(conv, acc, None, [], False)
+    assert contract["capabilities"]["translate"] is False
+    assert contract["translate_block_reason"] == "NO_APPROVED_PROVIDER"
     for i in range(15):
         _add_msg(
             db_session,
@@ -333,6 +337,14 @@ def test_p11_copy_readonly_revalidates_edit_phone_acl_and_strips_auth_urls_witho
 
         page.goto(f"{ORIGIN}/inbox?conv={conv.id}")
         expect(page.locator('.pk-bubble[data-msg-id="pad_bot_14"]')).to_be_visible()
+        translate = page.locator('.pk-bubble[data-msg-id="m_edit"]').get_by_role(
+            "button", name="Dịch", exact=True, include_hidden=True
+        )
+        expect(translate).to_be_disabled()
+        expect(translate).to_have_attribute("title", "Bridge chưa có dịch vụ dịch được phê duyệt.")
+        before_translation = list(requests_log)
+        translate.evaluate("button => button.click()")
+        assert requests_log == before_translation
 
         # Scroll into mid-history so m_edit, m_phone, m_links are visible and well above bottom.
         scroll_before = page.evaluate("""() => {
@@ -634,6 +646,8 @@ def test_p11_copy_401_and_403_trigger_scoped_denial_cleanup_without_copying(
 
         page.goto(f"{ORIGIN}/inbox?conv={conv.id}")
         expect(page.locator('.pk-bubble[data-msg-id="m_secret"]')).to_be_visible()
+        page.locator('[data-msg-id="m_secret"] [data-pk-private="save"]').click()
+        expect(page.locator("#pk-pinned-bar select")).to_be_visible()
 
         page.evaluate("""() => {
             sessionStorage.setItem("citilap_inbox_drafts_v1:other", "reply");
@@ -662,6 +676,8 @@ def test_p11_copy_401_and_403_trigger_scoped_denial_cleanup_without_copying(
         page.locator('[data-pk-copy-msg-id="m_secret"]').click()
 
         expect(page.locator(".pk-bubble")).to_have_count(0)
+        expect(page.locator("#pk-pinned-bar")).to_be_hidden()
+        expect(page.locator("#pk-pinned-bar")).to_have_text("")
         expect(page.locator("#pk-live-messages")).to_contain_text(
             "Bạn không còn quyền xem hội thoại này."
         )
@@ -748,6 +764,24 @@ def test_p11_copy_concurrent_switch_ignores_delayed_response(
         page.goto(f"{ORIGIN}/inbox?focus={conv_a.id}")
         expect(page.locator('.pk-bubble[data-msg-id="ma_delayed"]')).to_be_visible()
 
+        bubble = page.locator('.pk-bubble[data-msg-id="ma_delayed"]')
+        saved = page.locator("#pk-pinned-bar select")
+        bubble.dispatch_event("contextmenu")
+        page.locator(".pk-context-tools").get_by_text("Lưu riêng", exact=True).click()
+        expect(saved).to_be_visible()
+        expect(saved.locator("option").nth(1)).to_have_attribute("value", "ma_delayed")
+        page.once("dialog", lambda dialog: dialog.dismiss())
+        bubble.locator('[data-pk-private="hide"]').click()
+        expect(saved).to_be_visible()
+        page.once("dialog", lambda dialog: dialog.accept())
+        bubble.locator('[data-pk-private="hide"]').click()
+        expect(saved).to_have_count(0)
+        expect(bubble.locator(".pk-bubble-content")).to_have_count(0)
+        bubble.get_by_text("Hiện lại", exact=False).click()
+        expect(bubble.locator(".pk-bubble-content")).to_be_visible()
+        bubble.locator('[data-pk-private="save"]').click()
+        expect(saved).to_be_visible()
+
         # Hold conv_a's copy revalidation response behind a deterministic gate.
         page.evaluate("() => { window.__copyGateUrl = '/messages/around/ma_delayed'; }")
         requests_log.clear()
@@ -757,6 +791,7 @@ def test_p11_copy_concurrent_switch_ignores_delayed_response(
         # Switch to conv_b BEFORE conv_a's around response resolves.
         page.locator(f'[data-pk-conv-item="{conv_b.id}"]').click()
         expect(page.locator('.pk-bubble[data-msg-id="mb_fresh"]')).to_be_visible()
+        expect(saved).to_have_count(0)
 
         # Release delayed conv_a copy response -> must be completely ignored!
         page.evaluate("() => { window.__copyGateResolve(); }")

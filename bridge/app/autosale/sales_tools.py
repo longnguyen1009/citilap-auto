@@ -25,7 +25,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Index, Integer, String, Text, select
+from sqlalchemy import Boolean, DateTime, Index, Integer, String, Text, case, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -918,7 +918,7 @@ def serialize_appointment(
         "account_id": appt.account_id,
         "customer_name": raw_name if can_view_phone else mask_phone_numbers(raw_name),
         "sku": appt.sku or "",
-        "location": appt.location,
+        "location": appt.location if can_view_phone else mask_phone_numbers(appt.location or ""),
         "scheduled_at": format_utc_iso_timestamp(appt.scheduled_at),
         "purpose": appt.purpose,
         "purpose_label": {
@@ -938,9 +938,9 @@ def serialize_appointment(
         "internal_only": True,
         "version": int(appt.version or 1),
         "created_by_user_id": appt.created_by_user_id,
-        "created_by_display_name": appt.created_by_display_name,
+        "created_by_display_name": appt.created_by_display_name if can_view_phone else mask_phone_numbers(appt.created_by_display_name or ""),
         "updated_by_user_id": appt.updated_by_user_id,
-        "updated_by_display_name": appt.updated_by_display_name,
+        "updated_by_display_name": appt.updated_by_display_name if can_view_phone else mask_phone_numbers(appt.updated_by_display_name or ""),
         "created_at": format_utc_iso_timestamp(appt.created_at),
         "updated_at": format_utc_iso_timestamp(appt.updated_at),
     }
@@ -1110,6 +1110,14 @@ def create_sales_order_draft(
     )
 
 
+def _lock_order_draft(db: Session, draft_id: str) -> SalesOrderDraft | None:
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE. Enter a write transaction before reading
+        # the version, without changing any row or firing update triggers.
+        db.execute(update(SalesOrderDraft).where(False).values(version=SalesOrderDraft.version))
+    return db.get(SalesOrderDraft, draft_id, with_for_update=True, populate_existing=True)
+
+
 def update_sales_order_draft(
     db: Session,
     *,
@@ -1145,7 +1153,7 @@ def update_sales_order_draft(
         expected_assignment_version=expected_assignment_version,
         require_stop_all_clear=False,
     )
-    draft = db.get(SalesOrderDraft, draft_id, with_for_update=True)
+    draft = _lock_order_draft(db, draft_id)
     if draft is None:
         raise SalesToolError(status_code=404, code="DRAFT_NOT_FOUND", detail="Không tìm thấy đơn nháp.")
     if draft.conversation_id != conv.id or draft.account_id != conv.account_id:
@@ -1169,7 +1177,25 @@ def update_sales_order_draft(
         )
 
     target_sku = (sku or draft.sku).strip()
-    check_price = None if accept_updated_quote else (expected_price_vnd if expected_price_vnd is not None else int(draft.quoted_price_vnd) if target_sku == draft.sku else None)
+    if target_sku.upper() != draft.sku.upper() and db.scalar(
+        select(SalesSerialReservation.id).where(
+            SalesSerialReservation.order_draft_id == draft.id,
+            SalesSerialReservation.status == "ACTIVE",
+            SalesSerialReservation.expires_at > utcnow(),
+        ).limit(1)
+    ):
+        raise SalesToolError(
+            status_code=409, code="DRAFT_SERIAL_RESERVED",
+            detail="Hãy bỏ giữ serial trước khi đổi SKU của đơn nháp.",
+        )
+    check_price = expected_price_vnd
+    if check_price is None and target_sku.upper() != draft.sku.upper():
+        raise SalesToolError(
+            status_code=422, code="EXPECTED_PRICE_REQUIRED",
+            detail="Kiểm tra giá của SKU mới trước khi cập nhật đơn nháp.",
+        )
+    if check_price is None and (accept_updated_quote or target_sku.upper() == draft.sku.upper()):
+        check_price = int(draft.quoted_price_vnd)
     item, snap = revalidate_catalog_item(
         catalog_adapter,
         target_sku,
@@ -1315,7 +1341,7 @@ def confirm_sales_order_draft(
     )
 
     # Lock target draft row first so concurrent PG16 transactions serialize cleanly.
-    draft = db.get(SalesOrderDraft, draft_id, with_for_update=True)
+    draft = _lock_order_draft(db, draft_id)
     if draft is None:
         raise SalesToolError(status_code=404, code="DRAFT_NOT_FOUND", detail="Không tìm thấy đơn nháp.")
     if draft.conversation_id != conv.id or draft.account_id != conv.account_id:
@@ -1508,7 +1534,7 @@ def cancel_sales_order_draft(
         expected_account_id=expected_account_id,
         require_stop_all_clear=False,
     )
-    draft = db.get(SalesOrderDraft, draft_id, with_for_update=True)
+    draft = _lock_order_draft(db, draft_id)
     if draft is None:
         raise SalesToolError(status_code=404, code="DRAFT_NOT_FOUND", detail="Không tìm thấy đơn nháp.")
     if draft.conversation_id != conv.id or draft.account_id != conv.account_id:
@@ -1519,6 +1545,11 @@ def cancel_sales_order_draft(
         )
     if draft.status == "CANCELLED":
         return serialize_order_draft(draft, can_view_phone=principal.has_permission("view_phone"))
+    if draft.status != "DRAFT":
+        raise SalesToolError(
+            status_code=409, code="DRAFT_NOT_EDITABLE",
+            detail="Chỉ có thể hủy đơn đang ở trạng thái nháp.",
+        )
     if int(draft.version) != int(expected_version):
         raise SalesToolError(
             status_code=409,
@@ -1697,7 +1728,7 @@ def update_internal_appointment(
         expected_account_id=expected_account_id,
         require_stop_all_clear=False,
     )
-    appt = db.get(SalesAppointment, appointment_id, with_for_update=True)
+    appt = db.get(SalesAppointment, appointment_id, with_for_update=True, populate_existing=True)
     if appt is None:
         raise SalesToolError(status_code=404, code="APPOINTMENT_NOT_FOUND", detail="Không tìm thấy lịch hẹn.")
     if appt.conversation_id != conv.id or appt.account_id != conv.account_id:
@@ -1706,13 +1737,18 @@ def update_internal_appointment(
             code="WRONG_SOURCE_THREAD",
             detail="Lịch hẹn không thuộc hội thoại hoặc tài khoản nguồn này.",
         )
-    if int(appt.version) != int(expected_version):
-        raise SalesToolError(
+
+    def version_conflict(current: int | None) -> SalesToolError:
+        return SalesToolError(
             status_code=409,
             code="APPOINTMENT_VERSION_CONFLICT",
             detail="Lịch hẹn đã thay đổi phiên bản. Vui lòng tải lại.",
-            extra={"current_version": int(appt.version)},
+            extra={"current_version": current} if current is not None else {},
         )
+
+    if int(appt.version) != int(expected_version):
+        raise version_conflict(appt.version)
+    changes: dict[str, Any] = {}
     if status is not None:
         clean_st = status.strip().upper()
         if clean_st not in VALID_APPOINTMENT_STATUSES:
@@ -1721,22 +1757,44 @@ def update_internal_appointment(
                 code="INVALID_APPOINTMENT_STATUS",
                 detail="Trạng thái lịch hẹn không hợp lệ (SCHEDULED | COMPLETED | CANCELLED).",
             )
-        appt.status = clean_st
+        changes["status"] = clean_st
     if scheduled_at is not None:
-        appt.scheduled_at = _parse_iso_datetime(scheduled_at)
+        changes["scheduled_at"] = _parse_iso_datetime(scheduled_at)
     if location is not None:
         clean_loc = location.strip()[:160]
         if not clean_loc:
             raise SalesToolError(
                 status_code=422, code="MISSING_LOCATION", detail="Địa điểm hẹn không được để trống."
             )
-        appt.location = clean_loc
+        changes["location"] = clean_loc
     if note is not None:
-        appt.note = note.strip()[:1000]
-    appt.version = int(appt.version) + 1
-    appt.updated_by_user_id = principal.user_id
-    appt.updated_by_display_name = principal.display_name
-    appt.updated_at = utcnow()
+        changes["note"] = note.strip()[:1000]
+
+    # SQLite ignores FOR UPDATE. Keep the ORM row clean until the conditional
+    # write wins, then use that exact row for the audit and sync event.
+    source = (
+        SalesAppointment.id == appointment_id,
+        SalesAppointment.conversation_id == conv.id,
+        SalesAppointment.account_id == conv.account_id,
+    )
+    updated = db.scalar(
+        update(SalesAppointment)
+        .where(*source, SalesAppointment.version == expected_version)
+        .values(
+            **changes,
+            version=SalesAppointment.version + 1,
+            updated_by_user_id=principal.user_id,
+            updated_by_display_name=principal.display_name,
+            updated_at=utcnow(),
+        )
+        .returning(SalesAppointment)
+        .execution_options(synchronize_session=False, populate_existing=True)
+    )
+    if updated is None:
+        current = db.scalar(select(SalesAppointment.version).where(*source))
+        db.rollback()
+        raise version_conflict(current)
+    appt = updated
     _audit_sales_action(
         db,
         actor=principal.username,
@@ -1810,10 +1868,23 @@ def get_authorized_sales_context(
     ]
 
     # 2. Internal appointments across authorized verified conversations
+    # Apply source binding and scope before LIMIT. Old completed visits must
+    # not crowd today's reminders out of the in-conversation panel.
+    now = utcnow()
+    due = SalesAppointment.scheduled_at
+    scheduled = SalesAppointment.status == "SCHEDULED"
+    visible_ids = [c.id for c in linked_convs if allowed_accounts is None or c.account_id in allowed_accounts]
+    priority = case(
+        (scheduled & due.between(now - timedelta(minutes=1), now + timedelta(minutes=30)), 0),
+        (scheduled & due.between(now - timedelta(days=1), now), 1),
+        (scheduled & (due > now), 2),
+        else_=3,
+    )
     appt_rows = (
         db.query(SalesAppointment)
-        .filter(SalesAppointment.conversation_id.in_(authorized_conv_ids))
-        .order_by(SalesAppointment.scheduled_at.asc())
+        .join(Conversation, Conversation.id == SalesAppointment.conversation_id)
+        .filter(SalesAppointment.conversation_id.in_(visible_ids), SalesAppointment.account_id == Conversation.account_id)
+        .order_by(priority, case((scheduled & (due >= now), due)).asc().nulls_last(), due.desc(), SalesAppointment.id)
         .limit(30)
         .all()
     )
@@ -2002,13 +2073,35 @@ def get_authorized_sales_context(
 
     verified_ad_context = extract_verified_ad_context(db, conv)
 
+    stop_all_now = is_stop_all_enabled(db)
+    appointment_account = (
+        db.execute(
+            select(Account)
+            .where(Account.id == conv.account_id)
+            .execution_options(populate_existing=True)
+        )
+        .scalar_one_or_none()
+    )
+
+    # P2.4: Strictly read-only, account-scoped AI autonomy & decision visibility
+    from app.autosale.ai_visibility import build_ai_autonomy_visibility
+
+    ai_autonomy = build_ai_autonomy_visibility(
+        db,
+        conv=conv,
+        principal=principal,
+        channel_policy=channel_policy,
+        account=appointment_account,
+        stop_all=stop_all_now,
+    )
+
     return {
         "conversation_id": conv.id,
         "account_id": conv.account_id,
         "assignment_version": int(conv.handoff_version or 0),
         "assigned_user_id": assign.assigned_user_id if assign else None,
         "assigned_display_name": assign.assigned_display_name if assign else "",
-        "stop_all": is_stop_all_enabled(db),
+        "stop_all": stop_all_now,
         "catalog_stale": catalog_stale,
         "catalog_snapshot_version": snap.snapshot_version if snap else "",
         "remote_order_connector": LOCAL_ONLY_REMOTE_STATUS,
@@ -2019,12 +2112,20 @@ def get_authorized_sales_context(
         "channel_policy": channel_policy,
         "comment_origin_card": comment_origin_card,
         "verified_ad_context": verified_ad_context,
+        "ai_autonomy": ai_autonomy,
         "has_verified_warranty_records": bool(warranty_records or care_schedules),
         "warranty_records": warranty_records,
         "post_purchase_care": care_schedules,
         "shop_warranty_policy": CITILAP_BRAND["warranty"],
         "showrooms": CITILAP_BRAND.get("stores") or [],
         "appointments": appointments,
+        "can_print_appointments": bool(authorized_conv_ids and principal.has_permission("export")),
+        "can_manage_appointments": bool(
+            authorized_conv_ids and appointment_account and not appointment_account.stop_flag
+            and appointment_account.status == AccountStatus.ACTIVE.value and principal.has_permission("send")
+            and (not assign or not assign.assigned_user_id or assign.assigned_user_id == principal.user_id
+                 or principal.is_master_token or principal.role in ("OWNER", "ADMIN"))
+        ),
     }
 
 
@@ -2074,9 +2175,54 @@ def serialize_serial_reservation(row: SalesSerialReservation) -> dict[str, Any]:
     }
 
 
+def _finish_active_serial(
+    db: Session,
+    row: SalesSerialReservation,
+    *,
+    now: datetime,
+    reason: str,
+    expire: bool = False,
+    user_id: str | None = None,
+    display_name: str | None = None,
+) -> SalesSerialReservation | None:
+    """Only the winner may publish the transition. The caller owns the transaction."""
+    claim = update(SalesSerialReservation).where(
+        SalesSerialReservation.id == row.id,
+        SalesSerialReservation.account_id == row.account_id,
+        SalesSerialReservation.conversation_id == row.conversation_id,
+        SalesSerialReservation.order_draft_id == row.order_draft_id,
+        SalesSerialReservation.serial_no == row.serial_no,
+        SalesSerialReservation.status == "ACTIVE",
+        SalesSerialReservation.version == row.version,
+    )
+    if expire:
+        claim = claim.where(
+            SalesSerialReservation.expires_at == row.expires_at,
+            SalesSerialReservation.expires_at <= now,
+        )
+    updated = db.scalar(
+        claim.values(
+            status="EXPIRED" if expire else "RELEASED",
+            released_at=now,
+            release_reason=reason,
+            released_by_user_id=user_id,
+            released_by_display_name=display_name,
+            version=SalesSerialReservation.version + 1,
+            updated_at=now,
+        )
+        .returning(SalesSerialReservation)
+        .execution_options(synchronize_session=False, populate_existing=True)
+    )
+    if updated is None:
+        # Invalidate only this snapshot. Rolling back here would undo batch winners.
+        db.expire(row)
+    return updated
+
+
 def expire_stale_serial_reservations(
     db: Session,
     *,
+    commit: bool = True,
     serial_no: str | None = None,
     conversation_ids: list[str] | None = None,
     now: datetime | None = None,
@@ -2087,18 +2233,19 @@ def expire_stale_serial_reservations(
     q = db.query(SalesSerialReservation).filter(SalesSerialReservation.status == "ACTIVE")
     if serial_no:
         q = q.filter(SalesSerialReservation.serial_no == serial_no)
-    if conversation_ids:
+    if conversation_ids is not None:
         q = q.filter(SalesSerialReservation.conversation_id.in_(conversation_ids))
-    rows = q.all()
+    rows = (
+        q.filter(SalesSerialReservation.expires_at <= now_utc)
+        .order_by(SalesSerialReservation.id)
+        .with_for_update()
+        .populate_existing()
+        .all()
+    )
     expired_count = 0
     for row in rows:
-        exp_utc = _as_utc(row.expires_at)
-        if exp_utc is not None and exp_utc <= now_utc:
-            row.status = "EXPIRED"
-            row.released_at = now_utc
-            row.release_reason = "TTL_EXPIRED"
-            row.version = int(row.version or 1) + 1
-            row.updated_at = now_utc
+        row = _finish_active_serial(db, row, now=now_utc, reason="TTL_EXPIRED", expire=True)
+        if row is not None:
             _audit_sales_action(
                 db,
                 actor="system",
@@ -2111,6 +2258,7 @@ def expire_stale_serial_reservations(
                     "serial_no": row.serial_no,
                     "sku": row.sku,
                     "order_draft_id": row.order_draft_id,
+                    "version": row.version,
                 },
             )
             record_desk_sync_event(
@@ -2126,8 +2274,11 @@ def expire_stale_serial_reservations(
                 },
             )
             expired_count += 1
-    if expired_count > 0:
+    if rows and commit:
+        # Even an UPDATE matching zero rows acquires SQLite's writer lock.
         db.commit()
+    elif expired_count:
+        db.flush()
     return expired_count
 
 
@@ -2152,18 +2303,19 @@ def _release_active_reservations_for_draft(
             SalesSerialReservation.account_id == account_id,
             SalesSerialReservation.status == "ACTIVE",
         )
+        .order_by(SalesSerialReservation.id)
         .with_for_update()
+        .populate_existing()
         .all()
     )
     released_ids: list[str] = []
     for row in rows:
-        row.status = "RELEASED"
-        row.released_at = now_utc
-        row.release_reason = (reason or "ORDER_DRAFT_CANCELLED")[:240]
-        row.released_by_user_id = actor_user_id
-        row.released_by_display_name = actor_display_name
-        row.version = int(row.version or 1) + 1
-        row.updated_at = now_utc
+        row = _finish_active_serial(
+            db, row, now=now_utc, reason=(reason or "ORDER_DRAFT_CANCELLED")[:240],
+            user_id=actor_user_id, display_name=actor_display_name,
+        )
+        if row is None:
+            continue
         _audit_sales_action(
             db,
             actor=actor_username,
@@ -2176,6 +2328,7 @@ def _release_active_reservations_for_draft(
                 "serial_no": row.serial_no,
                 "order_draft_id": draft_id,
                 "reason": row.release_reason,
+                "version": row.version,
                 "actor_user_id": actor_user_id,
             },
         )
@@ -2235,11 +2388,10 @@ def reserve_serial_for_conversation(
             detail="Thời gian giữ máy (TTL) phải từ 5 đến 1440 phút.",
         )
 
-    item, _snap = revalidate_catalog_item(catalog_adapter, sku=sku)
-
     clean_draft_id = (order_draft_id or "").strip() or None
+    draft = None
     if clean_draft_id:
-        draft = db.get(SalesOrderDraft, clean_draft_id)
+        draft = _lock_order_draft(db, clean_draft_id)
         if draft is None:
             raise SalesToolError(
                 status_code=404,
@@ -2258,15 +2410,26 @@ def reserve_serial_for_conversation(
                 code="DRAFT_CANCELLED",
                 detail="Không thể giữ Serial cho đơn nháp đã hủy.",
             )
-        if draft.sku.strip().upper() != item.sku.strip().upper():
+        if draft.sku.strip().upper() != sku.strip().upper():
             raise SalesToolError(
                 status_code=409,
                 code="DRAFT_SKU_MISMATCH",
-                detail=f"SKU đơn nháp ({draft.sku}) không khớp SKU giữ máy ({item.sku}).",
+                detail="SKU đơn nháp không khớp SKU giữ máy.",
             )
 
-    # Auto-expire any stale reservation for this serial before enforcing exclusivity.
-    expire_stale_serial_reservations(db, serial_no=clean_serial)
+    # FOR UPDATE cannot lock a missing row. Serialize first insertion and TTL
+    # replacement in the same transaction, including on pre-existing databases.
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"citilap:desk:serial:{clean_serial}"},
+        )
+    elif draft is None and db.get_bind().dialect.name == "sqlite":
+        db.execute(update(SalesSerialReservation).where(False).values(status=SalesSerialReservation.status))
+    item, _snap = revalidate_catalog_item(
+        catalog_adapter, sku=sku, expected_price_vnd=draft.quoted_price_vnd if draft else None,
+    )
+    expire_stale_serial_reservations(db, serial_no=clean_serial, commit=False)
 
     existing = (
         db.query(SalesSerialReservation)
@@ -2281,12 +2444,7 @@ def reserve_serial_for_conversation(
         raise SalesToolError(
             status_code=409,
             code="SERIAL_ALREADY_RESERVED",
-            detail=f"Serial {clean_serial} đang được giữ bởi giao dịch khác ({existing.id}).",
-            extra={
-                "reservation_id": existing.id,
-                "expires_at": format_utc_iso_timestamp(_as_utc(existing.expires_at)),
-                "sku": existing.sku,
-            },
+            detail="Serial đang được giữ bởi giao dịch khác.",
         )
 
     now_utc = utcnow()
@@ -2368,7 +2526,7 @@ def release_serial_reservation(
         expected_assignment_version=expected_assignment_version,
         require_stop_all_clear=False,
     )
-    row = db.get(SalesSerialReservation, reservation_id, with_for_update=True)
+    row = db.get(SalesSerialReservation, reservation_id, with_for_update=True, populate_existing=True)
     if row is None:
         raise SalesToolError(
             status_code=404,
@@ -2385,13 +2543,27 @@ def release_serial_reservation(
         return serialize_serial_reservation(row)
 
     now_utc = utcnow()
-    row.status = "RELEASED"
-    row.released_at = now_utc
-    row.release_reason = ((reason or "").strip() or "MANUAL_RELEASE")[:240]
-    row.released_by_user_id = principal.user_id
-    row.released_by_display_name = principal.display_name
-    row.version = int(row.version or 1) + 1
-    row.updated_at = now_utc
+    source = (
+        SalesSerialReservation.id == reservation_id,
+        SalesSerialReservation.conversation_id == conv.id,
+        SalesSerialReservation.account_id == conv.account_id,
+    )
+    updated = _finish_active_serial(
+        db, row, now=now_utc, reason=((reason or "").strip() or "MANUAL_RELEASE")[:240],
+        user_id=principal.user_id, display_name=principal.display_name,
+    )
+    if updated is None:
+        db.rollback()
+        # A concurrent release/expiry is an idempotent success, but never
+        # release a newer active reservation or expose a different source.
+        current = db.scalar(select(SalesSerialReservation).where(*source))
+        if current is not None and current.status != "ACTIVE":
+            return serialize_serial_reservation(current)
+        raise SalesToolError(
+            status_code=409, code="RESERVATION_VERSION_CONFLICT",
+            detail="Phiếu giữ Serial đã thay đổi. Vui lòng tải lại.",
+        )
+    row = updated
     _audit_sales_action(
         db,
         actor=principal.username,
@@ -2419,8 +2591,9 @@ def release_serial_reservation(
             "version": row.version,
         },
     )
+    response = serialize_serial_reservation(row)
     db.commit()
-    return serialize_serial_reservation(row)
+    return response
 
 
 # ==================== P1.2: VietQR Bank Deposit Reconciliation ====================
@@ -2735,11 +2908,33 @@ def review_deposit_reconciliation(
             detail=f"Bản ghi đối soát đã ở trạng thái cuối ({row.status}).",
         )
     now_utc = utcnow()
-    row.status = clean_decision
-    row.reviewed_by = (actor or "owner")[:64]
-    row.reviewed_at = now_utc
-    row.review_note = (note or "").strip()[:1000]
-    row.updated_at = now_utc
+    # SQLite ignores FOR UPDATE. Only the transaction that consumed the
+    # pending state may write the decision, audit and optional sync event.
+    updated = db.scalar(
+        update(DepositReconciliation)
+        .where(
+            DepositReconciliation.id == reconciliation_id,
+            DepositReconciliation.account_id == row.account_id,
+            DepositReconciliation.conversation_id == row.conversation_id,
+            DepositReconciliation.status == row.status,
+        )
+        .values(
+            status=clean_decision,
+            reviewed_by=(actor or "owner")[:64],
+            reviewed_at=now_utc,
+            review_note=(note or "").strip()[:1000],
+            updated_at=now_utc,
+        )
+        .returning(DepositReconciliation)
+        .execution_options(synchronize_session=False, populate_existing=True)
+    )
+    if updated is None:
+        db.rollback()
+        raise SalesToolError(
+            status_code=409, code="DEPOSIT_ALREADY_REVIEWED",
+            detail="Bản ghi đối soát đã thay đổi. Vui lòng tải lại.",
+        )
+    row = updated
     _audit_sales_action(
         db,
         actor=row.reviewed_by,
@@ -3052,6 +3247,7 @@ def ingest_carrier_shipment_event(
         db.query(SalesShipment)
         .filter(SalesShipment.tracking_code == clean_tracking)
         .with_for_update()
+        .populate_existing()
         .first()
     )
     if row is None:
@@ -3060,20 +3256,42 @@ def ingest_carrier_shipment_event(
             code="SHIPMENT_NOT_FOUND",
             detail=f"Không tìm thấy vận đơn với mã tracking {clean_tracking}.",
         )
-    now_utc = utcnow()
-    row.status = clean_status
+    # Carrier events update the current row, never a previously read COD
+    # snapshot. Concurrent deliveries must not undo a manual reconciliation.
+    changes: dict[str, Any] = {
+        "status": clean_status,
+        "last_carrier_event": (carrier_event or clean_status).strip()[:240],
+        "version": SalesShipment.version + 1,
+        "updated_at": utcnow(),
+    }
     if clean_status == "FAILED_DELIVERY":
-        row.delivery_attempts = int(row.delivery_attempts or 0) + 1
-    row.last_carrier_event = (carrier_event or clean_status).strip()[:240]
-    if (
-        clean_status == "DELIVERED"
-        and cod_collected
-        and int(row.cod_amount_vnd or 0) > 0
-        and row.cod_status == "UNCOLLECTED"
-    ):
-        row.cod_status = "COLLECTED_PENDING_RECONCILE"
-    row.version = int(row.version or 1) + 1
-    row.updated_at = now_utc
+        changes["delivery_attempts"] = SalesShipment.delivery_attempts + 1
+    if clean_status == "DELIVERED" and cod_collected:
+        changes["cod_status"] = case(
+            (
+                (SalesShipment.cod_status == "UNCOLLECTED") & (SalesShipment.cod_amount_vnd > 0),
+                "COLLECTED_PENDING_RECONCILE",
+            ),
+            else_=SalesShipment.cod_status,
+        )
+    row = db.scalar(
+        update(SalesShipment)
+        .where(
+            SalesShipment.id == row.id,
+            SalesShipment.tracking_code == clean_tracking,
+            SalesShipment.account_id == row.account_id,
+            SalesShipment.conversation_id == row.conversation_id,
+        )
+        .values(**changes)
+        .returning(SalesShipment)
+        .execution_options(synchronize_session=False, populate_existing=True)
+    )
+    if row is None:
+        db.rollback()
+        raise SalesToolError(
+            status_code=409, code="SHIPMENT_VERSION_CONFLICT",
+            detail="Nguồn vận đơn đã thay đổi. Vui lòng kiểm tra lại.",
+        )
 
     _audit_sales_action(
         db,
@@ -3084,7 +3302,8 @@ def ingest_carrier_shipment_event(
         entity_id=row.id,
         detail={
             "tracking_code": clean_tracking,
-            "status": clean_status,
+            "status": row.status,
+            "version": row.version,
             "cod_status": row.cod_status,
             "delivery_attempts": int(row.delivery_attempts or 0),
             "auto_notified_customer": False,
@@ -3095,10 +3314,11 @@ def ingest_carrier_shipment_event(
         event_type="shipment_updated",
         conversation_id=row.conversation_id,
         account_id=row.account_id,
-        payload={"shipment_id": row.id, "status": row.status, "cod_status": row.cod_status},
+        payload={"shipment_id": row.id, "status": row.status, "cod_status": row.cod_status, "version": row.version},
     )
+    response = serialize_shipment(row, can_view_phone=True)
     db.commit()
-    return serialize_shipment(row, can_view_phone=True)
+    return response
 
 
 def list_sales_shipments(
@@ -3141,7 +3361,7 @@ def reconcile_shipment_cod(
 ) -> dict[str, Any]:
     """Master/Owner explicitly reconciles collected COD into shop ledger."""
     ensure_desk_sync_tables(db)
-    row = db.get(SalesShipment, shipment_id, with_for_update=True)
+    row = db.get(SalesShipment, shipment_id, with_for_update=True, populate_existing=True)
     if row is None:
         raise SalesToolError(
             status_code=404,
@@ -3155,13 +3375,44 @@ def reconcile_shipment_cod(
             detail=f"COD của vận đơn đang ở trạng thái {row.cod_status}, không thể đối soát.",
         )
     now_utc = utcnow()
-    row.cod_status = "RECONCILED"
-    row.cod_reconciled_by = (actor or "owner")[:64]
-    row.cod_reconciled_at = now_utc
+    next_note = row.note
     if (note or "").strip():
-        row.note = (f"{row.note} | Đối soát COD: {note.strip()}" if row.note else f"Đối soát COD: {note.strip()}")[:1000]
-    row.version = int(row.version or 1) + 1
-    row.updated_at = now_utc
+        next_note = (f"{row.note} | Đối soát COD: {note.strip()}" if row.note else f"Đối soát COD: {note.strip()}")[:1000]
+    updated = db.scalar(
+        update(SalesShipment)
+        .where(
+            SalesShipment.id == shipment_id,
+            SalesShipment.account_id == row.account_id,
+            SalesShipment.conversation_id == row.conversation_id,
+            SalesShipment.cod_status == "COLLECTED_PENDING_RECONCILE",
+            SalesShipment.version == row.version,
+        )
+        .values(
+            cod_status="RECONCILED",
+            cod_reconciled_by=(actor or "owner")[:64],
+            cod_reconciled_at=now_utc,
+            note=next_note,
+            version=SalesShipment.version + 1,
+            updated_at=now_utc,
+        )
+        .returning(SalesShipment)
+        .execution_options(synchronize_session=False, populate_existing=True)
+    )
+    if updated is None:
+        current_cod = db.scalar(
+            select(SalesShipment.cod_status).where(
+                SalesShipment.id == shipment_id,
+                SalesShipment.account_id == row.account_id,
+                SalesShipment.conversation_id == row.conversation_id,
+            )
+        )
+        db.rollback()
+        raise SalesToolError(
+            status_code=409,
+            code="COD_NOT_PENDING_RECONCILE" if current_cod == "RECONCILED" else "SHIPMENT_VERSION_CONFLICT",
+            detail="Vận đơn đã thay đổi. Vui lòng tải lại trước khi đối soát COD.",
+        )
+    row = updated
 
     _audit_sales_action(
         db,
@@ -3172,6 +3423,8 @@ def reconcile_shipment_cod(
         entity_id=row.id,
         detail={
             "tracking_code": row.tracking_code,
+            "status": row.status,
+            "version": row.version,
             "cod_amount_vnd": int(row.cod_amount_vnd or 0),
             "cod_status": row.cod_status,
             "auto_notified_customer": False,
@@ -3182,10 +3435,11 @@ def reconcile_shipment_cod(
         event_type="shipment_updated",
         conversation_id=row.conversation_id,
         account_id=row.account_id,
-        payload={"shipment_id": row.id, "status": row.status, "cod_status": row.cod_status},
+        payload={"shipment_id": row.id, "status": row.status, "cod_status": row.cod_status, "version": row.version},
     )
+    response = serialize_shipment(row, can_view_phone=True)
     db.commit()
-    return serialize_shipment(row, can_view_phone=True)
+    return response
 
 
 # ==================== P2.1: Channel Reply Policy Window & Capabilities ====================

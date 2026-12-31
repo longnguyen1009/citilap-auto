@@ -436,7 +436,7 @@ def test_p04c_f02_f03_f04_web_browser_group_header_albums_quote_middle_and_acl_d
         expect(third_cell.locator(".pk-msg-img-link")).to_have_attribute("href", "/api/media/files/alb_302")
 
         # Quoting 3rd cell targets ID 302 without sending!
-        third_cell.locator('[data-pk-native-quote="302"]').click(force=True)
+        third_cell.locator('[data-pk-native-quote="302"]').click()
         expect(page.locator("#pk-reply-to-id")).to_have_value("302")
 
         # F04: 9 photos -> 3x3 grid.

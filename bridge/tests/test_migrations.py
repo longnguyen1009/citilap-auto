@@ -346,7 +346,7 @@ def test_alembic_sqlite_upgrade_data_preservation_nullability_and_roundtrip(
         with SessionFactory() as sess:
             assert (
                 sess.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0021_inbox_v2_requests"
+                == "0022_ai_agent_decisions_index"
             )
             for aux_tbl in (
                 "task_schedules",
@@ -492,6 +492,7 @@ def test_postgres_schema_bridge_native_compile_and_engine_options() -> None:
     assert "CREATE TABLE customer_identity_links" in up_sql
     assert "CREATE TABLE post_purchase_care_schedules" in up_sql
     assert "CREATE TABLE sale_qa_audit_reports" in up_sql
+    assert "ix_ai_agent_decisions_status_account_target" in up_sql
 
     down_buf = io.StringIO()
     command.downgrade(
@@ -575,7 +576,7 @@ def test_pg_migrations_isolated_schema_opt_in() -> None:
         with SessionFactory() as sess:
             assert (
                 sess.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0021_inbox_v2_requests"
+                == "0022_ai_agent_decisions_index"
             )
             row = sess.query(AuditLog).filter(AuditLog.workflow_run_id == "pg_legacy").one()
             assert row.tokens_in is None and row.tokens_out is None

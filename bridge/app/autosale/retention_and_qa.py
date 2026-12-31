@@ -251,6 +251,7 @@ def trigger_or_process_due_care_schedules(
         candidates = [(str(r[0]), str(r[1])) for r in rows_due]
 
     items_out: list[dict[str, Any]] = []
+    blocked_out: list[dict[str, Any]] = []
     for sched_id, conv_id in candidates:
         # Native DB write lock on Conversation first (matches sync.py, engine.py, and
         # followups.py lock order) to serialize concurrent SQLite & PostgreSQL callers
@@ -309,10 +310,69 @@ def trigger_or_process_due_care_schedules(
             order_code=row.order_code,
         )
 
-        stop_all_now = is_stop_all_enabled(db)
+        from app.autosale.inbox_control import (
+            effective_ai_policy,
+            evaluate_verified_customer_ai_ownership,
+            is_anyone_typing_on_conversation,
+        )
+        from app.autosale.inbox_pro import is_conversation_human_yielding
+        from app.core.models import ChannelType, ConversationContext
+
+        ai_policy = effective_ai_policy(db, conv.account_id)
+        if ai_policy.profile == "warranty" or not ai_policy.allow_draft:
+            db.rollback()
+            blocked_out.append(
+                {
+                    "id": row.id,
+                    "conversation_id": conv.id,
+                    "milestone_type": row.milestone_type,
+                    "status": "BLOCKED_WARRANTY_POLICY",
+                    "action": "BLOCKED_WARRANTY_POLICY",
+                }
+            )
+            continue
+
+        if conv.channel_type == ChannelType.TIKTOK.value:
+            db.rollback()
+            blocked_out.append(
+                {
+                    "id": row.id,
+                    "conversation_id": conv.id,
+                    "milestone_type": row.milestone_type,
+                    "status": "BLOCKED_UNSUPPORTED_CHANNEL",
+                    "action": "BLOCKED_UNSUPPORTED_CHANNEL",
+                }
+            )
+            continue
+
+        conv_ctx = db.get(ConversationContext, conv.id, populate_existing=True)
+        if conv_ctx is not None and conv_ctx.peer_kind == "GROUP":
+            db.rollback()
+            blocked_out.append(
+                {
+                    "id": row.id,
+                    "conversation_id": conv.id,
+                    "milestone_type": row.milestone_type,
+                    "status": "BLOCKED_GROUP_THREAD",
+                    "action": "BLOCKED_GROUP_THREAD",
+                }
+            )
+            continue
+
+        peer_owner_block, _peer_cid = evaluate_verified_customer_ai_ownership(
+            db, conv, read_only=True
+        )
+
+        stop_all_now = is_stop_all_enabled(db, for_share=True)
         can_auto_queue = (
             autonomous_send
+            and ai_policy.mode == "inherit"
+            and ai_policy.allow_auto_send
+            and ai_policy.block_reason is None
             and not stop_all_now
+            and not is_anyone_typing_on_conversation(conv.id)
+            and not is_conversation_human_yielding(db, conv.id, cleanup_expired=False)
+            and peer_owner_block is None
             and acc is not None
             and acc.status == AccountStatus.ACTIVE.value
             and not acc.stop_flag
@@ -422,7 +482,8 @@ def trigger_or_process_due_care_schedules(
     return {
         "ok": True,
         "processed_count": len(items_out),
-        "items": items_out,
+        "blocked_count": len(blocked_out),
+        "items": items_out + blocked_out,
     }
 
 

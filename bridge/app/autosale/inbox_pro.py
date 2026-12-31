@@ -3224,13 +3224,15 @@ def is_conversation_human_yielding(
     conversation_id: str,
     *,
     now_utc: datetime | None = None,
+    cleanup_expired: bool = True,
 ) -> bool:
     until_dt = get_conversation_yield_until(db, conversation_id)
     if until_dt is None:
         return False
     now = normalize_utc_datetime(now_utc) or utcnow()
     if now >= until_dt:
-        clear_conversation_yield_window(db, conversation_id, commit=False)
+        if cleanup_expired:
+            clear_conversation_yield_window(db, conversation_id, commit=False)
         return False
     return True
 

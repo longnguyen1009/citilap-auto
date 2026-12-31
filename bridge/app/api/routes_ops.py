@@ -3596,6 +3596,15 @@ def list_inbox_conversations_live_endpoint(
         "WEBSITE": 0,
     }
 
+    ai_visibility_allowed = bool(
+        principal.is_master_token
+        or (
+            principal.account_scope_restricted
+            and principal.allowed_account_ids
+            and principal.has_permission("view")
+            and (principal.has_permission("ai") or principal.has_permission("admin"))
+        )
+    )
     if (account_id.strip() and not principal.can_access_account(account_id.strip())) or (
         not can_view_phone and q.strip() and is_phone_like_query(q)
     ):
@@ -3615,6 +3624,9 @@ def list_inbox_conversations_live_endpoint(
             "channel_counts": empty_channel_counts,
             "account_counts": {},
             "authorized_account_ids": authorized_ids,
+            "ai_visibility_allowed": ai_visibility_allowed,
+            "grants_fingerprint": principal.grants_fingerprint,
+            "stop_all": is_stop_all_enabled(db),
             "channel_health": {} if principal.account_scope_restricted else worker_manager.inbox_channel_health(),
             "conversations": [],
         }
@@ -3830,6 +3842,9 @@ def list_inbox_conversations_live_endpoint(
         "channel_counts": channel_counts,
         "account_counts": account_counts,
         "authorized_account_ids": [a.id for a in accounts],
+        "ai_visibility_allowed": ai_visibility_allowed,
+        "grants_fingerprint": principal.grants_fingerprint,
+        "stop_all": stop_all_now,
         "channel_health": scoped_health,
         "conversations": items,
     }
@@ -7987,6 +8002,7 @@ def web_inbox_edit_order_draft_endpoint(
     delivery_address: str = Form(""),
     note: str = Form(""),
     accept_updated_quote: bool = Form(False),
+    expected_price_vnd: int | None = Form(None, ge=1),
     expected_account_id: str = Form(""),
     csrf_token: str | None = Form(None),
     principal: DeskPrincipal = Depends(require_web_inbox_read),
@@ -8022,6 +8038,7 @@ def web_inbox_edit_order_draft_endpoint(
             delivery_address=delivery_address if delivery_address != "" else None,
             note=note if note != "" else None,
             accept_updated_quote=bool(accept_updated_quote),
+            expected_price_vnd=expected_price_vnd,
             expected_account_id=expected_account_id.strip() or None,
         )
     except SalesToolError as exc:

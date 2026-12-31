@@ -55,7 +55,7 @@ GUI gửi lệnh qua kênh nội bộ. Runtime dùng chung có thể chạy nhi�
 
 | Thành phần | Bằng chứng | Giới hạn |
 |---|---|---|
-| Bridge [#7](https://github.com/longnguyen1009/citilap-auto/pull/7), [#8](https://github.com/longnguyen1009/citilap-auto/pull/8) | Kiểm tra tin trích dẫn khi xếp hàng, chuyển tiếp văn bản có xem trước và xác nhận | Cần kiểm tra thu hồi sau xếp hàng. Chưa suy ra khả năng chuyển tệp hay trích dẫn qua mọi connector. |
+| Bridge [#7](https://github.com/longnguyen1009/citilap-auto/pull/7), [#8](https://github.com/longnguyen1009/citilap-auto/pull/8) | Kiểm tra tin trích dẫn khi xếp hàng, chuyển tiếp văn bản có xem trước và xác nhận | Bổ sung kiểm tra sau xếp hàng trong [102](102-p11-chat-actions.md). Chưa suy ra khả năng chuyển tệp hay trích dẫn qua mọi connector. |
 | Bridge [#9](https://github.com/longnguyen1009/citilap-auto/pull/9), [#10](https://github.com/longnguyen1009/citilap-auto/pull/10) | Cảm xúc qua relay và menu đúng tin bằng chuột phải hoặc bàn phím trên Web tại `9118009` | Chưa xác nhận hành vi trên thiết bị thật hoặc mọi giao diện Rust. |
 | Desk [#2](https://github.com/longnguyen1009/ctdozlite/pull/2) | Host quảng bá `reaction_v1`, gửi đúng ID và trả xác nhận riêng | Yêu cầu Bridge tương thích, không biến cảm xúc thành tin chữ. |
 | Nâng cấp Desk | Nền CitiLap `e6c7626`, upstream [v0.2.1](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.1) tại `bc03f6f`, đầu nhánh upstream `f64b180` | Kiểm tra gitlink của từng bản phát hành. Mã mới không tự cập nhật binary đang vận hành. |
@@ -226,5 +226,10 @@ Không dùng kiểm tra source thay cho kết quả test, không dùng test API 
 |---|---|---|---|---|---|
 | P0.5 / F09 | fdbb5c2 + thay đổi cục bộ / fbe7929e | Host thật, một tài khoản, chưa có hai Sale | Một chủ phiên, đóng Desk vẫn nhận tin, không gửi lại | [Biên bản 99 và thống kê trước ghi](99-f09-host-native-audit.md) | Đạt một phần. Chưa mở ghi bù hoặc triển khai. |
 | P0.7 / F06 | 7b13165 / fbe7929 + thay đổi cục bộ | Hai Sale giả, Chrome, Desk và HTTP loopback | Thu hồi quyền, tải tiếp và dựng lại cache | [Biên bản 100](100-p07-media-cache.md) | Chờ hai máy Sale qua LAN và phục hồi PostgreSQL cô lập. |
+| P0.8 / F01–F09 | 7473835 / 80fff43 + thay đổi cục bộ | SQLite, PostgreSQL 16 cô lập, HTTP giả lập, Desk Rust, Chrome | 150 tin qua 5 trang, mất kết nối và phát lại | [Biên bản 101](101-p08-history-parity.md) | Chờ nghiệm thu Host, GUI Desk và hai máy Sale thật. |
+| P1.1 / Z01–Z09 | 7473835 / 80fff43 + thay đổi cục bộ | Bridge, Chrome, Desk và PostgreSQL tạm | Kiểm tra trích dẫn sau xếp hàng và thao tác đúng tin | [Biên bản 102](102-p11-chat-actions.md) | Chưa nghiệm thu đủ chức năng kênh và thiết bị thật. |
+| P1.2 / B01–B08 | 7473835 / 80fff43 + thay đổi cục bộ | Bridge, Desk và PostgreSQL tạm | F08 tiếp quản khi AI đang soạn, F10 tranh serial và đổi giá | [Biên bản 103](103-p12-sales.md) | Đơn và giữ máy cục bộ. Chưa nghiệm thu CitiLap Admin và hai máy Sale thật. |
+| P1.3 / Tải và phục hồi | 7473835 + thay đổi cục bộ | Bridge và PostgreSQL 16 tạm | Một và ba Sale giả lập, đọc lịch sử, nối lại SSE và xác nhận đồng thời | [Biên bản 104](104-p13-load.md) | Chưa chốt ngưỡng vận hành hoặc đo LAN và thiết bị thật. |
+| P2 / D01 và D02 đợt 1 | 7473835 / 80fff43 + thay đổi cục bộ | Chrome giả lập thiết bị, Desk, SQLite và PostgreSQL tạm | Kiểm tra thiết bị cục bộ, quyền gọi, nhắc hẹn và in phiếu | [Biên bản 105](105-p2-devices-appointments.md) | Chưa xác minh cuộc gọi hai đầu, máy in và các thao tác kênh còn lại. |
 
 Tài liệu mô tả thiết kế và tiêu chí hoàn thành. Việc merge mã chỉ cập nhật nguồn. Trạng thái mở thử và triển khai vẫn chờ nghiệm thu riêng.

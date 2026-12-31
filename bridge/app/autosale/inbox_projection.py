@@ -279,6 +279,7 @@ def build_thread_contract(
         "context_version": conv.context_version,
         "stop_all": stopped,
         "send_block_reason": reason,
+        "translate_block_reason": "NO_APPROVED_PROVIDER",
         "capabilities": {
             "send_text": text,
             "send_media": media,
@@ -294,6 +295,7 @@ def build_thread_contract(
             ),
             "read_receipt": read_receipt,
             "call": False,
+            "translate": False,
         },
     }
 

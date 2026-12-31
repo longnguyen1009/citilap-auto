@@ -289,7 +289,8 @@ def _make_bridge_router(
                 content_type="application/json",
             )
 
-        if u.path == "/api/inbox/conversations-live":
+        # Periodic inbox refresh must retain the seeded threads during delayed actions.
+        if u.path in ("/api/inbox/conversations-live", "/api/inbox/live"):
             res = api_client.get(path_with_q, headers=_cookie_headers())
             return route.fulfill(
                 status=res.status_code,
@@ -297,8 +298,6 @@ def _make_bridge_router(
                 body=res.content,
                 content_type="application/json",
             )
-        if u.path == "/api/inbox/live":
-            return route.fulfill(status=200, json={"ok": True, "conversations": []})
 
         return route.abort()
 

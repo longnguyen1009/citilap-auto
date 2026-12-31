@@ -619,6 +619,7 @@ class MessengerAIConsultant:
         else:
             # Fallback for heuristic_fallback / non-autonomous test orchestrators
             expected_turn = (conv.account_id, conv.context_version, conv.handoff_version, conv.handoff_state)
+            expected_mode = acc.messenger_mode
 
             def hand_off_current_turn(reason: str) -> bool:
                 from app.autosale.inbox_control import lock_verified_customer_cluster
@@ -692,6 +693,20 @@ class MessengerAIConsultant:
             rendered_text = render_res.rendered_text
             ref_skus = list(render_res.referenced_skus)
             snap_map = dict(render_res.catalog_snapshot_map)
+
+            # A claim can commit while generation is in flight. Refresh before
+            # even saving a private draft, including across worker processes.
+            from app.core.engine import is_stop_all_enabled
+
+            if is_stop_all_enabled(session, for_share=True):
+                return {"action": "SKIPPED_STOP_ALL", "task_id": None}
+            session.refresh(acc)
+            session.refresh(conv, with_for_update=True)
+            if (
+                (conv.account_id, conv.context_version, conv.handoff_version, conv.handoff_state) != expected_turn
+                or acc.status != "ACTIVE" or acc.stop_flag or acc.messenger_mode != expected_mode
+            ):
+                return {"action": "STALE_CONTEXT", "task_id": None}
 
         # Real-time typing yield check: if any Sale started typing while AI was generating, save draft instead of sending.
         if (

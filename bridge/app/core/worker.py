@@ -1616,6 +1616,15 @@ class AccountWorkerOrchestrator:
                 _complete_zalo(TaskStatus.FAILED, err=f"ZALO_SOURCE_BINDING_MISMATCH:{conn_id}")
                 return False, f"ZALO_SOURCE_BINDING_MISMATCH:{conn_id}"
             native = linked.connector_type == "zalo_ctdozlite"
+            if "zalo_reply_to" in payload or "desk_reply_id" in payload:
+                from app.core.message_parity import queued_quote_valid
+
+                if conv is not None:
+                    session.refresh(conv)
+                if (not is_human_origin or not clean_zl_text
+                        or not queued_quote_valid(session, conv, task.account_id, payload)):
+                    _complete_zalo(TaskStatus.FAILED, err="QUOTE_TARGET_CHANGED")
+                    return False, "QUOTE_TARGET_CHANGED"
             native_v2 = bool(native and ctdozlite.supports_v2_api(linked))
             if native and (
                 (zl_image_paths and not native_v2)

@@ -26,6 +26,8 @@ def pair(db_session, monkeypatch):
 @pytest.mark.parametrize("desk", [False, True])
 def test_explicit_confirmation_and_replay(pair, db_session, api_client, admin_headers, desk):
     a, b, m, _, _ = pair
+    thread = api_client.get(f"/api/desk/v1/threads/{a.id}/messages", headers=admin_headers).json()
+    assert thread["messages"][0]["can_forward_text"] is True
     csrf = _csrf_cookie_and_token(api_client)
 
     def post(ticket=""):
@@ -92,6 +94,34 @@ def test_recheck_changed_text_target_recall_acl_and_stop(pair, db_session, api_c
     set_stop_all(db_session, True)
     db_session.commit()
     assert post(ticket).status_code == 423
+    assert db_session.scalar(select(Task)) is None
+
+
+def test_desk_copy_refreshes_view_only_projection_and_rechecks_access(pair, db_session, api_client):
+    a, b, m, meta, _ = pair
+    sale, _, token = create_desk_user(
+        db_session, username="reader", display_name="Sale", role="SALE",
+        explicit_account_scope=True, allowed_account_ids=[a.account_id, b.account_id],
+        permissions={"view": True, "send": False, "view_phone": False},
+    )
+    db_session.commit()
+
+    def copy(conv):
+        return api_client.get(f"/api/desk/v1/threads/{conv.id}/messages/{m.id}/copy",
+                              headers={"Authorization": f"Bearer {token}"})
+
+    assert copy(b).status_code == 404
+    m.content_text = "Edited 0901234567"
+    db_session.commit()
+    response = copy(a)
+    assert response.status_code == 200 and "no-store" in response.headers["cache-control"]
+    assert "0901234567" not in response.text and "Edited" in response.json()["text"]
+    meta.metadata_json = '{"vanished":true}'
+    db_session.commit()
+    assert copy(a).status_code == 409
+    update_desk_user_policy(db_session, sale.id, allowed_account_ids=[b.account_id], permissions={"view": True})
+    db_session.commit()
+    assert copy(a).status_code == 403
     assert db_session.scalar(select(Task)) is None
 
 

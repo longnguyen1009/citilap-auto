@@ -177,11 +177,13 @@ def test_pancake_per_chat_ai_toggle(db_session, monkeypatch: pytest.MonkeyPatch)
 
     import app.autosale.inbox_pro as inbox_pro_mod
 
-    triggered: list[str] = []
+    triggered: list[tuple[str, str | None]] = []
     monkeypatch.setattr(
         inbox_pro_mod,
         "trigger_ai_for_inbound_conversation",
-        lambda db, *, conversation_id, customer_text, commit=True: triggered.append(conversation_id) or {"ok": True},
+        lambda db, *, conversation_id, customer_text, event_id=None, commit=True: (
+            triggered.append((conversation_id, event_id)) or {"ok": True}
+        ),
     )
 
     thread_key = "pancake:pk_page_1:conv_pk_99"

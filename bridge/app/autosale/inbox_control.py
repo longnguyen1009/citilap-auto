@@ -465,17 +465,20 @@ def evaluate_verified_customer_ai_ownership(
     conv: Conversation,
     *,
     exclude_task_id: str | None = None,
+    allowed_account_ids: set[str] | None = None,
+    read_only: bool = False,
 ) -> tuple[str | None, str | None]:
     """Check if another VERIFIED linked thread already owns active answering for this customer.
 
     Returns `(reason_code, peer_conversation_id)` when this thread MUST stay draft/blocked
     from AI auto-send; otherwise `(None, None)`.
     Only considers `VERIFIED` links (never `PROPOSED`, `REJECTED`, or unlinked threads).
+    When `read_only=True`, expired yield windows are checked without DELETE/flush cleanup.
     """
     from app.autosale.identity_links import collect_verified_linked_conversations
     from app.autosale.inbox_pro import is_conversation_human_yielding
 
-    peers, _, _ = collect_verified_linked_conversations(db, conv.id)
+    peers, _, _ = collect_verified_linked_conversations(db, conv.id, allowed_account_ids=allowed_account_ids)
     if not peers:
         return None, None
 
@@ -487,6 +490,7 @@ def evaluate_verified_customer_ai_ownership(
         db.execute(
             select(Conversation)
             .where(Conversation.id.in_(peer_ids))
+            .where(Conversation.account_id.in_(allowed_account_ids) if allowed_account_ids is not None else True)
             .order_by(Conversation.id.asc())
             .execution_options(populate_existing=True)
         )
@@ -496,7 +500,11 @@ def evaluate_verified_customer_ai_ownership(
     for peer in fresh_peers:
         if peer.handoff_state == HandoffState.HUMAN_ACTIVE.value:
             return "PEER_HUMAN_ACTIVE", peer.id
-        if is_anyone_typing_on_conversation(peer.id) or is_conversation_human_yielding(db, peer.id):
+        if is_anyone_typing_on_conversation(peer.id) or is_conversation_human_yielding(
+            db,
+            peer.id,
+            cleanup_expired=not read_only,
+        ):
             return "PEER_HUMAN_TYPING", peer.id
 
     active_stmt = (
@@ -513,6 +521,8 @@ def evaluate_verified_customer_ai_ownership(
     )
     if exclude_task_id:
         active_stmt = active_stmt.where(Task.id != exclude_task_id)
+    if allowed_account_ids is not None:
+        active_stmt = active_stmt.where(Task.account_id.in_(allowed_account_ids))
     active_peer_cid = db.execute(active_stmt).scalar_one_or_none()
     if active_peer_cid:
         return "PEER_AI_ACTIVE", str(active_peer_cid)

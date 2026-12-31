@@ -60,7 +60,7 @@ def test_alembic_0003_idempotent_on_preexisting_create_all_tables_and_roundtrip(
         command.upgrade(cfg, "head")
         with eng.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0021_inbox_v2_requests"
+            assert ver == "0022_ai_agent_decisions_index"
 
         # Downgrade head -> 0002 drops auxiliary tables cleanly, then re-upgrade recreates them
         command.downgrade(cfg, "0002_ai_usage_nullable")
@@ -145,7 +145,7 @@ def test_r9_alembic_0004_full_metadata_parity_fks_indexes_unique_and_downgrade_0
 
         with eng.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0021_inbox_v2_requests"
+            assert ver == "0022_ai_agent_decisions_index"
             assert insp.get_pk_constraint("hunt_progress")["constrained_columns"] == ["account_id", "group_id"]
             assert {fk["referred_table"] for fk in insp.get_foreign_keys("hunt_progress")} == {"accounts", "groups"}
             assert len(ver) <= 32

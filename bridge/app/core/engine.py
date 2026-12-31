@@ -1542,6 +1542,13 @@ def authorize_dispatch(
             _human_payload = json.loads(task.payload_json or "{}")
         except (TypeError, ValueError):
             _human_payload = {}
+        if isinstance(_human_payload, dict) and ("zalo_reply_to" in _human_payload or "desk_reply_id" in _human_payload):
+            from app.core.message_parity import queued_quote_valid
+
+            if worker_id.startswith("desk_relay:"):
+                return cancel_stale("QUOTE_UNSUPPORTED_BY_RELAY")
+            if not queued_quote_valid(session, conv if task.conversation_id else None, task.account_id, _human_payload):
+                return cancel_stale("QUOTE_TARGET_CHANGED")
         if isinstance(_human_payload, dict) and str(_human_payload.get("submitted_by_user_id") or "").strip():
             from app.core.desk_collab import (
                 ConversationAssignment,

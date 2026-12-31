@@ -311,6 +311,94 @@ def test_p11_reply_rejects_recalled_aliases_and_timestamps_both_endpoints(
     assert _counts(db_session, conv.id) == before
 
 
+@pytest.mark.parametrize("client", ["desk", "web"])
+@pytest.mark.parametrize("change", ["recall", "after_auth", "changed_id", "missing", "valid", "legacy", "relay"])
+def test_p11_queued_quote(client, change, api_client, admin_headers, db_session, monkeypatch):
+    from app.core.models import OutboundDispatch
+    from app.core.worker import AccountWorkerOrchestrator
+
+    monkeypatch.setattr(settings, "ai_provider_mode", "9router")
+    monkeypatch.setattr("app.api.routes_ops.is_connector_outbound_target", lambda *_a, **_kw: False)
+    acc, conv, _ = _seed_zalo_conv(db_session, "queue")
+    parent, meta = _add_zalo_msg(db_session, conv, msg_id="original", ext_id="90122", text_body="Gốc")
+    db_session.commit()
+    calls = []
+
+    def send(*args, **kwargs):
+        calls.append(kwargs)
+        return {"ok": True, "message_id": "90123", "msg_id": "90123", "external_msg_id": "90123"}
+
+    monkeypatch.setattr("app.connectors.zalo_mcp.zalo_send_message", send)
+    if client == "desk":
+        res = api_client.post(f"/api/desk/v1/threads/{conv.id}/send", headers=admin_headers,
+                              json={"text": "Trả lời", "reply_to_id": parent.id, "client_request_id": "queue_1"})
+    else:
+        res = api_client.post(f"/api/chat/{conv.id}/human-reply", headers={**admin_headers, "Accept": "application/json"},
+                              data={"csrf_token": _csrf_cookie_and_token(api_client),
+                                    "reply_text": "Trả lời", "reply_to_id": parent.id})
+    assert res.status_code == 200 and not calls
+    task = db_session.query(Task).filter_by(conversation_id=conv.id).one()
+    payload = json.loads(task.payload_json)
+    assert payload["desk_reply_id"] == parent.id
+    if change == "relay":
+        from app.core.engine import acquire_account_lock, authorize_dispatch, lease_next_task
+
+        owner = "desk_relay:test"
+        lock = acquire_account_lock(db_session, acc.id, owner)
+        assert lock is not None
+        lease = lease_next_task(db_session, acc.id, owner, only_task_id=task.id)
+        assert lease is not None
+        assert authorize_dispatch(db_session, task.id, owner, lease.lease_generation, lock.lock_generation) == (
+            False, "QUOTE_UNSUPPORTED_BY_RELAY",
+        )
+        db_session.refresh(task)
+        assert task.status == "CANCELLED_STALE" and not calls
+        assert db_session.query(OutboundDispatch).filter_by(task_id=task.id).one().delivery_status == "cancelled"
+        return
+    worker = AccountWorkerOrchestrator()
+
+    def recall():
+        db_session.execute(text("UPDATE message_contents SET metadata_json=:info WHERE message_id=:id"),
+                           {"info": '{"vanished":true}', "id": parent.id})
+        db_session.commit()
+
+    if change == "recall":
+        recall()
+    elif change == "after_auth":
+        from app.core import worker as worker_module
+
+        authorize = worker_module.authorize_dispatch
+
+        def late(*args, **kwargs):
+            result = authorize(*args, **kwargs)
+            assert result[0]
+            recall()
+            return result
+
+        monkeypatch.setattr(worker_module, "authorize_dispatch", late)
+    elif change == "missing":
+        db_session.delete(meta)
+    elif change == "changed_id":
+        parent.external_msg_id = "90124"
+    elif change == "legacy":
+        del payload["desk_reply_id"]
+        task.payload_json = json.dumps(payload)
+    db_session.commit()
+    worker.run_account_tick(db_session, account_id=acc.id)
+    db_session.refresh(task)
+    dispatch = db_session.query(OutboundDispatch).filter_by(task_id=task.id).one()
+    if change in ("valid", "legacy"):
+        assert task.status == "SUCCEEDED", task.error_message
+        assert [c["reply_to"] for c in calls] == ["90122"]
+    else:
+        assert not calls
+        assert task.error_message == "QUOTE_TARGET_CHANGED"
+        assert task.status == ("FAILED" if change == "after_auth" else "CANCELLED_STALE")
+        assert dispatch.delivery_status in ("cancelled", "failed")
+        worker.run_account_tick(db_session, account_id=acc.id)
+        assert not calls
+
+
 def test_p11_reply_fresh_row_check_and_valid_text_control_both_endpoints(
     api_client,
     admin_headers,

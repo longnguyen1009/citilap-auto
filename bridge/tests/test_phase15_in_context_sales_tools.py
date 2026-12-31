@@ -501,11 +501,20 @@ def test_phase15_order_draft_lifecycle_revalidation_idempotency_and_locks(db_ses
         assert r_conf_stale.json()["detail"]["code"] == "QUOTE_CHANGED"
         assert r_conf_stale.json()["detail"]["requires_reconfirmation"] is True
 
-        # 8. Edit draft with accept_updated_quote=True updates quoted price & bumps version
+        # 8. A stale display (or a client missing the displayed price) cannot
+        # silently accept a newer price. Both failures preserve the draft version.
+        for stale in ({}, {"expected_price_vnd": 14_800_000}):
+            rejected = client.patch(
+                f"/api/desk/v1/threads/{conv_a.id}/order-drafts/{draft['id']}",
+                headers=_auth_hdr(tok_a),
+                json={"expected_version": draft["version"], "accept_updated_quote": True, **stale},
+            )
+            assert rejected.status_code == 409
+            assert rejected.json()["detail"]["code"] == "QUOTE_CHANGED"
         r_upd = client.patch(
             f"/api/desk/v1/threads/{conv_a.id}/order-drafts/{draft['id']}",
             headers=_auth_hdr(tok_a),
-            json={"expected_version": draft["version"], "accept_updated_quote": True},
+            json={"expected_version": draft["version"], "accept_updated_quote": True, "expected_price_vnd": 14_900_000},
         )
         assert r_upd.status_code == 200
         draft_v2 = r_upd.json()["draft"]
@@ -803,6 +812,76 @@ def test_phase15_warranty_appointment_authorization_masking_and_permission_chang
         bridge_app.dependency_overrides.pop(get_db, None)
 
 
+def _check_device_panel_exits(page, conv_id):
+    panel = page.locator("#pk-device-check")
+    page.evaluate("""() => {
+        window.mockDevices = {tracks: [], audio: [], pending: null};
+        const m = window.mockDevices;
+        navigator.mediaDevices.getUserMedia = opts => new Promise(resolve => {
+            m.pending = () => {
+                const stream = document.createElement("canvas").captureStream();
+                m.tracks.push(...stream.getTracks());
+                m.pending = null;
+                resolve(stream);
+            };
+        });
+        window.AudioContext = class {
+            constructor() { m.audio.push(this); this.closed = false; }
+            async resume() {}
+            async close() { this.closed = true; }
+            createMediaStreamSource() { return {connect() {}}; }
+            createAnalyser() { return {fftSize: 8, getFloatTimeDomainData() {}}; }
+        };
+    }""")
+
+    def begin(kind):
+        panel.locator(f'[data-device="{kind}"]').click()
+        assert page.evaluate("!!mockDevices.pending")
+
+    def stopped():
+        page.wait_for_function("""() => {
+            const p = document.querySelector('#pk-device-check');
+            return p.open && p.querySelector('[data-stop-device]').disabled
+                && !p.querySelector('video').srcObject && p.querySelector('video').hidden
+                && p.querySelector('meter').hidden && mockDevices.audio.every(a => a.closed)
+                && mockDevices.tracks.every(t => t.readyState === 'ended');
+        }""", timeout=1500)
+
+    def exercise(exit_button):
+        for kind in ("video", "audio"):
+            begin(kind)
+            page.evaluate("mockDevices.pending()")
+            panel.locator("video" if kind == "video" else "meter").wait_for(state="visible", timeout=2000)
+            assert page.evaluate("mockDevices.tracks.at(-1).readyState === 'live'")
+            page.click(exit_button)
+            assert panel.is_hidden()
+            stopped()
+            page.click("#pk-toggle-crm-btn")
+            assert panel.is_visible()
+            stopped()
+        begin("video")
+        page.click(exit_button)
+        assert panel.is_hidden()
+        stopped()
+        page.click("#pk-toggle-crm-btn")
+        page.evaluate("mockDevices.pending()")
+        stopped()
+
+    exercise("#pk-toggle-crm-btn")
+    begin("video")
+    page.evaluate("mockDevices.pending()")
+    panel.locator("video").wait_for(state="visible")
+    page.set_viewport_size({"width": 390, "height": 844})
+    panel.wait_for(state="hidden", timeout=2000)
+    stopped()
+    if not page.locator("#pk-toggle-crm-btn").is_visible():
+        page.click(f'button[data-select-conv="{conv_id}"]')
+    page.click("#pk-toggle-crm-btn")
+    exercise("#pk-back-chat")
+    page.set_viewport_size({"width": 1440, "height": 900})
+    panel.locator("summary").click()
+
+
 def test_phase15_web_inbox_csrf_and_isolated_browser_harness(db_session, tmp_path, monkeypatch):
     """Web Inbox CSRF enforcement + isolated Playwright Chromium verification across 360/390/1024/1440px."""
     world = _seed_phase15_world(db_session)
@@ -870,7 +949,9 @@ def test_phase15_web_inbox_csrf_and_isolated_browser_harness(db_session, tmp_pat
 
         base_url = f"http://127.0.0.1:{port}"
         with playwright_sync.sync_playwright() as pw:
-            browser = pw.chromium.launch(channel="chrome", headless=True)
+            browser = pw.chromium.launch(channel="chrome", headless=True, args=[
+                "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", "--mute-audio",
+            ])
             context = browser.new_context(viewport={"width": 1440, "height": 900})
             page = context.new_page()
             page_errors: list[str] = []
@@ -884,6 +965,60 @@ def test_phase15_web_inbox_csrf_and_isolated_browser_harness(db_session, tmp_pat
             page.wait_for_url(f"{base_url}/**", timeout=10000)
 
             page.goto(f"{base_url}/inbox", wait_until="networkidle")
+
+            # D01. Chromium synthetic tracks only. No call, recording or physical device.
+            panel = page.locator("#pk-device-check")
+            panel.locator("summary").click()
+            page.evaluate("""() => {
+                const acquire = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+                window.testTracks = [];
+                navigator.mediaDevices.getUserMedia = async opts => {
+                    const stream = await acquire(opts);
+                    window.testTracks.push(...stream.getTracks());
+                    return stream;
+                };
+            }""")
+            panel.get_by_text("Thử mic", exact=True).click()
+            panel.locator("meter").wait_for(state="visible", timeout=5000)
+            assert page.evaluate("testTracks.map(t => t.kind)") == ["audio"]
+            panel.get_by_text("Thử camera", exact=True).click()
+            page.wait_for_function("document.querySelector('#pk-device-check video').videoWidth > 0", timeout=5000)
+            assert page.evaluate("testTracks.map(t => t.readyState)") == ["ended", "live"]
+            panel.get_by_text("Dừng", exact=True).click()
+            assert page.evaluate("testTracks.every(t => t.readyState === 'ended')")
+            panel.get_by_text("Thử camera", exact=True).click()
+            page.wait_for_function("testTracks.length === 3 && testTracks[2].readyState === 'live'")
+            page.click("#pk-tab-stock")
+            page.wait_for_function("testTracks[2].readyState === 'ended'", timeout=3000)
+            page.click("#pk-tab-overview")
+            panel.get_by_text("Thử camera", exact=True).click()
+            page.wait_for_function("testTracks.length === 4 && testTracks[3].readyState === 'live'")
+            page.wait_for_function("testTracks[3].readyState === 'ended'", timeout=12500)
+            assert panel.locator("[data-stop-device]").is_disabled()
+            panel.get_by_text("Thử loa", exact=True).click()
+            panel.get_by_text("Bạn có nghe thấy tiếng bíp không?").wait_for(timeout=5000)
+            page.evaluate("""() => {
+                navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException("", "NotAllowedError"));
+            }""")
+            panel.get_by_text("Thử mic", exact=True).click()
+            panel.get_by_text("Chưa được phép sử dụng thiết bị.").wait_for(timeout=5000)
+            # Permission arriving after cancellation must not reactivate a stream.
+            page.evaluate("""() => {
+                navigator.mediaDevices.getUserMedia = () => new Promise(resolve => {
+                    window.grantLate = () => {
+                        const stream = document.createElement("canvas").captureStream();
+                        window.lateTrack = stream.getTracks()[0];
+                        resolve(stream);
+                    };
+                });
+            }""")
+            panel.get_by_text("Thử camera", exact=True).click()
+            panel.locator("summary").click()
+            page.evaluate("grantLate()")
+            page.wait_for_function("lateTrack.readyState === 'ended'", timeout=3000)
+            assert page.evaluate("document.querySelector('#pk-device-check video').srcObject === null")
+            panel.locator("summary").click()
+            _check_device_panel_exits(page, conv_a_id)
 
             # Check responsive widths (1440, 1024, 390, 360) — no horizontal overflow
             for vw, vh in ((1440, 900), (1024, 768), (390, 844), (360, 800)):
@@ -925,9 +1060,29 @@ def test_phase15_web_inbox_csrf_and_isolated_browser_harness(db_session, tmp_pat
                 page.click('#pk-order-drafts-list [data-confirm-draft-btn]')
             assert confirmation.value.status == 409, confirmation.value.text()
             page.wait_for_selector('#pk-order-drafts-list button:has-text("Cập nhật giá mới từ kho")', timeout=5000)
-            page.click('#pk-order-drafts-list button:has-text("Cập nhật giá mới từ kho")')
-            page.wait_for_timeout(300)
-            assert "15.100.000đ" in page.inner_text("#pk-order-drafts-list")
+            # A second change after the warning must refresh the price and
+            # require a separate click, never accept the unseen quote.
+            # Change only after Chrome has submitted the displayed price.
+            # Background context polling cannot update the button before the click.
+            def change_during_edit(route):
+                rows_changed[0]["price_vnd"] = "15200000"
+                _write_catalog_csv(csv_path, rows_changed)
+                ro.catalog_adapter.prepare_snapshot(force_refresh=True)
+                route.continue_()
+
+            page.route(f"**/api/chat/{conv_a_id}/order-drafts/*/edit", change_during_edit, times=1)
+            refresh = page.locator('#pk-order-drafts-list button:has-text("Cập nhật giá mới từ kho")')
+            with page.expect_response(lambda r: r.url.endswith("/edit")) as stale:
+                refresh.click()
+            assert stale.value.status == 409
+            assert stale.value.json()["detail"]["old_price_vnd"] == 15_100_000
+            assert stale.value.json()["detail"]["code"] == "QUOTE_CHANGED"
+            page.locator("#pk-order-drafts-list").get_by_text("15.200.000đ", exact=False).first.wait_for()
+            with page.expect_response(lambda r: r.url.endswith("/edit")) as accepted:
+                refresh.click()
+            assert accepted.value.status == 200
+            refresh.wait_for(state="detached")
+            assert "15.200.000đ" in page.inner_text("#pk-order-drafts-list")
 
             # Now explicitly confirm updated local draft
             page.check('#pk-order-drafts-list input[type="checkbox"]')
@@ -936,12 +1091,57 @@ def test_phase15_web_inbox_csrf_and_isolated_browser_harness(db_session, tmp_pat
             assert "Đã xác nhận cục bộ" in page.inner_text("#pk-order-drafts-list")
 
             # Schedule internal appointment
-            page.fill("#pk-appt-time", "2026-12-27T14:00")
+            vn = datetime.now(UTC) + timedelta(hours=7, minutes=20)
+            page.fill("#pk-appt-time", vn.strftime("%Y-%m-%dT%H:%M"))
             page.fill("#pk-appt-location", "Showroom HN: 23/40 Ta Quang Buu")
             page.fill("#pk-appt-note", "Khach hen test T14")
             page.click("#pk-appt-create-btn")
             page.wait_for_selector("#pk-appointments-list .pk-sales-item", timeout=5000)
             assert "Showroom HN" in page.inner_text("#pk-appointments-list")
+            reminder = page.locator("#pk-appointments-list [data-appt-due]")
+            reminder.wait_for(state="visible", timeout=5000)
+            assert reminder.inner_text() in {"Còn 19 phút", "Còn 20 phút"}
+            assert vn.strftime("%d/%m/%Y %H:%M (VN)") in page.inner_text("#pk-appointments-list")
+            # Capture only the isolated document, never open a real print dialog.
+            page.evaluate("""() => {
+                window.slips = [];
+                const append = document.body.appendChild.bind(document.body);
+                document.body.appendChild = node => {
+                    const result = append(node);
+                    if (node.tagName === "IFRAME") {
+                        node.contentWindow.print = () => window.slips.push(node.contentDocument.body.textContent);
+                    }
+                    return result;
+                };
+            }""")
+            print_button = page.locator("#pk-appointments-list").get_by_role("button", name="In phiếu hẹn")
+            # Simulate a live repaint replacing the clicked DOM node while
+            # authorization is in flight, without changing identity or version.
+            print_button.evaluate("""btn => {
+                btn.click();
+                const replacement = btn.cloneNode(true);
+                btn.replaceWith(replacement);
+                window.restorePrintButton = () => replacement.replaceWith(btn);
+            }""")
+            page.wait_for_function("slips.length === 1", timeout=5000)
+            page.evaluate("restorePrintButton()")
+            slip = page.evaluate("slips[0]")
+            assert "Showroom HN" in slip and "Khach hen test T14" not in slip
+            assert vn.strftime("%H:%M") in slip
+            def deny_print(route):
+                response = route.fetch()
+                route.fulfill(response=response, json={**response.json(), "can_print_appointments": False})
+
+            page.route(f"**/api/chat/{conv_a_id}/sales-context", deny_print)
+            print_button.click()
+            print_button.wait_for(state="detached", timeout=5000)
+            assert page.evaluate("slips.length") == 1
+            page.unroute(f"**/api/chat/{conv_a_id}/sales-context", deny_print)
+            with page.expect_response(lambda r: r.url.endswith("/status") and "/appointments/" in r.url) as done:
+                page.locator("#pk-appointments-list").get_by_role("button", name="Hoàn tất").click()
+            assert done.value.status == 200
+            reminder.wait_for(state="detached", timeout=5000)
+            assert "Đã hoàn tất" in page.inner_text("#pk-appointments-list")
 
             # Delayed switch guard: intercept conv_a sales-context slowly, switch to conv_b -> conv_a data must NOT overwrite conv_b
             def _slow_conv_a(route):

@@ -13,7 +13,49 @@ from sqlalchemy import text
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
+def history_pages(get, cid, limit=100):
+    """Walk both APIs in lockstep. Diagnostics must not include message values."""
+    seen, cursors = set(), set()
+    params = {"limit": limit}
+    while True:
+        web = get(f"/api/chat/{cid}/messages", params)
+        desk = get(f"/api/desk/v1/threads/{cid}/messages", dict(params, mark_read="false"))
+        if not web["ok"] or not desk["ok"]:
+            raise ValueError("History request failed")
+        for key in ("has_more", "next_cursor", "delivery_updates"):
+            if web[key] != desk[key]:
+                raise ValueError(key)
+        for key in ("id", "account_id", "member_count", "peer_kind", "customer_name", "crm_alias",
+                    "is_unread", "unread_count", "unread_version"):
+            if web["conversation"][key] != desk["conversation"][key]:
+                raise ValueError(key)
+        if str(web["conversation"]["id"]) != str(cid):
+            raise ValueError("Wrong thread")
+        for x, y in zip(web["messages"], desk["messages"], strict=True):
+            if x["id"] in seen:
+                raise ValueError("Duplicate history ID")
+            seen.add(x["id"])
+            for key in ("id", "external_msg_id", "sender_id", "sender_origin", "sender_name", "created_at",
+                        "content_kind", "content_text", "reply_to", "attachments", "media_urls",
+                        "delivery_status", "delivery_error", "is_recalled"):
+                if x.get(key) != y.get(key):
+                    raise ValueError(key)
+        cursor = web["next_cursor"]
+        if not web["has_more"]:
+            if cursor:
+                raise ValueError("Unexpected final cursor")
+            yield web, desk
+            return
+        if not web["messages"] or not cursor or cursor in cursors:
+            raise ValueError("Invalid history cursor")
+        cursors.add(cursor)
+        yield web, desk
+        params["before"] = cursor
+
+
 def main() -> None:
+    if not __debug__:
+        raise RuntimeError("List verification requires assertions enabled")
     os.environ["PGOPTIONS"] = "-c default_transaction_read_only=on"
     from app.api import app
     from app.config import settings
@@ -37,7 +79,7 @@ def main() -> None:
             return response.json()
 
         try:
-            sample = []
+            threads = {}
             for label, query in [
                 ("all", {}), ("zalo", {"channel": "ZALO"}),
                 ("person", {"peer": "PERSON"}), ("search", {"q": "Citilap"}),
@@ -56,24 +98,24 @@ def main() -> None:
                                     "unread_version", "capabilities", "send_block_reason", "account_id",
                                     "peer_kind", "has_unresolved_send"):
                             assert a[key] == b[key], key
-                        if label == "zalo" and a["messages_count"] and len(sample) < 10:
-                            sample.append(a["id"])
+                        if label == "zalo":
+                            threads[a["id"]] = a["messages_count"]
                     if not web["has_more"]:
                         break
                     assert web["conversations"] and web["next_cursor"], "Cursor stopped advancing"
                     params["cursor"] = web["next_cursor"]
                 assert len(seen) == web["total"], "Incomplete list"
                 print(label, len(seen))
-            for cid in sample:
-                a = get(f"/api/chat/{cid}/messages")
-                b = get(f"/api/desk/v1/threads/{cid}/messages", {"mark_read": "false"})
-                for key in ("has_more", "next_cursor", "delivery_updates"):
-                    assert a[key] == b[key], key
-                for x, y in zip(a["messages"], b["messages"], strict=True):
-                    for key in ("id", "content_text", "created_at", "media_urls", "delivery_status", "delivery_error"):
-                        assert x[key] == y[key], key
-                    assert x.get("attachments", []) == y.get("attachments", []), "attachments"
-            print("Matching Zalo history windows", len(sample))
+            pages = messages = 0
+            for cid, expected in threads.items():
+                count = 0
+                for web, _ in history_pages(get, cid):
+                    pages += 1
+                    count += len(web["messages"])
+                if count != expected:
+                    raise ValueError("Incomplete Zalo history")
+                messages += count
+            print("Matching Zalo threads, pages, messages", len(threads), pages, messages)
         finally:
             client.close()
             app.dependency_overrides.pop(get_db, None)

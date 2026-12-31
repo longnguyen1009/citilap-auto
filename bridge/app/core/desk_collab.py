@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import math
+import statistics
 import re
 import secrets
 import threading
@@ -776,9 +777,8 @@ def revalidate_desk_principal(db: Session, principal: DeskPrincipal) -> DeskPrin
         return principal
     if not principal.session_id:
         return None
-    from app.core.desk_sync import ensure_desk_sync_tables
-
-    ensure_desk_sync_tables(db)
+    # Authentication already requires the Desk schema. Re-read grants on every
+    # frame without probing or creating tables on this read-only path.
     row = db.execute(
         select(DeskSession, DeskUser)
         .join(DeskUser, DeskUser.id == DeskSession.user_id)
@@ -1372,6 +1372,7 @@ def get_online_eligible_sales(
     db: Session,
     *,
     account_id: str | None = None,
+    allowed_account_ids: tuple[str, ...] | None = None,
     now: datetime | None = None,
 ) -> list[DeskUser]:
     from app.core.desk_sync import ensure_desk_sync_tables
@@ -1417,6 +1418,10 @@ def get_online_eligible_sales(
         if not perms.get("view") or not perms.get("send"):
             continue
         if account_id and restricted and account_id not in allowed:
+            continue
+        if allowed_account_ids is not None and (
+            not allowed_account_ids or (restricted and set(allowed_account_ids).isdisjoint(allowed))
+        ):
             continue
         out.append(u)
     return out
@@ -2531,10 +2536,28 @@ def record_outcome_attribution(
         _stage_won_draft_edit_exemplars(db, conv.id)
 
 
+def sales_conversation_filters(
+    allowed_account_ids: tuple[str, ...] | None,
+    created_from: datetime | None,
+    created_before: datetime | None,
+) -> list[Any]:
+    """Filter current metrics by conversation creation time in [from, before)."""
+    filters = []
+    if allowed_account_ids is not None:
+        filters.append(Conversation.account_id.in_(allowed_account_ids))
+    if created_from is not None:
+        filters.append(Conversation.created_at >= created_from)
+    if created_before is not None:
+        filters.append(Conversation.created_at < created_before)
+    return filters
+
+
 def compute_team_kpi_report(
     db: Session,
     *,
     allowed_account_ids: tuple[str, ...] | None = None,
+    created_from: datetime | None = None,
+    created_before: datetime | None = None,
 ) -> dict[str, Any]:
     from app.core.desk_sync import ensure_desk_sync_tables
     from app.core.models import KBExample
@@ -2545,18 +2568,8 @@ def compute_team_kpi_report(
     rows_stmt = select(ConversationAssignment, Conversation).join(
         Conversation, Conversation.id == ConversationAssignment.conversation_id
     )
-    rows: list[Any]
-    if allowed_account_ids is not None:
-        if not allowed_account_ids:
-            rows = []
-        else:
-            rows = list(
-                db.execute(
-                    rows_stmt.where(Conversation.account_id.in_(list(allowed_account_ids)))
-                ).all()
-            )
-    else:
-        rows = list(db.execute(rows_stmt).all())
+    filters = sales_conversation_filters(allowed_account_ids, created_from, created_before)
+    rows = db.execute(rows_stmt.where(*filters)).all()
     edited_stmt = (
         select(
             DeskDraftLearningCandidate.sale_user_id,
@@ -2566,38 +2579,26 @@ def compute_team_kpi_report(
         .join(Conversation, Conversation.id == DeskDraftLearningCandidate.conversation_id)
         .where(DeskDraftLearningCandidate.was_verbatim.is_(False))
     )
-    edited_rows: list[Any]
-    if allowed_account_ids is not None:
-        if not allowed_account_ids:
-            edited_rows = []
-        else:
-            edited_rows = list(
-                db.execute(
-                    edited_stmt.where(Conversation.account_id.in_(list(allowed_account_ids))).group_by(
-                        DeskDraftLearningCandidate.sale_user_id,
-                        DeskDraftLearningCandidate.sale_display_name,
-                    )
-                ).all()
-            )
-    else:
-        edited_rows = list(
-            db.execute(
-                edited_stmt.group_by(
-                    DeskDraftLearningCandidate.sale_user_id,
-                    DeskDraftLearningCandidate.sale_display_name,
-                )
-            ).all()
+    edited_rows = db.execute(
+        edited_stmt.where(*filters).group_by(
+            DeskDraftLearningCandidate.sale_user_id,
+            DeskDraftLearningCandidate.sale_display_name,
         )
-    pending_won_candidates = int(
-        db.query(func.count(KBExample.id))
-        .filter(
-            KBExample.category == "DRAFT_EDIT_WON",
-            KBExample.is_approved.is_(False),
-            KBExample.approved_by.is_(None),
-        )
-        .scalar()
-        or 0
+    ).all()
+    pending = db.query(func.count(KBExample.id)).filter(
+        KBExample.category == "DRAFT_EDIT_WON",
+        KBExample.is_approved.is_(False),
+        KBExample.approved_by.is_(None),
     )
+    if filters:
+        pending = pending.filter(
+            KBExample.id.in_(
+                select(DeskDraftLearningCandidate.staged_kb_example_id)
+                .join(Conversation, Conversation.id == DeskDraftLearningCandidate.conversation_id)
+                .where(*filters)
+            )
+        )
+    pending_won_candidates = int(pending.scalar() or 0)
 
     ai_first_count = 0
     night_queued_count = 0
@@ -2652,7 +2653,7 @@ def compute_team_kpi_report(
     for item in per_sale.values():
         secs = sorted(item.pop("response_seconds"))
         if secs:
-            item["median_response_seconds"] = round(secs[len(secs) // 2], 1)
+            item["median_response_seconds"] = round(statistics.median(secs), 1)
             p95_idx = min(len(secs) - 1, max(0, math.ceil(0.95 * len(secs)) - 1))
             item["p95_response_seconds"] = round(secs[p95_idx], 1)
         else:
@@ -2663,13 +2664,13 @@ def compute_team_kpi_report(
             round(int(item["ai_drafts_approved"]) / total_drafts, 3) if total_drafts > 0 else None
         )
         sales_summary.append(item)
-    sales_summary.sort(key=lambda x: (-x["won_count"], -x["assigned_count"], x["display_name"]))
+    sales_summary.sort(key=lambda x: (-x["won_count"], -x["assigned_count"], x["display_name"], x["user_id"]))
 
     return {
         "ok": True,
         "ai_first_responder_count": ai_first_count,
         "night_shift_queued_count": night_queued_count,
-        "online_sales_count": len(get_online_eligible_sales(db)),
+        "online_sales_count": len(get_online_eligible_sales(db, allowed_account_ids=allowed_account_ids)),
         "pending_won_exemplar_candidates_count": pending_won_candidates,
         "sales": sales_summary,
     }

@@ -395,6 +395,48 @@ def process_due_followups(
                 )
                 continue
 
+            from app.autosale.inbox_control import (
+                effective_ai_policy,
+                evaluate_verified_customer_ai_ownership,
+                is_anyone_typing_on_conversation,
+            )
+            from app.autosale.inbox_pro import is_conversation_human_yielding
+            from app.core.models import ChannelType, ConversationContext
+
+            ai_policy = effective_ai_policy(db, conv.account_id) if conv is not None else None
+            if conv is not None and conv.lead_outcome not in ("WON", "LOST"):
+                if ai_policy is not None and (ai_policy.profile == "warranty" or not ai_policy.allow_draft):
+                    db.rollback()
+                    blocked.append(
+                        {
+                            "id": fup_id,
+                            "conversation_id": conv.id,
+                            "action": "BLOCKED_WARRANTY_POLICY",
+                        }
+                    )
+                    continue
+                if conv.channel_type == ChannelType.TIKTOK.value:
+                    db.rollback()
+                    blocked.append(
+                        {
+                            "id": fup_id,
+                            "conversation_id": conv.id,
+                            "action": "BLOCKED_UNSUPPORTED_CHANNEL",
+                        }
+                    )
+                    continue
+                conv_ctx = db.get(ConversationContext, conv.id, populate_existing=True)
+                if conv_ctx is not None and conv_ctx.peer_kind == "GROUP":
+                    db.rollback()
+                    blocked.append(
+                        {
+                            "id": fup_id,
+                            "conversation_id": conv.id,
+                            "action": "BLOCKED_GROUP_THREAD",
+                        }
+                    )
+                    continue
+
             # Atomic conditional claim INSIDE the same transaction (never commits intermediate PROCESSING)
             claim = cast(
                 CursorResult[Any],
@@ -465,7 +507,7 @@ def process_due_followups(
                     price = f"{item.price_vnd:,}đ".replace(",", ".")
                     draft_text = f"Bên CitiLap đang có {item.model_name} ({item.specs_summary}) giá {price}. {copy}"
 
-            stop_all = is_stop_all_enabled(db)
+            stop_all = is_stop_all_enabled(db, for_share=True)
             acc = (
                 db.execute(
                     select(Account)
@@ -474,13 +516,26 @@ def process_due_followups(
                 )
                 .scalar_one_or_none()
             )
-            from app.autosale.inbox_control import mode_for
+            ai_policy_live = effective_ai_policy(db, conv.account_id)
+            if ai_policy_live.profile == "warranty" or not ai_policy_live.allow_draft:
+                db.rollback()
+                blocked.append({"id": row.id, "conversation_id": conv.id, "action": "BLOCKED_WARRANTY_POLICY"})
+                continue
+
+            peer_owner_block, _peer_cid = evaluate_verified_customer_ai_ownership(
+                db, conv, read_only=True
+            )
 
             can_auto_queue = (
                 autonomous_send
-                and mode_for(db, conv.account_id) == "inherit"
+                and ai_policy_live.mode == "inherit"
+                and ai_policy_live.allow_auto_send
+                and ai_policy_live.block_reason is None
                 and not review_only
                 and not stop_all
+                and not is_anyone_typing_on_conversation(conv.id)
+                and not is_conversation_human_yielding(db, conv.id, cleanup_expired=False)
+                and peer_owner_block is None
                 and acc is not None
                 and acc.status == AccountStatus.ACTIVE.value
                 and not acc.stop_flag

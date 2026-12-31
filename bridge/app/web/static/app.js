@@ -5039,6 +5039,9 @@
       findState.retryAction = "";
       renderComposerSourceBadge(null, "");
       clearAiDraftBanner();
+      if (typeof invalidateSalesContextAndAi === "function") {
+        invalidateSalesContextAndAi("Bạn không còn quyền xem hội thoại này.", true);
+      }
       renderStreamStatusMessage("Bạn không còn quyền xem hội thoại này.", { isError: true });
       syncComposerControls();
       syncQuoteReturnUi();
@@ -5242,6 +5245,7 @@
           return;
         }
         if (imgRes.status === 403) {
+          if (typeof invalidateAiAutonomy === "function") invalidateAiAutonomy();
           showToast("Bạn không có quyền sao chép tệp đính kèm này.");
           return;
         }
@@ -5333,6 +5337,7 @@
           return;
         }
         if (fileRes.status === 403) {
+          if (typeof invalidateAiAutonomy === "function") invalidateAiAutonomy();
           showToast("Bạn không có quyền tải tệp đính kèm này.");
           return;
         }
@@ -5810,9 +5815,11 @@
     const backChat = $("#pk-back-chat");
     const compactInbox = backList && window.matchMedia?.("(max-width: 760px)");
     const inMobileList = () => compactInbox?.matches && pkRoot.dataset.mobileView === "list";
+    let checkDeviceLayout = () => {};
     const mobileView = (view) => {
       if (!compactInbox?.matches) return;
       pkRoot.dataset.mobileView = view;
+      checkDeviceLayout();
       if (view === "list") {
         const row = findConvRow(selectedConvId);
         (row?.querySelector("[data-select-conv]") || pkConvSearch)?.focus({ preventScroll: true });
@@ -5836,10 +5843,12 @@
       compactInbox.addEventListener("change", () => {
         syncMobileControls();
         if (compactInbox.matches) pkRoot.dataset.mobileView = selectedConvId ? "chat" : "list";
+        checkDeviceLayout();
       });
     }
     const applyCrmCollapsedState = (collapsed) => {
       pkRoot.classList.toggle("is-crm-collapsed", Boolean(collapsed));
+      checkDeviceLayout();
       if (pkToggleCrmBtn) {
         if (!compactInbox?.matches) pkToggleCrmBtn.setAttribute("aria-pressed", collapsed ? "false" : "true");
         pkToggleCrmBtn.textContent = collapsed ? "◫ Mở Hồ sơ" : "◫ Hồ sơ";
@@ -6444,6 +6453,10 @@
 
     const renderStreamStatusMessage = (text, { isError = false, retryConvId = "" } = {}) => {
       if (!pkMsgsBox) return;
+      if (pkPinnedBar) {
+        pkPinnedBar.replaceChildren();
+        pkPinnedBar.hidden = true;
+      }
       renderedMessages = null;
       pkMsgsBox.replaceChildren();
       const wrap = document.createElement("div");
@@ -6636,12 +6649,33 @@
       showToast("Không tìm thấy tin nhắn gốc trong lịch sử đã tải.");
     };
 
+    // Per-tab presentation only. Never cache message bodies or mutate a provider.
+    const privateMarks = new Map();
+    const markKey = (cid, id) => JSON.stringify([loadedConvMeta?.account_id, cid, String(id).trim()]);
     const renderPinnedBar = (list, convId) => {
       if (!pkPinnedBar) return;
-      const pinnedMsgs = list.filter((m) => m && (m.is_pinned === true || m.pinned === true));
+      const visible = list.filter(m => m && !isMessageRecalledClient(m) && !isMessageDeletedClient(m)
+        && privateMarks.get(markKey(convId, m.id)) !== "hide");
+      const pinnedMsgs = visible.filter(m => m.is_pinned === true || m.pinned === true);
       pkPinnedBar.replaceChildren();
+      const saved = visible.filter(m => privateMarks.get(markKey(convId, m.id)) === "save");
+      if (saved.length) {
+        const jump = document.createElement("select");
+        jump.setAttribute("aria-label", "Tin lưu riêng trong thẻ này");
+        jump.add(new Option("★ Lưu riêng (" + saved.length + ")", ""));
+        for (const m of saved.slice().reverse()) {
+          jump.add(new Option((formatInboxSnippetText(m.content_text || "", m) || "Tin đính kèm").slice(0, 70), m.id));
+        }
+        jump.onchange = () => {
+          const id = jump.value;
+          jump.selectedIndex = 0;
+          if (id && jump.isConnected && convId === selectedConvId && convId === loadedConvId)
+            locateQuotedMessage({id}, convId);
+        };
+        pkPinnedBar.appendChild(jump);
+      }
       if (!pinnedMsgs.length) {
-        pkPinnedBar.hidden = true;
+        pkPinnedBar.hidden = !saved.length;
         return;
       }
       const latestPin = pinnedMsgs[pinnedMsgs.length - 1];
@@ -6758,6 +6792,7 @@
             return;
           }
           if (response.status === 403) {
+            if (typeof invalidateAiAutonomy === "function") invalidateAiAutonomy();
             showToast("Bạn không có quyền tải tệp đính kèm.");
             return;
           }
@@ -7022,6 +7057,9 @@
           if (!current()) return;
           if (!res.ok) {
             if (res.status >= 500) throw new Error();
+            if (res.status === 403 && typeof invalidateAiAutonomy === "function") {
+              invalidateAiAutonomy();
+            }
             const error = typeof data.detail === "string" ? data.detail : "Không thể chuyển tiếp. Kiểm tra lại quyền và tin gốc.";
             resetForward();
             showToast(error);
@@ -7295,6 +7333,31 @@
         );
 
         const bubble = document.createElement("div");
+        const localId = String(m.id ?? "").trim();
+        const scope = selectedConvId;
+        const privateKey = markKey(scope, localId);
+        const changeMark = value => {
+          if (!bubble.isConnected || !pkMsgsBox.contains(bubble) || selectedConvId !== scope
+              || loadedConvId !== scope || markKey(scope, localId) !== privateKey) return;
+          if (value === "hide" && !window.confirm("Ẩn tin này và bỏ lưu riêng trong thẻ này? Tin trên kênh và trong tìm kiếm vẫn giữ nguyên.")) return;
+          if (value) privateMarks.set(privateKey, value);
+          else privateMarks.delete(privateKey);
+          renderedMessages = null;
+          renderMessagesIntoStream(loadedMessages, false, loadedConvMeta);
+        };
+        if (isRecalled || isDeleted) privateMarks.delete(privateKey);
+        if (privateMarks.get(privateKey) === "hide") {
+          bubble.className = "pk-bubble is-private-hidden";
+          bubble.setAttribute("data-msg-id", localId);
+          const restore = document.createElement("button");
+          restore.type = "button";
+          restore.textContent = "Đã ẩn trong thẻ này · Hiện lại";
+          restore.onclick = () => changeMark(null);
+          bubble.appendChild(restore);
+          pkMsgsBox.appendChild(bubble);
+          prevOrigin = null;
+          continue;
+        }
         const baseCls = `pk-bubble ${origin === "CUSTOMER" ? "is-customer" : origin === "AI" ? "is-ai" : "is-sale"}${isRecalled ? " is-recalled" : ""}${isPinned ? " is-pinned" : ""}`;
         bubble.setAttribute("data-msg-id", String(m.id));
         if (senderId) bubble.setAttribute("data-sender-id", senderId);
@@ -7496,6 +7559,13 @@
             copyRevalidatedMessageText(messageConv, msgIdStr, copyBtn);
           });
           toolbar.appendChild(copyBtn);
+          // No managed provider or translation endpoint. Never fall back to a browser service.
+          const translate = document.createElement("button");
+          translate.type = "button";
+          translate.disabled = true;
+          translate.textContent = "Dịch";
+          translate.title = "Bridge chưa có dịch vụ dịch được phê duyệt.";
+          toolbar.appendChild(translate);
         }
         if (!isRecalled && !isDeleted && !hasErr && msgIdStr && typeof txt.querySelectorAll === "function") {
           const renderedImgs = Array.from(txt.querySelectorAll(".pk-msg-img-link[data-pk-lightbox-src]"));
@@ -7515,6 +7585,18 @@
               });
               toolbar.appendChild(copyImgBtn);
             }
+          }
+        }
+        if (localId && !isRecalled && !isDeleted && !hasErr) {
+          const saved = privateMarks.get(privateKey) === "save";
+          for (const [kind, label] of [["save", saved ? "Bỏ lưu riêng" : "Lưu riêng"], ["hide", "Ẩn riêng…"]]) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.setAttribute("data-pk-private", kind);
+            btn.textContent = label;
+            btn.title = label + " trong thẻ này, không thay đổi trên kênh";
+            btn.onclick = () => changeMark(kind === "save" && saved ? null : kind);
+            toolbar.appendChild(btn);
           }
         }
         if (toolbar.children.length) bubble.appendChild(toolbar);
@@ -7934,6 +8016,9 @@
             clearReplyToPreview();
             renderComposerSourceBadge(null, "");
             if (typeof syncQuoteReturnUi === "function") syncQuoteReturnUi();
+            if (typeof invalidateSalesContextAndAi === "function") {
+              invalidateSalesContextAndAi("Không có quyền xem dữ liệu bán hàng của hội thoại này.", true);
+            }
           }
           if (loadedConvId !== convId) {
             loadedConvMeta = null;
@@ -8025,6 +8110,9 @@
         renderAiActivityBar(c.ai_activity || null);
         renderAiDraftBanner(convId, c.ai_draft_text || "");
         syncComposerControls();
+        if (typeof onSelectedConvMetaForAi === "function") {
+          onSelectedConvMetaForAi(convId, c);
+        }
         if (data.delta && data.has_more && loadedLatestCursor !== cursor && data.next_cursor === loadedLatestCursor) {
           return loadSelectedConversation(convId, false, { autoMarkRead });
         }
@@ -8264,6 +8352,12 @@
       invalidateSession = false,
     } = {}) => {
       const st = getDraftSessionStorage();
+      if (purgeAllStorage || invalidateSession) privateMarks.clear();
+      else if (onlyConvId) {
+        for (const key of privateMarks.keys()) {
+          if (JSON.parse(key)[1] === onlyConvId) privateMarks.delete(key);
+        }
+      }
       if (invalidateSession) {
         replyDraftsAuthInvalidated = true;
       }
@@ -9724,6 +9818,131 @@
     const pkCommentSimBtn = $("#pk-comment-sim-btn");
     let activeCommentOrigin = null;
     const pkSalesStatusBanner = $("#pk-sales-status-banner");
+    const pkAiAutonomyCard = $("#pk-ai-autonomy-card");
+    let aiVisibilityRevoked = false;
+    let lastAiAccountId = "";
+    let lastAiStopAll = null;
+    let lastAiHandoffState = "";
+    let lastAiHandoffVersion = null;
+    let lastLiveGrantsFingerprint = "";
+    const clearAiAutonomyDom = () => {
+      lastAiAccountId = "";
+      lastAiStopAll = null;
+      lastAiHandoffState = "";
+      lastAiHandoffVersion = null;
+      if (!pkAiAutonomyCard) return;
+      pkAiAutonomyCard.replaceChildren();
+      pkAiAutonomyCard.hidden = true;
+    };
+    const invalidateAiAutonomy = () => {
+      salesContextGen += 1;
+      clearAiAutonomyDom();
+    };
+    const invalidateSalesContextAndAi = (bannerMsg, isError = true) => {
+      salesContextGen += 1;
+      activeSalesAccountId = "";
+      clearSalesContextDom(bannerMsg, isError);
+    };
+    const onSelectedConvMetaForAi = (convId, convMeta) => {
+      if (!convId || convId !== selectedConvId || !convMeta) return;
+      const metaAcc = String(convMeta.account_id || "").trim();
+      if (liveAuthorizedAccountIds !== null && (liveAuthorizedAccountIds.size === 0 || (metaAcc && !liveAuthorizedAccountIds.has(metaAcc)))) {
+        invalidateSalesContextAndAi("Tài khoản của hội thoại này không còn trong phạm vi truy cập.", true);
+        return;
+      }
+      if (aiVisibilityRevoked) {
+        invalidateAiAutonomy();
+        return;
+      }
+      const handoffChanged =
+        (lastAiHandoffState && convMeta.handoff_state && String(convMeta.handoff_state) !== lastAiHandoffState) ||
+        (lastAiHandoffVersion !== null && convMeta.handoff_version != null && Number(convMeta.handoff_version) !== lastAiHandoffVersion);
+      const accChanged = Boolean(lastAiAccountId && metaAcc && lastAiAccountId !== metaAcc);
+      const stopChanged = lastAiStopAll !== null && typeof convMeta.stop_all === "boolean" && convMeta.stop_all !== lastAiStopAll;
+      if (handoffChanged || accChanged || stopChanged) {
+        clearAiAutonomyDom();
+        loadSalesContextForConv(convId);
+      }
+    };
+    const renderAiAutonomyCard = (ai, convId, accountId) => {
+      if (!pkAiAutonomyCard) return;
+      if (
+        aiVisibilityRevoked ||
+        !ai ||
+        ai.visible !== true ||
+        ai.read_only !== true ||
+        ai.approval_route_exposed !== false ||
+        !Number.isSafeInteger(ai.pending_decisions_count) ||
+        ai.pending_decisions_count < 0 ||
+        !convId ||
+        convId !== selectedConvId ||
+        ai.conversation_id !== convId ||
+        !accountId ||
+        ai.account_id !== accountId ||
+        (liveAuthorizedAccountIds !== null && !liveAuthorizedAccountIds.has(accountId))
+      ) {
+        clearAiAutonomyDom();
+        return;
+      }
+      lastAiAccountId = accountId;
+      lastAiStopAll = Boolean(ai.stop_all);
+      lastAiHandoffState = String(ai.handoff_state || "");
+      lastAiHandoffVersion = ai.handoff_version != null ? Number(ai.handoff_version) : null;
+      pkAiAutonomyCard.replaceChildren();
+      const head = document.createElement("div");
+      head.className = "pk-sales-item-head";
+      const title = document.createElement("strong");
+      title.textContent = "Trạng thái tự chủ AI (chỉ xem)";
+      const badge = document.createElement("span");
+      const blocked = ai.effective_status === "BLOCKED";
+      badge.className = `badge ${blocked ? "badge-warn" : "badge-info"}`;
+      badge.textContent = ai.effective_status_label || ai.effective_status || "Chỉ xem";
+      head.append(title, badge);
+      pkAiAutonomyCard.appendChild(head);
+
+      const meta = document.createElement("div");
+      meta.className = "pk-sales-meta";
+      meta.textContent =
+        `Tài khoản: ${ai.account_id} · Cấp tự chủ: ${ai.autonomy_level || "ADVISORY"}` +
+        ` · Kênh: ${ai.account_messenger_mode || "—"} · Bàn giao: ${ai.handoff_state || "—"}` +
+        ` · Đề xuất chờ duyệt (tài khoản này): ${Number(ai.pending_decisions_count || 0)}`;
+      pkAiAutonomyCard.appendChild(meta);
+
+      const reasons = Array.isArray(ai.blocked_reasons) ? ai.blocked_reasons : [];
+      if (reasons.length) {
+        const list = document.createElement("ul");
+        list.style.margin = "6px 0 0";
+        list.style.paddingInlineStart = "16px";
+        list.style.fontSize = "11.5px";
+        for (const r of reasons) {
+          const li = document.createElement("li");
+          li.dataset.aiBlockCode = String(r.code || "");
+          li.textContent = r.label || r.code || "";
+          list.appendChild(li);
+        }
+        pkAiAutonomyCard.appendChild(list);
+      }
+
+      if (ai.unsupported_note) {
+        const note = document.createElement("small");
+        note.style.display = "block";
+        note.style.marginBlockStart = "6px";
+        note.style.color = "var(--muted)";
+        note.textContent = ai.unsupported_note;
+        pkAiAutonomyCard.appendChild(note);
+      }
+      pkAiAutonomyCard.hidden = false;
+    };
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("citilap:stop-all-changed", () => {
+        if (!selectedConvId) {
+          invalidateAiAutonomy();
+          return;
+        }
+        clearAiAutonomyDom();
+        loadSalesContextForConv(selectedConvId);
+      });
+    }
     const pkDraftSku = $("#pk-draft-sku");
     const pkDraftExpectedPrice = $("#pk-draft-expected-price");
     const pkDraftExpectedVersion = $("#pk-draft-expected-version");
@@ -9731,7 +9950,141 @@
     const pkDraftInstallmentFields = $("#pk-draft-installment-fields");
     const pkVerifiedWarrantyList = $("#pk-verified-warranty-list");
     const pkAppointmentForm = $("#pk-appointment-form");
+    const devicePanel = $("#pk-device-check");
+    if (devicePanel?.closest("[role=tabpanel]")) {
+      const pane = devicePanel.closest("[role=tabpanel]");
+      const video = $("video", devicePanel);
+      const meter = $("meter", devicePanel);
+      const status = $("[role=status]", devicePanel);
+      const stop = $("[data-stop-device]", devicePanel);
+      let current = null;
+      const visible = () => devicePanel.open && !document.hidden && !pane.hidden
+        && devicePanel.isConnected && devicePanel.getClientRects().length > 0
+        && devicePanel.offsetWidth > 0 && devicePanel.offsetHeight > 0
+        && getComputedStyle(devicePanel).visibility === "visible";
+      const release = (message = "Đã dừng kiểm tra.") => {
+        const run = current;
+        if (!run) return;
+        current = null;
+        clearTimeout(run.timer);
+        cancelAnimationFrame(run.frame);
+        run.stream?.getTracks().forEach(track => track.stop());
+        run.audio?.close().catch(() => {});
+        video.srcObject = null;
+        meter.value = 0;
+        meter.hidden = video.hidden = stop.disabled = true;
+        status.textContent = message;
+      };
+      const checkVisibility = () => { if (current && !visible()) release(); };
+      checkDeviceLayout = checkVisibility;
+      devicePanel.addEventListener("toggle", checkVisibility);
+      document.addEventListener("visibilitychange", checkVisibility);
+      window.addEventListener("pagehide", () => release());
+      window.addEventListener("resize", checkVisibility);
+      const visibilityObserver = new MutationObserver(checkVisibility);
+      for (const parent of [pane, devicePanel.closest(".pk-crm-panel"), pkRoot]) {
+        if (parent) visibilityObserver.observe(parent, {
+          attributes: true, attributeFilter: ["hidden", "class", "style", "data-mobile-view"],
+        });
+      }
+      if (window.ResizeObserver) new ResizeObserver(checkVisibility).observe(devicePanel);
+      stop.addEventListener("click", () => release());
+      for (const button of devicePanel.querySelectorAll("[data-device]")) {
+        button.addEventListener("click", async () => {
+          if (!visible()) return;
+          release();
+          const kind = button.dataset.device;
+          const run = {};
+          current = run;
+          stop.disabled = false;
+          run.timer = setTimeout(() => { if (current === run) release(); }, 10000);
+          try {
+            if (kind === "speaker") {
+              run.audio = new AudioContext();
+              await run.audio.resume();
+              checkVisibility();
+              if (current !== run) return;
+              const tone = run.audio.createOscillator();
+              const volume = run.audio.createGain();
+              volume.gain.value = 0.04;
+              tone.connect(volume).connect(run.audio.destination);
+              tone.onended = () => { if (current === run) release("Bạn có nghe thấy tiếng bíp không?"); };
+              tone.start();
+              tone.stop(run.audio.currentTime + 0.45);
+              status.textContent = "Đang phát âm thử…";
+              return;
+            }
+            if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+              release("Cần HTTPS hoặc localhost và trình duyệt hỗ trợ thiết bị.");
+              return;
+            }
+            status.textContent = "Chờ trình duyệt cấp quyền…";
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: kind === "audio", video: kind === "video" });
+            if (current !== run || !visible()) {
+              stream.getTracks().forEach(track => track.stop());
+              if (current === run) release();
+              return;
+            }
+            run.stream = stream;
+            for (const track of stream.getTracks()) {
+              track.onended = () => { if (current === run) release("Thiết bị đã ngắt."); };
+            }
+            if (kind === "video") {
+              video.muted = true;
+              video.srcObject = stream;
+              video.hidden = false;
+              await video.play();
+              if (current === run) status.textContent = "Xem hình từ camera của máy này.";
+            } else {
+              run.audio = new AudioContext();
+              await run.audio.resume();
+              checkVisibility();
+              if (current !== run) return;
+              const analyser = run.audio.createAnalyser();
+              run.audio.createMediaStreamSource(stream).connect(analyser);
+              const samples = new Float32Array(analyser.fftSize);
+              const measure = () => {
+                if (current !== run) return;
+                analyser.getFloatTimeDomainData(samples);
+                meter.value = Math.sqrt(samples.reduce((sum, x) => sum + x * x, 0) / samples.length);
+                run.frame = requestAnimationFrame(measure);
+              };
+              meter.hidden = false;
+              status.textContent = "Nói thử và quan sát thanh tín hiệu mic.";
+              measure();
+            }
+          } catch (error) {
+            if (current === run) release(error.name === "NotAllowedError"
+              ? "Chưa được phép sử dụng thiết bị." : "Không mở được thiết bị trên máy này.");
+          }
+        });
+      }
+    }
     const pkAppointmentsList = $("#pk-appointments-list");
+    const appointmentClock = new Intl.DateTimeFormat("vi-VN", {
+      timeZone: "Asia/Ho_Chi_Minh", day: "2-digit", month: "2-digit", year: "numeric",
+      hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    });
+    const appointmentTime = at => {
+      const parts = Object.fromEntries(appointmentClock.formatToParts(at).map(part => [part.type, part.value]));
+      return `${parts.day}/${parts.month}/${parts.year} ${parts.hour}:${parts.minute} (VN)`;
+    };
+    function refreshAppointmentReminders() {
+      if (!pkAppointmentsList || document.hidden) return;
+      const now = Math.floor(Date.now() / 1000);
+      for (const badge of pkAppointmentsList.querySelectorAll("[data-appt-due]")) {
+        const seconds = Number(badge.dataset.apptDue) - now;
+        const label = seconds > 1800 || seconds < -86400 ? ""
+          : seconds > 0 ? `Còn ${Math.ceil(seconds / 60)} phút`
+          : seconds > -60 ? "Đến giờ hẹn" : `Quá hẹn ${Math.floor(-seconds / 60)} phút`;
+        badge.hidden = !label;
+        if (badge.textContent !== label) badge.textContent = label;
+      }
+    }
+    if (pkAppointmentsList) {
+      setInterval(refreshAppointmentReminders, 15000);
+      document.addEventListener("visibilitychange", refreshAppointmentReminders);
+    }
     let salesContextGen = 0;
     let activeSalesAccountId = "";
     let lastRenderedSalesConvId = "";
@@ -9777,10 +10130,65 @@
       pkDraftPayment.addEventListener("change", syncIns);
     }
 
+    let printingAppointment = false;
+    let appointmentScope = 0;
+    const printAppointment = async (convId, original, button) => {
+      if (printingAppointment || selectedConvId !== convId || !button.isConnected || button.disabled) return;
+      const scope = appointmentScope;
+      printingAppointment = true;
+      button.disabled = true;
+      let frame;
+      try {
+        const res = await fetch(`/api/chat/${encodeURIComponent(convId)}/sales-context`, {
+          cache: "no-store", headers: { Accept: "application/json" },
+        });
+        const fresh = res.ok ? await res.json() : null;
+        if (selectedConvId !== convId || scope !== appointmentScope || document.hidden) return;
+        // Live refresh may have replaced the button while the same card is still visible.
+        const active = Array.from(pkAppointmentsList.querySelectorAll("[data-sales-appt-id]"))
+          .filter(card => card.dataset.salesApptId === original.id
+            && card.dataset.printVersion === String(original.version));
+        if (active.length !== 1 || !active[0].getClientRects().length) return;
+        const matches = fresh?.appointments?.filter(row => row.id === original.id) || [];
+        const row = matches[0];
+        if (fresh?.can_print_appointments !== true || fresh.conversation_id !== convId ||
+            fresh.account_id !== original.account_id || matches.length !== 1 ||
+            row.conversation_id !== convId || row.account_id !== fresh.account_id ||
+            row.version !== original.version || row.internal_only !== true || row.status !== "SCHEDULED") {
+          showToast("Lịch hẹn hoặc quyền in đã thay đổi. Vui lòng kiểm tra lại.");
+          await loadSalesContextForConv(convId);
+          return;
+        }
+        const lines = [
+          "CitiLap · Phiếu hẹn nội bộ", row.purpose_label,
+          appointmentTime(new Date(row.scheduled_at)), row.location,
+        ];
+        frame = document.createElement("iframe");
+        frame.title = "Phiếu hẹn nội bộ";
+        frame.style.cssText = "position:fixed;width:1px;height:1px;left:-10px;border:0";
+        document.body.appendChild(frame);
+        const doc = frame.contentDocument;
+        doc.title = frame.title;
+        for (const [i, line] of lines.entries()) {
+          const block = doc.createElement(i === 0 ? "h2" : "p");
+          block.textContent = line;
+          doc.body.appendChild(block);
+        }
+        frame.contentWindow.print();
+      } catch {
+        if (selectedConvId === convId) showToast("Không mở được phiếu hẹn. Vui lòng thử lại.");
+      } finally {
+        frame?.remove();
+        printingAppointment = false;
+        button.disabled = false;
+      }
+    };
+
     const renderSalesContext = (ctx, convId) => {
       if (!ctx || convId !== selectedConvId) return;
       lastRenderedSalesConvId = convId;
       activeSalesAccountId = String(ctx.account_id || "");
+      renderAiAutonomyCard(ctx.ai_autonomy, convId, activeSalesAccountId);
 
       const enableSalesControls = (enabled) => {
         for (const form of [pkOrderDraftForm, pkAppointmentForm]) {
@@ -9791,6 +10199,9 @@
         }
       };
       enableSalesControls(Boolean(convId));
+      for (const control of pkAppointmentForm?.querySelectorAll("input, select, button") || []) {
+        control.disabled = ctx.can_manage_appointments !== true;
+      }
 
       if (pkSalesStatusBanner) {
         pkSalesStatusBanner.replaceChildren();
@@ -9880,7 +10291,7 @@
                   : `Trạng thái kho đã đổi (${d.live_quote_status}). Cần kiểm tra lại trước khi xác nhận.`;
               card.appendChild(warn);
 
-              if (d.live_quote_status === "QUOTE_CHANGED") {
+              if (d.live_quote_status === "QUOTE_CHANGED" && d.live_price_vnd > 0) {
                 const refreshBtn = document.createElement("button");
                 refreshBtn.type = "button";
                 refreshBtn.className = "btn btn-sm";
@@ -9890,6 +10301,7 @@
                   fd.append("csrf_token", getSalesCsrf());
                   fd.append("expected_version", String(d.version));
                   fd.append("accept_updated_quote", "true");
+                  fd.append("expected_price_vnd", String(d.live_price_vnd));
                   fd.append("expected_account_id", d.account_id || "");
                   const r = await fetch(`/api/chat/${encodeURIComponent(convId)}/order-drafts/${encodeURIComponent(d.id)}/edit`, {
                     method: "POST",
@@ -9902,6 +10314,7 @@
                     await loadSalesContextForConv(convId);
                   } else {
                     showToast(extractSalesErrMsg(body, "Không cập nhật được giá mới."));
+                    if (r.status === 409) await loadSalesContextForConv(convId);
                   }
                 });
                 card.appendChild(refreshBtn);
@@ -10202,16 +10615,67 @@
             head.append(t, b);
             const meta = document.createElement("div");
             meta.className = "pk-sales-meta";
-            meta.textContent = `Giờ hẹn: ${a.scheduled_at}${a.sku ? ` · SKU: ${a.sku}` : ""}${a.note ? ` · ${a.note}` : ""}`;
+            const at = Date.parse(a.scheduled_at);
+            const when = Number.isFinite(at) ? appointmentTime(at) : "Giờ hẹn không hợp lệ";
+            meta.textContent = `Giờ hẹn: ${when}${a.sku ? ` · SKU: ${a.sku}` : ""}${a.note ? ` · ${a.note}` : ""}`;
             card.append(head, meta);
+            if (a.internal_only === true && a.status === "SCHEDULED" && Number.isFinite(at)) {
+              const badge = document.createElement("strong");
+              badge.dataset.apptDue = String(Math.floor(at / 1000));
+              badge.style.color = "var(--danger-text, #b45309)";
+              card.appendChild(badge);
+              if (ctx.can_print_appointments === true && a.conversation_id === convId && a.account_id === ctx.account_id) {
+                card.dataset.printVersion = String(a.version);
+                const print = document.createElement("button");
+                print.type = "button";
+                print.className = "btn btn-sm";
+                print.textContent = "In phiếu hẹn";
+                print.addEventListener("click", () => printAppointment(convId, a, print));
+                card.appendChild(print);
+              }
+              if (ctx.can_manage_appointments === true && a.conversation_id === convId && a.account_id === ctx.account_id) {
+                const actions = document.createElement("div");
+                for (const [status, label] of [["COMPLETED", "Hoàn tất"], ["CANCELLED", "Hủy lịch"]]) {
+                  const btn = document.createElement("button");
+                  btn.type = "button";
+                  btn.className = "btn btn-sm";
+                  btn.textContent = label;
+                  btn.addEventListener("click", async () => {
+                    if (convId !== selectedConvId || !card.isConnected) return;
+                    if (status === "CANCELLED" && !window.confirm("Hủy lịch hẹn nội bộ này?")) return;
+                    for (const action of actions.children) action.disabled = true;
+                    const fd = new FormData();
+                    fd.set("csrf_token", getSalesCsrf());
+                    fd.set("status", status);
+                    fd.set("expected_version", String(a.version));
+                    fd.set("expected_account_id", a.account_id);
+                    try {
+                      const response = await fetch(`/api/chat/${encodeURIComponent(convId)}/appointments/${encodeURIComponent(a.id)}/status`, {
+                        method: "POST", body: fd, headers: { Accept: "application/json" },
+                      });
+                      if (convId !== selectedConvId) return;
+                      if (!response.ok) showToast("Không cập nhật được lịch. Đang tải lại trạng thái.");
+                    } catch {
+                      if (convId === selectedConvId) showToast("Mất kết nối. Kiểm tra lại trạng thái lịch hẹn.");
+                    }
+                    await loadSalesContextForConv(convId);
+                  });
+                  actions.appendChild(btn);
+                }
+                card.appendChild(actions);
+              }
+            }
             pkAppointmentsList.appendChild(card);
           }
+          refreshAppointmentReminders();
         }
       }
     };
 
     const clearSalesContextDom = (bannerMsg, isError = false) => {
+      appointmentScope += 1;
       lastRenderedSalesConvId = "";
+      clearAiAutonomyDom();
       if (pkSalesStatusBanner) {
         pkSalesStatusBanner.replaceChildren();
         const sm = document.createElement("small");
@@ -10281,6 +10745,7 @@
     };
 
     const loadSalesContextForConv = async (convId) => {
+      if (convId && convId !== selectedConvId) return;
       if (!convId) {
         activeSalesAccountId = "";
         clearSalesContextDom("Chọn một hội thoại để xem đơn nháp, bảo hành và lịch hẹn.");
@@ -10303,7 +10768,11 @@
             res.status === 401 || res.status === 403
               ? "Không có quyền xem dữ liệu bán hàng của hội thoại này."
               : `Không thể tải dữ liệu bán hàng (HTTP ${res.status}).`;
-          clearSalesContextDom(errMsg, true);
+          if (res.status === 401 || res.status === 403) {
+            invalidateSalesContextAndAi(errMsg, true);
+          } else {
+            clearSalesContextDom(errMsg, true);
+          }
           return;
         }
         const data = await res.json();
@@ -10509,6 +10978,8 @@
         if (!selectedConvId) return;
         const targetConvId = selectedConvId;
         const fd = new FormData(pkAppointmentForm);
+        const localTime = fd.get("scheduled_at");
+        if (localTime) fd.set("scheduled_at", `${localTime}+07:00`);
         const accId = getSelectedConvAccountId(targetConvId);
         if (accId) fd.set("expected_account_id", accId);
         const res = await fetch(`/api/chat/${encodeURIComponent(targetConvId)}/appointments`, {
@@ -10542,6 +11013,7 @@
           if (res.status === 401 || res.status === 403) {
             if (pk360Box) pk360Box.replaceChildren();
             renderSalesCoach(null);
+            invalidateSalesContextAndAi("Không có quyền xem dữ liệu bán hàng của hội thoại này.", true);
           }
           return;
         }
@@ -11571,6 +12043,7 @@
               showToast(`Đã chuyển hội thoại sang chế độ ${data.handoff_state}.`);
             }
             loadSelectedConversation(targetConvId, false);
+            loadSalesContextForConv(targetConvId);
           } else {
             showToast((data && (data.detail || data.error)) || "Không thể cập nhật trạng thái trực hội thoại.");
           }
@@ -11622,6 +12095,7 @@
       row.setAttribute("data-conv-channel", it.channel_short || "");
       row.setAttribute("data-conv-peer-kind", it.peer_kind || "PERSON");
       row.setAttribute("data-conv-account", it.account_name || it.account_id || "");
+      row.setAttribute("data-conv-account-id", it.account_id || "");
       row.setAttribute("data-conv-handoff", it.handoff_state || "");
       row.setAttribute("data-conv-handoff-version", it.handoff_version != null ? String(it.handoff_version) : "");
       row.setAttribute("data-conv-who-label", it.who_label || "");
@@ -11895,6 +12369,7 @@
           clearLocalSavedViewsCache();
           clearLocalNoteDraftsCache();
           clearLocalReplyDraftsCache({ purgeAllStorage: true, invalidateSession: res.status === 401 });
+          invalidateSalesContextAndAi("Không có quyền xem dữ liệu bán hàng của hội thoại này.", true);
         }
         if (res && res.ok) {
           let data = null;
@@ -11915,6 +12390,12 @@
                 signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(12000) : undefined,
                 headers: { Accept: "application/json" }, cache: "no-store",
               });
+              if (tail && (tail.status === 401 || tail.status === 403)) {
+                clearLocalSavedViewsCache();
+                clearLocalNoteDraftsCache();
+                clearLocalReplyDraftsCache({ purgeAllStorage: true, invalidateSession: tail.status === 401 });
+                invalidateSalesContextAndAi("Không có quyền xem dữ liệu bán hàng của hội thoại này.", true);
+              }
               if (!tail.ok) throw new Error("Inbox page unavailable");
               const page = await tail.json();
               if (page?.ok !== true || !Array.isArray(page.conversations)) throw new Error("Invalid inbox page");
@@ -11996,6 +12477,62 @@
                     .filter(Boolean)
                 );
                 sanitizeActiveAccountFilter(true);
+                const selectedRowForAcc = selectedConvId ? findConvRow(selectedConvId) : null;
+                const liveSelectedItemForAcc = selectedConvId ? validItems.find((x) => x.id === selectedConvId) : null;
+                const activeAccForScope = String(
+                  activeSalesAccountId ||
+                  lastAiAccountId ||
+                  (loadedConvMeta && loadedConvMeta.account_id) ||
+                  (liveSelectedItemForAcc && liveSelectedItemForAcc.account_id) ||
+                  (selectedRowForAcc && selectedRowForAcc.getAttribute("data-conv-account-id")) ||
+                  ""
+                ).trim();
+                if (
+                  liveAuthorizedAccountIds.size === 0 ||
+                  (activeAccForScope && !liveAuthorizedAccountIds.has(activeAccForScope))
+                ) {
+                  invalidateSalesContextAndAi("Tài khoản của hội thoại này không còn trong phạm vi truy cập.", true);
+                }
+              }
+              let needsAiSalesRefresh = false;
+              if (data.ai_visibility_allowed === false) {
+                aiVisibilityRevoked = true;
+                invalidateAiAutonomy();
+              } else if (data.ai_visibility_allowed === true) {
+                if (aiVisibilityRevoked) {
+                  aiVisibilityRevoked = false;
+                  needsAiSalesRefresh = true;
+                }
+              }
+              if (
+                selectedConvId &&
+                !aiVisibilityRevoked &&
+                (liveAuthorizedAccountIds === null || liveAuthorizedAccountIds.size > 0)
+              ) {
+                const liveSelectedItem = validItems.find((x) => x.id === selectedConvId);
+                const stopChanged =
+                  lastAiStopAll !== null &&
+                  typeof data.stop_all === "boolean" &&
+                  data.stop_all !== lastAiStopAll;
+                const grantsChanged = Boolean(
+                  lastLiveGrantsFingerprint &&
+                  data.grants_fingerprint &&
+                  String(data.grants_fingerprint) !== lastLiveGrantsFingerprint
+                );
+                const liveHandoffChanged = Boolean(
+                  liveSelectedItem &&
+                  (
+                    (lastAiHandoffState && liveSelectedItem.handoff_state && String(liveSelectedItem.handoff_state) !== lastAiHandoffState) ||
+                    (lastAiHandoffVersion !== null && liveSelectedItem.handoff_version != null && Number(liveSelectedItem.handoff_version) !== lastAiHandoffVersion)
+                  )
+                );
+                if (needsAiSalesRefresh || stopChanged || grantsChanged || liveHandoffChanged) {
+                  clearAiAutonomyDom();
+                  loadSalesContextForConv(selectedConvId);
+                }
+              }
+              if (data.grants_fingerprint) {
+                lastLiveGrantsFingerprint = String(data.grants_fingerprint);
               }
               if (data.account_counts && typeof data.account_counts === "object") {
                 for (const el of $$("[data-pk-account-count]")) {
@@ -12032,6 +12569,10 @@
                     }
                     applyWhoClassesToRow(row, it.who || "log");
                     row.setAttribute("data-conv-name", it.customer_name || it.external_thread_id || it.id);
+                    if (it.account_id) {
+                      row.setAttribute("data-conv-account-id", String(it.account_id));
+                    }
+                    row.setAttribute("data-conv-account", it.account_name || it.account_id || "");
                     row.setAttribute("data-conv-handoff", it.handoff_state || "");
                     if (it.handoff_version != null) {
                       row.setAttribute("data-conv-handoff-version", String(it.handoff_version));
@@ -12980,6 +13521,7 @@
             if (payload && payload.type === "auth_revoked") {
               streamOnline = false;
               try { inboxSse.close(); } catch (_) {}
+              invalidateSalesContextAndAi("Phiên đăng nhập đã hết hạn hoặc bị thu hồi.", true);
               const msgEl = document.getElementById("pk-live-messages");
               const listEl = document.getElementById("pk-conv-list");
               if (msgEl) msgEl.textContent = "";
@@ -13214,6 +13756,9 @@
       $("#stop-all-dialog-title").textContent = stopped ? "Cho phép hệ thống gửi trở lại?" : "Tạm dừng khẩn cấp toàn hệ thống?";
       $("#resume-description").hidden = !stopped;
       $("#stop-description").hidden = stopped;
+      if (changed && typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+        window.dispatchEvent(new CustomEvent("citilap:stop-all-changed", { detail: { stopped: Boolean(stopped) } }));
+      }
     };
 
     const region = document.querySelector("[data-realtime-region]:not([data-json-live='1'])");

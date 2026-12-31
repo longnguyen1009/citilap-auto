@@ -502,6 +502,9 @@ class AttributionCode(Base):
 class AIAgentDecision(Base):
     """Audit & approval log for the AI Autonomous Sales Director tool-use decisions."""
     __tablename__ = "ai_agent_decisions"
+    __table_args__ = (
+        Index("ix_ai_agent_decisions_status_account_target", "status", "account_id", "target_entity_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     cycle_id: Mapped[str] = mapped_column(String(64))

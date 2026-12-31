@@ -843,6 +843,21 @@
       <small style="color: var(--muted); font-size: 11px;">Tra tồn, đơn nháp, giữ Serial &amp; đối soát cọc vẫn dùng trực tiếp tại các tab Kho máy / Chốt đơn.</small>
     </div>
     {% endif %}
+    <details class="pk-crm-acc" id="pk-device-check">
+      <summary>Thử mic, camera và loa trên máy này</summary>
+      <div class="pk-crm-acc-body">
+        <p>Chỉ kiểm tra tại chỗ, không ghi âm, lưu hình hay gọi khách. Tự dừng sau 10 giây.</p>
+        <div class="inline-row" style="flex-wrap: wrap; gap: 6px;">
+          <button type="button" class="btn btn-sm" data-device="audio">Thử mic</button>
+          <button type="button" class="btn btn-sm" data-device="video">Thử camera</button>
+          <button type="button" class="btn btn-sm" data-device="speaker">Thử loa</button>
+          <button type="button" class="btn btn-sm" data-stop-device disabled>Dừng</button>
+        </div>
+        <video hidden muted playsinline style="width:100%; max-height:180px"></video>
+        <meter hidden aria-label="Mức tín hiệu mic" min="0" max="1" style="width:100%"></meter>
+        <small role="status"></small>
+      </div>
+    </details>
     <div id="pk-customer-facts" hidden>
       <strong>Khách đã nhắc</strong>
       <div id="pk-fact-values"></div>
@@ -878,6 +893,7 @@
     </details>
     </section>
     <section class="pk-work-pane" role="tabpanel" id="pk-pane-advice" aria-labelledby="pk-tab-advice" hidden>
+    <section id="pk-ai-autonomy-card" class="pk-crm-block" aria-label="Trạng thái tự chủ AI (chỉ xem)" hidden></section>
     <section id="pk-sales-coach" aria-label="Trợ lý tư vấn" hidden></section>
     <div class="pk-crm-block">
       <div style="display: flex; flex-direction: column; gap: 4px;">
@@ -1218,7 +1234,7 @@
         </div>
         <form id="pk-appointment-form" class="pk-copilot-form" style="gap: 6px;">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <label for="pk-appt-time" style="font-size: 11px; color: var(--muted);">Thời gian hẹn nội bộ</label>
+          <label for="pk-appt-time" style="font-size: 11px; color: var(--muted);">Giờ hẹn nội bộ (Việt Nam, UTC+7)</label>
           <input type="datetime-local" id="pk-appt-time" name="scheduled_at" {% if not selected_conv_id %}disabled{% endif %} required>
           <label for="pk-appt-location" style="font-size: 11px; color: var(--muted);">Địa điểm / Showroom</label>
           <input type="text" id="pk-appt-location" name="location" value="Showroom HN: 23/40 Tạ Quang Bửu" maxlength="160" {% if not selected_conv_id %}disabled{% endif %} required>
