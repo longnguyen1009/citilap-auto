@@ -958,3 +958,96 @@ def test_connector_sync_reports_deduped_messages_on_replay(db_session: Session) 
     z2 = sync_zalo_messages_to_inbox(db_session, connection_id="conn_dedup_zalo", raw_messages=raw_z, allow_desk_push=True)
     assert z1["imported_messages"] == 1 and z1["deduped_messages"] == 0
     assert z2["imported_messages"] == 0 and z2["deduped_messages"] == 1
+
+
+def test_desk_health_zalo_ctdozlite_fresh_supervisor_and_sse_overflow_semantics(db_session: Session) -> None:
+    now = datetime(2027, 1, 2, 0, 20, 0, tzinfo=UTC)
+    stale_167h = now - timedelta(hours=167, minutes=34)
+    fresh_epoch = int((now - timedelta(seconds=15)).timestamp())
+    stale_sup_epoch = int((now - timedelta(seconds=600)).timestamp())
+
+    db_session.add_all([
+        Account(id="acc_z_sup_1", name="Zalo Nick 1", channel_type=ChannelType.ZALO.value, status=AccountStatus.ACTIVE.value),
+        Account(id="acc_z_sup_2", name="Zalo Nick 2", channel_type=ChannelType.ZALO.value, status=AccountStatus.ACTIVE.value),
+        Account(id="acc_z_sup_3", name="Zalo Stale", channel_type=ChannelType.ZALO.value, status=AccountStatus.ACTIVE.value),
+        Account(id="acc_z_sup_4", name="Zalo QR", channel_type=ChannelType.ZALO.value, status=AccountStatus.ACTIVE.value),
+        ExternalConnection(
+            id="conn_z_sup_1",
+            connector_type="zalo_ctdozlite",
+            label="Zalo Nick 1",
+            external_id="100001",
+            account_id="acc_z_sup_1",
+            perm_level="full",
+            enabled=True,
+            status="CONNECTED",
+            last_synced_at=stale_167h,
+            health_json=json.dumps({"supervisor": {"state": "CONNECTED", "last_validated_at": fresh_epoch}}),
+        ),
+        ExternalConnection(
+            id="conn_z_sup_2",
+            connector_type="zalo_ctdozlite",
+            label="Zalo Nick 2",
+            external_id="100002",
+            account_id="acc_z_sup_2",
+            perm_level="full",
+            enabled=True,
+            status="CONNECTED",
+            last_synced_at=stale_167h,
+            health_json=json.dumps({"local_poll": {"state": "OK", "checked_at": fresh_epoch}}),
+        ),
+        ExternalConnection(
+            id="conn_z_sup_3",
+            connector_type="zalo_ctdozlite",
+            label="Zalo Stale",
+            external_id="100003",
+            account_id="acc_z_sup_3",
+            perm_level="full",
+            enabled=True,
+            status="CONNECTED",
+            last_synced_at=stale_167h,
+            health_json=json.dumps({"supervisor": {"state": "CONNECTED", "last_validated_at": stale_sup_epoch}}),
+        ),
+        ExternalConnection(
+            id="conn_z_sup_4",
+            connector_type="zalo_ctdozlite",
+            label="Zalo QR",
+            external_id="100004",
+            account_id="acc_z_sup_4",
+            perm_level="full",
+            enabled=True,
+            status="CONNECTED",
+            last_synced_at=stale_167h,
+            health_json=json.dumps({"supervisor": {"state": "NEEDS_QR", "reason": "NEEDS_QR", "checked_at": fresh_epoch}}),
+        ),
+    ])
+    db_session.commit()
+
+    # Simulate slow SSE subscriber queue burst >64 events: increments overflow_count without reconnect/resync
+    sub_id, _sub_q = subscribe_inbox_events()
+    try:
+        for idx in range(70):
+            publish_inbox_event(event_type="msg_burst", conv_id=f"c_{idx}")
+    finally:
+        unsubscribe_inbox_events(sub_id)
+
+    payload = desk_health(db_session, now=now)
+    by_id = {c["id"]: c for c in payload["connections"]}
+    for cid in ("conn_z_sup_1", "conn_z_sup_2", "conn_z_sup_3", "conn_z_sup_4"):
+        assert set(by_id[cid].keys()) == REQUIRED_CONNECTION_KEYS
+
+    assert by_id["conn_z_sup_1"]["state"] == "OK"
+    assert by_id["conn_z_sup_1"]["sync_lag_seconds"] == 15
+    assert by_id["conn_z_sup_2"]["state"] == "OK"
+    assert by_id["conn_z_sup_2"]["sync_lag_seconds"] == 15
+    assert by_id["conn_z_sup_3"]["state"] == "IDLE"
+    assert by_id["conn_z_sup_3"]["sync_lag_seconds"] == int((now - stale_167h).total_seconds())
+    assert by_id["conn_z_sup_4"]["state"] == "NEEDS_AUTH"
+    assert by_id["conn_z_sup_4"]["last_error_code"] == "NEEDS_QR"
+
+    prov = next(p for p in payload["providers"] if p["provider"] == "zalo_ctdozlite")
+    assert prov["connections_ok"] == 2
+    assert prov["connections_total"] == 4
+
+    assert payload["sse"]["overflow_count"] >= 1
+    assert payload["sse"]["reconnect_count"] == 0
+    assert payload["sse"]["resync_count"] == 0

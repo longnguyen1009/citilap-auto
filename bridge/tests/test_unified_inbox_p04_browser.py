@@ -254,3 +254,123 @@ def test_group_album_missing_uid_never_groups_by_name_or_time(api_client, admin_
             assert page.locator(f'.pk-photo-album .pk-bubble[data-msg-id="{ungrouped_id}"]').count() == 0
         assert not errors, errors
         browser.close()
+
+
+def test_12_photo_album_refresh_reuses_decoded_images_and_preserves_scroll_anchor(api_client, admin_headers, db_session):
+    _, conv = _seed_meta_conv(db_session, conv_id="conv_p04_album12_anchor")
+    path = f"/api/chat/{conv.id}/messages"
+    html = api_client.get(f"/inbox?conv={conv.id}", headers=admin_headers)
+    assert html.status_code == 200
+
+    album12 = photos(40, range(12), sender_id="uid_album_12")
+    top_msgs = [
+        dict(
+            id=f"pre_{i}",
+            sender_origin="CUSTOMER",
+            sender_id="uid_album_12",
+            sender_name="Test",
+            content_kind="TEXT",
+            content_text=f"Tin trước album số {i}\nDòng mở rộng để tạo chiều cao cuộn rõ ràng.",
+            created_at=f"2026-12-28T09:00:{i:02}Z",
+        )
+        for i in range(12)
+    ]
+    tail_msgs = [
+        dict(
+            id=f"post_{i}",
+            sender_origin="CUSTOMER",
+            sender_id="uid_album_12",
+            sender_name="Test",
+            content_kind="TEXT",
+            content_text=f"Tin sau album số {i}\nDòng mở rộng để tạo vùng cuộn bên dưới.",
+            created_at=f"2026-12-28T10:10:{i:02}Z",
+        )
+        for i in range(14)
+    ]
+    poll_round = {"n": 0}
+    errors = []
+
+    def handle(route):
+        req = route.request
+        u = urlsplit(req.url)
+        if not req.url.startswith(ORIGIN + "/"):
+            return route.abort()
+        if u.path == "/inbox":
+            return route.fulfill(body=html.content, content_type="text/html")
+        if u.path in ("/static/app.js", "/static/app.css"):
+            return route.fulfill(path=STATIC / Path(u.path).name)
+        if u.path.startswith("/api/media/files/p04_"):
+            return route.fulfill(
+                body='<svg xmlns="http://www.w3.org/2000/svg" width="240" height="180"><rect width="240" height="180" fill="#3a6"/></svg>',
+                content_type="image/svg+xml",
+            )
+        if u.path == path:
+            poll_round["n"] += 1
+            mutated_top = [dict(m) for m in top_msgs]
+            if poll_round["n"] >= 2:
+                # Force samePrefix=false on refresh (simulating metadata update / resync burst)
+                mutated_top[0]["reactions"] = [{"icon": "👍", "count": 1, "sender_name": "Sale"}]
+            return route.fulfill(json=dict(
+                ok=True,
+                conversation=dict(id=conv.id, peer_kind="GROUP", member_count=12, peer_display_name="Album 12 Group"),
+                messages=[*mutated_top, *album12, *tail_msgs],
+                has_more=False,
+                next_cursor=None,
+                latest_cursor="cur_latest_12",
+            ))
+        if u.path == "/api/inbox/live":
+            return route.fulfill(json=dict(ok=True, items=[], who_counts={}, filter_counts={}, channel_counts={}, account_counts={}))
+        return route.abort()
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, executable_path=os.environ.get("P03_CHROMIUM_PATH"))
+        page = browser.new_page(viewport={"width": 1280, "height": 720})
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.route("**/*", handle)
+        page.goto(f"{ORIGIN}/inbox?conv={conv.id}")
+        expect(page.locator(".pk-photo-album .pk-bubble")).to_have_count(12)
+
+        # Scroll so the 12-photo album sits in the middle of the viewport (not at bottom), wait for all 12 images to decode
+        page.evaluate("""() => {
+            const box = document.getElementById('pk-live-messages');
+            const album = box.querySelector('.pk-photo-album');
+            box.scrollTop = Math.max(0, album.offsetTop - 60);
+            box.dispatchEvent(new Event('scroll'));
+        }""")
+        page.wait_for_function("""() => {
+            const imgs = Array.from(document.querySelectorAll('.pk-photo-album img'));
+            return imgs.length === 12 && imgs.every(i => i.complete && i.naturalWidth > 0);
+        }""")
+
+        before = page.evaluate("""() => {
+            const box = document.getElementById('pk-live-messages');
+            const album = box.querySelector('.pk-photo-album');
+            for (const img of album.querySelectorAll('img')) {
+                img.__preservedAlbumNode = true;
+            }
+            return {
+                scrollTop: box.scrollTop,
+                albumTop: album.getBoundingClientRect().top - box.getBoundingClientRect().top,
+            };
+        }""")
+
+        # Trigger a refresh via visibilitychange -> pollInboxRealtime -> loadSelectedConversation (samePrefix=false)
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_function("() => document.querySelectorAll('.pk-msg-reactions').length >= 1")
+
+        after = page.evaluate("""() => {
+            const box = document.getElementById('pk-live-messages');
+            const album = box.querySelector('.pk-photo-album');
+            const imgs = Array.from(album.querySelectorAll('img'));
+            return {
+                imgCount: imgs.length,
+                reusedCount: imgs.filter(i => i.__preservedAlbumNode === true && i.complete && i.naturalWidth > 0).length,
+                scrollTop: box.scrollTop,
+                albumTop: album.getBoundingClientRect().top - box.getBoundingClientRect().top,
+            };
+        }""")
+        assert after["imgCount"] == 12
+        assert after["reusedCount"] == 12, f"all 12 decoded album images must be reused without teardown/reload: {after}"
+        assert abs(after["albumTop"] - before["albumTop"]) <= 4.0, f"timeline jumped on refresh: before={before}, after={after}"
+        assert not errors, errors
+        browser.close()

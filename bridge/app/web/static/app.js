@@ -458,7 +458,8 @@
     }
   }
 
-  function appendSafeMessageContent(container, rawContent, message = {}, { onImageLoad = null, pendingImages = null } = {}) {
+  function appendSafeMessageContent(container, rawContent, message = {}, options = {}) {
+    const { onImageLoad = null, pendingImages = null } = options;
     const msgKind = String(message.content_kind || "").toUpperCase();
     if (message.recalled || message.is_recalled || msgKind === "RECALLED") {
       const recEl = document.createElement("span");
@@ -634,23 +635,37 @@
         imgWrap.className = "pk-msg-img-link";
         imgWrap.setAttribute("data-pk-lightbox-src", attUrl);
         imgWrap.setAttribute("data-pk-lightbox-alt", imgAlt);
-        const imgEl = document.createElement("img");
-        imgEl.src = previews.get(attUrl) || attUrl;
-        imgEl.alt = imgAlt;
-        imgEl.width = 320;
-        imgEl.height = 240;
-        imgEl.loading = "lazy";
-        imgEl.referrerPolicy = "no-referrer";
-        if (typeof onImageLoad === "function") {
+        const imgSrc = previews.get(attUrl) || attUrl;
+        const reuseKey = `${String(options?.convId ?? "")}|${String(message.id ?? "")}|${imgSrc}`;
+        const reusedImg = options?.reusableImages?.get(reuseKey) || null;
+        if (reusedImg) options.reusableImages.delete(reuseKey);
+        const imgEl = reusedImg || document.createElement("img");
+        if (!reusedImg) {
+          imgEl.src = imgSrc;
+          imgEl.alt = imgAlt;
+          imgEl.width = 320;
+          imgEl.height = 240;
+          imgEl.loading = "lazy";
+          imgEl.decoding = "async";
+          imgEl.referrerPolicy = "no-referrer";
+        } else {
+          imgEl.alt = imgAlt;
+          imgEl.hidden = false;
+          imgEl.loading = "eager";
+        }
+        imgEl.setAttribute("data-pk-img-key", reuseKey);
+        if (typeof onImageLoad === "function" && (!reusedImg || !imgEl.complete)) {
           pendingImages?.push(imgEl);
           imgEl.addEventListener("load", () => onImageLoad(imgEl));
         }
-        imgEl.addEventListener("error", () => {
-          imgEl.hidden = true;
-          imgWrap.removeAttribute("data-pk-lightbox-src");
-          imgWrap.className = "pk-broken-img-fallback";
-          imgWrap.textContent = `📷 ${imgAlt} (ảnh gốc hết hạn — mở nguồn ↗)`;
-        });
+        if (!reusedImg) {
+          imgEl.addEventListener("error", () => {
+            imgEl.hidden = true;
+            imgWrap.removeAttribute("data-pk-lightbox-src");
+            imgWrap.className = "pk-broken-img-fallback";
+            imgWrap.textContent = `📷 ${imgAlt} (ảnh gốc hết hạn — mở nguồn ↗)`;
+          });
+        }
         imgWrap.addEventListener("click", (ev) => {
           if (typeof window.__openInboxLightbox === "function" && imgWrap.getAttribute("data-pk-lightbox-src")) {
             ev.preventDefault();
@@ -7117,6 +7132,9 @@
       forwardDialog.addEventListener("close", () => { if (!forwardDialog.open) resetForward(); });
     }
 
+    let activeStreamAnchor = null;
+    let streamPinnedBottomAfterRender = false;
+    let lastRenderedConvId = "";
     const renderMessagesIntoStream = (msgs, forceScroll = false, convMeta = null, { preserveScrollOnPrepend = false } = {}) => {
       if (!pkMsgsBox) return;
       const list = Array.isArray(msgs) ? msgs : [];
@@ -7208,7 +7226,20 @@
       const visibleAnchor = (!forceScroll && !wasNearBottom && !preserveScrollOnPrepend)
         ? captureVisibleBubbleAnchor()
         : null;
+      streamPinnedBottomAfterRender = Boolean(forceScroll || wasNearBottom);
+      activeStreamAnchor = visibleAnchor ? { convId: selectedConvId, ...visibleAnchor } : null;
 
+      const reusableImages = new Map();
+      const sameRenderedConv = Boolean(selectedConvId) && lastRenderedConvId === selectedConvId;
+      if (!appendFrom && sameRenderedConv && typeof pkMsgsBox.querySelectorAll === "function") {
+        for (const existingImg of pkMsgsBox.querySelectorAll("img[data-pk-img-key]")) {
+          const rKey = existingImg.getAttribute("data-pk-img-key");
+          if (rKey && !reusableImages.has(rKey) && existingImg.complete && existingImg.naturalWidth > 0 && !existingImg.hidden) {
+            reusableImages.set(rKey, existingImg);
+          }
+        }
+      }
+      lastRenderedConvId = selectedConvId || "";
       if (!appendFrom) pkMsgsBox.replaceChildren();
       renderPinnedBar(list, selectedConvId);
       if (list.length === 0) {
@@ -7443,6 +7474,9 @@
             pkMsgsBox.scrollTop = pkMsgsBox.scrollHeight || 0;
             return;
           }
+          if (activeStreamAnchor && activeStreamAnchor.convId === messageConv) {
+            if (restoreVisibleBubbleAnchor(activeStreamAnchor)) return;
+          }
           if (typeof pkMsgsBox.getBoundingClientRect === "function" && typeof imgEl.getBoundingClientRect === "function") {
             const sTop = Number(pkMsgsBox.getBoundingClientRect().top || 0);
             if (delta !== 0 && Number(iRect.top || 0) + Number(prev) <= sTop) {
@@ -7451,7 +7485,7 @@
           }
         };
         appendSafeMessageContent(txt, m.content_text || "", m, {
-          onImageLoad: onBubbleImageLoad, pendingImages: pendingImageLayouts,
+          onImageLoad: onBubbleImageLoad, pendingImages: pendingImageLayouts, reusableImages, convId: messageConv,
         });
         bubble.appendChild(txt);
 
@@ -7759,6 +7793,25 @@
           loadOlderMessages();
         }
         const dist = (pkMsgsBox.scrollHeight || 0) - (pkMsgsBox.scrollTop || 0) - (pkMsgsBox.clientHeight || 0);
+        streamPinnedBottomAfterRender = dist <= 80;
+        if (streamPinnedBottomAfterRender) {
+          activeStreamAnchor = null;
+        } else if (typeof pkMsgsBox.getBoundingClientRect === "function") {
+          const sTop = Number(pkMsgsBox.getBoundingClientRect().top || 0);
+          const firstVis = $$(".pk-bubble", pkMsgsBox).find((b) => {
+            if (!b || typeof b.getBoundingClientRect !== "function") return false;
+            const r = b.getBoundingClientRect();
+            return (Number(r.top || 0) + Number(r.height || 0)) - sTop > 0;
+          });
+          const fMid = firstVis ? (firstVis.dataset?.msgId || firstVis.getAttribute?.("data-msg-id") || "") : "";
+          if (fMid) {
+            activeStreamAnchor = {
+              convId: selectedConvId,
+              msgId: String(fMid),
+              relTop: Number(firstVis.getBoundingClientRect().top || 0) - sTop,
+            };
+          }
+        }
         if (isDetachedHistoryView && loadedHasNewer && loadedNewerCursor && !isLoadingNewer && dist < 48) {
           loadNewerMessages();
         }

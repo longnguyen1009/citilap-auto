@@ -7,6 +7,7 @@ mutations, giant IN-lists, or raw error/secret/PII exposure.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -74,6 +75,31 @@ class _ConnRow:
     enabled: bool
     status: str
     last_synced_at: datetime | None
+    meta_json: str | None = None
+    health_json: str | None = None
+
+
+def _safe_json_obj(raw: str | None) -> dict[str, Any]:
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _epoch_to_utc(raw: Any) -> datetime | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val <= 0:
+            return None
+        return datetime.fromtimestamp(val, tz=UTC)
+    if isinstance(raw, str):
+        return _to_utc(raw)
+    return None
 
 
 @dataclass(frozen=True)
@@ -212,6 +238,8 @@ def desk_health(
         ExternalConnection.enabled,
         ExternalConnection.status,
         ExternalConnection.last_synced_at,
+        ExternalConnection.meta_json,
+        ExternalConnection.health_json,
     )
     if allowed_set is not None:
         if not allowed_set:
@@ -228,6 +256,8 @@ def desk_health(
                     enabled=bool(c_row.enabled),
                     status=c_row.status or "UNKNOWN",
                     last_synced_at=_to_utc(c_row.last_synced_at),
+                    meta_json=c_row.meta_json,
+                    health_json=c_row.health_json,
                 )
                 for c_row in db.execute(
                     conn_query.where(ExternalConnection.account_id.in_(list(allowed_set))).order_by(
@@ -247,6 +277,8 @@ def desk_health(
                 enabled=bool(c_row.enabled),
                 status=c_row.status or "UNKNOWN",
                 last_synced_at=_to_utc(c_row.last_synced_at),
+                meta_json=c_row.meta_json,
+                health_json=c_row.health_json,
             )
             for c_row in db.execute(
                 conn_query.order_by(ExternalConnection.connector_type.asc(), ExternalConnection.id.asc())
@@ -485,14 +517,43 @@ def desk_health(
         cp_val = checkpoints_by_conn.get(f"{conn.connector_type}:{conn.id}")
         cp_status, cp_cursor, cp_synced_at, cp_error = cp_val if cp_val is not None else (None, None, None, None)
 
+        health_obj = _safe_json_obj(conn.health_json) if conn.connector_type == "zalo_ctdozlite" else {}
+        sup_obj = health_obj.get("supervisor") if isinstance(health_obj.get("supervisor"), dict) else {}
+        lp_obj = health_obj.get("local_poll") if isinstance(health_obj.get("local_poll"), dict) else {}
+        sup_state = str(sup_obj.get("state") or "").strip().upper()
+        sup_reason = str(sup_obj.get("reason") or "").strip().upper()
+        sup_checked_dt = _epoch_to_utc(sup_obj.get("last_validated_at")) or _epoch_to_utc(sup_obj.get("checked_at"))
+        lp_state = str(lp_obj.get("state") or "").strip().upper()
+        lp_checked_dt = _epoch_to_utc(lp_obj.get("checked_at"))
+        sup_fresh_ok = (
+            conn.connector_type == "zalo_ctdozlite"
+            and sup_state == "CONNECTED"
+            and not sup_reason
+            and sup_checked_dt is not None
+            and (now_utc - sup_checked_dt).total_seconds() <= 300
+        )
+        lp_fresh_ok = (
+            conn.connector_type == "zalo_ctdozlite"
+            and lp_state == "OK"
+            and lp_checked_dt is not None
+            and (now_utc - lp_checked_dt).total_seconds() <= 300
+        )
+
         if not conn.enabled:
             state = "DISABLED"
         elif live is not None:
             state = str(live["state"])
-        elif conn.status == "NEEDS_AUTH":
+        elif conn.status == "NEEDS_AUTH" or sup_state == "NEEDS_QR" or lp_state == "NEEDS_QR":
             state = "NEEDS_AUTH"
-        elif conn.status == "ERROR" or cp_status == "ERROR":
+        elif (
+            conn.status == "ERROR"
+            or cp_status == "ERROR"
+            or sup_state in ("WRONG_UIN", "ERROR")
+            or lp_state in ("WRONG_UIN", "ERROR")
+        ):
             state = "ERROR"
+        elif sup_fresh_ok or lp_fresh_ok:
+            state = "OK"
         elif cp_status == "SYNCING":
             state = "SYNCING"
         else:
@@ -504,6 +565,8 @@ def desk_health(
                 _to_utc(live.get("last_success_at")) if live is not None else None,
                 conn.last_synced_at,
                 cp_synced_at,
+                sup_checked_dt if sup_fresh_ok else None,
+                lp_checked_dt if lp_fresh_ok else None,
             )
             if dt is not None
         ]
@@ -520,6 +583,10 @@ def desk_health(
         last_error_code: str | None = None
         if live is not None and live.get("last_error_code"):
             last_error_code = normalize_error_code(live["last_error_code"])
+        elif sup_state in ("NEEDS_QR", "WRONG_UIN", "ERROR"):
+            last_error_code = normalize_error_code(sup_reason or sup_state)
+        elif lp_state in ("NEEDS_QR", "WRONG_UIN", "ERROR"):
+            last_error_code = normalize_error_code(lp_state)
         elif (cp_status == "ERROR" or conn.status == "ERROR") and cp_error:
             last_error_code = normalize_error_code(cp_error)
         elif conn.status == "NEEDS_AUTH":
