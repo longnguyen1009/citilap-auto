@@ -400,6 +400,9 @@
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="redirect_to" value="/connections?tab=zalo">
                 {% if z.supervisor and z.supervisor.enrolled %}
+                {% if z.supervisor.reason == "REBOOT_RECOVERY_NOT_ENABLED" and not z.supervisor.reboot_recovery_enabled %}
+                <button class="btn btn-sm btn-primary" name="action" value="enable">Khởi động Host lần này</button>
+                {% endif %}
                 <button class="btn btn-sm" name="action" value="disable">Tắt giám sát nền</button>
                 {% if z.supervisor.reboot_recovery_enabled %}
                 <button class="btn btn-sm" name="action" value="disable_reboot_recovery">Tắt tự phục hồi sau reboot</button>

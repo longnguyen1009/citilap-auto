@@ -1488,9 +1488,11 @@ def authorize_dispatch(
         return False, reason
 
     if task.type == TaskType.ZALO_REACTION.value:
-        from app.core.zalo_reactions import reaction_still_authorized
+        from app.core.zalo_reactions import is_managed_reaction, reaction_still_authorized
 
-        if not worker_id.startswith("desk_relay:") or not conv or not reaction_still_authorized(session, conv, task):
+        managed = is_managed_reaction(task)
+        if (not worker_id.startswith("managed_reaction:" if managed else "desk_relay:")
+                or not conv or not reaction_still_authorized(session, conv, task)):
             return cancel_stale("REACTION_TARGET_OR_ACCESS_CHANGED")
 
     # 4. Conversation-scoped AI gate (R3-01, R4-03)

@@ -260,7 +260,7 @@ def _supervisor_status_view(
         "PORT_PROBE_FAILED": "Không xác minh được trạng thái cổng cục bộ (lỗi dò cổng). Hệ thống không tự khởi chạy để tránh xung đột.",
         "SUPERVISOR_ERROR": "Lỗi nội bộ khi kiểm tra tiến trình quản lý; kiểm tra nhật ký worker.",
         "RESTART_BACKOFF": f"Tiến trình quản lý đã thoát, sẽ thử khởi động lại sau {cooldown} giây ({attempts}/{max_attempts} lần trong 5 phút).",
-        "REBOOT_RECOVERY_NOT_ENABLED": "Máy chủ vừa khởi động lại nhưng nick này chưa bật Tự phục hồi sau reboot. Mở ứng dụng hoặc bật tùy chọn tự phục hồi sau khi kiểm tra.",
+        "REBOOT_RECOVERY_NOT_ENABLED": "Máy chủ vừa khởi động lại. Chọn “Khởi động Host lần này” để Desk Sale có thể tra SĐT và thả cảm xúc khi Host kết nối.",
         "RESTORE_QUARANTINE_ACTIVE": "Đang trong trạng thái cách ly sau phục hồi dữ liệu (Restore Quarantine). Xác minh lại UIN và cấp lại quyền thủ công.",
         "STOP_ALL_ACTIVE": "STOP_ALL đang bật nên hệ thống tạm dừng tự khởi chạy tiến trình nền (luồng nhận tin cũ không bị ảnh hưởng).",
         "HOST_MISMATCH": "Dữ liệu kết nối thuộc máy chủ khác (khác Host ID). Hệ thống chặn tự phục hồi để tránh khởi chạy nhầm phiên.",
@@ -388,7 +388,7 @@ def _zalo_alert_view(
         elif sup_reason == "STOP_ALL_ACTIVE":
             next_action = "Tắt STOP_ALL sau khi kiểm tra an toàn để cho phép tự khởi chạy."
         elif sup_reason == "REBOOT_RECOVERY_NOT_ENABLED":
-            next_action = "Mở ứng dụng thủ công hoặc bật Tự phục hồi sau reboot cho lần khởi động lại tới."
+            next_action = "Chọn “Khởi động Host lần này” hoặc bật tự phục hồi cho các lần khởi động sau."
         elif sup_reason in ("PORT_OR_HOME_IN_USE", "SAME_BOOT_CHILD_RUNNING"):
             next_action = "Kiểm tra tiến trình/cửa sổ Desk đang giữ cổng và đóng nếu không cần dùng."
         elif sup_reason == "STALE_SAMPLE":

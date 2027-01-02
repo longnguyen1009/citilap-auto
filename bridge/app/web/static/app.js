@@ -6829,9 +6829,19 @@
       for (let i = from; i < list.length; i++) {
         const first = list[i], layout = first.media_metadata?.album_layout;
         const n = layout?.total;
-        if (!layout?.id || !Number.isInteger(n) || n < 2 || i + n > list.length) continue;
+        if (!layout?.id || !Number.isInteger(n) || n < 2) continue;
         const firstSenderId = String(first.sender_id || "").trim();
-        if (group && first.sender_origin === "CUSTOMER" && !isStableGroupSenderId(firstSenderId)) continue;
+        if (group && first.sender_origin === "CUSTOMER" && !isStableGroupSenderId(firstSenderId)) {
+          const cell = elements.get(String(first.id));
+          const gallery = cell?.querySelector(".pk-msg-gallery");
+          if (gallery && first.content_kind === "IMAGE" && !first.is_recalled &&
+              Number.isInteger(layout.index) && layout.index >= 0 && layout.index < n &&
+              gallery.querySelectorAll(".pk-msg-img-link").length === 1) {
+            gallery.dataset.photoSlot = `Ảnh ${layout.index + 1} / ${n}`;
+          }
+          continue;
+        }
+        if (i + n > list.length) continue;
         const cells = [], seen = new Set(), externalIds = new Set();
         const valid = list.slice(i, i+n).every(m => {
           const a = m.media_metadata?.album_layout, cell = elements.get(String(m.id));

@@ -917,7 +917,8 @@ def settings_page(
         active_nav="settings",
     )
     response.headers["Cache-Control"] = "private, no-store"
-    response.headers["Referrer-Policy"] = "no-referrer"
+    # Keep Origin on form POSTs while excluding minted_ref and other query data.
+    response.headers["Referrer-Policy"] = "strict-origin"
     return response
 
 

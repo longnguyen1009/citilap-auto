@@ -39,6 +39,66 @@ def request(icon="👍", prior=""):
             "expected_handoff_version": 1, "expected_context_version": 1}
 
 
+@pytest.mark.parametrize("ack", [True, False, "timeout", "restarted", "revoked", "wrong_thread"])
+def test_managed_reaction_fence(channel, db_session, api_client, admin_headers, monkeypatch, ack):
+    import time
+    from types import SimpleNamespace
+
+    import httpx
+
+    from app.connectors import ctdozlite
+    from app.core.worker import worker_manager
+    from app.core.zalo_reactions import dispatch_managed
+
+    conv, conn, msg, _ = channel
+    cid, aid, uin = conn.id, conn.account_id, conn.external_id
+    conn.meta_json = json.dumps({"api_port": 17890, "managed_supervisor": {
+        "connection_id": cid, "account_id": aid, "uin": uin, "port": 17890, "generation": "g1",
+        "enrolled": True, "enrolled_at": int(time.time()),
+    }})
+    db_session.commit()
+    child = SimpleNamespace(binding=(cid, aid, uin, 17890, "g1"), pid=44, uin=uin, port=17890,
+                            process=SimpleNamespace(poll=lambda: None), lookup_token="k"*42,
+                            lookup_verified_at=time.monotonic(), reaction_token="r"*42,
+                            reaction_verified_at=time.monotonic(), launch_id="one")
+    monkeypatch.setattr(worker_manager.zalo_supervisor, "get_owned_child", lambda key: child if key == cid else None)
+    monkeypatch.setattr(ctdozlite, "_find_loopback_listener_pid", lambda _: 44)
+    calls = []
+
+    def post(self, req):
+        calls.append((str(req.url), req.headers["authorization"], json.loads(req.content)))
+        if ack == "timeout":
+            raise httpx.ReadTimeout("offline")
+        if ack == "wrong_thread":
+            return httpx.Response(200, json={**json.loads(req.content), "reaction_ack": True, "thread": "999"})
+        return httpx.Response(200, json={**json.loads(req.content), "reaction_ack": ack})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", post)
+    user, _, token = create_desk_user(db_session, username="sale_managed", display_name="Sale", role="SALE",
+                                      explicit_account_scope=True, allowed_account_ids=[aid],
+                                      permissions={"view": True, "send": True})
+    db_session.commit()
+    url = f"/api/desk/v1/threads/{conv.id}/messages/{msg.id}/reaction"
+    headers = {"Authorization": f"Bearer {token}"}
+    result = api_client.post(url, headers=headers, json=request())
+    assert result.status_code == 200, result.text
+    if ack == "restarted":
+        child.launch_id = "two"
+    if ack == "revoked":
+        update_desk_user_policy(db_session, user.id, allowed_account_ids=[aid], permissions={"view": True, "send": False})
+        db_session.commit()
+    for _ in range(2):
+        dispatch_managed(db_session, cid)
+    task = db_session.get(Task, result.json()["task_id"])
+    if ack in ("restarted", "revoked"):
+        assert not calls and task.status == "CANCELLED_STALE"
+    else:
+        assert calls == [("http://127.0.0.1:17890/api/v1/managed/reaction", "Bearer " + "r"*42,
+                          {"uin": uin, "thread": "774411", "is_group": True,
+                           "reaction": {"message_id": "9007199254740993", "client_id": "9222", "icon": "👍"}})]
+        assert task.status == ("SUCCEEDED" if ack is True else "UNCERTAIN")
+
+
 def complete(client, headers, cmd, outcome="SUCCEEDED", **changes):
     body = {k: cmd[k] for k in ("task_id", "uin", "task_lease_generation", "account_lock_generation")}
     body.update(outcome=outcome, reaction_ack=outcome == "SUCCEEDED")

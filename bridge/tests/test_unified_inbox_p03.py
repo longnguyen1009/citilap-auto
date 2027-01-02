@@ -51,6 +51,22 @@ def open_chat(client, auth, lookup_id, account=A):
                        json={"account_id": account, "lookup_id": lookup_id})
 
 
+def test_phone_bootstrap_reports_stopped_host_without_exposing_health(api_client, admin_headers, db_session):
+    import json
+
+    _, _, token = setup(db_session)
+    reasons = {A: "REBOOT_RECOVERY_NOT_ENABLED", B: "NEEDS_QR"}
+    for aid, reason in reasons.items():
+        conn = db_session.get(ExternalConnection, f"conn_{aid}")
+        conn.meta_json = "{}"
+        conn.health_json = json.dumps({"supervisor": {"reason": reason, "private": "hidden-value"}})
+    db_session.commit()
+    result = api_client.get(f"{V2}/bootstrap", headers={"Authorization": f"Bearer {token}"})
+    assert result.status_code == 200 and "hidden-value" not in result.text
+    assert result.json()["permissions"]["lookup_phone"]
+    assert {a["id"]: a["lookup_reason"] for a in result.json()["accounts"] if not a["lookup_available"]} == reasons
+
+
 def test_p03_phone_to_send_receipt(api_client, admin_headers, db_session, monkeypatch):
     user, session, token = setup(db_session)
     fake = Fake()

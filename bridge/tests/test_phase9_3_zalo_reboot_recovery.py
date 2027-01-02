@@ -171,6 +171,22 @@ def test_explicit_reboot_opt_in_auth_csrf_no_implicit_upgrade_and_no_secrets(
     assert meta[MANAGED_META_KEY]["enrolled"] is True
     assert REBOOT_META_KEY not in meta[MANAGED_META_KEY]
 
+    # A one-boot restart reauthorizes this binding without enabling future cold starts.
+    health = json.loads(conn.health_json)
+    health["supervisor"].update(state="STOPPED", reason="REBOOT_RECOVERY_NOT_ENABLED")
+    conn.health_json = json.dumps(health)
+    db.commit()
+    page = admin.get("/connections?tab=zalo").text
+    assert 'value="enable">Khởi động Host lần này</button>' in page
+    restart = admin.post("/api/connections/zalo/conn_ctdo_9301/managed",
+                         data={"action": "enable", "csrf_token": csrf}, headers={"Accept": "application/json"})
+    assert restart.status_code == 200
+    db.refresh(conn)
+    enrollment = json.loads(conn.meta_json)[MANAGED_META_KEY]
+    assert enrollment["generation"] != meta[MANAGED_META_KEY]["generation"]
+    assert REBOOT_META_KEY not in enrollment
+    assert "Khởi động Host lần này" not in admin.get("/connections?tab=zalo").text
+
     # Opt-in requires existing api.key (fails closed if missing).
     r_no_key = admin.post(
         "/api/connections/zalo/conn_ctdo_9301/managed",

@@ -3146,6 +3146,11 @@ class BackgroundWorkerManager:
             ingested: int | None = None
             deduped: int | None = None
             try:
+                if row.connector_type == "zalo_ctdozlite" and settings.bridge_process_role == "all":
+                    from app.core.zalo_reactions import dispatch_managed
+
+                    with session_factory() as reaction_db:
+                        dispatch_managed(reaction_db, row.id)
                 with session_factory() as session:
                     if kind == "meta":
                         from app.connectors.meta_graph import META_CLOCK, sync_meta_page_conversations_to_inbox

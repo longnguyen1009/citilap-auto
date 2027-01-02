@@ -2212,6 +2212,15 @@ dialog::backdrop {
   cursor: zoom-in;
 }
 
+.pk-msg-gallery[data-photo-slot]::before {
+  content: attr(data-photo-slot);
+  font-size: 12px;
+  opacity: .8;
+}
+.pk-msg-gallery[data-photo-slot] .pk-msg-img-link img {
+  max-inline-size: min(100%, 176px);
+  max-block-size: 176px;
+}
 .pk-msg-gallery.is-multi .pk-msg-img-link img {
   inline-size: 100%;
   max-inline-size: 100%;

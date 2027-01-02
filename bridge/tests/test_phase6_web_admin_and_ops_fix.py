@@ -76,6 +76,7 @@ def test_settings_desk_users_csrf_one_time_token_revoke_and_policy(
         assert loc.endswith("#desk-sale-token")
         first_page = client.get(loc, headers=headers)
         assert "no-store" in first_page.headers["cache-control"]
+        assert first_page.headers["referrer-policy"] == "strict-origin"
         first_html = first_page.text
         assert "Mở Desk Host" in first_html
         m_tok = re.search(r"(ctk_[A-Za-z0-9_-]{20,})", first_html)
@@ -110,10 +111,17 @@ def test_settings_desk_users_csrf_one_time_token_revoke_and_policy(
         assert len(logs) == 2 and all(raw_token not in row.details_json for row in logs)
 
 
+        # A valid CSRF token alone must not override a null or foreign Origin.
+        issue_url = f"/api/settings/desk-users/{uid}/issue-token"
+        for origin in ("null", "http://testserver:8081"):
+            denied = client.post(issue_url, headers={**headers, "Origin": origin}, data=form)
+            assert denied.status_code == 403
+            assert denied.json()["detail"] == "CSRF_ORIGIN_MISMATCH"
+
         # Issue a second device token
         r_issue = client.post(
-            f"/api/settings/desk-users/{uid}/issue-token",
-            headers=headers,
+            issue_url,
+            headers={**headers, "Origin": "http://testserver"},
             data={"device_label": "Laptop-WFH", "redirect_to": "/settings", "csrf_token": csrf},
             follow_redirects=False,
         )

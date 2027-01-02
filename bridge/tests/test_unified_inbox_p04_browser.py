@@ -250,6 +250,7 @@ def test_group_album_missing_uid_never_groups_by_name_or_time(api_client, admin_
             "els => els.map(e => e.dataset.msgId)"
         ) == ["30", "31"]
         for ungrouped_id in ("20", "21", "24", "25"):
+            expect(page.locator(f'.pk-bubble[data-msg-id="{ungrouped_id}"] [data-photo-slot]')).to_have_count(1)
             assert page.locator(f'.pk-photo-album .pk-bubble[data-msg-id="{ungrouped_id}"]').count() == 0
         assert not errors, errors
         browser.close()

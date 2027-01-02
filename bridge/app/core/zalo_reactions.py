@@ -56,6 +56,110 @@ def relay_ready(conn: ExternalConnection | None) -> bool:
     )
 
 
+def managed_child(conn):
+    from app.config import settings
+    from app.connectors.ctdozlite_supervisor import extract_valid_enrollment
+    from app.core.worker import worker_manager
+
+    if (not conn or not conn.enabled or conn.status != "CONNECTED" or settings.bridge_process_role != "all"
+            or conn.connector_type != "zalo_ctdozlite" or _dict(conn.meta_json).get("relay_mode")
+            or conn.account_id != f"acc_zalo_{conn.external_id}"):
+        return None
+    binding = extract_valid_enrollment(conn)
+    if not binding:
+        return None
+    child = worker_manager.zalo_supervisor.get_owned_child(conn.id)
+    if (child and child.binding == binding and child.uin == conn.external_id and child.reaction_token
+            and child.reaction_verified_at is not None and 0 <= time.monotonic() - child.reaction_verified_at <= 60
+            and child.process.poll() is None):
+        return child
+    return None
+
+
+def reaction_ready(conn):
+    return relay_ready(conn) or managed_child(conn) is not None
+
+
+def _post_managed(child, body):
+    import httpx
+
+    with httpx.Client(trust_env=False, follow_redirects=False, timeout=25) as client:
+        response = client.post(
+            f"http://127.0.0.1:{child.port}/api/v1/managed/reaction",
+            headers={"Authorization": f"Bearer {child.reaction_token}"}, json=body,
+        )
+        if response.status_code != 200:
+            return False
+        receipt = response.json()
+        return (isinstance(receipt, dict) and receipt.get("reaction_ack") is True
+                and receipt.get("is_group") is body["is_group"] and receipt == {**body, "reaction_ack": True})
+
+
+def is_managed_reaction(task):
+    target = _dict(task.payload_json).get("target")
+    return isinstance(target, dict) and bool(target.get("managed_launch"))
+
+
+def dispatch_managed(db, connection_id):
+    """Dispatch one command on the same verified process that accepted the request."""
+    from app.connectors.managed_phone_lookup import SupervisedPhoneLookup
+    from app.core.engine import acquire_account_lock, authorize_dispatch, complete_task_dispatch
+    from app.core.engine import lease_next_task, release_account_lock
+    from app.core.models import TaskStatus
+    from app.core.worker import worker_manager
+
+    conn = db.get(ExternalConnection, connection_id)
+    child = managed_child(conn)
+    if not child:
+        return
+    aid = conn.account_id
+    kind = TaskType.ZALO_REACTION.value
+    pending = db.scalar(select(Task.id).where(Task.account_id == aid, Task.type == kind, Task.status == "PENDING").limit(1))
+    if not pending:
+        return
+    # Reuse the supervisor's unique binding, PID, quarantine and account checks.
+    verifier = SupervisedPhoneLookup(db, worker_manager.zalo_supervisor)
+    if not verifier.available(aid, connection_id):
+        return
+    owner = "managed_reaction:" + uuid.uuid4().hex
+    lock = acquire_account_lock(db, aid, owner, ttl_seconds=90)
+    if not lock:
+        return
+    generation = lock.lock_generation
+    try:
+        lease = lease_next_task(db, aid, owner, lease_seconds=90, allowed_types=[kind],
+                                can_lease=is_managed_reaction, candidate_limit=32)
+        if not lease:
+            return
+        task = db.get(Task, lease.task_id, populate_existing=True)
+        data = _dict(task.payload_json)
+        target = data["target"]
+        ok, _ = authorize_dispatch(db, lease.task_id, owner, lease.lease_generation, generation)
+        if not ok:
+            return
+        outcome = TaskStatus.UNCERTAIN
+        try:
+            _, ref, peer = target["external_thread_id"].split(":", 2)
+            body = {"uin": target["uin"], "thread": peer, "is_group": target["is_group"],
+                    "reaction": {**target["ids"], "icon": data["icon"]}}
+            if (data != _dict(db.get(Task, lease.task_id, populate_existing=True).payload_json)
+                    or ref != connection_id or target["managed_launch"] != child.launch_id
+                    or not verifier.available(aid, ref) or managed_child(conn) is not child):
+                outcome = TaskStatus.FAILED
+            elif _post_managed(child, body):
+                outcome = TaskStatus.SUCCEEDED
+        except Exception:
+            db.rollback()
+        done = complete_task_dispatch(db, lease.task_id, outcome, worker_id=owner,
+                                      task_lease_generation=lease.lease_generation, account_lock_generation=generation)
+        record_desk_sync_event(db, event_type="reaction.updated", conversation_id=done.conversation_id,
+                               account_id=aid, entity_id=data["mid"], source="managed_zalo",
+                               payload={"message_id": data["mid"], "refresh_required": True}, commit=True)
+    finally:
+        db.rollback()
+        release_account_lock(db, aid, owner, generation, fence_callback=lambda *_: True)
+
+
 def observe_relay(db: Session, connection: ExternalConnection) -> None:
     # Only called after the Host and unique UIN binding have been authenticated.
     health = _dict(connection.health_json)
@@ -133,7 +237,7 @@ def _target(db, conv, mid, principal):
         raise HTTPException(422, "Nguồn không hỗ trợ cảm xúc.")
     conn = db.get(ExternalConnection, parts[1], populate_existing=True)
     ctx = db.get(ConversationContext, conv.id, populate_existing=True)
-    if not relay_ready(conn) or not ctx or ctx.peer_kind not in ("PERSON", "GROUP") or ctx.native_thread_id != parts[2]:
+    if not reaction_ready(conn) or not ctx or ctx.peer_kind not in ("PERSON", "GROUP") or ctx.native_thread_id != parts[2]:
         raise HTTPException(409, "Chưa xác minh được đích hoặc phiên bản relay.")
     acc = db.get(Account, conv.account_id, populate_existing=True)
     contract = build_thread_contract(conv, acc, ctx, [conn], False)
@@ -152,7 +256,8 @@ def _target(db, conv, mid, principal):
     if not ids or (meta.content_kind == "IMAGE" and not principal.has_permission("read_attachments")):
         raise HTTPException(422, "Không thể thả cảm xúc cho tin này.")
     return {"ids": ids, "external_thread_id": conv.external_thread_id, "uin": conn.external_id,
-            "is_group": ctx.peer_kind == "GROUP"}
+            "is_group": ctx.peer_kind == "GROUP",
+            **({"managed_launch": child.launch_id} if (child := managed_child(conn)) else {})}
 
 
 def _fingerprint(sid):

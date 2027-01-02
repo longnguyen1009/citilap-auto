@@ -84,15 +84,24 @@ def bootstrap_endpoint(
         if not principal.can_access_account(acc.id):
             continue
         lookup_available = False
+        reason = ""
         if phone_grant and connector is not None and acc.channel_type == "ZALO":
             try:
                 conn = connection_for_account(db, acc.id)
                 available = getattr(connector, "available", None)
                 lookup_available = available is None or available(acc.id, conn.id)
+                if not lookup_available:
+                    from app.connectors.ctdozlite import _safe_meta_dict
+                    supervisor = _safe_meta_dict(conn.health_json).get("supervisor")
+                    if isinstance(supervisor, dict) and supervisor.get("reason") in (
+                        "REBOOT_RECOVERY_NOT_ENABLED", "NEEDS_QR"
+                    ):
+                        reason = supervisor["reason"]
             except HTTPException:
                 pass
         accounts.append({"id": acc.id, "name": acc.name if principal.has_permission("view_phone") else mask_phone_numbers(acc.name),
-                         "channel_type": acc.channel_type, "lookup_available": lookup_available})
+                         "channel_type": acc.channel_type, "lookup_available": lookup_available,
+                         **({"lookup_reason": reason} if reason else {})})
     return {"user_id": principal.user_id, "policy_version": principal.policy_version,
             "grants_fingerprint": principal.grants_fingerprint, "accounts": accounts,
             "permissions": {"view": True, "send": employee and principal.has_permission("send"),
